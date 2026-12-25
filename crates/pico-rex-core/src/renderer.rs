@@ -713,23 +713,199 @@ impl StripRenderer {
         rs.clean()?;
         Ok(())
     }
+}
 
-    /// Renders a 39-row (312px) read-only scrollback viewport read from PSRAM,
-    /// with a 2px right-edge scrollbar thumb and strict 8px row alignment.
+/// Active ANSI SGR style tracked while rendering `format: "vt"` scrollback lines.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct AnsiStyle {
+    fg: Option<Rgb>,
+    bg: Option<Rgb>,
+    bold: bool,
+    faint: bool,
+    underline: bool,
+    inverse: bool,
+}
+
+fn ansi_256_color(idx: u8) -> Rgb {
+    const ANSI16: [(u8, u8, u8); 16] = [
+        (24, 28, 36),    // 0 black
+        (224, 96, 96),   // 1 red
+        (110, 215, 130), // 2 green
+        (235, 195, 95),  // 3 yellow
+        (105, 165, 245), // 4 blue
+        (205, 135, 235), // 5 magenta
+        (95, 210, 220),  // 6 cyan
+        (215, 222, 234), // 7 white
+        (115, 128, 148), // 8 bright black (gray)
+        (255, 128, 128), // 9 bright red
+        (145, 242, 165), // 10 bright green
+        (255, 225, 130), // 11 bright yellow
+        (140, 195, 255), // 12 bright blue
+        (232, 165, 255), // 13 bright magenta
+        (135, 238, 248), // 14 bright cyan
+        (250, 252, 255), // 15 bright white
+    ];
+    if idx < 16 {
+        let (r, g, b) = ANSI16[idx as usize];
+        return Rgb { r, g, b };
+    }
+    if idx < 232 {
+        const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+        let n = idx - 16;
+        let r = LEVELS[(n / 36) as usize];
+        let g = LEVELS[((n / 6) % 6) as usize];
+        let b = LEVELS[(n % 6) as usize];
+        return Rgb { r, g, b };
+    }
+    let v = 8u8.saturating_add((idx - 232).saturating_mul(10));
+    Rgb { r: v, g: v, b: v }
+}
+
+fn apply_sgr_params(style: &mut AnsiStyle, params_str: &str) {
+    if params_str.is_empty() {
+        *style = AnsiStyle::default();
+        return;
+    }
+    // Parse semicolon/colon-separated numeric tokens into a small fixed stack buffer.
+    let mut nums = [0u16; 16];
+    let mut count = 0usize;
+    for tok in params_str.split(|c| c == ';' || c == ':') {
+        if count >= nums.len() {
+            break;
+        }
+        let val = tok.parse::<u16>().unwrap_or(0);
+        nums[count] = val;
+        count += 1;
+    }
+    let mut i = 0usize;
+    while i < count {
+        match nums[i] {
+            0 => *style = AnsiStyle::default(),
+            1 => style.bold = true,
+            2 => style.faint = true,
+            4 => style.underline = true,
+            7 => style.inverse = true,
+            22 => {
+                style.bold = false;
+                style.faint = false;
+            }
+            24 => style.underline = false,
+            27 => style.inverse = false,
+            30..=37 => style.fg = Some(ansi_256_color((nums[i] - 30) as u8)),
+            39 => style.fg = None,
+            40..=47 => style.bg = Some(ansi_256_color((nums[i] - 40) as u8)),
+            49 => style.bg = None,
+            90..=97 => style.fg = Some(ansi_256_color((nums[i] - 90 + 8) as u8)),
+            100..=107 => style.bg = Some(ansi_256_color((nums[i] - 100 + 8) as u8)),
+            38 | 48 => {
+                let is_fg = nums[i] == 38;
+                if i + 2 < count && nums[i + 1] == 5 {
+                    let c = ansi_256_color(nums[i + 2].min(255) as u8);
+                    if is_fg {
+                        style.fg = Some(c);
+                    } else {
+                        style.bg = Some(c);
+                    }
+                    i += 2;
+                } else if i + 4 < count && nums[i + 1] == 2 {
+                    // Handle both `38;2;r;g;b` and ITU `38:2::r:g:b` (extra colorspace id)
+                    let (r_idx, step) = if i + 5 < count && params_str.contains(':') {
+                        (i + 3, 5)
+                    } else {
+                        (i + 2, 4)
+                    };
+                    let c = Rgb {
+                        r: nums[r_idx].min(255) as u8,
+                        g: nums[r_idx + 1].min(255) as u8,
+                        b: nums[r_idx + 2].min(255) as u8,
+                    };
+                    if is_fg {
+                        style.fg = Some(c);
+                    } else {
+                        style.bg = Some(c);
+                    }
+                    i += step;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// Scans a single VT line solely to advance `style` across ANSI SGR sequences.
+fn advance_ansi_style(line: &str, style: &mut AnsiStyle) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0x1B && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'[' => {
+                    let start = i + 2;
+                    let mut j = start;
+                    while j < bytes.len() && !(0x40..=0x7E).contains(&bytes[j]) {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'm' {
+                        if let Ok(params) = core::str::from_utf8(&bytes[start..j]) {
+                            apply_sgr_params(style, params);
+                        }
+                    }
+                    i = (j + 1).min(bytes.len());
+                    continue;
+                }
+                b']' => {
+                    let mut j = i + 2;
+                    while j < bytes.len() {
+                        if bytes[j] == 0x07 {
+                            j += 1;
+                            break;
+                        }
+                        if bytes[j] == 0x1B && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
+                            j += 2;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+                _ => {
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+impl StripRenderer {
+    /// Renders a read-only colored scrollback viewport read from PSRAM (`format: "vt"`),
+    /// preserving ANSI 16/256/TrueColor SGR styles, box/block graphics, and dynamic text
+    /// alignment, with a 2px right-edge scrollbar thumb.
     pub fn draw_scrollback<D: DisplaySink>(
         &mut self,
         sink: &mut D,
+        context_lines: &[alloc::string::String],
         visible_lines: &[alloc::string::String],
         top_line: usize,
         total_lines: usize,
+        default_fg: Rgb,
+        default_bg: Rgb,
     ) {
-        let bg = Rgb { r: 10, g: 13, b: 20 }.to_rgb565();
-        let fg = Rgb { r: 215, g: 224, b: 238 }.to_rgb565();
+        let default_bg_565 = default_bg.to_rgb565();
         let track_col = Rgb { r: 28, g: 36, b: 52 }.to_rgb565();
         let thumb_col = Rgb { r: 100, g: 185, b: 255 }.to_rgb565();
 
         let rows = TERM_ROWS as usize;
-        let max_text_x = SCREEN_W - 4;
+        let max_text_x = SCREEN_W - 2;
+
+        // Seed ANSI style from a few lines immediately preceding the visible viewport.
+        let mut style = AnsiStyle::default();
+        for ctx in context_lines {
+            advance_ansi_style(ctx, &mut style);
+        }
 
         // Compute scrollbar thumb span in rows (0..rows)
         let (thumb_start, thumb_end) = if total_lines <= rows {
@@ -742,9 +918,15 @@ impl StripRenderer {
         };
 
         for r in 0..rows {
-            self.fill_strip(bg);
+            self.fill_strip(default_bg_565);
             if let Some(line) = visible_lines.get(r) {
-                self.draw_ui_str(line, 2, max_text_x, fg, bg);
+                self.draw_ansi_scrollback_line(
+                    line,
+                    &mut style,
+                    default_fg,
+                    default_bg,
+                    max_text_x,
+                );
             }
             let bar_col = if r >= thumb_start && r < thumb_end {
                 thumb_col
@@ -754,6 +936,163 @@ impl StripRenderer {
             self.fill_rect_x(SCREEN_W - 2, SCREEN_W, bar_col);
             let screen_y = (TERM_ORIGIN_Y + r * CELL_H) as u16;
             sink.push_strip(screen_y, LINE_H as u16, &self.buf);
+        }
+    }
+
+    fn draw_ansi_scrollback_line(
+        &mut self,
+        line: &str,
+        style: &mut AnsiStyle,
+        default_fg: Rgb,
+        default_bg: Rgb,
+        max_x: usize,
+    ) {
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        let mut col: usize = 0;
+        let mut pen_x: usize = TERM_ORIGIN_X;
+        let mut space_run: usize = 0;
+        let mut prev_bg = default_bg;
+
+        while i < bytes.len() {
+            if bytes[i] == 0x1B && i + 1 < bytes.len() {
+                match bytes[i + 1] {
+                    b'[' => {
+                        let start = i + 2;
+                        let mut j = start;
+                        while j < bytes.len() && !(0x40..=0x7E).contains(&bytes[j]) {
+                            j += 1;
+                        }
+                        if j < bytes.len() && bytes[j] == b'm' {
+                            if let Ok(params) = core::str::from_utf8(&bytes[start..j]) {
+                                apply_sgr_params(style, params);
+                            }
+                        }
+                        i = (j + 1).min(bytes.len());
+                        continue;
+                    }
+                    b']' => {
+                        let mut j = i + 2;
+                        while j < bytes.len() {
+                            if bytes[j] == 0x07 {
+                                j += 1;
+                                break;
+                            }
+                            if bytes[j] == 0x1B && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
+                                j += 2;
+                                break;
+                            }
+                            j += 1;
+                        }
+                        i = j;
+                        continue;
+                    }
+                    _ => {
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+
+            let Some(ch) = line[i..].chars().next() else {
+                break;
+            };
+            i += ch.len_utf8();
+
+            if ch == '\t' {
+                let next_col = (col + 8) & !7;
+                col = next_col;
+                pen_x = (TERM_ORIGIN_X + col * CELL_W).min(max_x);
+                space_run = 2;
+                continue;
+            }
+            if (ch as u32) < 0x20 || ch == '\x7F' {
+                continue;
+            }
+            if pen_x >= max_x {
+                // Keep scanning rest of line so trailing SGR resets still update `style`!
+                continue;
+            }
+
+            let mut fg_rgb = style.fg.unwrap_or(default_fg);
+            let mut bg_rgb = style.bg.unwrap_or(default_bg);
+            if style.bold {
+                fg_rgb = Self::brighten_rgb(fg_rgb);
+            } else if style.faint {
+                fg_rgb = Self::dim_rgb(fg_rgb);
+            }
+            if style.inverse {
+                core::mem::swap(&mut fg_rgb, &mut bg_rgb);
+            }
+            let fg_565 = fg_rgb.to_rgb565();
+            let bg_565 = bg_rgb.to_rgb565();
+
+            let grid_x = TERM_ORIGIN_X + col * CELL_W;
+            let is_colored_space = ch == ' ' && bg_rgb != default_bg;
+            let is_graphic = is_grid_graphic(ch);
+
+            if is_graphic || is_colored_space {
+                space_run = 0;
+                if is_colored_space {
+                    if prev_bg == bg_rgb {
+                        let target = (grid_x + CELL_W).max(pen_x).min(max_x);
+                        if target > pen_x {
+                            self.fill_rect_x(pen_x, target, bg_565);
+                        }
+                        pen_x = target;
+                    } else {
+                        pen_x = grid_x.min(max_x);
+                        let end = (pen_x + CELL_W).min(max_x);
+                        self.fill_rect_x(pen_x, end, bg_565);
+                        pen_x = end;
+                    }
+                } else {
+                    if prev_bg == bg_rgb && bg_rgb != default_bg && grid_x > pen_x {
+                        self.fill_rect_x(pen_x, grid_x.min(max_x), bg_565);
+                    }
+                    pen_x = grid_x.min(max_x);
+                    let g = lookup_terminal_glyph(ch, false);
+                    let w = CELL_W.min(max_x.saturating_sub(pen_x));
+                    if w > 0 {
+                        self.draw_bitmap(g.rows, pen_x, w, fg_565, bg_565, style.underline);
+                        pen_x += w;
+                    }
+                }
+                prev_bg = bg_rgb;
+                col += 1;
+                continue;
+            }
+
+            if ch == ' ' {
+                space_run += 1;
+                if col == 0 {
+                    pen_x = CELL_W.min(max_x);
+                } else if space_run == 1 {
+                    pen_x = (pen_x + FONT_SPACE_ADV as usize).min(max_x);
+                } else {
+                    let target = (grid_x + CELL_W).max(pen_x).min(max_x);
+                    if target > pen_x {
+                        self.fill_rect_x(pen_x, target, bg_565);
+                    }
+                    pen_x = target;
+                }
+                prev_bg = bg_rgb;
+                col += 1;
+                continue;
+            }
+
+            space_run = 0;
+            let wide = is_wide_char(ch);
+            let g = lookup_terminal_glyph(ch, wide);
+            let adv = g.advance as usize;
+            let avail = max_x.saturating_sub(pen_x);
+            if avail > 0 {
+                let w = adv.min(avail);
+                self.draw_bitmap(g.rows, pen_x, w, fg_565, bg_565, style.underline);
+                pen_x = (pen_x + adv).min(max_x);
+            }
+            prev_bg = bg_rgb;
+            col += if wide { 2 } else { 1 };
         }
     }
 
@@ -1200,5 +1539,20 @@ mod tests {
             sink.strips,
             alloc::vec![(0, LINE_H as u16, SCREEN_W * LINE_H)]
         );
+    }
+
+    #[test]
+    fn scrollback_renders_ansi_truecolor_and_256_colors() {
+        let mut renderer = StripRenderer::new();
+        let mut sink = CaptureSink {
+            row0: [0u16; SCREEN_W * LINE_H],
+        };
+        let default_fg = Rgb { r: 220, g: 220, b: 220 };
+        let default_bg = Rgb { r: 0, g: 0, b: 0 };
+        // Full block `█` with TrueColor RGB (240, 114, 54) on row 0
+        let lines = alloc::vec![alloc::string::String::from("\x1b[38;2;240;114;54m█\x1b[0m")];
+        renderer.draw_scrollback(&mut sink, &[], &lines, 0, 1, default_fg, default_bg);
+        let expected = Rgb { r: 240, g: 114, b: 54 }.to_rgb565();
+        assert_eq!(sink.row0[0], expected);
     }
 }

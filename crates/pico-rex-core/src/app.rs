@@ -235,12 +235,19 @@ impl PsramScrollback {
         self.lines.len().saturating_sub(TERM_ROWS as usize)
     }
 
-    fn read_visible_lines<P: PsramStore>(&self, psram: &mut P) -> Vec<String> {
-        let mut out = Vec::with_capacity(TERM_ROWS as usize);
-        let end = (self.top_line + TERM_ROWS as usize).min(self.lines.len());
+    fn read_line_range<P: PsramStore>(
+        &self,
+        psram: &mut P,
+        start: usize,
+        end: usize,
+    ) -> Vec<String> {
+        let end = end.min(self.lines.len());
+        let start = start.min(end);
+        let mut out = Vec::with_capacity(end - start);
         let mut buf = Vec::new();
-        for &(off, len) in &self.lines[self.top_line..end] {
-            let n = (len as usize).min(512);
+        for &(off, len) in &self.lines[start..end] {
+            // Allow up to 4 KiB per line so TrueColor ANSI SGR rows render untruncated.
+            let n = (len as usize).min(4096);
             buf.resize(n, 0);
             if n > 0 {
                 psram.read(self.base_addr + off as usize, &mut buf);
@@ -250,6 +257,16 @@ impl PsramScrollback {
             }
         }
         out
+    }
+
+    /// Reads up to 4 lines immediately preceding `top_line` to carry multi-line ANSI styles.
+    fn read_context_lines<P: PsramStore>(&self, psram: &mut P) -> Vec<String> {
+        let start = self.top_line.saturating_sub(4);
+        self.read_line_range(psram, start, self.top_line)
+    }
+
+    fn read_visible_lines<P: PsramStore>(&self, psram: &mut P) -> Vec<String> {
+        self.read_line_range(psram, self.top_line, self.top_line + TERM_ROWS as usize)
     }
 }
 
@@ -1177,7 +1194,7 @@ impl<D: DictSource> PicoRexApp<D> {
                 session_id: &pane.session_id,
                 block_id: &pane.block_id,
                 args: TerminalFormatArgs {
-                    format: "text",
+                    format: "vt",
                     max_bytes: SCROLLBACK_CHUNK_BYTES,
                     trim: true,
                 },
@@ -1272,19 +1289,28 @@ impl<D: DictSource> PicoRexApp<D> {
     }
 
     fn draw_scrollback_screen<H: PlatformHal>(&mut self, hal: &mut H) {
-        let (lines, top, total) = match &self.mode {
+        let (ctx_lines, lines, top, total) = match &self.mode {
             AppMode::Terminal {
                 scrollback: Some(sb),
                 ..
             } => (
+                sb.read_context_lines(hal.psram_mut()),
                 sb.read_visible_lines(hal.psram_mut()),
                 sb.top_line,
                 sb.line_count(),
             ),
             _ => return,
         };
-        self.renderer
-            .draw_scrollback(hal.display_mut(), &lines, top, total);
+        let (default_fg, default_bg) = self.rs.default_colors();
+        self.renderer.draw_scrollback(
+            hal.display_mut(),
+            &ctx_lines,
+            &lines,
+            top,
+            total,
+            default_fg,
+            default_bg,
+        );
         let last = (top + TERM_ROWS as usize).min(total);
         self.renderer.draw_status_bar(
             hal.display_mut(),

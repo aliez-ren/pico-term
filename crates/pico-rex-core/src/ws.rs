@@ -110,6 +110,10 @@ pub fn encode_pong(payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
     encode_client_frame(OP_PONG, payload, mask)
 }
 
+pub fn encode_close(code: u16, mask: [u8; 4]) -> Vec<u8> {
+    encode_client_frame(OP_CLOSE, &code.to_be_bytes(), mask)
+}
+
 /// Streaming RFC 6455 frame & fragmented-message decoder.
 pub struct WsDecoder {
     buf: Vec<u8>,

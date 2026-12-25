@@ -8,8 +8,8 @@ use embassy_net::{IpAddress, IpEndpoint, Ipv4Address};
 use embassy_time::{Duration, with_timeout};
 use embedded_io_async::{Read, Write};
 use pico_rex_core::ws::{
-    WsDecoder, WsMessage, build_upgrade_request, encode_binary, encode_pong, encode_text,
-    parse_upgrade_response,
+    WsDecoder, WsMessage, build_upgrade_request, encode_binary, encode_close, encode_pong,
+    encode_text, parse_upgrade_response,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +151,13 @@ impl<S: Read + Write> WsClient<S> {
         let frame = encode_binary(data, mask);
         self.stream.write_all(&frame).await.map_err(|_| NetError::Io)?;
         self.stream.flush().await.map_err(|_| NetError::Io)
+    }
+
+    pub async fn send_close(&mut self) {
+        let mask = self.next_mask();
+        let frame = encode_close(1000, mask);
+        let _ = self.stream.write_all(&frame).await;
+        let _ = self.stream.flush().await;
     }
 
     /// Reads the next WebSocket message (auto-replying to Ping frames).

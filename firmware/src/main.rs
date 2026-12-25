@@ -47,10 +47,10 @@ use pico_rex_core::key::Key;
 use pico_rex_core::protocol::{
     BootstrapPayload, CONTROL_PATH, CONTROL_SUBPROTOCOL, ControlIncoming, DATA_PATH,
     DATA_SUBPROTOCOL, DataConnectPayload, DataConnectResponse, EmptyPayload, PaneEntry,
-    SessionAttachPayload, TERMINAL_DATA_REF, TerminalResizeArgs, TerminalResizePayload,
-    TerminalWriteArgs, TerminalWritePayload, decode_control_incoming, decode_data_welcome,
-    encode_control_hello, encode_control_request, encode_data_hello, extract_panes_from_view,
-    parse_session_list, session_create_shell_payload,
+    SessionAttachPayload, SessionDisownBlockPayload, SessionOwnBlockPayload, TERMINAL_DATA_REF,
+    TerminalResizeArgs, TerminalResizePayload, TerminalWriteArgs, TerminalWritePayload,
+    decode_control_incoming, decode_data_welcome, encode_control_hello, encode_control_request,
+    encode_data_hello, extract_panes_from_view, parse_session_list, session_create_shell_payload,
 };
 use pico_rex_core::psram::{PsramSnapshotCache, PsramStore};
 use pico_rex_core::renderer::{CELL_H, CELL_W, StripRenderer, TERM_COLS, TERM_ROWS};
@@ -421,6 +421,19 @@ async fn run_rex_session<C, D>(
             }
         };
 
+        // Take block ownership first so Rex applies our 80x39 resize immediately on the PTY.
+        let _ = control_rpc(
+            &mut ctrl_ws,
+            &mut next_id,
+            "session.own_block",
+            &SessionOwnBlockPayload {
+                session_id: &chosen_pane.session_id,
+                block_ids: [&chosen_pane.block_id],
+                mode: "take",
+            },
+        )
+        .await;
+
         let _ = control_rpc(
             &mut ctrl_ws,
             &mut next_id,
@@ -528,12 +541,6 @@ async fn run_rex_session<C, D>(
                                 if !res.tail_vt.is_empty() {
                                     t.vt_write(&res.tail_vt);
                                 }
-                                let _ = t.resize(
-                                    TERM_COLS,
-                                    TERM_ROWS,
-                                    CELL_W as u32,
-                                    CELL_H as u32,
-                                );
                                 term = Some(t);
                                 assembler = None;
                                 need_full = true;
@@ -569,7 +576,18 @@ async fn run_rex_session<C, D>(
             }
         }
 
+        data_ws.send_close().await;
         opener.close_data_ws(data_ws).await;
+        let _ = control_rpc(
+            &mut ctrl_ws,
+            &mut next_id,
+            "session.disown_block",
+            &SessionDisownBlockPayload {
+                session_id: &chosen_pane.session_id,
+                block_ids: [&chosen_pane.block_id],
+            },
+        )
+        .await;
     }
 }
 

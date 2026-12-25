@@ -168,6 +168,19 @@ pub struct SessionAttachPayload<'a> {
 }
 
 #[derive(Serialize)]
+pub struct SessionOwnBlockPayload<'a> {
+    pub session_id: &'a str,
+    pub block_ids: [&'a str; 1],
+    pub mode: &'a str,
+}
+
+#[derive(Serialize)]
+pub struct SessionDisownBlockPayload<'a> {
+    pub session_id: &'a str,
+    pub block_ids: [&'a str; 1],
+}
+
+#[derive(Serialize)]
 pub struct BlockSpec<'a> {
     pub flavor: &'a str,
 }

@@ -9,9 +9,10 @@
 use std::collections::VecDeque;
 use std::env;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc::{self, Receiver, Sender}};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,10 +21,10 @@ use pico_rex_core::key::Key;
 use pico_rex_core::protocol::{
     BootstrapPayload, CONTROL_PATH, CONTROL_SUBPROTOCOL, ControlIncoming, DATA_PATH,
     DATA_SUBPROTOCOL, DataConnectPayload, DataConnectResponse, EmptyPayload, PaneEntry,
-    SessionAttachPayload, TERMINAL_DATA_REF, TerminalResizeArgs, TerminalResizePayload,
-    TerminalWriteArgs, TerminalWritePayload, decode_control_incoming, decode_data_welcome,
-    encode_control_hello, encode_control_request, encode_data_hello, extract_panes_from_view,
-    parse_session_list, session_create_shell_payload,
+    SessionAttachPayload, SessionDisownBlockPayload, SessionOwnBlockPayload, TERMINAL_DATA_REF,
+    TerminalResizeArgs, TerminalResizePayload, TerminalWriteArgs, TerminalWritePayload,
+    decode_control_incoming, decode_data_welcome, encode_control_hello, encode_control_request,
+    encode_data_hello, extract_panes_from_view, parse_session_list, session_create_shell_payload,
 };
 use pico_rex_core::psram::{MockPsram, PICOCALC_PSRAM_BYTES, PsramSnapshotCache};
 use pico_rex_core::renderer::{
@@ -31,8 +32,8 @@ use pico_rex_core::renderer::{
 };
 use pico_rex_core::snapshot_stream::SnapshotAssembler;
 use pico_rex_core::ws::{
-    WsDecoder, WsMessage, build_upgrade_request, encode_binary, encode_pong, encode_text,
-    parse_upgrade_response,
+    WsDecoder, WsMessage, build_upgrade_request, encode_binary, encode_close, encode_pong,
+    encode_text, parse_upgrade_response,
 };
 use pico_rex_vt::{DirtyState, RenderState, Terminal, memory_stats, reset_peak_memory};
 use serde_json::Value;
@@ -157,20 +158,41 @@ impl EndpointSpec {
     }
 }
 
-struct ChildGuard(Option<Child>);
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+#[derive(Clone)]
+enum StreamAbort {
+    Child(Arc<Mutex<Option<Child>>>),
+    Tcp(Arc<TcpStream>),
+}
+
+impl StreamAbort {
+    fn abort(&self) {
+        match self {
+            Self::Child(c) => {
+                if let Ok(mut guard) = c.lock() {
+                    if let Some(mut child) = guard.take() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                }
+            }
+            Self::Tcp(sock) => {
+                let _ = sock.shutdown(Shutdown::Both);
+            }
         }
     }
 }
 
-/// Opens a raw byte stream `(reader, writer, optional child)` to the Rex server.
+struct AbortOnDrop(StreamAbort);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Opens a raw byte stream `(reader, writer, abort_handle)` to the Rex server.
 fn open_byte_stream(
     ep: &EndpointSpec,
-) -> Result<(Box<dyn Read + Send>, Box<dyn Write + Send>, ChildGuard), String> {
+) -> Result<(Box<dyn Read + Send>, Box<dyn Write + Send>, StreamAbort), String> {
     match ep {
         EndpointSpec::Local => {
             let mut child = Command::new("rex")
@@ -182,7 +204,11 @@ fn open_byte_stream(
                 .map_err(|e| format!("spawn rex dial-stdio: {e}"))?;
             let stdin = child.stdin.take().ok_or("missing stdin")?;
             let stdout = child.stdout.take().ok_or("missing stdout")?;
-            Ok((Box::new(stdout), Box::new(stdin), ChildGuard(Some(child))))
+            Ok((
+                Box::new(stdout),
+                Box::new(stdin),
+                StreamAbort::Child(Arc::new(Mutex::new(Some(child)))),
+            ))
         }
         EndpointSpec::Ssh { target, port } => {
             let mut cmd = Command::new("ssh");
@@ -199,12 +225,21 @@ fn open_byte_stream(
                 .map_err(|e| format!("spawn ssh {target}: {e}"))?;
             let stdin = child.stdin.take().ok_or("missing ssh stdin")?;
             let stdout = child.stdout.take().ok_or("missing ssh stdout")?;
-            Ok((Box::new(stdout), Box::new(stdin), ChildGuard(Some(child))))
+            Ok((
+                Box::new(stdout),
+                Box::new(stdin),
+                StreamAbort::Child(Arc::new(Mutex::new(Some(child)))),
+            ))
         }
         EndpointSpec::Ws { addr } => {
             let tcp = TcpStream::connect(addr).map_err(|e| format!("tcp connect {addr}: {e}"))?;
             let tcp_read = tcp.try_clone().map_err(|e| format!("tcp clone: {e}"))?;
-            Ok((Box::new(tcp_read), Box::new(tcp), ChildGuard(None)))
+            let tcp_abort = tcp.try_clone().map_err(|e| format!("tcp clone: {e}"))?;
+            Ok((
+                Box::new(tcp_read),
+                Box::new(tcp),
+                StreamAbort::Tcp(Arc::new(tcp_abort)),
+            ))
         }
     }
 }
@@ -228,7 +263,7 @@ struct SimWs {
     writer: Box<dyn Write + Send>,
     rx: Receiver<WsEvent>,
     mask_state: u32,
-    _child: ChildGuard,
+    abort: AbortOnDrop,
 }
 
 impl SimWs {
@@ -238,7 +273,8 @@ impl SimWs {
         subprotocol: &str,
         max_frame_bytes: usize,
     ) -> Result<Self, String> {
-        let (mut reader, mut writer, child) = open_byte_stream(ep)?;
+        let (mut reader, mut writer, abort_handle) = open_byte_stream(ep)?;
+        let abort = AbortOnDrop(abort_handle);
 
         let mut st = next_seed();
         let mut nonce = [0u8; 16];
@@ -317,8 +353,12 @@ impl SimWs {
             writer,
             rx,
             mask_state: st,
-            _child: child,
+            abort,
         })
+    }
+
+    fn abort_handle(&self) -> StreamAbort {
+        self.abort.0.clone()
     }
 
     fn next_mask(&mut self) -> [u8; 4] {
@@ -351,6 +391,12 @@ impl SimWs {
     fn send_pong(&mut self, payload: &[u8]) {
         let mask = self.next_mask();
         let frame = encode_pong(payload, mask);
+        let _ = self.writer.write_all(&frame).and_then(|_| self.writer.flush());
+    }
+
+    fn send_close(&mut self) {
+        let mask = self.next_mask();
+        let frame = encode_close(1000, mask);
         let _ = self.writer.write_all(&frame).and_then(|_| self.writer.flush());
     }
 
@@ -520,6 +566,29 @@ impl ControlClient {
         Ok(())
     }
 
+    fn own_block(&mut self, pane: &PaneEntry) -> Result<(), String> {
+        let _ = self.call(
+            "session.own_block",
+            &SessionOwnBlockPayload {
+                session_id: &pane.session_id,
+                block_ids: [&pane.block_id],
+                mode: "take",
+            },
+        )?;
+        Ok(())
+    }
+
+    fn disown_block(&mut self, pane: &PaneEntry) -> Result<(), String> {
+        let _ = self.call(
+            "session.disown_block",
+            &SessionDisownBlockPayload {
+                session_id: &pane.session_id,
+                block_ids: [&pane.block_id],
+            },
+        )?;
+        Ok(())
+    }
+
     fn terminal_resize(&mut self, pane: &PaneEntry, cols: u16, rows: u16) -> Result<(), String> {
         let _ = self.call(
             "com.superlogical.terminal.resize",
@@ -543,12 +612,39 @@ enum DataEvent {
     Closed(String),
 }
 
+/// Dropping this handle immediately closes the `/api/data` WebSocket and joins
+/// its reader thread so Rex frees the `(client, block_id)` stream slot right away.
+struct DataStreamHandle {
+    cancelled: Arc<AtomicBool>,
+    abort: Arc<Mutex<Option<StreamAbort>>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for DataStreamHandle {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Ok(guard) = self.abort.lock() {
+            if let Some(a) = guard.as_ref() {
+                a.abort();
+            }
+        }
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 fn spawn_data_stream(
     ep: EndpointSpec,
     ticket: String,
     tx: Sender<DataEvent>,
-) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
+) -> DataStreamHandle {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let abort_slot: Arc<Mutex<Option<StreamAbort>>> = Arc::new(Mutex::new(None));
+    let cancelled_bg = cancelled.clone();
+    let abort_bg = abort_slot.clone();
+
+    let handle = thread::spawn(move || {
         let mut ws = match SimWs::connect(&ep, DATA_PATH, DATA_SUBPROTOCOL, 8 * 1024 * 1024) {
             Ok(w) => w,
             Err(e) => {
@@ -556,6 +652,14 @@ fn spawn_data_stream(
                 return;
             }
         };
+        if let Ok(mut guard) = abort_bg.lock() {
+            *guard = Some(ws.abort_handle());
+        }
+        if cancelled_bg.load(Ordering::SeqCst) {
+            ws.send_close();
+            return;
+        }
+
         let hello = match encode_data_hello(&ticket) {
             Ok(h) => h,
             Err(e) => {
@@ -592,6 +696,7 @@ fn spawn_data_stream(
             match ws.recv() {
                 Ok(WsMessage::Binary(b)) => {
                     if tx.send(DataEvent::Chunk(b)).is_err() {
+                        ws.send_close();
                         return;
                     }
                 }
@@ -600,13 +705,21 @@ fn spawn_data_stream(
                     return;
                 }
                 Err(e) => {
-                    let _ = tx.send(DataEvent::Closed(format!("read data: {e}")));
+                    if !cancelled_bg.load(Ordering::SeqCst) {
+                        let _ = tx.send(DataEvent::Closed(format!("read data: {e}")));
+                    }
                     return;
                 }
                 _ => {}
             }
         }
-    })
+    });
+
+    DataStreamHandle {
+        cancelled,
+        abort: abort_slot,
+        thread: Some(handle),
+    }
 }
 
 fn run_smoke_test(ep: &EndpointSpec, ppm_out: Option<&str>) -> Result<(), String> {
@@ -634,40 +747,73 @@ fn run_smoke_test(ep: &EndpointSpec, ppm_out: Option<&str>) -> Result<(), String
         (p, true)
     };
 
-    let ticket = ctrl.request_terminal_ticket(&pane)?;
-    let (tx, rx) = mpsc::channel();
-    let _handle = spawn_data_stream(ep.clone(), ticket, tx);
+    let (mut term, tail, raw_snap) = {
+        let ticket = ctrl.request_terminal_ticket(&pane)?;
+        let (tx, rx) = mpsc::channel();
+        let _handle = spawn_data_stream(ep.clone(), ticket, tx);
 
-    let mut assembler = SnapshotAssembler::new(4 * 1024 * 1024, Some(0));
-    let mut psram = MockPsram::new(PICOCALC_PSRAM_BYTES);
-    let mut cache = PsramSnapshotCache::new(0, 256 * 1024, 16);
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let (mut term, tail, raw_snap) = loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err("timeout waiting for GHOSTSNP snapshot".into());
-        }
-        match rx.recv_timeout(remaining) {
-            Ok(DataEvent::Chunk(chunk)) => {
-                if let Some(res) = assembler
-                    .push(&chunk)
-                    .map_err(|e| format!("snapshot decode: {e:?}"))?
-                {
-                    break (res.terminal, res.tail_vt, res.snapshot_bytes);
-                }
+        let mut assembler = SnapshotAssembler::new(4 * 1024 * 1024, Some(0));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("timeout waiting for GHOSTSNP snapshot".into());
             }
-            Ok(DataEvent::Closed(reason)) => return Err(format!("data stream closed: {reason}")),
-            Err(_) => return Err("timeout waiting for snapshot chunk".into()),
+            match rx.recv_timeout(remaining) {
+                Ok(DataEvent::Chunk(chunk)) => {
+                    if let Some(res) = assembler
+                        .push(&chunk)
+                        .map_err(|e| format!("snapshot decode: {e:?}"))?
+                    {
+                        break (res.terminal, res.tail_vt, res.snapshot_bytes);
+                    }
+                }
+                Ok(DataEvent::Closed(reason)) => {
+                    return Err(format!("data stream closed: {reason}"));
+                }
+                Err(_) => return Err("timeout waiting for snapshot chunk".into()),
+            }
         }
     };
+
+    // Verify reopening the SAME pane immediately succeeds (regression check for REJECT 0x02).
+    {
+        let ticket2 = ctrl.request_terminal_ticket(&pane)?;
+        let (tx2, rx2) = mpsc::channel();
+        let _handle2 = spawn_data_stream(ep.clone(), ticket2, tx2);
+        let mut assembler2 = SnapshotAssembler::new(4 * 1024 * 1024, Some(0));
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline2.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("timeout waiting for GHOSTSNP snapshot on reopen".into());
+            }
+            match rx2.recv_timeout(remaining) {
+                Ok(DataEvent::Chunk(chunk)) => {
+                    if assembler2
+                        .push(&chunk)
+                        .map_err(|e| format!("reopen snapshot decode: {e:?}"))?
+                        .is_some()
+                    {
+                        break;
+                    }
+                }
+                Ok(DataEvent::Closed(reason)) => {
+                    return Err(format!("reopen same pane failed: {reason}"));
+                }
+                Err(_) => return Err("timeout waiting for reopen snapshot chunk".into()),
+            }
+        }
+        println!("[smoke] reopen same pane verified OK!");
+    }
+
+    let mut psram = MockPsram::new(PICOCALC_PSRAM_BYTES);
+    let mut cache = PsramSnapshotCache::new(0, 256 * 1024, 16);
 
     let cached = cache.put(&mut psram, &pane.block_id, &raw_snap);
     if !tail.is_empty() {
         term.vt_write(&tail);
     }
-    term.resize(TERM_COLS, TERM_ROWS, CELL_W as u32, CELL_H as u32)
-        .map_err(|e| format!("resize: {e:?}"))?;
 
     let mut rs = RenderState::new().map_err(|e| format!("render state: {e:?}"))?;
     let _ = rs.update(&term).map_err(|e| format!("update: {e:?}"))?;
@@ -702,6 +848,9 @@ fn run_smoke_test(ep: &EndpointSpec, ppm_out: Option<&str>) -> Result<(), String
     }
 
     if created_by_smoke {
+        let ticket = ctrl.request_terminal_ticket(&pane)?;
+        let (tx, rx) = mpsc::channel();
+        let _exit_handle = spawn_data_stream(ep.clone(), ticket, tx);
         ctrl.terminal_write(&pane, "exit\r")?;
         let close_deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -734,7 +883,29 @@ enum AppMode {
         assembler: Option<SnapshotAssembler>,
         term: Option<Terminal>,
         rx: Receiver<DataEvent>,
+        _stream: DataStreamHandle,
     },
+}
+
+fn open_pane_mode(
+    ctrl: &mut ControlClient,
+    ep: &EndpointSpec,
+    pane: PaneEntry,
+) -> Result<AppMode, String> {
+    // Take ownership first so Rex applies our 80x39 resize immediately on the PTY
+    // BEFORE `data.connect` captures the initial GHOSTSNP snapshot.
+    let _ = ctrl.own_block(&pane);
+    let _ = ctrl.terminal_resize(&pane, TERM_COLS, TERM_ROWS);
+    let ticket = ctrl.request_terminal_ticket(&pane)?;
+    let (tx, rx) = mpsc::channel();
+    let stream = spawn_data_stream(ep.clone(), ticket, tx);
+    Ok(AppMode::Terminal {
+        pane,
+        assembler: Some(SnapshotAssembler::new(4 * 1024 * 1024, Some(0))),
+        term: None,
+        rx,
+        _stream: stream,
+    })
 }
 
 fn translate_key(k: FbKey, ctrl: bool, shift: bool) -> Option<Key> {
@@ -905,20 +1076,9 @@ fn run_gui(endpoint: Option<EndpointSpec>) -> Result<(), String> {
                             FbKey::N => match ctrl.create_shell_pane() {
                                 Ok(pane) => {
                                     panes.push(pane.clone());
-                                    let _ = ctrl.terminal_resize(&pane, TERM_COLS, TERM_ROWS);
-                                    match ctrl.request_terminal_ticket(&pane) {
-                                        Ok(ticket) => {
-                                            let (tx, rx) = mpsc::channel();
-                                            spawn_data_stream(ep.clone(), ticket, tx);
-                                            mode = AppMode::Terminal {
-                                                pane,
-                                                assembler: Some(SnapshotAssembler::new(
-                                                    4 * 1024 * 1024,
-                                                    Some(0),
-                                                )),
-                                                term: None,
-                                                rx,
-                                            };
+                                    match open_pane_mode(&mut ctrl, &ep, pane) {
+                                        Ok(next_mode) => {
+                                            mode = next_mode;
                                             need_full = true;
                                             break;
                                         }
@@ -943,30 +1103,17 @@ fn run_gui(endpoint: Option<EndpointSpec>) -> Result<(), String> {
                                     })
                                 };
                                 match target_pane {
-                                    Ok(pane) => {
-                                        let _ = ctrl.terminal_resize(&pane, TERM_COLS, TERM_ROWS);
-                                        match ctrl.request_terminal_ticket(&pane) {
-                                            Ok(ticket) => {
-                                                let (tx, rx) = mpsc::channel();
-                                                spawn_data_stream(ep.clone(), ticket, tx);
-                                                mode = AppMode::Terminal {
-                                                    pane,
-                                                    assembler: Some(SnapshotAssembler::new(
-                                                        4 * 1024 * 1024,
-                                                        Some(0),
-                                                    )),
-                                                    term: None,
-                                                    rx,
-                                                };
-                                                need_full = true;
-                                                break;
-                                            }
-                                            Err(e) => {
-                                                *status = e;
-                                                need_full = true;
-                                            }
+                                    Ok(pane) => match open_pane_mode(&mut ctrl, &ep, pane) {
+                                        Ok(next_mode) => {
+                                            mode = next_mode;
+                                            need_full = true;
+                                            break;
                                         }
-                                    }
+                                        Err(e) => {
+                                            *status = e;
+                                            need_full = true;
+                                        }
+                                    },
                                     Err(e) => {
                                         *status = e;
                                         need_full = true;
@@ -1000,6 +1147,7 @@ fn run_gui(endpoint: Option<EndpointSpec>) -> Result<(), String> {
                     assembler,
                     term,
                     rx,
+                    ..
                 } => {
                     let mut back_to_picker = false;
                     for k in pressed {
@@ -1014,17 +1162,29 @@ fn run_gui(endpoint: Option<EndpointSpec>) -> Result<(), String> {
                         }
                     }
                     if back_to_picker {
-                        if let Ok(p) = ctrl.list_all_panes() {
-                            panes = p;
-                        }
+                        let leaving_pane = pane.clone();
+                        // Switch mode first so `DataStreamHandle::drop` closes `/api/data`
+                        // immediately before we release ownership or re-open the same pane.
                         mode = AppMode::Picker {
                             selected: 0,
                             status: "Returned to picker".into(),
                         };
+                        let _ = ctrl.disown_block(&leaving_pane);
+                        if let Ok(p) = ctrl.list_all_panes() {
+                            panes = p;
+                        }
+                        let restore_idx = panes
+                            .iter()
+                            .position(|p| p.block_id == leaving_pane.block_id)
+                            .unwrap_or(0);
+                        if let AppMode::Picker { selected, .. } = &mut mode {
+                            *selected = restore_idx;
+                        }
                         need_full = true;
                         continue;
                     }
 
+                    let mut closed_reason: Option<String> = None;
                     while let Ok(ev) = rx.try_recv() {
                         match ev {
                             DataEvent::Chunk(bytes) => {
@@ -1040,12 +1200,6 @@ fn run_gui(endpoint: Option<EndpointSpec>) -> Result<(), String> {
                                             if !res.tail_vt.is_empty() {
                                                 t.vt_write(&res.tail_vt);
                                             }
-                                            let _ = t.resize(
-                                                TERM_COLS,
-                                                TERM_ROWS,
-                                                CELL_W as u32,
-                                                CELL_H as u32,
-                                            );
                                             *term = Some(t);
                                             *assembler = None;
                                             need_full = true;
@@ -1062,17 +1216,24 @@ fn run_gui(endpoint: Option<EndpointSpec>) -> Result<(), String> {
                             }
                             DataEvent::Closed(reason) => {
                                 eprintln!("data closed: {reason}");
-                                if let Ok(p) = ctrl.list_all_panes() {
-                                    panes = p;
-                                }
-                                mode = AppMode::Picker {
-                                    selected: 0,
-                                    status: "Pane closed".into(),
-                                };
-                                need_full = true;
+                                closed_reason = Some(reason);
                                 break;
                             }
                         }
+                    }
+
+                    if let Some(reason) = closed_reason {
+                        let leaving_pane = pane.clone();
+                        mode = AppMode::Picker {
+                            selected: 0,
+                            status: format!("Closed: {reason}"),
+                        };
+                        let _ = ctrl.disown_block(&leaving_pane);
+                        if let Ok(p) = ctrl.list_all_panes() {
+                            panes = p;
+                        }
+                        need_full = true;
+                        continue;
                     }
 
                     if let AppMode::Terminal {
@@ -1101,6 +1262,11 @@ fn run_gui(endpoint: Option<EndpointSpec>) -> Result<(), String> {
             window
                 .update_with_buffer(&display.argb, SCREEN_W, SCREEN_H)
                 .map_err(|e| format!("window update: {e}"))?;
+        }
+
+        // Release block ownership when simulator window closes so desktop Rex restores its size.
+        if let AppMode::Terminal { pane, .. } = mode {
+            let _ = ctrl.disown_block(&pane);
         }
     } else {
         let mut term = Terminal::new(TERM_COLS, TERM_ROWS).map_err(|e| format!("{e:?}"))?;

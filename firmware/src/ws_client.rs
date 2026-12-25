@@ -265,6 +265,7 @@ impl<S: Read + Write> WsClient<S> {
     }
 
     /// Non-blocking poll with a short timeout for interleaving keyboard polling.
+    #[allow(dead_code)]
     pub async fn recv_timeout(&mut self, dur: Duration) -> Result<Option<WsMessage>, NetError> {
         match self.decoder.next_message() {
             Ok(Some(WsMessage::Ping(p))) => {

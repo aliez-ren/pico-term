@@ -27,7 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use minifb::{Key as FbKey, KeyRepeat, Scale, Window, WindowOptions};
 use crate::chassis::{PicoCalcChassis, WIN_H, WIN_W};
-use pico_rex_core::app::{AppConfig, DataPoll, PicoRexApp, PlatformHal};
+use pico_rex_core::app::{AppConfig, DataPoll, HalServerInfo, PicoRexApp, PlatformHal};
 use pico_rex_core::config::{PicoConfig, RexServerProfile, WifiAp};
 use pico_rex_core::font::{FONT_LINE_H, FONT_NAME, FONT_WIDE_W};
 use pico_rex_core::ime::{
@@ -38,9 +38,10 @@ use pico_rex_core::key::Key;
 use pico_rex_core::protocol::{
     BootstrapPayload, CONTROL_PATH, CONTROL_SUBPROTOCOL, ControlIncoming, DATA_PATH,
     DATA_SUBPROTOCOL, DataConnectPayload, DataConnectResponse, EmptyPayload, PaneEntry,
-    SessionAttachPayload, TERMINAL_DATA_REF, TerminalWriteArgs, TerminalWritePayload,
-    decode_control_incoming, decode_data_welcome, encode_control_hello, encode_control_request,
-    encode_data_hello, extract_panes_from_view, parse_session_list, session_create_shell_payload,
+    ServerConnState, SessionAttachPayload, TERMINAL_DATA_REF, TerminalWriteArgs,
+    TerminalWritePayload, decode_control_incoming, decode_data_welcome, encode_control_hello,
+    encode_control_request, encode_data_hello, extract_panes_from_view, parse_session_list,
+    session_create_shell_payload,
 };
 use pico_rex_core::psram::{MockPsram, PICOCALC_PSRAM_BYTES, PsramSnapshotCache, PsramStore};
 use pico_rex_core::renderer::{
@@ -559,7 +560,7 @@ impl ControlClient {
                     session_id: &s.session_id,
                 },
             ) {
-                extract_panes_from_view(&view, &mut panes);
+                extract_panes_from_view("smoke", &view, &mut panes);
             }
         }
         Ok(panes)
@@ -573,7 +574,7 @@ impl ControlClient {
             .ok_or_else(|| "session.create missing session_id".to_string())?;
         let view = self.call("session.attach", &SessionAttachPayload { session_id })?;
         let mut new_panes = Vec::new();
-        extract_panes_from_view(&view, &mut new_panes);
+        extract_panes_from_view("smoke", &view, &mut new_panes);
         new_panes
             .into_iter()
             .next()
@@ -1056,12 +1057,36 @@ fn block_on_ready<F: Future>(fut: F) -> F::Output {
     }
 }
 
-/// Thin macOS HAL adapter implementing [`PlatformHal`] so the simulator runs the
-/// exact same [`PicoRexApp`] core as the RP2350 PicoCalc firmware.
-struct SimHal {
+enum SimConnState {
+    Connected(ControlClient),
+    Connecting(Receiver<Result<ControlClient, String>>),
+    Error(String),
+}
+
+struct SimServerSlot {
+    server_id: String,
     ep: EndpointSpec,
     label: String,
-    ctrl: ControlClient,
+    state: SimConnState,
+    state_changed: bool,
+}
+
+fn sim_ep_server_id(ep: &EndpointSpec) -> String {
+    match ep {
+        EndpointSpec::Local => String::from("local"),
+        EndpointSpec::Ssh { target, port } => match port {
+            Some(p) => format!("ssh:{target}:{p}"),
+            None => format!("ssh:{target}"),
+        },
+        EndpointSpec::Ws { addr } => format!("ws:{addr}"),
+    }
+}
+
+/// Thin macOS HAL adapter implementing [`PlatformHal`] so the simulator runs the
+/// exact same multi-server [`PicoRexApp`] core as the RP2350 PicoCalc firmware.
+struct SimHal {
+    primary_ep: EndpointSpec,
+    slots: Vec<SimServerSlot>,
     display: SimDisplay,
     psram: SharedMockPsram,
     key_queue: VecDeque<Key>,
@@ -1069,22 +1094,24 @@ struct SimHal {
     data_handle: Option<DataStreamHandle>,
     userdb_path: Option<PathBuf>,
     config_path: Option<PathBuf>,
-    pending_reconnect: Option<(EndpointSpec, String)>,
 }
 
 impl SimHal {
-    fn resolve_label_for_ep(ep: &EndpointSpec, config_path: Option<&PathBuf>) -> String {
-        if let Some(cfg) = config_path
+    fn read_config_from_disk(config_path: Option<&PathBuf>) -> PicoConfig {
+        config_path
             .and_then(|p| fs::read(p).ok())
             .map(|b| PicoConfig::from_json_bytes(&b))
+            .unwrap_or_default()
+    }
+
+    fn resolve_label_for_ep(ep: &EndpointSpec, config_path: Option<&PathBuf>) -> String {
+        let cfg = Self::read_config_from_disk(config_path);
+        if let Some(p) = cfg
+            .servers
+            .iter()
+            .find(|s| EndpointSpec::from_profile(s).ok().as_ref() == Some(ep))
         {
-            if let Some(p) = cfg
-                .servers
-                .iter()
-                .find(|s| EndpointSpec::from_profile(s).ok().as_ref() == Some(ep))
-            {
-                return p.tree_label();
-            }
+            return p.tree_label();
         }
         ep.display_label()
     }
@@ -1099,10 +1126,16 @@ impl SimHal {
         let label = label_override
             .unwrap_or_else(|| Self::resolve_label_for_ep(&ep, config_path.as_ref()));
         let ctrl = ControlClient::connect_raw(&ep)?;
+        let sid = sim_ep_server_id(&ep);
         Ok(Self {
-            ep,
-            label,
-            ctrl,
+            primary_ep: ep.clone(),
+            slots: vec![SimServerSlot {
+                server_id: sid,
+                ep,
+                label,
+                state: SimConnState::Connected(ctrl),
+                state_changed: true,
+            }],
             display: SimDisplay::new(),
             psram,
             key_queue: VecDeque::new(),
@@ -1110,8 +1143,37 @@ impl SimHal {
             data_handle: None,
             userdb_path,
             config_path,
-            pending_reconnect: None,
         })
+    }
+
+    fn spawn_connect_ep(&mut self, ep: EndpointSpec, label: String) {
+        let sid = sim_ep_server_id(&ep);
+        if let Some(slot) = self.slots.iter_mut().find(|s| s.server_id == sid) {
+            slot.label = label;
+            if matches!(slot.state, SimConnState::Connected(_) | SimConnState::Connecting(_)) {
+                return;
+            }
+            let (tx, rx) = mpsc::channel();
+            let ep_clone = ep.clone();
+            thread::spawn(move || {
+                let _ = tx.send(ControlClient::connect_raw(&ep_clone));
+            });
+            slot.state = SimConnState::Connecting(rx);
+            slot.state_changed = true;
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let ep_clone = ep.clone();
+        thread::spawn(move || {
+            let _ = tx.send(ControlClient::connect_raw(&ep_clone));
+        });
+        self.slots.push(SimServerSlot {
+            server_id: sid,
+            ep,
+            label,
+            state: SimConnState::Connecting(rx),
+            state_changed: true,
+        });
     }
 
     fn push_keys(&mut self, keys: Vec<Key>) {
@@ -1131,28 +1193,130 @@ impl PlatformHal for SimHal {
         &mut self.psram
     }
 
-    fn header_label(&self) -> &str {
-        &self.label
+    fn servers(&self) -> Vec<HalServerInfo> {
+        let cfg = Self::read_config_from_disk(self.config_path.as_ref());
+        let mut out = Vec::new();
+        let mut seen = Vec::new();
+
+        // Include primary CLI server first if not listed in config.json.
+        let primary_sid = sim_ep_server_id(&self.primary_ep);
+        let primary_in_cfg = cfg
+            .servers
+            .iter()
+            .any(|p| EndpointSpec::from_profile(p).ok().as_ref() == Some(&self.primary_ep));
+        if !primary_in_cfg {
+            if let Some(slot) = self.slots.iter().find(|s| s.server_id == primary_sid) {
+                let st = match &slot.state {
+                    SimConnState::Connected(_) => ServerConnState::Connected,
+                    SimConnState::Connecting(_) => ServerConnState::Connecting,
+                    SimConnState::Error(e) => ServerConnState::Error(e.clone()),
+                };
+                seen.push(slot.server_id.clone());
+                out.push(HalServerInfo {
+                    server_id: slot.server_id.clone(),
+                    label: slot.label.clone(),
+                    config_idx: None,
+                    state: st,
+                });
+            }
+        }
+
+        for (i, prof) in cfg.servers.iter().enumerate() {
+            if !prof.is_valid() {
+                continue;
+            }
+            let Ok(ep) = EndpointSpec::from_profile(prof) else {
+                continue;
+            };
+            let sid = sim_ep_server_id(&ep);
+            if seen.iter().any(|s| s == &sid) {
+                continue;
+            }
+            seen.push(sid.clone());
+            let state = match self.slots.iter().find(|s| s.server_id == sid) {
+                Some(slot) => match &slot.state {
+                    SimConnState::Connected(_) => ServerConnState::Connected,
+                    SimConnState::Connecting(_) => ServerConnState::Connecting,
+                    SimConnState::Error(e) => ServerConnState::Error(e.clone()),
+                },
+                None => ServerConnState::Disconnected,
+            };
+            out.push(HalServerInfo {
+                server_id: sid,
+                label: prof.tree_label(),
+                config_idx: Some(i),
+                state,
+            });
+        }
+        out
     }
 
     async fn poll_key(&mut self) -> Option<Key> {
         self.key_queue.pop_front()
     }
 
-    async fn control_rpc_raw(&mut self, method: &str, payload: &Value) -> Result<Value, ()> {
-        self.ctrl.call(method, payload).map_err(|e| {
-            eprintln!("[rpc {method}] {e}");
+    async fn control_rpc_raw(
+        &mut self,
+        server_id: &str,
+        method: &str,
+        payload: &Value,
+    ) -> Result<Value, ()> {
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|s| s.server_id == server_id)
+            .ok_or(())?;
+        let SimConnState::Connected(ctrl) = &mut slot.state else {
+            return Err(());
+        };
+        ctrl.call(method, payload).map_err(|e| {
+            eprintln!("[rpc {server_id} {method}] {e}");
         })
     }
 
-    async fn poll_control_event(&mut self) -> Result<bool, ()> {
-        Ok(self.ctrl.poll_has_events())
+    async fn poll_control_events(&mut self) -> Vec<String> {
+        let mut changed = Vec::new();
+        for slot in &mut self.slots {
+            if let SimConnState::Connecting(rx) = &slot.state {
+                match rx.try_recv() {
+                    Ok(Ok(ctrl)) => {
+                        slot.state = SimConnState::Connected(ctrl);
+                        slot.state_changed = true;
+                    }
+                    Ok(Err(e)) => {
+                        eprintln!("[connect {}] {e}", slot.label);
+                        slot.state = SimConnState::Error(e);
+                        slot.state_changed = true;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        slot.state = SimConnState::Error(String::from("Connect aborted"));
+                        slot.state_changed = true;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            let has_ev = match &mut slot.state {
+                SimConnState::Connected(ctrl) => ctrl.poll_has_events(),
+                _ => false,
+            };
+            if slot.state_changed || has_ev {
+                slot.state_changed = false;
+                changed.push(slot.server_id.clone());
+            }
+        }
+        changed
     }
 
-    async fn open_data_stream(&mut self, ticket: &str) -> Result<(), ()> {
+    async fn open_data_stream(&mut self, server_id: &str, ticket: &str) -> Result<(), ()> {
         self.close_data_stream().await;
+        let ep = self
+            .slots
+            .iter()
+            .find(|s| s.server_id == server_id)
+            .map(|s| s.ep.clone())
+            .ok_or(())?;
         let (tx, rx) = mpsc::channel();
-        let handle = spawn_data_stream(self.ep.clone(), ticket.to_string(), tx);
+        let handle = spawn_data_stream(ep, ticket.to_string(), tx);
         self.data_rx = Some(rx);
         self.data_handle = Some(handle);
         Ok(())
@@ -1178,6 +1342,16 @@ impl PlatformHal for SimHal {
         }
     }
 
+    async fn connect_server(&mut self, config_idx: usize) -> Result<(), String> {
+        let cfg = Self::read_config_from_disk(self.config_path.as_ref());
+        let Some(prof) = cfg.servers.get(config_idx) else {
+            return Err(String::from("Invalid server index"));
+        };
+        let ep = EndpointSpec::from_profile(prof)?;
+        self.spawn_connect_ep(ep, prof.tree_label());
+        Ok(())
+    }
+
     fn save_userdb(&mut self, bytes: &[u8]) -> bool {
         let Some(p) = self.userdb_path.as_ref() else {
             return false;
@@ -1189,14 +1363,31 @@ impl PlatformHal for SimHal {
     }
 
     fn load_config(&mut self) -> PicoConfig {
-        self.config_path
-            .as_ref()
-            .and_then(|p| fs::read(p).ok())
-            .map(|b| PicoConfig::from_json_bytes(&b))
-            .unwrap_or_default()
+        Self::read_config_from_disk(self.config_path.as_ref())
     }
 
     fn save_config(&mut self, cfg: &PicoConfig) -> bool {
+        // Disconnect any non-primary slot removed from `cfg.servers`, and update aliases in-place.
+        let primary_sid = sim_ep_server_id(&self.primary_ep);
+        let valid_eps: Vec<(String, String)> = cfg
+            .servers
+            .iter()
+            .filter_map(|p| {
+                EndpointSpec::from_profile(p)
+                    .ok()
+                    .map(|ep| (sim_ep_server_id(&ep), p.tree_label()))
+            })
+            .collect();
+        self.slots.retain(|slot| {
+            slot.server_id == primary_sid
+                || valid_eps.iter().any(|(sid, _)| sid == &slot.server_id)
+        });
+        for slot in &mut self.slots {
+            if let Some((_, lbl)) = valid_eps.iter().find(|(sid, _)| sid == &slot.server_id) {
+                slot.label = lbl.clone();
+            }
+        }
+
         let Some(p) = self.config_path.as_ref() else {
             return false;
         };
@@ -1233,12 +1424,8 @@ impl PlatformHal for SimHal {
         };
         let target_ep = EndpointSpec::from_profile(prof)?;
         let new_label = prof.tree_label();
-        if target_ep == self.ep {
-            self.label = new_label;
-            return Ok(false);
-        }
-        self.pending_reconnect = Some((target_ep, new_label));
-        Ok(true)
+        self.spawn_connect_ep(target_ep, new_label);
+        Ok(false)
     }
 }
 
@@ -1487,57 +1674,45 @@ fn run_gui(
     let ime = load_sim_ime(psram.clone(), ime_dict, ime_userdb.as_ref());
     let mut last_os_caps = macos_capslock_flag();
 
-    if let Some(mut ep) = endpoint {
-        let mut label_override: Option<String> = None;
+    if let Some(ep) = endpoint {
         let mut app = PicoRexApp::new(ime, AppConfig::default())
             .map_err(|_| String::from("init PicoRexApp"))?;
         let config_path = default_config_path();
 
-        'session: while window.is_open() {
-            let mut hal = match SimHal::connect(
-                ep.clone(),
-                psram.clone(),
-                ime_userdb.clone(),
-                config_path.clone(),
-                label_override.take(),
-            ) {
-                Ok(h) => h,
-                Err(e) => return Err(e),
-            };
-            block_on_ready(app.init(&mut hal))
-                .map_err(|_| String::from("bootstrap Rex session"))?;
+        let mut hal = SimHal::connect(
+            ep,
+            psram.clone(),
+            ime_userdb.clone(),
+            config_path,
+            None,
+        )?;
+        block_on_ready(app.init(&mut hal))
+            .map_err(|_| String::from("bootstrap Rex session"))?;
 
-            while window.is_open() {
-                let now = Instant::now();
-                let input_keys =
-                    collect_input_keys(&mut window, chassis.as_mut(), &mut last_os_caps, now);
-                hal.push_keys(input_keys);
+        while window.is_open() {
+            let now = Instant::now();
+            let input_keys =
+                collect_input_keys(&mut window, chassis.as_mut(), &mut last_os_caps, now);
+            hal.push_keys(input_keys);
 
-                if !block_on_ready(app.step(&mut hal)) {
-                    break;
-                }
-
-                if let Some(ch) = chassis.as_mut() {
-                    ch.ime_active = app.is_ime_enabled();
-                    let frame = ch.compose(&hal.display.argb, now);
-                    window
-                        .update_with_buffer(frame, WIN_W, WIN_H)
-                        .map_err(|e| format!("window update: {e}"))?;
-                } else {
-                    window
-                        .update_with_buffer(&hal.display.argb, SCREEN_W, SCREEN_H)
-                        .map_err(|e| format!("window update: {e}"))?;
-                }
+            if !block_on_ready(app.step(&mut hal)) {
+                break;
             }
 
-            block_on_ready(app.shutdown(&mut hal));
-            if let Some((next_ep, next_label)) = hal.pending_reconnect.take() {
-                ep = next_ep;
-                label_override = Some(next_label);
-                continue 'session;
+            if let Some(ch) = chassis.as_mut() {
+                ch.ime_active = app.is_ime_enabled();
+                let frame = ch.compose(&hal.display.argb, now);
+                window
+                    .update_with_buffer(frame, WIN_W, WIN_H)
+                    .map_err(|e| format!("window update: {e}"))?;
+            } else {
+                window
+                    .update_with_buffer(&hal.display.argb, SCREEN_W, SCREEN_H)
+                    .map_err(|e| format!("window update: {e}"))?;
             }
-            break;
         }
+
+        block_on_ready(app.shutdown(&mut hal));
     } else {
         let mut display = SimDisplay::new();
         let mut renderer = StripRenderer::new();

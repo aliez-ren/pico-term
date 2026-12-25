@@ -19,7 +19,7 @@ use crate::ime::{DictSource, ImeAction, PinyinIme};
 use crate::key::Key;
 use crate::protocol::{
     BootstrapPayload, DATA_SUBPROTOCOL, DataConnectPayload, DataConnectResponse, EmptyPayload,
-    PaneEntry, PickerRowKind, ServerTreeItem, SessionAttachPayload, SessionDisownBlockPayload,
+    PaneEntry, PickerRowKind, ServerConnState, SessionAttachPayload, SessionDisownBlockPayload,
     SessionNode, SessionOwnBlockPayload, TERMINAL_DATA_REF, TerminalBlobReadArgs,
     TerminalBlobReadPayload, TerminalBlobReadResponse, TerminalBlockMeta, TerminalFormatArgs,
     TerminalFormatPayload, TerminalFormatResponse, TerminalModesPayload, TerminalProcessPayload,
@@ -39,6 +39,15 @@ pub enum DataPoll {
     Closed,
 }
 
+/// Snapshot of one managed Rex server slot reported by the HAL to `PicoRexApp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HalServerInfo {
+    pub server_id: String,
+    pub label: String,
+    pub config_idx: Option<usize>,
+    pub state: ServerConnState,
+}
+
 /// Platform Hardware Abstraction Layer (implemented by RP2350 Embassy HAL and macOS simulator HAL).
 #[allow(async_fn_in_trait)]
 pub trait PlatformHal {
@@ -48,8 +57,23 @@ pub trait PlatformHal {
     fn display_mut(&mut self) -> &mut Self::Display;
     fn psram_mut(&mut self) -> &mut Self::Psram;
 
-    /// Label shown in the picker header (e.g. `"SSH user@host"` or `"local (dial-stdio)"`).
-    fn header_label(&self) -> &str;
+    /// Ordered list of all managed / saved Rex servers and their live connection states.
+    fn servers(&self) -> Vec<HalServerInfo>;
+
+    /// Summary label shown on the Server Config page (e.g. `"MacBook (+1)"` or `"Offline"`).
+    fn header_label(&self) -> String {
+        let srvs = self.servers();
+        let connected: Vec<&str> = srvs
+            .iter()
+            .filter(|s| s.state == ServerConnState::Connected)
+            .map(|s| s.label.as_str())
+            .collect();
+        match connected.len() {
+            0 => String::from("Offline"),
+            1 => connected[0].to_string(),
+            n => format!("{} (+{})", connected[0], n - 1),
+        }
+    }
 
     /// Polls the next keyboard input event (non-blocking).
     async fn poll_key(&mut self) -> Option<Key>;
@@ -59,20 +83,33 @@ pub trait PlatformHal {
         None
     }
 
-    /// Calls a `rex.control.v1` JSON RPC method and awaits its response payload.
-    async fn control_rpc_raw(&mut self, method: &str, payload: &Value) -> Result<Value, ()>;
+    /// Calls a `rex.control.v1` JSON RPC method on `server_id` and awaits its response payload.
+    async fn control_rpc_raw(
+        &mut self,
+        server_id: &str,
+        method: &str,
+        payload: &Value,
+    ) -> Result<Value, ()>;
 
-    /// Polls for any incoming `rex.control.v1` server event (e.g. pane exited / layout changed).
-    async fn poll_control_event(&mut self) -> Result<bool, ()>;
+    /// Polls all connected servers for incoming `rex.control.v1` events or connection state
+    /// transitions (e.g. background server finished connecting or disconnected).
+    /// Returns the list of `server_id`s that need tree/session refresh.
+    async fn poll_control_events(&mut self) -> Vec<String>;
 
-    /// Opens the `/api/data` binary stream using a single-use ticket and completes HELLO/WELCOME.
-    async fn open_data_stream(&mut self, ticket: &str) -> Result<(), ()>;
+    /// Opens the `/api/data` binary stream on `server_id` using a single-use ticket and completes HELLO/WELCOME.
+    async fn open_data_stream(&mut self, server_id: &str, ticket: &str) -> Result<(), ()>;
 
     /// Immediately closes the active `/api/data` stream (WS Close + socket/channel teardown).
     async fn close_data_stream(&mut self);
 
     /// Polls the next binary chunk (or close notification) from `/api/data`.
     async fn poll_data_chunk(&mut self) -> Result<DataPoll, ()>;
+
+    /// Requests connecting an additional (or disconnected) saved server `config_idx` into the
+    /// multi-server pool without tearing down already-connected servers.
+    async fn connect_server(&mut self, _config_idx: usize) -> Result<(), String> {
+        Err(String::from("Connect not supported"))
+    }
 
     /// Persists updated `UserDb` binary bytes to TF card / host storage.
     fn save_userdb(&mut self, bytes: &[u8]) -> bool;
@@ -103,14 +140,14 @@ pub trait PlatformHal {
     }
 
     /// Applies updated Wi-Fi settings (`W` page). Returns `Ok(true)` if the caller should
-    /// reconnect Wi-Fi + Rex session, `Ok(false)` to stay on the current connection, or `Err(msg)`.
+    /// reconnect Wi-Fi + Rex sessions, `Ok(false)` to stay on the current connection, or `Err(msg)`.
     async fn apply_wifi_config(&mut self, _cfg: &PicoConfig) -> Result<bool, String> {
         Ok(false)
     }
 
-    /// Applies updated Rex server profile / active server (`C` page or selecting another server
-    /// in the homepage tree). Returns `Ok(true)` to reconnect to the new server, `Ok(false)` if
-    /// already connected to the same server (e.g. alias updated in-place), or `Err(msg)`.
+    /// Applies updated Rex server profile / active server (`C` page). Returns `Ok(true)` if the
+    /// outer loop should tear down & restart (e.g. offline -> online), `Ok(false)` if handled
+    /// in-place in the live multi-server pool, or `Err(msg)`.
     async fn apply_server_config(&mut self, _cfg: &PicoConfig) -> Result<bool, String> {
         Ok(false)
     }
@@ -295,6 +332,7 @@ pub struct PicoRexApp<D: DictSource> {
     snap_cache: PsramSnapshotCache,
     ime: PinyinIme<D>,
     tree: TreePickerState,
+    bootstrapped_servers: Vec<String>,
     mode: AppMode,
     cfg: AppConfig,
     need_full_redraw: bool,
@@ -313,6 +351,7 @@ impl<D: DictSource> PicoRexApp<D> {
             snap_cache: PsramSnapshotCache::new(0, 256 * 1024, 12),
             ime,
             tree: TreePickerState::new(),
+            bootstrapped_servers: Vec::new(),
             mode: AppMode::Picker {
                 status: String::from("Press Enter to create shell"),
             },
@@ -337,20 +376,25 @@ impl<D: DictSource> PicoRexApp<D> {
 
     async fn rpc<H: PlatformHal, P: serde::Serialize>(
         hal: &mut H,
+        server_id: &str,
         method: &str,
         payload: &P,
     ) -> Result<Value, ()> {
         let val = serde_json::to_value(payload).map_err(|_| ())?;
-        hal.control_rpc_raw(method, &val).await
+        hal.control_rpc_raw(server_id, method, &val).await
     }
 
-    async fn fetch_sessions<H: PlatformHal>(hal: &mut H) -> Result<Vec<SessionNode>, ()> {
-        let resp = Self::rpc(hal, "session.list", &EmptyPayload {}).await?;
+    async fn fetch_sessions<H: PlatformHal>(
+        hal: &mut H,
+        server_id: &str,
+    ) -> Result<Vec<SessionNode>, ()> {
+        let resp = Self::rpc(hal, server_id, "session.list", &EmptyPayload {}).await?;
         let summaries = parse_session_list(&resp);
         let mut nodes = Vec::new();
         for s in summaries {
             if let Ok(view) = Self::rpc(
                 hal,
+                server_id,
                 "session.attach",
                 &SessionAttachPayload {
                     session_id: &s.session_id,
@@ -359,7 +403,7 @@ impl<D: DictSource> PicoRexApp<D> {
             .await
             {
                 if let Some(mut node) = parse_session_view(&view) {
-                    Self::enrich_session_titles(hal, &mut node).await;
+                    Self::enrich_session_titles(hal, server_id, &mut node).await;
                     nodes.push(node);
                 }
             }
@@ -369,7 +413,11 @@ impl<D: DictSource> PicoRexApp<D> {
 
     /// Queries `com.superlogical.terminal.title` and `com.superlogical.terminal.process`
     /// for each terminal block so Window/Tab and Pane rows display real titles (matching desktop Rex).
-    async fn enrich_session_titles<H: PlatformHal>(hal: &mut H, session: &mut SessionNode) {
+    async fn enrich_session_titles<H: PlatformHal>(
+        hal: &mut H,
+        server_id: &str,
+        session: &mut SessionNode,
+    ) {
         let sid = session.session_id.clone();
         for win in &mut session.windows {
             for layer in &mut win.layers {
@@ -380,6 +428,7 @@ impl<D: DictSource> PicoRexApp<D> {
                     let mut meta = TerminalBlockMeta::default();
                     if let Ok(val) = Self::rpc(
                         hal,
+                        server_id,
                         "com.superlogical.terminal.title",
                         &TerminalTitlePayload {
                             session_id: &sid,
@@ -393,6 +442,7 @@ impl<D: DictSource> PicoRexApp<D> {
                     }
                     if let Ok(val) = Self::rpc(
                         hal,
+                        server_id,
                         "com.superlogical.terminal.process",
                         &TerminalProcessPayload {
                             session_id: &sid,
@@ -411,20 +461,30 @@ impl<D: DictSource> PicoRexApp<D> {
         refresh_window_titles(session);
     }
 
-    async fn create_shell_pane<H: PlatformHal>(hal: &mut H) -> Result<PaneEntry, ()> {
-        let created = Self::rpc(hal, "session.create", &session_create_shell_payload()).await?;
+    async fn create_shell_pane<H: PlatformHal>(
+        hal: &mut H,
+        server_id: &str,
+    ) -> Result<PaneEntry, ()> {
+        let created = Self::rpc(
+            hal,
+            server_id,
+            "session.create",
+            &session_create_shell_payload(),
+        )
+        .await?;
         let session_id = created
             .get("session_id")
             .and_then(|v| v.as_str())
             .ok_or(())?;
         let view = Self::rpc(
             hal,
+            server_id,
             "session.attach",
             &SessionAttachPayload { session_id },
         )
         .await?;
         let mut new_panes = Vec::new();
-        extract_panes_from_view(&view, &mut new_panes);
+        extract_panes_from_view(server_id, &view, &mut new_panes);
         new_panes.into_iter().next().ok_or(())
     }
 
@@ -470,59 +530,117 @@ impl<D: DictSource> PicoRexApp<D> {
         self.need_full_redraw = true;
     }
 
-    /// Refreshes the root Server node label (with alias) and saved server list in the tree.
-    fn sync_tree_servers<H: PlatformHal>(&mut self, hal: &mut H) {
-        let cfg = hal.load_config();
-        let active_label = hal.header_label().to_string();
-        let active_idx = cfg
-            .servers
-            .iter()
-            .position(|s| s.tree_label() == active_label || s.endpoint_label() == active_label)
-            .or_else(|| {
-                if cfg.active_server < cfg.servers.len()
-                    && active_label == cfg.servers[cfg.active_server].display_name()
-                {
-                    Some(cfg.active_server)
-                } else {
-                    None
-                }
+    /// Synchronizes server list & connection states from the HAL, bootstraps any newly
+    /// connected servers in the background, and updates the multi-server tree.
+    /// Returns `true` if any server state or session tree changed.
+    async fn sync_servers_and_bootstrap<H: PlatformHal>(
+        &mut self,
+        hal: &mut H,
+        prefer_id: Option<&str>,
+    ) -> bool {
+        let infos = hal.servers();
+        let mut changed = infos.len() != self.tree.servers.len()
+            || infos.iter().zip(self.tree.servers.iter()).any(|(a, b)| {
+                a.server_id != b.server_id
+                    || a.label != b.label
+                    || a.config_idx != b.config_idx
+                    || a.state != b.state
             });
 
-        let mut others = Vec::new();
-        for (i, srv) in cfg.servers.iter().enumerate() {
-            if Some(i) == active_idx || !srv.is_valid() {
+        // Drop bootstrap markers for any server that disconnected or restarted.
+        self.bootstrapped_servers.retain(|sid| {
+            infos
+                .iter()
+                .any(|i| i.server_id == *sid && i.state == ServerConnState::Connected)
+        });
+
+        if changed {
+            let specs: Vec<_> = infos
+                .iter()
+                .map(|i| {
+                    (
+                        i.server_id.clone(),
+                        i.label.clone(),
+                        i.config_idx,
+                        i.state.clone(),
+                    )
+                })
+                .collect();
+            self.tree.sync_servers(specs, prefer_id);
+        }
+
+        // Bootstrap & load sessions for every newly connected server.
+        for info in &infos {
+            if info.state != ServerConnState::Connected {
                 continue;
             }
-            others.push(ServerTreeItem {
-                id: format!("saved_srv:{i}"),
-                label: srv.tree_label(),
-                connected: false,
-                config_idx: Some(i),
-            });
+            if self
+                .bootstrapped_servers
+                .iter()
+                .any(|sid| sid == &info.server_id)
+            {
+                continue;
+            }
+            if Self::rpc(
+                hal,
+                &info.server_id,
+                "session.bootstrap",
+                &BootstrapPayload {
+                    event_scope: "session",
+                    attach_session_ids: None,
+                },
+            )
+            .await
+            .is_ok()
+            {
+                if let Ok(sessions) = Self::fetch_sessions(hal, &info.server_id).await {
+                    self.bootstrapped_servers.push(info.server_id.clone());
+                    self.tree.set_server_sessions(&info.server_id, sessions, None);
+                    changed = true;
+                }
+            }
         }
-        self.tree.set_server_info(active_label, others);
+
+        changed
     }
 
-    /// Runs `session.bootstrap` once per control connection and loads the initial session tree.
+    /// Refreshes sessions on all currently connected servers.
+    async fn refresh_all_connected<H: PlatformHal>(&mut self, hal: &mut H) {
+        let _ = self.sync_servers_and_bootstrap(hal, None).await;
+        let connected_ids: Vec<String> = self
+            .tree
+            .servers
+            .iter()
+            .filter(|s| s.state == ServerConnState::Connected)
+            .map(|s| s.server_id.clone())
+            .collect();
+        for sid in connected_ids {
+            if let Ok(sessions) = Self::fetch_sessions(hal, &sid).await {
+                self.tree.set_server_sessions(&sid, sessions, None);
+            }
+        }
+        self.last_battery = hal.battery_pct().await;
+    }
+
+    /// Runs initial multi-server sync & `session.bootstrap` for all currently connected servers.
     pub async fn init<H: PlatformHal>(&mut self, hal: &mut H) -> Result<(), ()> {
         self.release_terminal_resources();
+        self.bootstrapped_servers.clear();
         self.ime.clear();
         self.ime_bar_dirty = false;
         self.mode = AppMode::Picker {
             status: String::from("Press Enter to create shell"),
         };
-        let _ = Self::rpc(
-            hal,
-            "session.bootstrap",
-            &BootstrapPayload {
-                event_scope: "session",
-                attach_session_ids: None,
-            },
-        )
-        .await?;
-        self.sync_tree_servers(hal);
-        let sessions = Self::fetch_sessions(hal).await?;
-        self.tree.set_sessions(sessions, None);
+        self.sync_servers_and_bootstrap(hal, None).await;
+        if self.tree.connected_server_count() == 0
+            && !self
+                .tree
+                .servers
+                .iter()
+                .any(|s| s.state == ServerConnState::Connecting)
+        {
+            return Err(());
+        }
         self.last_battery = hal.battery_pct().await;
         self.need_full_redraw = true;
         Ok(())
@@ -535,11 +653,13 @@ impl<D: DictSource> PicoRexApp<D> {
             _ => None,
         };
         self.release_terminal_resources();
+        self.bootstrapped_servers.clear();
         self.tree = TreePickerState::new();
         if let Some(leaving) = leaving {
             hal.close_data_stream().await;
             let _ = Self::rpc(
                 hal,
+                &leaving.server_id,
                 "session.disown_block",
                 &SessionDisownBlockPayload {
                     session_id: &leaving.session_id,
@@ -561,6 +681,7 @@ impl<D: DictSource> PicoRexApp<D> {
         // 1. Claim ownership first so Rex applies our resize immediately on the PTY.
         let _ = Self::rpc(
             hal,
+            &pane.server_id,
             "session.own_block",
             &SessionOwnBlockPayload {
                 session_id: &pane.session_id,
@@ -572,6 +693,7 @@ impl<D: DictSource> PicoRexApp<D> {
 
         let _ = Self::rpc(
             hal,
+            &pane.server_id,
             "com.superlogical.terminal.resize",
             &TerminalResizePayload {
                 session_id: &pane.session_id,
@@ -589,6 +711,7 @@ impl<D: DictSource> PicoRexApp<D> {
         // 2. Request a one-time `/api/data` ticket and open the binary stream.
         let ticket_resp = Self::rpc(
             hal,
+            &pane.server_id,
             "data.connect",
             &DataConnectPayload {
                 session_id: &pane.session_id,
@@ -599,7 +722,7 @@ impl<D: DictSource> PicoRexApp<D> {
         )
         .await?;
         let parsed: DataConnectResponse = serde_json::from_value(ticket_resp).map_err(|_| ())?;
-        hal.open_data_stream(&parsed.ticket).await?;
+        hal.open_data_stream(&pane.server_id, &parsed.ticket).await?;
 
         self.renderer
             .draw_status_bar(hal.display_mut(), &open_msg, "Loading snap...");
@@ -635,6 +758,7 @@ impl<D: DictSource> PicoRexApp<D> {
         hal.close_data_stream().await;
         let _ = Self::rpc(
             hal,
+            &leaving_pane.server_id,
             "session.disown_block",
             &SessionDisownBlockPayload {
                 session_id: &leaving_pane.session_id,
@@ -646,20 +770,19 @@ impl<D: DictSource> PicoRexApp<D> {
         self.mode = AppMode::Picker {
             status: status.to_string(),
         };
-        match Self::fetch_sessions(hal).await {
-            Ok(sessions) => {
-                let prefer = if restore_selection {
-                    Some(leaving_pane.block_id.as_str())
-                } else {
-                    None
-                };
-                self.tree.set_sessions(sessions, prefer);
-                self.last_battery = hal.battery_pct().await;
-                self.need_full_redraw = true;
-                true
-            }
-            Err(()) => false,
+        let prefer = if restore_selection {
+            Some((leaving_pane.server_id.as_str(), leaving_pane.block_id.as_str()))
+        } else {
+            None
+        };
+        let _ = self.sync_servers_and_bootstrap(hal, None).await;
+        if let Ok(sessions) = Self::fetch_sessions(hal, &leaving_pane.server_id).await {
+            self.tree
+                .set_server_sessions(&leaving_pane.server_id, sessions, prefer);
         }
+        self.last_battery = hal.battery_pct().await;
+        self.need_full_redraw = true;
+        true
     }
 
     fn draw_picker_screen<H: PlatformHal>(&mut self, hal: &mut H, status: &str) {
@@ -667,11 +790,15 @@ impl<D: DictSource> PicoRexApp<D> {
         let right = match self.last_battery {
             Some(bat) => format!(
                 "{}s {}p {}%",
-                self.tree.sessions.len(),
+                self.tree.total_sessions(),
                 self.tree.total_panes(),
                 bat
             ),
-            None => format!("{}s {}p", self.tree.sessions.len(), self.tree.total_panes()),
+            None => format!(
+                "{}s {}p",
+                self.tree.total_sessions(),
+                self.tree.total_panes()
+            ),
         };
         self.renderer.draw_tree_picker(
             hal.display_mut(),
@@ -691,7 +818,7 @@ impl<D: DictSource> PicoRexApp<D> {
 
     fn draw_term_status_bar<H: PlatformHal>(&mut self, hal: &mut H, pane: &PaneEntry) {
         let (live, _) = memory_stats();
-        let left = match self.tree.hotkey_for_block(&pane.block_id) {
+        let left = match self.tree.hotkey_for_pane(&pane.server_id, &pane.block_id) {
             Some(f) => format!("F1:List F{f} {}", pane.title),
             None => format!("F1:List | {}", pane.title),
         };
@@ -724,25 +851,32 @@ impl<D: DictSource> PicoRexApp<D> {
         }
     }
 
-    /// Switches directly from an active pane to the pane assigned to `F2..=F10`.
+    /// Switches directly from an active pane to the pane assigned to `F2..=F10`
+    /// (seamlessly supporting panes on DIFFERENT already-connected servers!).
     async fn switch_pane_by_hotkey<H: PlatformHal>(
         &mut self,
         hal: &mut H,
         current_pane: &PaneEntry,
         f_num: u8,
     ) -> bool {
-        // Refresh session list if any control events arrived or if slot isn't populated yet.
-        let need_refresh = self.tree.pane_for_hotkey(f_num).is_none()
-            || hal.poll_control_event().await.unwrap_or(false);
-        if need_refresh {
-            if let Ok(sessions) = Self::fetch_sessions(hal).await {
-                self.tree.set_sessions(sessions, Some(&current_pane.block_id));
+        // Refresh any servers that received control events or if hotkey slot isn't populated yet.
+        let events = hal.poll_control_events().await;
+        if !events.is_empty() || self.tree.pane_for_hotkey(f_num).is_none() {
+            let _ = self.sync_servers_and_bootstrap(hal, None).await;
+            for sid in events {
+                if let Ok(sessions) = Self::fetch_sessions(hal, &sid).await {
+                    self.tree.set_server_sessions(
+                        &sid,
+                        sessions,
+                        Some((&current_pane.server_id, &current_pane.block_id)),
+                    );
+                }
             }
         }
         let Some(target) = self.tree.pane_for_hotkey(f_num) else {
             return true;
         };
-        if target.block_id == current_pane.block_id {
+        if target.server_id == current_pane.server_id && target.block_id == current_pane.block_id {
             // Already on this pane: if in scrollback, exit back to live view.
             if let AppMode::Terminal { scrollback, .. } = &mut self.mode {
                 if scrollback.take().is_some() {
@@ -759,6 +893,7 @@ impl<D: DictSource> PicoRexApp<D> {
         hal.close_data_stream().await;
         let _ = Self::rpc(
             hal,
+            &current_pane.server_id,
             "session.disown_block",
             &SessionDisownBlockPayload {
                 session_id: &current_pane.session_id,
@@ -767,21 +902,21 @@ impl<D: DictSource> PicoRexApp<D> {
         )
         .await;
 
-        self.tree.rebuild_rows(Some(&target.block_id));
-        if self.open_pane(hal, target).await.is_ok() {
+        let target_row_id = TreePickerState::pane_row_id(&target.server_id, &target.block_id);
+        self.tree.rebuild_rows(Some(&target_row_id));
+        if self.open_pane(hal, target.clone()).await.is_ok() {
             true
         } else {
             // Target pane may have just exited; fall back to updated picker tree.
             self.mode = AppMode::Picker {
                 status: String::from("Target pane closed"),
             };
-            if let Ok(sessions) = Self::fetch_sessions(hal).await {
-                self.tree.set_sessions(sessions, None);
-                self.need_full_redraw = true;
-                true
-            } else {
-                false
+            if let Ok(sessions) = Self::fetch_sessions(hal, &target.server_id).await {
+                self.tree
+                    .set_server_sessions(&target.server_id, sessions, None);
             }
+            self.need_full_redraw = true;
+            true
         }
     }
 
@@ -903,8 +1038,7 @@ impl<D: DictSource> PicoRexApp<D> {
 
         match pending_action {
             ServerConfigAction::Back => {
-                self.sync_tree_servers(hal);
-                self.tree.rebuild_rows(None);
+                let _ = self.sync_servers_and_bootstrap(hal, None).await;
                 self.mode = AppMode::Picker {
                     status: String::from("Press Enter to create shell"),
                 };
@@ -942,8 +1076,7 @@ impl<D: DictSource> PicoRexApp<D> {
                 };
                 if let Some(cfg) = cfg_opt {
                     let _ = hal.save_config(&cfg);
-                    self.sync_tree_servers(hal);
-                    self.tree.rebuild_rows(None);
+                    let _ = self.sync_servers_and_bootstrap(hal, None).await;
                 }
                 self.need_full_redraw = true;
             }
@@ -962,21 +1095,17 @@ impl<D: DictSource> PicoRexApp<D> {
                     None
                 };
                 if let Some(cfg) = cfg_opt {
-                    let saved = hal.save_config(&cfg);
+                    let _ = hal.save_config(&cfg);
                     self.draw_server_config_screen(hal);
                     match hal.apply_server_config(&cfg).await {
                         Ok(true) => return false,
                         Ok(false) => {
-                            self.sync_tree_servers(hal);
-                            self.tree.rebuild_rows(None);
-                            if let AppMode::ServerConfig(st) = &mut self.mode {
-                                st.status_msg = if saved {
-                                    String::from("Server updated!")
-                                } else {
-                                    String::from("Server active (RAM)")
-                                };
-                            }
+                            let _ = self.sync_servers_and_bootstrap(hal, None).await;
+                            self.mode = AppMode::Picker {
+                                status: String::from("Connecting in background..."),
+                            };
                             self.need_full_redraw = true;
+                            return true;
                         }
                         Err(msg) => {
                             if let AppMode::ServerConfig(st) = &mut self.mode {
@@ -998,21 +1127,17 @@ impl<D: DictSource> PicoRexApp<D> {
                     None
                 };
                 if let Some(cfg) = cfg_opt {
-                    let saved = hal.save_config(&cfg);
+                    let _ = hal.save_config(&cfg);
                     self.draw_server_config_screen(hal);
                     match hal.apply_server_config(&cfg).await {
                         Ok(true) => return false,
                         Ok(false) => {
-                            self.sync_tree_servers(hal);
-                            self.tree.rebuild_rows(None);
-                            if let AppMode::ServerConfig(st) = &mut self.mode {
-                                st.status_msg = if saved {
-                                    String::from("Saved! Server alias updated")
-                                } else {
-                                    String::from("Updated in RAM")
-                                };
-                            }
+                            let _ = self.sync_servers_and_bootstrap(hal, None).await;
+                            self.mode = AppMode::Picker {
+                                status: String::from("Server updated"),
+                            };
                             self.need_full_redraw = true;
+                            return true;
                         }
                         Err(msg) => {
                             if let AppMode::ServerConfig(st) = &mut self.mode {
@@ -1034,7 +1159,7 @@ impl<D: DictSource> PicoRexApp<D> {
     }
 
     fn draw_server_config_screen<H: PlatformHal>(&mut self, hal: &mut H) {
-        let current_srv = hal.header_label().to_string();
+        let current_srv = hal.header_label();
         let storage_tag = hal.storage_tag().to_string();
         if let AppMode::ServerConfig(st) = &self.mode {
             self.renderer
@@ -1086,32 +1211,37 @@ impl<D: DictSource> PicoRexApp<D> {
                     self.need_full_redraw = true;
                     return true;
                 }
-                Key::Char('r') | Key::Char('R') => match Self::fetch_sessions(hal).await {
-                    Ok(sessions) => {
-                        self.tree.set_sessions(sessions, None);
-                        self.last_battery = hal.battery_pct().await;
-                        self.need_full_redraw = true;
+                Key::Char('r') | Key::Char('R') => {
+                    self.refresh_all_connected(hal).await;
+                    self.need_full_redraw = true;
+                }
+                Key::Char('n') | Key::Char('N') => {
+                    if let Some(sid) = self.tree.selected_server_id().map(ToString::to_string) {
+                        if let Ok(pane) = Self::create_shell_pane(hal, &sid).await {
+                            if let Ok(sessions) = Self::fetch_sessions(hal, &sid).await {
+                                self.tree.set_server_sessions(
+                                    &sid,
+                                    sessions,
+                                    Some((&pane.server_id, &pane.block_id)),
+                                );
+                            }
+                            if self.open_pane(hal, pane).await.is_ok() {
+                                return true;
+                            }
+                            if let AppMode::Picker { status } = &mut self.mode {
+                                *status = String::from("Open pane failed");
+                            }
+                            self.need_full_redraw = true;
+                        } else if let AppMode::Picker { status } = &mut self.mode {
+                            *status = String::from("Create shell failed");
+                            self.need_full_redraw = true;
+                        }
                     }
-                    Err(()) => return false,
-                },
-                Key::Char('n') | Key::Char('N') => match Self::create_shell_pane(hal).await {
-                    Ok(pane) => {
-                        if let Ok(sessions) = Self::fetch_sessions(hal).await {
-                            self.tree.set_sessions(sessions, Some(&pane.block_id));
-                        }
-                        if self.open_pane(hal, pane).await.is_ok() {
-                            return true;
-                        }
-                        if let AppMode::Picker { status } = &mut self.mode {
-                            *status = String::from("Open pane failed");
-                        }
-                        self.need_full_redraw = true;
-                    }
-                    Err(()) => return false,
-                },
+                }
                 Key::F(f @ 2..=10) => {
                     if let Some(pane) = self.tree.pane_for_hotkey(f) {
-                        self.tree.rebuild_rows(Some(&pane.block_id));
+                        let row_id = TreePickerState::pane_row_id(&pane.server_id, &pane.block_id);
+                        self.tree.rebuild_rows(Some(&row_id));
                         if self.open_pane(hal, pane).await.is_ok() {
                             return true;
                         }
@@ -1131,10 +1261,14 @@ impl<D: DictSource> PicoRexApp<D> {
                         }
                         self.need_full_redraw = true;
                     }
-                    Some(PickerRowKind::NewShell) => match Self::create_shell_pane(hal).await {
-                        Ok(pane) => {
-                            if let Ok(sessions) = Self::fetch_sessions(hal).await {
-                                self.tree.set_sessions(sessions, Some(&pane.block_id));
+                    Some(PickerRowKind::NewShell { server_id }) => {
+                        if let Ok(pane) = Self::create_shell_pane(hal, &server_id).await {
+                            if let Ok(sessions) = Self::fetch_sessions(hal, &server_id).await {
+                                self.tree.set_server_sessions(
+                                    &server_id,
+                                    sessions,
+                                    Some((&pane.server_id, &pane.block_id)),
+                                );
                             }
                             if self.open_pane(hal, pane).await.is_ok() {
                                 return true;
@@ -1143,36 +1277,44 @@ impl<D: DictSource> PicoRexApp<D> {
                                 *status = String::from("Open pane failed");
                             }
                             self.need_full_redraw = true;
-                        }
-                        Err(()) => return false,
-                    },
-                    Some(PickerRowKind::Server {
-                        connected: false,
-                        config_idx: Some(idx),
-                        ..
-                    }) => {
-                        let mut cfg = hal.load_config();
-                        if idx < cfg.servers.len() {
-                            cfg.active_server = idx;
-                            let _ = hal.save_config(&cfg);
-                            match hal.apply_server_config(&cfg).await {
-                                Ok(true) => return false,
-                                Ok(false) => {
-                                    self.sync_tree_servers(hal);
-                                    self.tree.rebuild_rows(None);
-                                    self.need_full_redraw = true;
-                                }
-                                Err(msg) => {
-                                    if let AppMode::Picker { status } = &mut self.mode {
-                                        *status = msg;
-                                    }
-                                    self.need_full_redraw = true;
-                                }
-                            }
+                        } else if let AppMode::Picker { status } = &mut self.mode {
+                            *status = String::from("Create shell failed");
+                            self.need_full_redraw = true;
                         }
                     }
+                    Some(PickerRowKind::Server {
+                        state: ServerConnState::Disconnected | ServerConnState::Error(_),
+                        config_idx: Some(idx),
+                        ..
+                    }) => match hal.connect_server(idx).await {
+                        Ok(()) => {
+                            let _ = self.sync_servers_and_bootstrap(hal, None).await;
+                            if let AppMode::Picker { status } = &mut self.mode {
+                                *status = String::from("Connecting server...");
+                            }
+                            self.need_full_redraw = true;
+                        }
+                        Err(msg) => {
+                            if let AppMode::Picker { status } = &mut self.mode {
+                                *status = msg;
+                            }
+                            self.need_full_redraw = true;
+                        }
+                    },
+                    Some(PickerRowKind::Server {
+                        state: ServerConnState::Connecting,
+                        ..
+                    }) => {
+                        if let AppMode::Picker { status } = &mut self.mode {
+                            *status = String::from("Connecting in background...");
+                        }
+                        self.need_full_redraw = true;
+                    }
                     Some(
-                        PickerRowKind::Server { connected: true, .. }
+                        PickerRowKind::Server {
+                            state: ServerConnState::Connected,
+                            ..
+                        }
                         | PickerRowKind::Session { .. }
                         | PickerRowKind::Tab { .. }
                         | PickerRowKind::Layer { .. }
@@ -1188,18 +1330,20 @@ impl<D: DictSource> PicoRexApp<D> {
             }
         }
 
-        // 2. Poll live control events (so exited or newly split panes update automatically)
-        match hal.poll_control_event().await {
-            Ok(true) => match Self::fetch_sessions(hal).await {
-                Ok(sessions) => {
-                    self.tree.set_sessions(sessions, None);
+        // 2. Poll live control events & background server connect/disconnect transitions
+        let event_servers = hal.poll_control_events().await;
+        if self.sync_servers_and_bootstrap(hal, None).await {
+            self.last_battery = hal.battery_pct().await;
+            self.need_full_redraw = true;
+        }
+        for sid in event_servers {
+            if self.bootstrapped_servers.iter().any(|b| b == &sid) {
+                if let Ok(sessions) = Self::fetch_sessions(hal, &sid).await {
+                    self.tree.set_server_sessions(&sid, sessions, None);
                     self.last_battery = hal.battery_pct().await;
                     self.need_full_redraw = true;
                 }
-                Err(()) => return false,
-            },
-            Ok(false) => {}
-            Err(()) => return false,
+            }
         }
 
         // 3. Render tree picker if dirty
@@ -1225,6 +1369,7 @@ impl<D: DictSource> PicoRexApp<D> {
     ) -> Result<Option<PsramScrollback>, ()> {
         if let Ok(modes) = Self::rpc(
             hal,
+            &pane.server_id,
             "com.superlogical.terminal.modes",
             &TerminalModesPayload {
                 session_id: &pane.session_id,
@@ -1241,6 +1386,7 @@ impl<D: DictSource> PicoRexApp<D> {
 
         let fmt_val = Self::rpc(
             hal,
+            &pane.server_id,
             "com.superlogical.terminal.format",
             &TerminalFormatPayload {
                 session_id: &pane.session_id,
@@ -1273,6 +1419,7 @@ impl<D: DictSource> PicoRexApp<D> {
                 while !done && sb.written < SCROLLBACK_PSRAM_CAP {
                     let bval = Self::rpc(
                         hal,
+                        &pane.server_id,
                         "com.superlogical.terminal.blob_read",
                         &TerminalBlobReadPayload {
                             session_id: &pane.session_id,
@@ -1307,6 +1454,7 @@ impl<D: DictSource> PicoRexApp<D> {
                 while !done && sb.written < SCROLLBACK_PSRAM_CAP {
                     let bval = Self::rpc(
                         hal,
+                        &pane.server_id,
                         "com.superlogical.terminal.blob_read",
                         &TerminalBlobReadPayload {
                             session_id: &pane.session_id,
@@ -1481,6 +1629,7 @@ impl<D: DictSource> PicoRexApp<D> {
             if let Some(seq) = to_send {
                 if Self::rpc(
                     hal,
+                    &pane_clone.server_id,
                     "com.superlogical.terminal.write",
                     &TerminalWritePayload {
                         session_id: &pane_clone.session_id,
@@ -1491,8 +1640,9 @@ impl<D: DictSource> PicoRexApp<D> {
                 .await
                 .is_err()
                 {
-                    hal.close_data_stream().await;
-                    return false;
+                    return self
+                        .leave_pane(hal, pane_clone, "Server disconnected", false)
+                        .await;
                 }
             }
         }

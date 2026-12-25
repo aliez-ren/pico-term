@@ -1,9 +1,13 @@
 //! pico-rex RP2350 (Raspberry Pi Pico 2 W + ClockworkPi PicoCalc) firmware.
 //!
-//! Zero compile-time credentials: Wi-Fi SSID/password and Rex SSH host/user/pass
-//! are configured interactively on the PicoCalc (press `W` / `C` on the tree list,
-//! or automatically on first boot) and persisted to `/PICO-REX/CONFIG.JSN` on the
-//! SPI0 TF card (with optional OpenSSH Ed25519 key at `/PICO-REX/SSH.KEY`).
+//! Zero compile-time credentials: Wi-Fi SSID/password and Rex SSH/WS servers are
+//! configured interactively on the PicoCalc (press `W` / `C` on the tree list, or
+//! automatically on first boot) and persisted to `/PICO-REX/CONFIG.JSN` on the SPI0
+//! TF card (with optional OpenSSH Ed25519 key at `/PICO-REX/SSH.KEY`).
+//!
+//! Keeps up to 3 Rex servers simultaneously connected via independent Embassy SSH/WS
+//! worker tasks so their trees expand together and `F2..F10` switches panes across
+//! servers without re-handshaking SSH.
 
 #![no_std]
 #![no_main]
@@ -14,10 +18,10 @@ mod display;
 mod keyboard;
 mod psram;
 mod sdcard;
+mod server_pool;
 mod ssh;
 mod ws_client;
 
-use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
@@ -28,9 +32,7 @@ use core::mem::MaybeUninit;
 use cyw43::aligned_bytes;
 use cyw43_pio::{PioSpi, RM2_CLOCK_DIVIDER};
 use embassy_executor::Spawner;
-use embassy_futures::select::{Either, select};
-use embassy_net::tcp::TcpSocket;
-use embassy_net::{Config as NetConfig, IpEndpoint, Stack, StackResources};
+use embassy_net::{Config as NetConfig, StackResources};
 use embassy_rp::block::ImageDef;
 use embassy_rp::gpio::{Level, Output};
 use embassy_rp::i2c::I2c;
@@ -39,33 +41,27 @@ use embassy_rp::pio::{InterruptHandler as PioInterruptHandler, Pio};
 use embassy_rp::{bind_interrupts, dma};
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use embedded_alloc::LlffHeap as Heap;
-use embedded_io_async::{Read, Write};
 use panic_halt as _;
 use serde_json::Value;
 use static_cell::StaticCell;
-use sunset_async::ChanInOut;
 
-use pico_rex_core::app::{AppConfig, DataPoll, PicoRexApp, PlatformHal};
+use pico_rex_core::app::{AppConfig, DataPoll, HalServerInfo, PicoRexApp, PlatformHal};
 use pico_rex_core::config::{PicoConfig, WifiAp};
 use pico_rex_core::ime::{
     BUILTIN_DICT_BYTES, DictSource, PinyinIme, PrdbDict, PsramCachedDict, SliceDictSource, UserDb,
 };
 use pico_rex_core::key::Key;
-use pico_rex_core::protocol::{
-    CONTROL_PATH, CONTROL_SUBPROTOCOL, ControlIncoming, DATA_PATH, DATA_SUBPROTOCOL,
-    decode_control_incoming, decode_data_welcome, encode_control_hello, encode_control_request,
-    encode_data_hello,
-};
+use pico_rex_core::protocol::ServerConnState;
 use pico_rex_core::psram::PsramStore;
 use pico_rex_core::renderer::StripRenderer;
-use pico_rex_core::ws::WsMessage;
 
 use crate::display::PicoCalcDisplay;
 use crate::keyboard::PicoCalcKeyboard;
 use crate::psram::PioPsram;
 use crate::sdcard::{SdCardStorage, SdRimeSource};
-use crate::ssh::{DEFAULT_DIAL_STDIO_CMD, SshConfig, SshFailReason, SshTunnel, run_ssh_tunnel};
-use crate::ws_client::{NetError, WsClient, parse_ipv4_endpoint_with_default_port};
+use crate::server_pool::{
+    MAX_CONCURRENT_SERVERS, ServerPool, WorkerCmd, profile_server_id, server_worker_task,
+};
 
 #[unsafe(link_section = ".start_block")]
 #[used]
@@ -76,7 +72,7 @@ pub static IMAGE_DEF: ImageDef = ImageDef::secure_exe();
 pub static PICOTOOL_ENTRIES: [embassy_rp::binary_info::EntryAddr; 4] = [
     embassy_rp::binary_info::rp_program_name!(c"pico-rex"),
     embassy_rp::binary_info::rp_program_description!(
-        c"Rex terminal client for PicoCalc (RP2350 + libghostty-vt + SSH)"
+        c"Rex terminal client for PicoCalc (RP2350 + libghostty-vt + multi-SSH)"
     ),
     embassy_rp::binary_info::rp_cargo_version!(),
     embassy_rp::binary_info::rp_program_build_attribute!(),
@@ -85,9 +81,10 @@ pub static PICOTOOL_ENTRIES: [embassy_rp::binary_info::EntryAddr; 4] = [
 #[global_allocator]
 static HEAP: Heap = Heap::empty();
 
-/// 368 KiB heap in on-chip SRAM for libghostty-vt (primary + alt screen) + IME/JSON/WS
-/// buffers, leaving ~88 KiB free SRAM for stack + `sunset` SSH crypto.
-const HEAP_SIZE: usize = 368 * 1024;
+/// 384 KiB heap in on-chip SRAM for libghostty-vt (viewport-trimmed primary + alt screen),
+/// up to 3 concurrent SSH/WS server tunnels (16 KiB buffers each on demand), and IME/JSON,
+/// leaving ~76 KiB free SRAM for stack + Embassy tasks.
+const HEAP_SIZE: usize = 384 * 1024;
 static mut HEAP_MEM: [MaybeUninit<u8>; HEAP_SIZE] = [MaybeUninit::uninit(); HEAP_SIZE];
 
 /// Shared handle to PicoCalc's 8 MB PIO PSRAM (lower 3 MB snapshots, 1 MB scrollback, upper 4 MB IME cache).
@@ -180,39 +177,7 @@ async fn scan_cyw43_aps(control: &mut cyw43::Control<'_>) -> Vec<WifiAp> {
     aps
 }
 
-#[allow(async_fn_in_trait)]
-trait DataOpener {
-    type Stream: Read + Write;
-    async fn open_data_ws(&mut self) -> Result<WsClient<Self::Stream>, NetError>;
-    async fn close_data_ws(&mut self, ws: WsClient<Self::Stream>);
-}
-
-struct SshDataOpener<'t, 'c, 'buf> {
-    tunnel: &'t SshTunnel<'c, 'buf>,
-}
-
-impl<'c, 'buf> DataOpener for SshDataOpener<'_, 'c, 'buf> {
-    type Stream = ChanInOut<'c>;
-
-    async fn open_data_ws(&mut self) -> Result<WsClient<Self::Stream>, NetError> {
-        let io = self.tunnel.open_dial_stdio().await?;
-        WsClient::connect_stream(
-            io,
-            "localhost",
-            DATA_PATH,
-            DATA_SUBPROTOCOL,
-            96 * 1024,
-            (Instant::now().as_ticks() as u32) ^ 0x1357_9BDF,
-        )
-        .await
-    }
-
-    async fn close_data_ws(&mut self, ws: WsClient<Self::Stream>) {
-        let _ = with_timeout(Duration::from_secs(2), ws.into_inner().close_channel()).await;
-    }
-}
-
-/// Hardware peripherals shared between offline config pages and online Rex sessions.
+/// Hardware peripherals shared between offline config pages and online multi-server Rex sessions.
 struct HwCtx<'a> {
     display: &'a mut PicoCalcDisplay<'static>,
     kbd: &'a mut PicoCalcKeyboard<'static>,
@@ -225,8 +190,15 @@ struct HwCtx<'a> {
     server_reconnect_requested: bool,
 }
 
-/// Offline HAL used when Wi-Fi is not configured yet or connection failed,
-/// running the exact same `PicoRexApp` Wi-Fi configuration screen.
+impl HwCtx<'_> {
+    fn load_ssh_key(&self) -> String {
+        self.sd
+            .map(|sd| sd.borrow_mut().load_ssh_key())
+            .unwrap_or_default()
+    }
+}
+
+/// Offline HAL used when Wi-Fi is not configured yet or no server could connect on boot.
 struct OfflineConfigHal<'a, 'b> {
     hw: &'a mut HwCtx<'b>,
 }
@@ -243,8 +215,8 @@ impl<'a, 'b> PlatformHal for OfflineConfigHal<'a, 'b> {
         self.hw.psram
     }
 
-    fn header_label(&self) -> &str {
-        "Offline"
+    fn servers(&self) -> Vec<HalServerInfo> {
+        Vec::new()
     }
 
     async fn poll_key(&mut self) -> Option<Key> {
@@ -260,15 +232,20 @@ impl<'a, 'b> PlatformHal for OfflineConfigHal<'a, 'b> {
         self.hw.kbd.battery_pct().await
     }
 
-    async fn control_rpc_raw(&mut self, _method: &str, _payload: &Value) -> Result<Value, ()> {
+    async fn control_rpc_raw(
+        &mut self,
+        _server_id: &str,
+        _method: &str,
+        _payload: &Value,
+    ) -> Result<Value, ()> {
         Err(())
     }
 
-    async fn poll_control_event(&mut self) -> Result<bool, ()> {
-        Ok(false)
+    async fn poll_control_events(&mut self) -> Vec<String> {
+        Vec::new()
     }
 
-    async fn open_data_stream(&mut self, _ticket: &str) -> Result<(), ()> {
+    async fn open_data_stream(&mut self, _server_id: &str, _ticket: &str) -> Result<(), ()> {
         Err(())
     }
 
@@ -328,20 +305,35 @@ impl<'a, 'b> PlatformHal for OfflineConfigHal<'a, 'b> {
     }
 }
 
-/// Thin RP2350 Embassy HAL implementing [`PlatformHal`] over the shared [`PicoRexApp`] core.
-struct FirmwareHal<'a, 'b, C, D: DataOpener> {
+/// Multi-server RP2350 Embassy HAL routing `PicoRexApp` across up to 3 live worker slots.
+struct MultiServerHal<'a, 'b> {
     hw: &'a mut HwCtx<'b>,
-    server_label: String,
-    active_endpoint_key: String,
-    ctrl_ws: WsClient<C>,
-    next_id: u64,
-    opener: &'a mut D,
-    data_ws: Option<WsClient<D::Stream>>,
-    pending_data_chunks: VecDeque<Vec<u8>>,
-    pending_data_closed: bool,
+    pool: &'static ServerPool,
+    active_data_slot: Option<usize>,
 }
 
-impl<'a, 'b, C: Read + Write, D: DataOpener> PlatformHal for FirmwareHal<'a, 'b, C, D> {
+impl<'a, 'b> MultiServerHal<'a, 'b> {
+    fn sync_pool_with_config(&self, cfg: &PicoConfig) {
+        // Disconnect any slot whose profile was removed from `cfg.servers`, and update aliases in-place.
+        for idx in 0..MAX_CONCURRENT_SERVERS {
+            let sid = self.pool.slots[idx].status.borrow().server_id.clone();
+            if sid.is_empty() {
+                continue;
+            }
+            if let Some(prof) = cfg
+                .servers
+                .iter()
+                .find(|p| p.is_valid() && profile_server_id(p) == sid)
+            {
+                self.pool.update_label(&sid, prof.tree_label());
+            } else {
+                self.pool.disconnect_slot(idx);
+            }
+        }
+    }
+}
+
+impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
     type Display = PicoCalcDisplay<'static>;
     type Psram = SharedPsram;
 
@@ -353,8 +345,25 @@ impl<'a, 'b, C: Read + Write, D: DataOpener> PlatformHal for FirmwareHal<'a, 'b,
         self.hw.psram
     }
 
-    fn header_label(&self) -> &str {
-        &self.server_label
+    fn servers(&self) -> Vec<HalServerInfo> {
+        let mut out = Vec::new();
+        for (i, prof) in self.hw.cfg.servers.iter().enumerate() {
+            if !prof.is_valid() {
+                continue;
+            }
+            let sid = profile_server_id(prof);
+            let state = match self.pool.find_slot_by_id(&sid) {
+                Some(idx) => self.pool.slots[idx].status.borrow().conn_state.clone(),
+                None => ServerConnState::Disconnected,
+            };
+            out.push(HalServerInfo {
+                server_id: sid,
+                label: prof.tree_label(),
+                config_idx: Some(i),
+                state,
+            });
+        }
+        out
     }
 
     async fn poll_key(&mut self) -> Option<Key> {
@@ -365,229 +374,136 @@ impl<'a, 'b, C: Read + Write, D: DataOpener> PlatformHal for FirmwareHal<'a, 'b,
         self.hw.kbd.battery_pct().await
     }
 
-    async fn control_rpc_raw(&mut self, method: &str, payload: &Value) -> Result<Value, ()> {
-        let id = self.next_id;
-        self.next_id += 1;
-        let (id_str, text) = encode_control_request(id, method, payload).map_err(|_| ())?;
-        self.ctrl_ws.send_text(&text).await.map_err(|_| ())?;
-
-        let deadline = Instant::now() + Duration::from_secs(12);
-        let mut queued_bytes: usize = self.pending_data_chunks.iter().map(|c| c.len()).sum();
-
-        loop {
-            loop {
-                match self.ctrl_ws.try_pop_message().map_err(|_| ())? {
-                    Some(WsMessage::Ping(p)) => self.ctrl_ws.send_pong(&p).await,
-                    Some(WsMessage::Text(txt)) => match decode_control_incoming(&txt) {
-                        Ok(ControlIncoming::Response {
-                            id: resp_id,
-                            payload,
-                            error,
-                            ..
-                        }) if resp_id == id_str => {
-                            if error.is_some() {
-                                return Err(());
-                            }
-                            return Ok(payload.unwrap_or(Value::Null));
-                        }
-                        _ => {}
-                    },
-                    Some(WsMessage::Close(_)) => return Err(()),
-                    Some(_) => {}
-                    None => break,
-                }
-            }
-
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(());
-            }
-            let remaining = deadline - now;
-
-            if !self.pending_data_closed
-                && let Some(data_ws) = self.data_ws.as_mut()
-            {
-                // Concurrently drain Channel 1 (`/api/data`) while awaiting Channel 0 RPC reply
-                // so a busy terminal stream never head-of-line blocks `sunset`'s shared `traf_in`.
-                match with_timeout(
-                    remaining,
-                    select(
-                        self.ctrl_ws.read_raw_into_decoder(),
-                        data_ws.read_raw_into_decoder(),
-                    ),
-                )
-                .await
-                {
-                    Ok(Either::First(Ok(_))) => {}
-                    Ok(Either::First(Err(_))) => return Err(()),
-                    Ok(Either::Second(Ok(_))) => {
-                        while let Ok(Some(msg)) = data_ws.try_pop_stream_event() {
-                            match msg {
-                                WsMessage::Ping(p) => data_ws.send_pong(&p).await,
-                                WsMessage::Binary(chunk) => {
-                                    if queued_bytes.saturating_add(chunk.len()) <= 64 * 1024 {
-                                        queued_bytes += chunk.len();
-                                        self.pending_data_chunks.push_back(chunk);
-                                    }
-                                }
-                                WsMessage::Close(_) => {
-                                    self.pending_data_closed = true;
-                                    break;
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    Ok(Either::Second(Err(_))) => {
-                        self.pending_data_closed = true;
-                    }
-                    Err(_) => return Err(()),
-                }
-            } else {
-                with_timeout(remaining, self.ctrl_ws.read_raw_into_decoder())
-                    .await
-                    .map_err(|_| ())?
-                    .map_err(|_| ())?;
-            }
+    async fn control_rpc_raw(
+        &mut self,
+        server_id: &str,
+        method: &str,
+        payload: &Value,
+    ) -> Result<Value, ()> {
+        let idx = self.pool.find_slot_by_id(server_id).ok_or(())?;
+        self.pool.touch_slot(idx);
+        let slot = &self.pool.slots[idx];
+        if slot.status.borrow().conn_state != ServerConnState::Connected {
+            return Err(());
         }
+        slot.rpc_resp.reset();
+        if with_timeout(
+            Duration::from_secs(2),
+            slot.cmd_ch.send(WorkerCmd::Rpc {
+                method: method.to_string(),
+                payload: payload.clone(),
+            }),
+        )
+        .await
+        .is_err()
+        {
+            return Err(());
+        }
+        with_timeout(Duration::from_secs(14), slot.rpc_resp.wait())
+            .await
+            .map_err(|_| ())?
     }
 
-    async fn poll_control_event(&mut self) -> Result<bool, ()> {
-        match self.ctrl_ws.recv_timeout(Duration::from_millis(4)).await {
-            Ok(Some(WsMessage::Text(txt))) => Ok(matches!(
-                decode_control_incoming(&txt),
-                Ok(ControlIncoming::Event { .. })
-            )),
-            Ok(Some(WsMessage::Close(_))) | Err(_) => Err(()),
-            Ok(_) => Ok(false),
+    async fn poll_control_events(&mut self) -> Vec<String> {
+        let collect = || {
+            let mut out = Vec::new();
+            for slot in &self.pool.slots {
+                if slot.take_event_flag() {
+                    let sid = slot.status.borrow().server_id.clone();
+                    if !sid.is_empty() {
+                        out.push(sid);
+                    }
+                }
+            }
+            out
+        };
+
+        let first = collect();
+        if !first.is_empty() {
+            return first;
         }
+        Timer::after(Duration::from_millis(4)).await;
+        collect()
     }
 
-    async fn open_data_stream(&mut self, ticket: &str) -> Result<(), ()> {
+    async fn open_data_stream(&mut self, server_id: &str, ticket: &str) -> Result<(), ()> {
         self.close_data_stream().await;
-        self.pending_data_chunks.clear();
-        self.pending_data_closed = false;
-
-        let opener = &mut self.opener;
-        let ctrl_ws = &mut self.ctrl_ws;
-
-        let open_fut = async {
-            let mut ws = opener.open_data_ws().await.map_err(|_| ())?;
-            let hello = encode_data_hello(ticket).map_err(|_| ())?;
-            if ws.send_binary(&hello).await.is_err() {
-                opener.close_data_ws(ws).await;
-                return Err(());
-            }
-            let ok = matches!(
-                ws.recv().await,
-                Ok(WsMessage::Binary(b)) if decode_data_welcome(&b).is_ok()
-            );
-            if !ok {
-                opener.close_data_ws(ws).await;
-                return Err(());
-            }
-            Ok(ws)
-        };
-
-        // Drain Channel 0 (`/api/control`) concurrently so Rex control events
-        // (`block_owner_changed`, `session_view_changed`) cannot stall `sunset`'s
-        // shared `traf_in` buffer while Channel 1 (`/api/data`) is handshaking.
-        let ctrl_pump = async {
-            loop {
-                match ctrl_ws.read_raw_into_decoder().await {
-                    Ok(_) => {
-                        while let Ok(Some(msg)) = ctrl_ws.try_pop_message() {
-                            match msg {
-                                WsMessage::Ping(p) => ctrl_ws.send_pong(&p).await,
-                                WsMessage::Close(_) => return,
-                                _ => {}
-                            }
-                        }
-                    }
-                    Err(_) => return,
-                }
-            }
-        };
-
-        match select(open_fut, ctrl_pump).await {
-            Either::First(Ok(ws)) => {
-                self.data_ws = Some(ws);
-                Ok(())
-            }
-            _ => Err(()),
+        let idx = self.pool.find_slot_by_id(server_id).ok_or(())?;
+        self.pool.touch_slot(idx);
+        let slot = &self.pool.slots[idx];
+        if slot.status.borrow().conn_state != ServerConnState::Connected {
+            return Err(());
         }
+        slot.open_data_resp.reset();
+        slot.drain_data_channel();
+        if with_timeout(
+            Duration::from_secs(2),
+            slot.cmd_ch.send(WorkerCmd::OpenData {
+                ticket: ticket.to_string(),
+            }),
+        )
+        .await
+        .is_err()
+        {
+            return Err(());
+        }
+        let res = with_timeout(Duration::from_secs(20), slot.open_data_resp.wait())
+            .await
+            .map_err(|_| ())?;
+        if res.is_ok() {
+            self.active_data_slot = Some(idx);
+        }
+        res
     }
 
     async fn close_data_stream(&mut self) {
-        self.pending_data_chunks.clear();
-        self.pending_data_closed = false;
-        if let Some(mut ws) = self.data_ws.take() {
-            ws.send_close().await;
-            self.opener.close_data_ws(ws).await;
+        if let Some(idx) = self.active_data_slot.take() {
+            let slot = &self.pool.slots[idx];
+            slot.close_data_done.reset();
+            let _ = with_timeout(Duration::from_secs(1), slot.cmd_ch.send(WorkerCmd::CloseData))
+                .await;
+            let _ = with_timeout(Duration::from_secs(3), slot.close_data_done.wait()).await;
+            slot.drain_data_channel();
         }
     }
 
     async fn poll_data_chunk(&mut self) -> Result<DataPoll, ()> {
-        if let Some(chunk) = self.pending_data_chunks.pop_front() {
-            return Ok(DataPoll::Chunk(chunk));
-        }
-        if self.pending_data_closed {
-            self.pending_data_closed = false;
-            return Ok(DataPoll::Closed);
-        }
-        let Some(data_ws) = self.data_ws.as_mut() else {
+        let Some(idx) = self.active_data_slot else {
             return Ok(DataPoll::None);
         };
-        let ctrl_ws = &mut self.ctrl_ws;
-
-        match data_ws.try_pop_stream_event() {
-            Ok(Some(WsMessage::Ping(p))) => {
-                data_ws.send_pong(&p).await;
-                return Ok(DataPoll::None);
+        let slot = &self.pool.slots[idx];
+        if let Ok(item) = slot.data_ch.try_receive() {
+            if matches!(item, DataPoll::Closed) {
+                self.active_data_slot = None;
             }
-            Ok(Some(WsMessage::Binary(bytes))) => return Ok(DataPoll::Chunk(bytes)),
-            Ok(Some(WsMessage::Close(_))) | Err(_) => return Ok(DataPoll::Closed),
-            Ok(Some(_)) => return Ok(DataPoll::None),
-            Ok(None) => {}
+            return Ok(item);
         }
-
-        // Poll Channel 1 (`/api/data`) and Channel 0 (`/api/control`) concurrently so
-        // unread control events never head-of-line block `sunset`'s shared `traf_in` buffer!
-        let deadline = Instant::now() + Duration::from_millis(4);
-        loop {
-            let now = Instant::now();
-            if now >= deadline {
-                return Ok(DataPoll::None);
-            }
-            match with_timeout(
-                deadline - now,
-                select(
-                    data_ws.read_raw_into_decoder(),
-                    ctrl_ws.read_raw_into_decoder(),
-                ),
-            )
-            .await
-            {
-                Ok(Either::First(Ok(_))) => match data_ws.try_pop_stream_event() {
-                    Ok(Some(WsMessage::Ping(p))) => data_ws.send_pong(&p).await,
-                    Ok(Some(WsMessage::Binary(bytes))) => return Ok(DataPoll::Chunk(bytes)),
-                    Ok(Some(WsMessage::Close(_))) | Err(_) => return Ok(DataPoll::Closed),
-                    Ok(Some(_)) | Ok(None) => {}
-                },
-                Ok(Either::First(Err(_))) => return Ok(DataPoll::Closed),
-                Ok(Either::Second(Ok(_))) => {
-                    while let Ok(Some(msg)) = ctrl_ws.try_pop_message() {
-                        match msg {
-                            WsMessage::Ping(p) => ctrl_ws.send_pong(&p).await,
-                            WsMessage::Close(_) => return Err(()),
-                            _ => {}
-                        }
-                    }
+        if slot.status.borrow().conn_state != ServerConnState::Connected {
+            self.active_data_slot = None;
+            return Ok(DataPoll::Closed);
+        }
+        match with_timeout(Duration::from_millis(4), slot.data_ch.receive()).await {
+            Ok(item) => {
+                if matches!(item, DataPoll::Closed) {
+                    self.active_data_slot = None;
                 }
-                Ok(Either::Second(Err(_))) => return Err(()),
-                Err(_) => return Ok(DataPoll::None),
+                Ok(item)
             }
+            Err(_) => Ok(DataPoll::None),
         }
+    }
+
+    async fn connect_server(&mut self, config_idx: usize) -> Result<(), String> {
+        let Some(prof) = self.hw.cfg.servers.get(config_idx).cloned() else {
+            return Err(String::from("Invalid server index"));
+        };
+        if !prof.is_valid() {
+            return Err(String::from("Host cannot be empty"));
+        }
+        let ssh_key = self.hw.load_ssh_key();
+        self.pool
+            .start_connect(prof, ssh_key, self.hw.sd.is_some());
+        Ok(())
     }
 
     fn save_userdb(&mut self, bytes: &[u8]) -> bool {
@@ -603,6 +519,7 @@ impl<'a, 'b, C: Read + Write, D: DataOpener> PlatformHal for FirmwareHal<'a, 'b,
 
     fn save_config(&mut self, cfg: &PicoConfig) -> bool {
         *self.hw.cfg = cfg.clone();
+        self.sync_pool_with_config(cfg);
         self.hw
             .sd
             .map(|sd| sd.borrow_mut().save_config(cfg))
@@ -631,67 +548,17 @@ impl<'a, 'b, C: Read + Write, D: DataOpener> PlatformHal for FirmwareHal<'a, 'b,
     }
 
     async fn apply_server_config(&mut self, cfg: &PicoConfig) -> Result<bool, String> {
-        let Some(prof) = cfg.active_profile() else {
+        let Some(prof) = cfg.active_profile().cloned() else {
             return Err(String::from("Host cannot be empty"));
         };
         *self.hw.cfg = cfg.clone();
-        let new_key = format!("{}|{}|{}", prof.host.trim(), prof.user.trim(), prof.pass);
-        self.server_label = prof.tree_label();
-        if new_key == self.active_endpoint_key {
-            // Only alias changed — update tree label in-place without dropping SSH!
-            return Ok(false);
-        }
-        self.hw.server_reconnect_requested = true;
-        Ok(true)
+        self.sync_pool_with_config(cfg);
+        let ssh_key = self.hw.load_ssh_key();
+        self.pool
+            .start_connect(prof, ssh_key, self.hw.sd.is_some());
+        // Handled live in the multi-server pool without tearing down other servers!
+        Ok(false)
     }
-}
-
-/// Runs the shared [`PicoRexApp`] over any already-connected control `WsClient` and `DataOpener`.
-/// Sets `*connected_once = true` only after Rex `HELLO/WELCOME` and `app.init` succeed.
-async fn run_rex_session<C, D>(
-    app: &mut PicoRexApp<FirmwareDictSource>,
-    hw: &mut HwCtx<'_>,
-    server_label: String,
-    active_endpoint_key: String,
-    mut ctrl_ws: WsClient<C>,
-    opener: &mut D,
-    connected_once: &mut bool,
-) -> Result<(), SshFailReason>
-where
-    C: Read + Write,
-    D: DataOpener,
-{
-    let hello = encode_control_hello("other", Some("picocalc"), None);
-    if ctrl_ws.send_text(&hello).await.is_err() {
-        return Err(SshFailReason::RexHelloFailed);
-    }
-    let welcome_ok = matches!(
-        ctrl_ws.recv().await,
-        Ok(WsMessage::Text(t)) if matches!(decode_control_incoming(&t), Ok(ControlIncoming::Welcome(_)))
-    );
-    if !welcome_ok {
-        return Err(SshFailReason::RexHelloFailed);
-    }
-
-    let mut hal = FirmwareHal {
-        hw,
-        server_label,
-        active_endpoint_key,
-        ctrl_ws,
-        next_id: 1,
-        opener,
-        data_ws: None,
-        pending_data_chunks: VecDeque::new(),
-        pending_data_closed: false,
-    };
-
-    if app.init(&mut hal).await.is_err() {
-        return Err(SshFailReason::RexBootstrapFailed);
-    }
-    *connected_once = true;
-    while app.step(&mut hal).await {}
-    app.shutdown(&mut hal).await;
-    Ok(())
 }
 
 /// Runs the shared `PicoRexApp` Wi-Fi configuration page (`W`) offline until saved.
@@ -828,7 +695,7 @@ async fn main(spawner: Spawner) {
     // very first cold-boot `control.join()` succeeds on attempt 1/2 instead of failing.
     Timer::after(Duration::from_millis(500)).await;
 
-    static NET_RES: StaticCell<StackResources<4>> = StaticCell::new();
+    static NET_RES: StaticCell<StackResources<6>> = StaticCell::new();
     let seed = Instant::now().as_ticks() ^ 0x51A7_9023_u64;
     let (stack, net_runner) = embassy_net::new(
         net_device,
@@ -838,19 +705,22 @@ async fn main(spawner: Spawner) {
     );
     spawner.spawn(net_task(net_runner).unwrap());
 
+    // Spawn the 3 persistent multi-server worker tasks once.
+    static SERVER_POOL: StaticCell<ServerPool> = StaticCell::new();
+    let pool: &'static ServerPool = SERVER_POOL.init(ServerPool::new());
+    for slot_idx in 0..MAX_CONCURRENT_SERVERS {
+        spawner.spawn(server_worker_task(pool, slot_idx, stack).unwrap());
+    }
+
     let mut app = PicoRexApp::new(ime, AppConfig::rp2350()).unwrap();
     let mut joined_ssid = String::new();
     let mut net_status = String::from("Not connected");
 
-    let mut tcp_rx = [0u8; 4096];
-    let mut tcp_tx = [0u8; 4096];
-    let mut ssh_in = [0u8; 8192];
-    let mut ssh_out = [0u8; 4096];
-
-    // Outer runtime Wi-Fi (`W`) + Rex Server (`C`) connection loop
+    // Outer runtime Wi-Fi (`W`) + Multi-Server Rex (`C`) loop
     loop {
         // 1. Ensure Wi-Fi SSID is configured
         if !cfg.has_wifi() {
+            pool.disconnect_all();
             let mut hw = HwCtx {
                 display: &mut display,
                 kbd: &mut kbd,
@@ -868,6 +738,7 @@ async fn main(spawner: Spawner) {
 
         // 2. Join (or switch) Wi-Fi network if not yet joined to `cfg.wifi_ssid`
         if joined_ssid != cfg.wifi_ssid || !stack.is_config_up() {
+            pool.disconnect_all();
             if !joined_ssid.is_empty() {
                 let _ = with_timeout(Duration::from_secs(3), control.leave()).await;
                 joined_ssid.clear();
@@ -914,7 +785,6 @@ async fn main(spawner: Spawner) {
                             cyw43::JoinError::AuthenticationFailure => "Auth",
                             cyw43::JoinError::JoinFailure(_) => "Fail",
                         };
-                        // Some WPA2-only APs reject initial WPA3 SAE (`Wpa2Wpa3`); fall back to WPA2.
                         if matches!(err, cyw43::JoinError::AuthenticationFailure)
                             && join_opts.auth == cyw43::JoinAuth::Wpa2Wpa3
                         {
@@ -976,8 +846,7 @@ async fn main(spawner: Spawner) {
                 continue;
             }
 
-            // Persist verified Wi-Fi credentials to TF card immediately after DHCP succeeds
-            // (so Wi-Fi is remembered even before any Rex server / SSH connection is configured).
+            // Persist verified Wi-Fi credentials to TF card immediately after DHCP succeeds.
             if let Some(sd) = sd_storage.as_ref() {
                 let _ = sd.borrow_mut().save_config(&cfg);
             }
@@ -989,8 +858,8 @@ async fn main(spawner: Spawner) {
             .unwrap_or_else(|| String::from("0.0.0.0"));
         net_status = format!("{} ({})", cfg.wifi_ssid, ip_str);
 
-        // 3. Ensure an active Rex server profile is configured
-        let Some(profile) = cfg.active_profile().cloned() else {
+        // 3. Ensure at least one Rex server profile is configured
+        let Some(primary_profile) = cfg.active_profile().cloned() else {
             let mut hw = HwCtx {
                 display: &mut display,
                 kbd: &mut kbd,
@@ -1009,333 +878,118 @@ async fn main(spawner: Spawner) {
             continue;
         };
 
-        let server_label = profile.tree_label();
-        let active_key = format!(
-            "{}|{}|{}",
-            profile.host.trim(),
-            profile.user.trim(),
-            profile.pass
+        // 4. Connect primary server first (full CPU for fast SSH KEX), then launch other saved
+        //    servers (up to MAX_CONCURRENT_SERVERS = 3) in the background as soon as it connects.
+        let primary_label = primary_profile.tree_label();
+        let primary_sid = profile_server_id(&primary_profile);
+        let ssh_key = sd_storage
+            .as_ref()
+            .map(|sd| sd.borrow_mut().load_ssh_key())
+            .unwrap_or_default();
+        let sd_mounted = sd_storage.is_some();
+
+        renderer.draw_status_screen(
+            &mut display,
+            &format!("PICO-REX  {ip_str}"),
+            &format!("Connecting {primary_label}..."),
         );
+        renderer.draw_status_bar(&mut display, &primary_label, "SSH/WS Handshake...");
 
-        if let Some(ws_addr) = profile.ws_addr() {
-            let ws_target = String::from(ws_addr);
-            let Ok(endpoint) = parse_ipv4_endpoint_with_default_port(&ws_target, 7297) else {
-                let mut hw = HwCtx {
-                    display: &mut display,
-                    kbd: &mut kbd,
-                    psram: &mut psram,
-                    sd: sd_storage.as_ref(),
-                    wifi_ctrl: &mut control,
-                    cfg: &mut cfg,
-                    net_status: &mut net_status,
-                    wifi_reconnect_requested: false,
-                    server_reconnect_requested: false,
-                };
-                run_offline_server_config(&mut app, &mut hw, "Bad WS Host (use ws://IP:port)")
-                    .await;
-                if hw.wifi_reconnect_requested {
-                    joined_ssid.clear();
+        let primary_slot = pool.start_connect(primary_profile, ssh_key.clone(), sd_mounted);
+        let wait_deadline = Instant::now() + Duration::from_secs(25);
+        let mut primary_err: Option<String> = None;
+
+        loop {
+            let st = pool.slots[primary_slot].snapshot();
+            match st.conn_state {
+                ServerConnState::Connected => break,
+                ServerConnState::Error(msg) => {
+                    primary_err = Some(msg);
+                    break;
                 }
-                continue;
-            };
-
-            renderer.draw_status_screen(
-                &mut display,
-                &format!("PICO-REX  {ip_str}"),
-                &format!("Connecting {server_label}..."),
-            );
-            renderer.draw_status_bar(&mut display, &server_label, "WS handshake...");
-
-            let ctrl_sock = TcpSocket::new(stack, &mut tcp_rx, &mut tcp_tx);
-            let ctrl_ws = match WsClient::connect_tcp(
-                ctrl_sock,
-                endpoint,
-                &ws_target,
-                CONTROL_PATH,
-                CONTROL_SUBPROTOCOL,
-                64 * 1024,
-                Instant::now().as_ticks() as u32,
-            )
-            .await
-            {
-                Ok(ws) => ws,
-                Err(err) => {
-                    let mut hw = HwCtx {
-                        display: &mut display,
-                        kbd: &mut kbd,
-                        psram: &mut psram,
-                        sd: sd_storage.as_ref(),
-                        wifi_ctrl: &mut control,
-                        cfg: &mut cfg,
-                        net_status: &mut net_status,
-                        wifi_reconnect_requested: false,
-                        server_reconnect_requested: false,
-                    };
-                    run_offline_server_config(&mut app, &mut hw, err.describe()).await;
-                    if hw.wifi_reconnect_requested {
-                        joined_ssid.clear();
+                ServerConnState::Disconnected => {
+                    primary_err = Some(String::from("Server disconnected before ready"));
+                    break;
+                }
+                ServerConnState::Connecting => {
+                    if Instant::now() >= wait_deadline {
+                        primary_err = Some(String::from("Connect timeout"));
+                        pool.disconnect_slot(primary_slot);
+                        break;
                     }
-                    continue;
+                    Timer::after(Duration::from_millis(30)).await;
                 }
-            };
-
-            renderer.draw_status_bar(&mut display, &server_label, "Rex bootstrap...");
-            let mut hw = HwCtx {
-                display: &mut display,
-                kbd: &mut kbd,
-                psram: &mut psram,
-                sd: sd_storage.as_ref(),
-                wifi_ctrl: &mut control,
-                cfg: &mut cfg,
-                net_status: &mut net_status,
-                wifi_reconnect_requested: false,
-                server_reconnect_requested: false,
-            };
-            let mut opener = HeapTcpDataOpener {
-                stack,
-                endpoint,
-                host_header: ws_target,
-            };
-            let mut connected_once = false;
-            let ws_res = run_rex_session(
-                &mut app,
-                &mut hw,
-                server_label,
-                active_key,
-                ctrl_ws,
-                &mut opener,
-                &mut connected_once,
-            )
-            .await;
-
-            if hw.wifi_reconnect_requested {
-                joined_ssid.clear();
-                continue;
-            }
-            if hw.server_reconnect_requested {
-                continue;
-            }
-            if !connected_once {
-                let err_msg = match ws_res {
-                    Err(SshFailReason::RexHelloFailed) => "WS: rex control hello failed",
-                    Err(SshFailReason::RexBootstrapFailed) => "WS: rex session bootstrap failed",
-                    _ => "WS: rex session closed early",
-                };
-                run_offline_server_config(&mut app, &mut hw, err_msg).await;
-                if hw.wifi_reconnect_requested {
-                    joined_ssid.clear();
-                }
-                continue;
-            }
-        } else {
-            let Ok(endpoint) = parse_ipv4_endpoint_with_default_port(profile.host.trim(), 22)
-            else {
-                let mut hw = HwCtx {
-                    display: &mut display,
-                    kbd: &mut kbd,
-                    psram: &mut psram,
-                    sd: sd_storage.as_ref(),
-                    wifi_ctrl: &mut control,
-                    cfg: &mut cfg,
-                    net_status: &mut net_status,
-                    wifi_reconnect_requested: false,
-                    server_reconnect_requested: false,
-                };
-                run_offline_server_config(&mut app, &mut hw, "Bad SSH Host (use IP or IP:port)")
-                    .await;
-                if hw.wifi_reconnect_requested {
-                    joined_ssid.clear();
-                }
-                continue;
-            };
-
-            let ssh_key = sd_storage
-                .as_ref()
-                .map(|sd| sd.borrow_mut().load_ssh_key())
-                .unwrap_or_default();
-
-            renderer.draw_status_screen(
-                &mut display,
-                &format!("PICO-REX  {ip_str}"),
-                &format!("SSH {server_label}..."),
-            );
-            renderer.draw_status_bar(&mut display, &server_label, "SSH TCP/Auth...");
-
-            let mut hw = HwCtx {
-                display: &mut display,
-                kbd: &mut kbd,
-                psram: &mut psram,
-                sd: sd_storage.as_ref(),
-                wifi_ctrl: &mut control,
-                cfg: &mut cfg,
-                net_status: &mut net_status,
-                wifi_reconnect_requested: false,
-                server_reconnect_requested: false,
-            };
-
-            let ssh_cfg = SshConfig {
-                user: profile.user.trim(),
-                pass: &profile.pass,
-                key: &ssh_key,
-                sd_mounted: sd_storage.is_some(),
-                cmd: DEFAULT_DIAL_STDIO_CMD,
-            };
-
-            let mut connected_once = false;
-            let ssh_res = run_ssh_tunnel(
-                stack,
-                endpoint,
-                ssh_cfg,
-                &mut tcp_rx,
-                &mut tcp_tx,
-                &mut ssh_in,
-                &mut ssh_out,
-                async |tunnel| {
-                    renderer.draw_status_bar(hw.display, &server_label, "Opening Rex...");
-                    let ctrl_io = match tunnel.open_dial_stdio().await {
-                        Ok(io) => io,
-                        Err(NetError::Timeout) => return Err(SshFailReason::ChannelTimeout),
-                        Err(_) => return Err(SshFailReason::ChannelFailed),
-                    };
-                    let ctrl_ws = match WsClient::connect_stream(
-                        ctrl_io,
-                        "localhost",
-                        CONTROL_PATH,
-                        CONTROL_SUBPROTOCOL,
-                        64 * 1024,
-                        Instant::now().as_ticks() as u32,
-                    )
-                    .await
-                    {
-                        Ok(ws) => ws,
-                        Err(NetError::HandshakeTimeout | NetError::Timeout) => {
-                            return Err(SshFailReason::WsHandshakeTimeout);
-                        }
-                        Err(_) => return Err(SshFailReason::WsHandshakeFailed),
-                    };
-                    renderer.draw_status_bar(hw.display, &server_label, "Rex bootstrap...");
-                    let mut opener = SshDataOpener { tunnel: &tunnel };
-                    run_rex_session(
-                        &mut app,
-                        &mut hw,
-                        server_label.clone(),
-                        active_key.clone(),
-                        ctrl_ws,
-                        &mut opener,
-                        &mut connected_once,
-                    )
-                    .await
-                },
-            )
-            .await;
-
-            if hw.wifi_reconnect_requested {
-                joined_ssid.clear();
-                continue;
-            }
-            if hw.server_reconnect_requested {
-                continue;
-            }
-            if !connected_once {
-                let err_msg = match ssh_res {
-                    Err(reason) => reason.message(),
-                    Ok(()) => String::from("SSH: session closed before ready"),
-                };
-                run_offline_server_config(&mut app, &mut hw, &err_msg).await;
-                if hw.wifi_reconnect_requested {
-                    joined_ssid.clear();
-                }
-                continue;
             }
         }
 
-        Timer::after(Duration::from_secs(2)).await;
-    }
-}
+        if let Some(err_msg) = primary_err {
+            let mut hw = HwCtx {
+                display: &mut display,
+                kbd: &mut kbd,
+                psram: &mut psram,
+                sd: sd_storage.as_ref(),
+                wifi_ctrl: &mut control,
+                cfg: &mut cfg,
+                net_status: &mut net_status,
+                wifi_reconnect_requested: false,
+                server_reconnect_requested: false,
+            };
+            run_offline_server_config(&mut app, &mut hw, &err_msg).await;
+            if hw.wifi_reconnect_requested {
+                joined_ssid.clear();
+            }
+            continue;
+        }
 
-/// Plain TCP fallback data opener (only used when `ws_server` is configured and `ssh_host` is empty).
-struct HeapTcpDataOpener {
-    stack: Stack<'static>,
-    endpoint: IpEndpoint,
-    host_header: String,
-}
+        // Kick off background connections for remaining saved servers (up to MAX_CONCURRENT_SERVERS).
+        let mut started = 1usize;
+        for prof in &cfg.servers {
+            if started >= MAX_CONCURRENT_SERVERS {
+                break;
+            }
+            if !prof.is_valid() || profile_server_id(prof) == primary_sid {
+                continue;
+            }
+            pool.start_connect(prof.clone(), ssh_key.clone(), sd_mounted);
+            started += 1;
+        }
 
-impl DataOpener for HeapTcpDataOpener {
-    type Stream = OwnedTcpSocket;
+        // 5. Run the unified multi-server `PicoRexApp` session loop.
+        let mut hw = HwCtx {
+            display: &mut display,
+            kbd: &mut kbd,
+            psram: &mut psram,
+            sd: sd_storage.as_ref(),
+            wifi_ctrl: &mut control,
+            cfg: &mut cfg,
+            net_status: &mut net_status,
+            wifi_reconnect_requested: false,
+            server_reconnect_requested: false,
+        };
+        let mut hal = MultiServerHal {
+            hw: &mut hw,
+            pool,
+            active_data_slot: None,
+        };
 
-    async fn open_data_ws(&mut self) -> Result<WsClient<Self::Stream>, NetError> {
-        let mut owned = OwnedTcpSocket::try_new(self.stack)?;
-        owned.connect(self.endpoint).await?;
-        WsClient::connect_stream(
-            owned,
-            &self.host_header,
-            DATA_PATH,
-            DATA_SUBPROTOCOL,
-            96 * 1024,
-            (Instant::now().as_ticks() as u32) ^ 0x1357_9BDF,
-        )
-        .await
-    }
+        if app.init(&mut hal).await.is_ok() {
+            while app.step(&mut hal).await {}
+            app.shutdown(&mut hal).await;
+        } else {
+            drop(hal);
+            run_offline_server_config(&mut app, &mut hw, "Rex session bootstrap failed").await;
+        }
 
-    async fn close_data_ws(&mut self, ws: WsClient<Self::Stream>) {
-        drop(ws);
-    }
-}
+        if hw.wifi_reconnect_requested {
+            pool.disconnect_all();
+            Timer::after(Duration::from_millis(100)).await;
+            joined_ssid.clear();
+            continue;
+        }
+        if hw.server_reconnect_requested {
+            continue;
+        }
 
-/// Self-contained TCP socket with heap-backed RX/TX buffers for plain TCP fallback.
-struct OwnedTcpSocket {
-    sock: TcpSocket<'static>,
-    _rx: alloc::boxed::Box<[u8]>,
-    _tx: alloc::boxed::Box<[u8]>,
-}
-
-impl OwnedTcpSocket {
-    fn try_new(stack: Stack<'static>) -> Result<Self, NetError> {
-        let mut rx_vec = Vec::new();
-        rx_vec.try_reserve_exact(8192).map_err(|_| NetError::Io)?;
-        rx_vec.resize(8192, 0);
-        let mut tx_vec = Vec::new();
-        tx_vec.try_reserve_exact(1024).map_err(|_| NetError::Io)?;
-        tx_vec.resize(1024, 0);
-        let mut rx = rx_vec.into_boxed_slice();
-        let mut tx = tx_vec.into_boxed_slice();
-        let rx_slice: &'static mut [u8] =
-            unsafe { core::slice::from_raw_parts_mut(rx.as_mut_ptr(), rx.len()) };
-        let tx_slice: &'static mut [u8] =
-            unsafe { core::slice::from_raw_parts_mut(tx.as_mut_ptr(), tx.len()) };
-        let sock = TcpSocket::new(stack, rx_slice, tx_slice);
-        Ok(Self {
-            sock,
-            _rx: rx,
-            _tx: tx,
-        })
-    }
-
-    async fn connect(&mut self, endpoint: IpEndpoint) -> Result<(), NetError> {
-        self.sock.set_timeout(Some(Duration::from_secs(15)));
-        embassy_time::with_timeout(Duration::from_secs(8), self.sock.connect(endpoint))
-            .await
-            .map_err(|_| NetError::ConnectTimeout)?
-            .map_err(|_| NetError::Connect)
-    }
-}
-
-impl embedded_io_async::ErrorType for OwnedTcpSocket {
-    type Error = embassy_net::tcp::Error;
-}
-
-impl Read for OwnedTcpSocket {
-    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
-        self.sock.read(buf).await
-    }
-}
-
-impl Write for OwnedTcpSocket {
-    async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        self.sock.write(buf).await
-    }
-
-    async fn flush(&mut self) -> Result<(), Self::Error> {
-        self.sock.flush().await
+        Timer::after(Duration::from_secs(1)).await;
     }
 }

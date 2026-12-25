@@ -19,7 +19,7 @@ use crate::font::{
     measure_str_px,
 };
 use crate::ime::ImeBarView;
-use crate::protocol::{PickerRow, PickerRowKind};
+use crate::protocol::{PickerRow, PickerRowKind, ServerConnState};
 
 pub const SCREEN_W: usize = 320;
 pub const SCREEN_H: usize = 320;
@@ -404,22 +404,29 @@ impl StripRenderer {
 
                 // Type badge + label styled by Rex hierarchy level
                 match &row.kind {
-                    PickerRowKind::Server { connected, .. } => {
-                        let icon_col = if is_sel {
-                            sel_fg
-                        } else if *connected {
-                            focus_fg
-                        } else {
-                            dim_fg
+                    PickerRowKind::Server { state, .. } => {
+                        let (icon, icon_col, text_col) = match state {
+                            ServerConnState::Connected => (
+                                "◆",
+                                if is_sel { sel_fg } else { focus_fg },
+                                if is_sel { sel_fg } else { hdr_fg },
+                            ),
+                            ServerConnState::Connecting => (
+                                "◈",
+                                if is_sel { sel_fg } else { sess_fg },
+                                if is_sel { sel_fg } else { sess_fg },
+                            ),
+                            ServerConnState::Disconnected => (
+                                "◇",
+                                if is_sel { sel_fg } else { dim_fg },
+                                if is_sel { sel_fg } else { dim_fg },
+                            ),
+                            ServerConnState::Error(_) => (
+                                "◇",
+                                if is_sel { sel_fg } else { tab_fg },
+                                if is_sel { sel_fg } else { dim_fg },
+                            ),
                         };
-                        let text_col = if is_sel {
-                            sel_fg
-                        } else if *connected {
-                            hdr_fg
-                        } else {
-                            dim_fg
-                        };
-                        let icon = if *connected { "◆" } else { "◇" };
                         let nx = self.draw_ui_str(icon, x, right_limit, icon_col, rbg);
                         self.draw_ui_str(&row.label, nx + 2, right_limit, text_col, rbg);
                     }
@@ -464,7 +471,7 @@ impl StripRenderer {
                         let nx = self.draw_ui_str("·", x, right_limit, fg, rbg);
                         self.draw_ui_str(&row.label, nx + 2, right_limit, fg, rbg);
                     }
-                    PickerRowKind::NewShell => {
+                    PickerRowKind::NewShell { .. } => {
                         let fg = if is_sel { sel_fg } else { new_fg };
                         self.draw_ui_str(&row.label, x + 2, right_limit, fg, rbg);
                     }

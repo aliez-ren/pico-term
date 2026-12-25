@@ -37,6 +37,7 @@ pub enum SshFailReason {
     WsHandshakeTimeout,
     WsHandshakeFailed,
     RexHelloFailed,
+    #[allow(dead_code)]
     RexBootstrapFailed,
     Detail(String),
 }

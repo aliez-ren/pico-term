@@ -1,40 +1,43 @@
 //! Zero-framebuffer 320x320 RGB565 strip renderer for ClockworkPi PicoCalc.
 //!
-//! Uses a single 320x12 strip buffer (7,680 bytes) to render both the session/pane
-//! picker UI and live `libghostty-vt` terminal rows directly over SPI DMA without
-//! allocating a 200 KB full-screen framebuffer.
+//! Uses Warren2060/ChillBitmap 7px with **every layout row strictly aligned to 8 pixels**:
+//! - Total screen: 320 x 320 = 40 rows x 8 px
+//! - Terminal view: 64 cols x 39 rows (5x8 narrow / 10x8 wide CJK) = 320 x 312 px
+//! - Status bar: 1 row x 8 px at y = 312..320
+//! - Picker view: Header (8 px, y=0..8) + 38 list rows (8 px each, y=8..312) + Status bar (8 px)
+//! - Strip buffer: 320 x 8 x 2 bytes = 5,120 bytes (5 KiB, zero full framebuffer!)
 
-use embedded_graphics::geometry::{OriginDimensions, Point};
-use embedded_graphics::image::GetPixel;
-use embedded_graphics::mono_font::MonoFont;
-use embedded_graphics::mono_font::ascii::FONT_6X12;
-use embedded_graphics::pixelcolor::BinaryColor;
 use pico_rex_vt::{CursorInfo, CursorShape, RenderState, Rgb, VtError};
 
+use crate::font::{is_wide_char, lookup_glyph, lookup_terminal_glyph, measure_str_px};
 use crate::protocol::PaneEntry;
 
 pub const SCREEN_W: usize = 320;
 pub const SCREEN_H: usize = 320;
 
-pub const CELL_W: usize = 6;
-pub const CELL_H: usize = 12;
+/// Strict uniform line height across terminal and all UI layouts (40 rows = 320 px).
+pub const LINE_H: usize = 8;
 
-pub const STATUS_BAR_H: usize = 20;
-/// 53 * 6 = 318 px (1 px margin left & right)
-pub const TERM_COLS: u16 = 53;
-/// 25 * 12 = 300 px (+ 20 px status bar = 320 px exact)
-pub const TERM_ROWS: u16 = 25;
-pub const TERM_ORIGIN_X: usize = 1;
+/// Narrow (half-width) terminal cell dimensions: 64 * 5 = 320 px, 39 * 8 = 312 px.
+pub const CELL_W: usize = 5;
+pub const CELL_H: usize = LINE_H;
+
+/// Single 8-pixel status bar at the bottom (`y = 312..320`).
+pub const STATUS_BAR_H: usize = LINE_H;
+
+pub const TERM_COLS: u16 = (SCREEN_W / CELL_W) as u16; // 64
+pub const TERM_ROWS: u16 = ((SCREEN_H - STATUS_BAR_H) / CELL_H) as u16; // 39
+pub const TERM_ORIGIN_X: usize = 0;
 pub const TERM_ORIGIN_Y: usize = 0;
 
-/// Target sink receiving RGB565 horizontal strips (e.g., SPI LCD DMA or simulator window).
+/// Target sink receiving RGB565 horizontal strips (SPI LCD DMA or simulator window).
 pub trait DisplaySink {
     fn push_strip(&mut self, y: u16, height: u16, rgb565: &[u16]);
 }
 
 pub struct StripRenderer {
-    /// Reusable strip buffer: max(STATUS_BAR_H, CELL_H) * SCREEN_W = 20 * 320 * 2 = 12.8 KB.
-    buf: [u16; SCREEN_W * STATUS_BAR_H],
+    /// Single 8-pixel-tall RGB565 strip buffer: 320 * 8 * 2 = 5,120 bytes.
+    buf: [u16; SCREEN_W * LINE_H],
 }
 
 impl Default for StripRenderer {
@@ -46,95 +49,120 @@ impl Default for StripRenderer {
 impl StripRenderer {
     pub const fn new() -> Self {
         Self {
-            buf: [0u16; SCREEN_W * STATUS_BAR_H],
+            buf: [0u16; SCREEN_W * LINE_H],
         }
     }
 
     #[inline]
-    fn fill_strip(&mut self, h: usize, color: u16) {
-        self.buf[..SCREEN_W * h].fill(color);
+    fn fill_strip(&mut self, color: u16) {
+        self.buf.fill(color);
     }
 
     #[inline]
     fn set_px(&mut self, x: usize, y: usize, color: u16) {
-        if x < SCREEN_W && y < STATUS_BAR_H {
+        if x < SCREEN_W && y < LINE_H {
             self.buf[y * SCREEN_W + x] = color;
         }
     }
 
-    /// Blits a single ASCII glyph from `FONT_6X12` into the strip buffer at `(px, py)`.
-    fn draw_char(
+    #[inline]
+    fn brighten_rgb(c: Rgb) -> Rgb {
+        Rgb {
+            r: c.r.saturating_add(45),
+            g: c.g.saturating_add(45),
+            b: c.b.saturating_add(45),
+        }
+    }
+
+    #[inline]
+    fn dim_rgb(c: Rgb) -> Rgb {
+        Rgb {
+            r: (c.r >> 1).saturating_add(c.r >> 2),
+            g: (c.g >> 1).saturating_add(c.g >> 2),
+            b: (c.b >> 1).saturating_add(c.b >> 2),
+        }
+    }
+
+    /// Draws an 8x8 glyph bitmap into a fixed-width cell `[px .. px + cell_w]`
+    /// with optional horizontal offset `glyph_x_off` (e.g. +1 to center 8px CJK in 10px).
+    fn draw_cell_bitmap(
         &mut self,
-        ch: char,
+        rows: [u8; 8],
         px: usize,
-        py: usize,
+        cell_w: usize,
+        glyph_x_off: usize,
         fg: u16,
         bg: u16,
-        bold: bool,
         underline: bool,
     ) {
-        let font: &MonoFont<'_> = &FONT_6X12;
-        let glyph_idx = font.glyph_mapping.index(ch);
-        let glyphs_per_row = font.image.size().width as usize / CELL_W;
-        let gx = (glyph_idx % glyphs_per_row) * CELL_W;
-        let gy = (glyph_idx / glyphs_per_row) * CELL_H;
-
-        for row in 0..CELL_H {
-            let y = py + row;
-            if y >= STATUS_BAR_H {
-                break;
-            }
-            let sy = (gy + row) as i32;
-            let mut prev_on = false;
-            for col in 0..CELL_W {
-                let x = px + col;
-                if x >= SCREEN_W {
-                    break;
-                }
-                let sx = (gx + col) as i32;
-                let on = font.image.pixel(Point::new(sx, sy)) == Some(BinaryColor::On);
-                let lit = on || (bold && prev_on) || (underline && row == CELL_H - 1);
-                self.buf[y * SCREEN_W + x] = if lit { fg } else { bg };
-                prev_on = on;
+        let max_w = cell_w.min(SCREEN_W.saturating_sub(px));
+        for row in 0..LINE_H {
+            let bits = rows[row];
+            let base = row * SCREEN_W + px;
+            for col in 0..max_w {
+                let on = if col >= glyph_x_off && (col - glyph_x_off) < 8 {
+                    (bits & (0x80 >> (col - glyph_x_off))) != 0
+                } else {
+                    false
+                };
+                let lit = on || (underline && row == LINE_H - 1);
+                self.buf[base + col] = if lit { fg } else { bg };
             }
         }
     }
 
-    fn draw_str(&mut self, text: &str, px: usize, py: usize, fg: u16, bg: u16, bold: bool) {
-        let mut x = px;
+    /// Draws proportional UI text strictly inside the 8-pixel strip (`y = 0..8`).
+    /// Returns the next x coordinate after the rendered text.
+    fn draw_ui_str(&mut self, text: &str, mut px: usize, max_x: usize, fg: u16, bg: u16) -> usize {
         for ch in text.chars() {
-            if x + CELL_W > SCREEN_W {
+            let g = lookup_glyph(ch);
+            let adv = g.advance as usize;
+            if px + adv > max_x {
                 break;
             }
-            self.draw_char(ch, x, py, fg, bg, bold, false);
-            x += CELL_W;
+            for row in 0..LINE_H {
+                let bits = g.rows[row];
+                let base = row * SCREEN_W + px;
+                for col in 0..adv {
+                    if px + col >= SCREEN_W {
+                        break;
+                    }
+                    let on = (bits & (0x80 >> col)) != 0;
+                    self.buf[base + col] = if on { fg } else { bg };
+                }
+            }
+            px += adv;
         }
+        px
     }
 
-    /// Renders the 20px bottom status bar at `y = 300..320`.
+    /// Renders the 8px bottom status bar at `y = 312..320`.
     pub fn draw_status_bar<D: DisplaySink>(&mut self, sink: &mut D, left: &str, right: &str) {
-        let bg = Rgb { r: 24, g: 30, b: 44 }.to_rgb565();
-        let border = Rgb { r: 64, g: 130, b: 220 }.to_rgb565();
-        let fg = Rgb { r: 220, g: 230, b: 245 }.to_rgb565();
-        let accent = Rgb { r: 120, g: 210, b: 170 }.to_rgb565();
+        let bg = Rgb { r: 22, g: 28, b: 42 }.to_rgb565();
+        let fg = Rgb { r: 225, g: 235, b: 248 }.to_rgb565();
+        let accent = Rgb { r: 120, g: 220, b: 175 }.to_rgb565();
 
-        self.fill_strip(STATUS_BAR_H, bg);
-        self.buf[..SCREEN_W].fill(border);
+        self.fill_strip(bg);
 
-        self.draw_str(left, 4, 4, fg, bg, true);
-        let right_w = right.chars().count() * CELL_W;
-        if right_w + 8 < SCREEN_W {
-            self.draw_str(right, SCREEN_W - right_w - 4, 4, accent, bg, false);
+        let right_w = measure_str_px(right);
+        let right_x = SCREEN_W.saturating_sub(right_w + 3);
+        let left_limit = right_x.saturating_sub(4);
+
+        self.draw_ui_str(left, 3, left_limit, fg, bg);
+        if right_w + 6 < SCREEN_W {
+            self.draw_ui_str(right, right_x, SCREEN_W - 2, accent, bg);
         }
 
         sink.push_strip(
             (SCREEN_H - STATUS_BAR_H) as u16,
             STATUS_BAR_H as u16,
-            &self.buf[..SCREEN_W * STATUS_BAR_H],
+            &self.buf,
         );
     }
 
-    /// Renders the interactive Session/Window/Pane picker screen (320x300 area).
+    /// Renders the interactive Session/Window/Pane picker screen (320x312 area = 39 rows x 8 px).
+    /// - Row 0 (`y = 0..8`): header bar
+    /// - Rows 1..39 (`y = 8..312`): 38 visible list rows (8 px each)
     pub fn draw_picker<D: DisplaySink>(
         &mut self,
         sink: &mut D,
@@ -144,22 +172,22 @@ impl StripRenderer {
         selected: usize,
     ) {
         let bg = Rgb { r: 14, g: 17, b: 24 }.to_rgb565();
-        let hdr_bg = Rgb { r: 28, g: 36, b: 56 }.to_rgb565();
-        let hdr_fg = Rgb { r: 140, g: 200, b: 255 }.to_rgb565();
+        let hdr_bg = Rgb { r: 28, g: 38, b: 60 }.to_rgb565();
+        let hdr_fg = Rgb { r: 140, g: 205, b: 255 }.to_rgb565();
         let sel_bg = Rgb { r: 44, g: 92, b: 168 }.to_rgb565();
         let sel_fg = Rgb { r: 255, g: 255, b: 255 }.to_rgb565();
-        let item_fg = Rgb { r: 210, g: 218, b: 230 }.to_rgb565();
-        let dim_fg = Rgb { r: 130, g: 145, b: 168 }.to_rgb565();
+        let item_fg = Rgb { r: 215, g: 222, b: 235 }.to_rgb565();
+        let dim_fg = Rgb { r: 135, g: 150, b: 175 }.to_rgb565();
         let new_fg = Rgb { r: 120, g: 225, b: 165 }.to_rgb565();
 
-        // Header strip (y = 0..20)
-        self.fill_strip(STATUS_BAR_H, hdr_bg);
-        self.draw_str(header, 6, 4, hdr_fg, hdr_bg, true);
-        sink.push_strip(0, STATUS_BAR_H as u16, &self.buf[..SCREEN_W * STATUS_BAR_H]);
+        // Row 0: 8px Header strip (y = 0..8)
+        self.fill_strip(hdr_bg);
+        self.draw_ui_str(header, 3, SCREEN_W - 2, hdr_fg, hdr_bg);
+        sink.push_strip(0, LINE_H as u16, &self.buf);
 
-        // List rows (y = 20..300 => 280px => 14 rows of 20px each).
-        // Index `panes.len()` is always the "+ New Shell Pane" action item.
-        let visible_rows = 14usize;
+        // Rows 1..39: 38 visible list rows (y = 8..312, 8px each).
+        // Index `panes.len()` is always "+ New Shell Pane".
+        let visible_rows = (SCREEN_H - STATUS_BAR_H - LINE_H) / LINE_H; // 38
         let total_items = panes.len() + 1;
         let selected = selected.min(total_items - 1);
         let scroll = if selected >= visible_rows {
@@ -169,40 +197,39 @@ impl StripRenderer {
         };
 
         for row in 0..visible_rows {
-            let y = (STATUS_BAR_H + row * STATUS_BAR_H) as u16;
+            let y = (LINE_H + row * LINE_H) as u16;
             let idx = scroll + row;
             if let Some(pane) = panes.get(idx) {
                 let is_sel = idx == selected;
                 let rbg = if is_sel { sel_bg } else { bg };
                 let rfg = if is_sel { sel_fg } else { item_fg };
-                self.fill_strip(STATUS_BAR_H, rbg);
+                let sfg = if is_sel { sel_fg } else { dim_fg };
+                self.fill_strip(rbg);
                 let marker = if is_sel { ">" } else { " " };
-                self.draw_str(marker, 4, 4, rfg, rbg, true);
-                self.draw_str(&pane.session_label, 14, 4, dim_fg, rbg, false);
-                let sep_x = 14 + pane.session_label.chars().count().min(14) * CELL_W + 4;
-                if sep_x + 12 < SCREEN_W {
-                    self.draw_str("/", sep_x, 4, dim_fg, rbg, false);
-                    self.draw_str(&pane.title, sep_x + 8, 4, rfg, rbg, is_sel);
-                }
+                let x = self.draw_ui_str(marker, 2, SCREEN_W, rfg, rbg);
+                let x = self.draw_ui_str(&pane.session_label, x + 2, 160, sfg, rbg);
+                let x = self.draw_ui_str("/", x + 2, SCREEN_W - 2, sfg, rbg);
+                self.draw_ui_str(&pane.title, x + 2, SCREEN_W - 2, rfg, rbg);
             } else if idx == panes.len() {
                 let is_sel = idx == selected;
                 let rbg = if is_sel { sel_bg } else { bg };
                 let rfg = if is_sel { sel_fg } else { new_fg };
-                self.fill_strip(STATUS_BAR_H, rbg);
+                self.fill_strip(rbg);
                 let marker = if is_sel { ">" } else { " " };
-                self.draw_str(marker, 4, 4, rfg, rbg, true);
-                self.draw_str("+ New Shell Pane", 14, 4, rfg, rbg, true);
+                let x = self.draw_ui_str(marker, 2, SCREEN_W, rfg, rbg);
+                self.draw_ui_str("+ New Shell Pane", x + 2, SCREEN_W - 2, rfg, rbg);
             } else {
-                self.fill_strip(STATUS_BAR_H, bg);
+                self.fill_strip(bg);
                 if row == 2 && !status_msg.is_empty() && panes.is_empty() {
-                    self.draw_str(status_msg, 10, 4, dim_fg, bg, false);
+                    self.draw_ui_str(status_msg, 6, SCREEN_W - 2, dim_fg, bg);
                 }
             }
-            sink.push_strip(y, STATUS_BAR_H as u16, &self.buf[..SCREEN_W * STATUS_BAR_H]);
+            sink.push_strip(y, LINE_H as u16, &self.buf);
         }
     }
 
-    /// Renders dirty (or all) terminal rows from `RenderState` into the 320x300 area.
+    /// Renders dirty (or all) terminal rows from `RenderState` into the 320x312 area
+    /// (39 rows x 8 px each, strictly 8-pixel aligned).
     pub fn draw_terminal<D: DisplaySink>(
         &mut self,
         sink: &mut D,
@@ -222,21 +249,42 @@ impl StripRenderer {
             .to_rgb565();
 
         let (cols, rows) = rs.dims();
+        let max_cols = cols.min(TERM_COLS);
         let max_rows = rows.min(TERM_ROWS);
 
         rs.visit_rows(!full_redraw, |y, cells| {
             if y >= max_rows {
                 return;
             }
-            self.fill_strip(CELL_H, default_bg_565);
+            self.fill_strip(default_bg_565);
 
             let mut x: u16 = 0;
+            let mut skip_spacer = false;
             while let Some(cell) = cells.next_cell() {
-                if x >= TERM_COLS || x >= cols {
+                if x >= max_cols {
                     break;
                 }
+                if skip_spacer {
+                    skip_spacer = false;
+                    x += 1;
+                    continue;
+                }
+
+                let wide = is_wide_char(cell.ch) && (x + 1 < max_cols);
+                let cell_span_w = if wide { CELL_W * 2 } else { CELL_W };
+                let glyph_x_off = if wide { 1 } else { 0 };
                 let px = TERM_ORIGIN_X + (x as usize) * CELL_W;
-                let is_cursor = cursor.visible && cursor.x == x && cursor.y == y;
+
+                let is_cursor = cursor.visible
+                    && cursor.y == y
+                    && (cursor.x == x || (wide && cursor.x == x + 1));
+
+                let mut fg_rgb = cell.fg;
+                if cell.bold {
+                    fg_rgb = Self::brighten_rgb(fg_rgb);
+                } else if cell.faint {
+                    fg_rgb = Self::dim_rgb(fg_rgb);
+                }
 
                 let (fg, bg) = if is_cursor && cursor.shape == CursorShape::Block {
                     (cell.bg.to_rgb565(), cursor_color)
@@ -244,52 +292,55 @@ impl StripRenderer {
                     let fg = if cell.invisible {
                         cell.bg.to_rgb565()
                     } else {
-                        cell.fg.to_rgb565()
+                        fg_rgb.to_rgb565()
                     };
                     (fg, cell.bg.to_rgb565())
                 };
 
-                self.draw_char(cell.ch, px, 0, fg, bg, cell.bold, cell.underline);
+                let bitmap = lookup_terminal_glyph(cell.ch, wide);
+                self.draw_cell_bitmap(bitmap, px, cell_span_w, glyph_x_off, fg, bg, cell.underline);
 
                 if is_cursor {
                     match cursor.shape {
                         CursorShape::Bar => {
-                            for cy in 0..CELL_H {
+                            for cy in 0..LINE_H {
                                 self.set_px(px, cy, cursor_color);
                             }
                         }
                         CursorShape::Underline => {
-                            for cx in 0..CELL_W {
-                                self.set_px(px + cx, CELL_H - 1, cursor_color);
-                                self.set_px(px + cx, CELL_H - 2, cursor_color);
+                            for cx in 0..cell_span_w {
+                                self.set_px(px + cx, LINE_H - 1, cursor_color);
                             }
                         }
                         CursorShape::HollowBlock => {
-                            for cx in 0..CELL_W {
+                            for cx in 0..cell_span_w {
                                 self.set_px(px + cx, 0, cursor_color);
-                                self.set_px(px + cx, CELL_H - 1, cursor_color);
+                                self.set_px(px + cx, LINE_H - 1, cursor_color);
                             }
-                            for cy in 0..CELL_H {
+                            for cy in 0..LINE_H {
                                 self.set_px(px, cy, cursor_color);
-                                self.set_px(px + CELL_W - 1, cy, cursor_color);
+                                self.set_px(px + cell_span_w - 1, cy, cursor_color);
                             }
                         }
                         CursorShape::Block => {}
                     }
                 }
+
+                if wide {
+                    skip_spacer = true;
+                }
                 x += 1;
             }
 
             let screen_y = (TERM_ORIGIN_Y + (y as usize) * CELL_H) as u16;
-            sink.push_strip(screen_y, CELL_H as u16, &self.buf[..SCREEN_W * CELL_H]);
+            sink.push_strip(screen_y, LINE_H as u16, &self.buf);
         })?;
 
-        // If terminal has fewer rows than TERM_ROWS on full redraw, clear remaining strip area.
         if full_redraw && max_rows < TERM_ROWS {
-            self.fill_strip(CELL_H, default_bg_565);
+            self.fill_strip(default_bg_565);
             for y in max_rows..TERM_ROWS {
                 let screen_y = (TERM_ORIGIN_Y + (y as usize) * CELL_H) as u16;
-                sink.push_strip(screen_y, CELL_H as u16, &self.buf[..SCREEN_W * CELL_H]);
+                sink.push_strip(screen_y, LINE_H as u16, &self.buf);
             }
         }
 

@@ -94,8 +94,8 @@ pub static PICOTOOL_ENTRIES: [embassy_rp::binary_info::EntryAddr; 4] = [
 #[global_allocator]
 static HEAP: Heap = Heap::empty();
 
-/// 224 KiB heap in on-chip SRAM for libghostty-vt + JSON/WS buffers.
-const HEAP_SIZE: usize = 224 * 1024;
+/// 256 KiB heap in on-chip SRAM for 64x39 libghostty-vt (~180 KiB) + JSON/WS buffers.
+const HEAP_SIZE: usize = 256 * 1024;
 static mut HEAP_MEM: [MaybeUninit<u8>; HEAP_SIZE] = [MaybeUninit::uninit(); HEAP_SIZE];
 
 bind_interrupts!(struct Irqs {

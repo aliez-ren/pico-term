@@ -879,10 +879,14 @@ fn run_gui(base_url: Option<String>) -> Result<(), String> {
         // Offline local VT demo mode
         let mut term = Terminal::new(TERM_COLS, TERM_ROWS).map_err(|e| format!("{e:?}"))?;
         term.vt_write(
-            b"\x1b[1;36m=== pico-rex 320x320 Demo Mode ===\x1b[0m\r\n\
-              Engine: \x1b[1;32mlibghostty-vt 1.1.0\x1b[0m (no_std)\r\n\
-              Grid:   53 cols x 25 rows (6x12 font)\r\n\
-              Pass \x1b[33m--url ws://127.0.0.1:7297\x1b[0m to connect Rex!\r\n\r\n$ ",
+            "=== \x1b[1;36mpico-rex 320x320 Demo (ChillBitmap 7x7)\x1b[0m ===\r\n\
+             Engine: \x1b[1;32mlibghostty-vt 1.1.0\x1b[0m (no_std)\r\n\
+             Layout: 64 cols x 39 rows (strict 8px line height)\r\n\
+             CJK:    \x1b[33m寒蝉点阵体 7x7 中文渲染 + 日本語テスト\x1b[0m\r\n\
+             Box:    ┌──────────┬──────────┐\r\n\
+                     │ PicoCalc │ RP2350 W │\r\n\
+                     └──────────┴──────────┘\r\n\r\n$ "
+                .as_bytes(),
         );
         let mut need_full = true;
         while window.is_open() {
@@ -909,7 +913,7 @@ fn run_gui(base_url: Option<String>) -> Result<(), String> {
                     let (live, _) = memory_stats();
                     renderer.draw_status_bar(
                         &mut display,
-                        "pico-rex DEMO (53x25)",
+                        "pico-rex DEMO (64x39 8px)",
                         &format!("VT {}KB", live / 1024),
                     );
                     need_full = false;

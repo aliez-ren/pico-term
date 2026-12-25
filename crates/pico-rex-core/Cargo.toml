@@ -8,6 +8,5 @@ description = "no_std Rex client core, protocol codec, PSRAM cache, and 320x320 
 [dependencies]
 pico-rex-vt = { path = "../pico-rex-vt" }
 base64 = { version = "0.22", default-features = false, features = ["alloc"] }
-embedded-graphics = "0.8"
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }

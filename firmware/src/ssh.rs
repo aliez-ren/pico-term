@@ -5,7 +5,9 @@
 //! WebSockets — matching official Rex SSH transport without needing `--allow-anonymous`
 //! or any plain HTTP listener on the host.
 
-use core::cell::Cell;
+use alloc::format;
+use alloc::string::String;
+use core::cell::{Cell, RefCell};
 
 use embassy_futures::select::{Either3, select3};
 use embassy_net::tcp::TcpSocket;
@@ -13,14 +15,14 @@ use embassy_net::{IpEndpoint, Stack};
 use embassy_rp::clocks::RoscRng;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::signal::Signal;
-use embassy_time::{Duration, with_timeout};
+use embassy_time::{Duration, Timer, with_timeout};
 use sunset::{CliEvent, SignKey};
 use sunset_async::{ChanInOut, ProgressHolder, SSHClient};
 
 use crate::ws_client::NetError;
 
 /// Exact connection stage failure reported back to the Server Config UI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SshFailReason {
     MissingUser,
     TcpTimeout,
@@ -28,36 +30,54 @@ pub enum SshFailReason {
     KeyParseFailed,
     NoCredentials,
     NoCredentialsNoSd,
-    AuthRejected,
-    AuthTimeout,
-    Disconnected,
+    AuthRejected(&'static str),
+    AuthTimeout(&'static str),
     ChannelTimeout,
     ChannelFailed,
     WsHandshakeTimeout,
     WsHandshakeFailed,
     RexHelloFailed,
     RexBootstrapFailed,
+    Detail(String),
 }
 
 impl SshFailReason {
-    pub fn message(self) -> &'static str {
+    pub fn message(&self) -> String {
         match self {
-            Self::MissingUser => "SSH: username is empty",
-            Self::TcpTimeout => "SSH: TCP connect timeout",
-            Self::TcpRefused => "SSH: TCP connect refused",
-            Self::KeyParseFailed => "SSH: invalid SSH key format",
-            Self::NoCredentials => "SSH: no Pass or SSH.KEY on SD",
-            Self::NoCredentialsNoSd => "SSH: no Pass (SD not mounted!)",
-            Self::AuthRejected => "SSH: auth rejected (user/pass/key)",
-            Self::AuthTimeout => "SSH: handshake/auth timeout",
-            Self::Disconnected => "SSH: peer disconnected",
-            Self::ChannelTimeout => "SSH: dial-stdio channel timeout",
-            Self::ChannelFailed => "SSH: exec rex dial-stdio failed",
-            Self::WsHandshakeTimeout => "SSH: rex WS handshake timeout",
-            Self::WsHandshakeFailed => "SSH: rex not running or bad WS",
-            Self::RexHelloFailed => "SSH: rex control hello failed",
-            Self::RexBootstrapFailed => "SSH: rex session bootstrap failed",
+            Self::MissingUser => String::from("SSH: username is empty"),
+            Self::TcpTimeout => String::from("SSH: TCP connect timeout"),
+            Self::TcpRefused => String::from("SSH: TCP connect refused"),
+            Self::KeyParseFailed => String::from("SSH: invalid SSH key format"),
+            Self::NoCredentials => String::from("SSH: no Pass or SSH.KEY on SD"),
+            Self::NoCredentialsNoSd => String::from("SSH: no Pass (SD not mounted!)"),
+            Self::AuthRejected(stage) => format!("SSH[{stage}]: auth rejected (user/pass/key)"),
+            Self::AuthTimeout(stage) => format!("SSH[{stage}]: handshake/auth timeout"),
+            Self::ChannelTimeout => String::from("SSH: dial-stdio channel timeout"),
+            Self::ChannelFailed => String::from("SSH: exec rex dial-stdio failed"),
+            Self::WsHandshakeTimeout => String::from("SSH: rex WS handshake timeout"),
+            Self::WsHandshakeFailed => String::from("SSH: rex not running or bad WS"),
+            Self::RexHelloFailed => String::from("SSH: rex control hello failed"),
+            Self::RexBootstrapFailed => String::from("SSH: rex session bootstrap failed"),
+            Self::Detail(s) => s.clone(),
         }
+    }
+}
+
+fn format_sunset_err(stage: &'static str, err: &sunset::Error) -> String {
+    match err {
+        sunset::Error::AlgoNoMatch { algo } => format!("SSH[{stage}]: no {algo} match"),
+        sunset::Error::BigPacket { size } => format!("SSH[{stage}]: big pkt {size}B"),
+        sunset::Error::NoAuthMethods => format!("SSH[{stage}]: no supported auth method"),
+        sunset::Error::NotSSH => format!("SSH[{stage}]: peer is not SSH-2.0"),
+        sunset::Error::BadKex => format!("SSH[{stage}]: bad KEX"),
+        sunset::Error::BadSig => format!("SSH[{stage}]: bad hostkey sig"),
+        sunset::Error::BadDecrypt => format!("SSH[{stage}]: bad decrypt"),
+        sunset::Error::BadKey => format!("SSH[{stage}]: bad key"),
+        sunset::Error::NoRoom { .. } => format!("SSH[{stage}]: SSH buf full"),
+        sunset::Error::SSHProto { .. } => format!("SSH[{stage}]: SSH proto err"),
+        sunset::Error::SSHProtoUnsupported => format!("SSH[{stage}]: unsupported SSH proto"),
+        sunset::Error::Custom { msg } => format!("SSH[{stage}]: {msg}"),
+        other => format!("SSH[{stage}]: {other}"),
     }
 }
 
@@ -149,25 +169,26 @@ where
     let auth_ready = Signal::<NoopRawMutex, ()>::new();
     let session_opened = Signal::<NoopRawMutex, ()>::new();
 
+    let stage = Cell::new("KEX");
     let authenticated = Cell::new(false);
     let pubkey_tried = Cell::new(false);
     let pass_tried = Cell::new(false);
     let key_parse_failed = Cell::new(false);
-    let fail_reason = Cell::new(None::<SshFailReason>);
+    let fail_reason: RefCell<Option<SshFailReason>> = RefCell::new(None);
 
     let set_fail = |r: SshFailReason| {
-        if fail_reason.get().is_none() {
-            fail_reason.set(Some(r));
+        let mut slot = fail_reason.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(r);
         }
     };
 
-    let classify_disconnect = || {
-        if authenticated.get() {
-            SshFailReason::Disconnected
-        } else if key_parse_failed.get() && !pass_tried.get() {
+    let classify_no_auth = || {
+        let st = stage.get();
+        if key_parse_failed.get() && !pass_tried.get() {
             SshFailReason::KeyParseFailed
         } else if pubkey_tried.get() || pass_tried.get() {
-            SshFailReason::AuthRejected
+            SshFailReason::AuthRejected(st)
         } else if cfg.pass.is_empty() && cfg.key.trim().is_empty() {
             if cfg.sd_mounted {
                 SshFailReason::NoCredentials
@@ -175,12 +196,37 @@ where
                 SshFailReason::NoCredentialsNoSd
             }
         } else {
-            SshFailReason::Disconnected
+            SshFailReason::Detail(format!("SSH[{st}]: server needs pubkey/kbd-int"))
+        }
+    };
+
+    let classify_eof = || {
+        let st = stage.get();
+        if authenticated.get() {
+            SshFailReason::Detail(format!("SSH[{st}]: closed after auth"))
+        } else if key_parse_failed.get() && !pass_tried.get() {
+            SshFailReason::KeyParseFailed
+        } else if pubkey_tried.get() || pass_tried.get() {
+            SshFailReason::AuthRejected(st)
+        } else if cfg.pass.is_empty() && cfg.key.trim().is_empty() {
+            if cfg.sd_mounted {
+                SshFailReason::NoCredentials
+            } else {
+                SshFailReason::NoCredentialsNoSd
+            }
+        } else {
+            SshFailReason::Detail(format!("SSH[{st}]: TCP EOF / closed"))
         }
     };
 
     let ssh_io = async {
-        let _ = client.run(&mut tcp_rx, &mut tcp_tx).await;
+        let res = client.run(&mut tcp_rx, &mut tcp_tx).await;
+        // Allow `ssh_events` to drain any buffered `Disconnected` / `Defunct` / `Err`
+        // before `select3` tears down the event loop on TCP EOF.
+        Timer::after(Duration::from_millis(250)).await;
+        if let Err(e) = res {
+            set_fail(SshFailReason::Detail(format_sunset_err(stage.get(), &e)));
+        }
     };
 
     let ssh_events = async {
@@ -188,24 +234,29 @@ where
             let mut ph = ProgressHolder::new();
             match client.progress(&mut ph).await {
                 Ok(CliEvent::Hostkey(r)) => {
-                    if r.accept().is_err() {
-                        set_fail(SshFailReason::Disconnected);
+                    stage.set("Hostkey");
+                    if let Err(e) = r.accept() {
+                        set_fail(SshFailReason::Detail(format_sunset_err("Hostkey", &e)));
                         return;
                     }
                 }
                 Ok(CliEvent::Username(r)) => {
-                    if r.username(cfg.user).is_err() {
-                        set_fail(SshFailReason::Disconnected);
+                    stage.set("User");
+                    if let Err(e) = r.username(cfg.user) {
+                        set_fail(SshFailReason::Detail(format_sunset_err("User", &e)));
                         return;
                     }
                 }
                 Ok(CliEvent::Pubkey(r)) => {
+                    stage.set("Pubkey");
                     if !pubkey_tried.get() && !cfg.key.trim().is_empty() {
                         pubkey_tried.set(true);
                         match SignKey::from_openssh(cfg.key.trim()) {
                             Ok(sign_key) => {
-                                if r.pubkey(sign_key).is_err() {
-                                    set_fail(SshFailReason::AuthRejected);
+                                if let Err(e) = r.pubkey(sign_key) {
+                                    set_fail(SshFailReason::Detail(format_sunset_err(
+                                        "Pubkey", &e,
+                                    )));
                                     return;
                                 }
                                 continue;
@@ -215,36 +266,68 @@ where
                             }
                         }
                     }
-                    if r.skip().is_err() {
-                        set_fail(classify_disconnect());
+                    if let Err(e) = r.skip() {
+                        if matches!(e, sunset::Error::NoAuthMethods) {
+                            set_fail(classify_no_auth());
+                        } else {
+                            set_fail(SshFailReason::Detail(format_sunset_err("Pubkey", &e)));
+                        }
                         return;
                     }
                 }
                 Ok(CliEvent::Password(r)) => {
+                    stage.set("Pass");
                     if !pass_tried.get() && !cfg.pass.is_empty() {
                         pass_tried.set(true);
-                        if r.password(cfg.pass).is_err() {
-                            set_fail(SshFailReason::AuthRejected);
+                        if let Err(e) = r.password(cfg.pass) {
+                            set_fail(SshFailReason::Detail(format_sunset_err("Pass", &e)));
                             return;
                         }
-                    } else if r.skip().is_err() {
-                        set_fail(classify_disconnect());
+                    } else if let Err(e) = r.skip() {
+                        if matches!(e, sunset::Error::NoAuthMethods) {
+                            set_fail(classify_no_auth());
+                        } else {
+                            set_fail(SshFailReason::Detail(format_sunset_err("Pass", &e)));
+                        }
                         return;
                     }
                 }
                 Ok(CliEvent::Authenticated) => {
+                    stage.set("AuthOK");
                     authenticated.set(true);
                     auth_ready.signal(());
                 }
                 Ok(CliEvent::SessionOpened(mut opener)) => {
+                    stage.set("Exec");
                     if opener.exec(cfg.cmd).is_err() {
                         set_fail(SshFailReason::ChannelFailed);
                         return;
                     }
                     session_opened.signal(());
                 }
-                Ok(CliEvent::Defunct) | Ok(CliEvent::Disconnected(_)) | Err(_) => {
-                    set_fail(classify_disconnect());
+                Ok(CliEvent::Disconnected(d)) => {
+                    let st = stage.get();
+                    let code = d.reason_code();
+                    let desc = d.desc().unwrap_or("").trim();
+                    let msg = if desc.is_empty() {
+                        format!("SSH[{st}]: disc({code})")
+                    } else {
+                        let short: String = desc.chars().take(34).collect();
+                        format!("SSH[{st}]: disc({code}) {short}")
+                    };
+                    set_fail(SshFailReason::Detail(msg));
+                    return;
+                }
+                Ok(CliEvent::Defunct) => {
+                    set_fail(classify_eof());
+                    return;
+                }
+                Err(e) => {
+                    if matches!(e, sunset::Error::NoAuthMethods) {
+                        set_fail(classify_no_auth());
+                    } else {
+                        set_fail(SshFailReason::Detail(format_sunset_err(stage.get(), &e)));
+                    }
                     return;
                 }
                 Ok(_) => {}
@@ -257,7 +340,7 @@ where
             .await
             .is_err()
         {
-            return Err(SshFailReason::AuthTimeout);
+            return Err(SshFailReason::AuthTimeout(stage.get()));
         }
         let tunnel = SshTunnel {
             client: &client,
@@ -269,7 +352,7 @@ where
     match select3(ssh_io, ssh_events, app_fut).await {
         Either3::Third(res) => res,
         Either3::First(()) | Either3::Second(()) => {
-            Err(fail_reason.get().unwrap_or_else(classify_disconnect))
+            Err(fail_reason.into_inner().unwrap_or_else(classify_eof))
         }
     }
 }

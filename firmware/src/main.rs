@@ -686,7 +686,7 @@ async fn main(spawner: Spawner) {
 
     let mut tcp_rx = [0u8; 4096];
     let mut tcp_tx = [0u8; 4096];
-    let mut ssh_in = [0u8; 4096];
+    let mut ssh_in = [0u8; 8192];
     let mut ssh_out = [0u8; 4096];
 
     // Outer runtime Wi-Fi (`W`) + Rex Server (`C`) connection loop
@@ -1063,9 +1063,9 @@ async fn main(spawner: Spawner) {
             if !connected_once {
                 let err_msg = match ssh_res {
                     Err(reason) => reason.message(),
-                    Ok(()) => "SSH: session closed before ready",
+                    Ok(()) => String::from("SSH: session closed before ready"),
                 };
-                run_offline_server_config(&mut app, &mut hw, err_msg).await;
+                run_offline_server_config(&mut app, &mut hw, &err_msg).await;
                 if hw.wifi_reconnect_requested {
                     joined_ssid.clear();
                 }

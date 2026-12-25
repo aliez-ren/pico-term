@@ -3,6 +3,7 @@
 extern crate alloc;
 
 pub mod app;
+pub mod config;
 pub mod font;
 pub mod ime;
 pub mod key;

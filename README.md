@@ -17,8 +17,8 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
   - SPI1 320×320 ILI9488/ST7365P LCD driver (`GP10–GP15`)
   - STM32F103 I2C1 keyboard & backlight driver (`GP6/GP7`, `0x1F`)
   - PIO1 8 MB APS6404L external PSRAM driver (`GP2/GP3/GP20/GP21`)
-  - SPI0 FAT32 TF-card driver (`GP16–GP19`, `GP22`) for `/PICO-REX/RIME.BIN` + `/PICO-REX/USERDB.BIN`
-  - CYW43439 Wi-Fi (`PIO0`, `GP23/GP24/GP25/GP29`) + DHCPv4
+  - SPI0 FAT32 TF-card driver (`GP16–GP19`, `GP22`) for `/PICO-REX/CONFIG.JSON`, optional `/PICO-REX/ID_ED25519`, `/PICO-REX/RIME.BIN`, and `/PICO-REX/USERDB.BIN`
+  - CYW43439 Wi-Fi (`PIO0`, `GP23/GP24/GP25/GP29`) with live AP scanning + DHCPv4 + on-device runtime setup UI (no compile-time credentials)
   - Embedded `#![no_std]` SSH client (`sunset` 0.6.0, Curve25519 + Ed25519 / password) multiplexing `rex __internal dial-stdio` channels (no `--allow-anonymous` or plain HTTP port required), with plain TCP WebSocket fallback
 
 ## Quick Start
@@ -49,7 +49,8 @@ cargo run -p pico-rex-sim -- --url ws://127.0.0.1:7297
 ```
 
 Controls in simulator & on PicoCalc:
-- **Picker screen**: `↑` / `↓` select row, `←` / `→` collapse/expand tree, `Enter` open pane or toggle fold, **`F2–F10`** jump directly to pane, `N` create new shell, `R` refresh tree
+- **Picker screen**: `↑` / `↓` select row, `←` / `→` collapse/expand tree, `Enter` open pane or toggle fold, **`W`** open Wi-Fi & SSH settings, **`F2–F10`** jump directly to pane, `N` create new shell, `R` refresh tree
+- **Wi-Fi & SSH config screen (`W`)**: `↑` / `↓` navigate fields / buttons / scanned AP list, `Enter` edit field / select AP / run `[ Scan Wi-Fi Networks ]` or `[ Save & Connect ]`, `Ctrl+U` clear text while editing, `Esc` cancel edit or return to picker
 - **Terminal screen**: type normally, `F1` return to tree picker, **`F2–F10`** switch directly between panes, **`CapsLock` / `Ctrl+Space` / `Shift+Space`** toggle Chinese Pinyin IME (全拼), **`PageUp` (`Shift+↑`)** enter PSRAM scrollback history (`↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End`/`Esc`, automatically passes through to `vim`/`less` in alternate screen)
 - **Chinese IME (reuses bottom 8 px status bar)**: `a–z` / `'` type pinyin, `Space` / `1–5` commit candidate, `-`/`=` or `,`/`.` or `↑`/`↓` flip pages, `←`/`→` move highlight, `Enter` commit raw pinyin, `Esc` cancel
 
@@ -67,26 +68,17 @@ User phrase frequency is automatically saved to `/PICO-REX/USERDB.BIN` on the TF
 
 ### 3. Build RP2350 `.uf2` Firmware for PicoCalc (Pico 2 W)
 
-**Recommended: Encrypted SSH tunnel (`rex __internal dial-stdio`, no `--allow-anonymous` needed)**
+No compile-time environment variables are required—Wi-Fi and Rex SSH settings are configured directly on the device and saved to the TF card.
 
 ```sh
-PICO_REX_WIFI_SSID="YourWiFi" \
-PICO_REX_WIFI_PASS="YourPassword" \
-PICO_REX_SSH_HOST="192.168.1.50" \
-PICO_REX_SSH_USER="your_username" \
-PICO_REX_SSH_KEY_FILE="$HOME/.ssh/id_ed25519" \
-./scripts/build-uf2.sh
-```
-
-(You can also use `PICO_REX_SSH_PASS="..."` instead of an Ed25519 key, specify a custom port via `192.168.1.50:2222`, or override the remote command via `PICO_REX_SSH_CMD`.)
-
-**Fallback: Plain LAN WebSocket (requires `--allow-anonymous`)**
-
-```sh
-PICO_REX_WIFI_SSID="YourWiFi" \
-PICO_REX_WIFI_PASS="YourPassword" \
-PICO_REX_SERVER="192.168.1.50:7297" \
 ./scripts/build-uf2.sh
 ```
 
 Hold **BOOTSEL** on the Pico 2 W, plug in USB, and copy `pico-rex.uf2` to the `RP2350` mass-storage drive (or flash with `picotool load -f pico-rex.uf2`).
+
+### 4. On-Device Wi-Fi & SSH Configuration
+
+- On first boot (or whenever Wi-Fi/SSH connection fails), PicoCalc automatically opens the **Wi-Fi & SSH Configuration** screen. You can also press **`W`** at any time on the tree picker list to reconfigure.
+- Use **`[ Scan Wi-Fi Networks ]`** to scan nearby APs with CYW43439, select an SSID, enter the Wi-Fi password and your Rex host (`192.168.1.50` or `192.168.1.50:2222` for SSH, or `ws://192.168.1.50:7297` for plain LAN WebSocket), then select **`[ Save & Connect ]`**.
+- Settings are persisted on the FAT32 TF card at `/PICO-REX/CONFIG.JSON` (and `~/.config/pico-rex/config.json` in the macOS simulator).
+- For key-based SSH authentication (instead of SSH password), copy your OpenSSH Ed25519 private key to `/PICO-REX/ID_ED25519` on the TF card.

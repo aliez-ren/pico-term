@@ -42,11 +42,11 @@ pub const DEFAULT_DIAL_STDIO_CMD: &str = concat!(
 );
 
 #[derive(Clone, Copy)]
-pub struct SshConfig {
-    pub user: &'static str,
-    pub pass: &'static str,
-    pub key: &'static str,
-    pub cmd: &'static str,
+pub struct SshConfig<'a> {
+    pub user: &'a str,
+    pub pass: &'a str,
+    pub key: &'a str,
+    pub cmd: &'a str,
 }
 
 /// Handle passed to the Rex session loop once SSH authentication succeeds.
@@ -78,7 +78,7 @@ impl<'c, 'buf> SshTunnel<'c, 'buf> {
 pub async fn run_ssh_tunnel<'buf, F>(
     stack: Stack<'static>,
     endpoint: IpEndpoint,
-    cfg: SshConfig,
+    cfg: SshConfig<'_>,
     tcp_rx_buf: &mut [u8],
     tcp_tx_buf: &mut [u8],
     ssh_in_buf: &'buf mut [u8],

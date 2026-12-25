@@ -1,12 +1,9 @@
 //! pico-rex RP2350 (Raspberry Pi Pico 2 W + ClockworkPi PicoCalc) firmware.
 //!
-//! Connects over Wi-Fi (CYW43439, no Tailscale) to a Rex host using either:
-//! 1. **Encrypted SSH tunnel (recommended, no `--allow-anonymous` needed)**:
-//!    Set `PICO_REX_SSH_HOST="192.168.1.50"` (or `host:port`), `PICO_REX_SSH_USER="you"`,
-//!    and `PICO_REX_SSH_KEY_FILE="$HOME/.ssh/id_ed25519"` (or `PICO_REX_SSH_PASS="..."`).
-//!    Each WebSocket channel runs `rex __internal dial-stdio` inside the SSH connection.
-//! 2. **Plain LAN WebSocket fallback**:
-//!    Set `PICO_REX_SERVER="192.168.1.50:7297"` (requires `rex server --allow-anonymous`).
+//! Zero compile-time credentials: Wi-Fi SSID/password and Rex SSH host/user/pass
+//! are configured interactively on the PicoCalc (press `W` on the tree list, or
+//! automatically on first boot) and persisted to `/PICO-REX/CONFIG.JSON` on the
+//! SPI0 TF card (with optional OpenSSH Ed25519 key at `/PICO-REX/ID_ED25519`).
 
 #![no_std]
 #![no_main]
@@ -22,7 +19,8 @@ mod ws_client;
 
 use alloc::format;
 use alloc::rc::Rc;
-use alloc::string::String;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::mem::MaybeUninit;
 
@@ -37,7 +35,7 @@ use embassy_rp::i2c::I2c;
 use embassy_rp::peripherals::{DMA_CH0, I2C1, PIO0, PIO1};
 use embassy_rp::pio::{InterruptHandler as PioInterruptHandler, Pio};
 use embassy_rp::{bind_interrupts, dma};
-use embassy_time::{Duration, Instant, Timer};
+use embassy_time::{Duration, Instant, Timer, with_timeout};
 use embedded_alloc::LlffHeap as Heap;
 use embedded_io_async::{Read, Write};
 use panic_halt as _;
@@ -46,6 +44,7 @@ use static_cell::StaticCell;
 use sunset_async::ChanInOut;
 
 use pico_rex_core::app::{AppConfig, DataPoll, PicoRexApp, PlatformHal};
+use pico_rex_core::config::{PicoConfig, WifiAp};
 use pico_rex_core::ime::{
     BUILTIN_DICT_BYTES, DictSource, PinyinIme, PrdbDict, PsramCachedDict, SliceDictSource, UserDb,
 };
@@ -65,44 +64,6 @@ use crate::psram::PioPsram;
 use crate::sdcard::{SdCardStorage, SdRimeSource};
 use crate::ssh::{DEFAULT_DIAL_STDIO_CMD, SshConfig, SshTunnel, run_ssh_tunnel};
 use crate::ws_client::{NetError, WsClient, parse_ipv4_endpoint_with_default_port};
-
-const WIFI_SSID: &str = match option_env!("PICO_REX_WIFI_SSID") {
-    Some(v) => v,
-    None => "",
-};
-const WIFI_PASS: &str = match option_env!("PICO_REX_WIFI_PASS") {
-    Some(v) => v,
-    None => "",
-};
-
-// Recommended SSH dial-stdio configuration (no `--allow-anonymous` needed on Rex host)
-const SSH_HOST: &str = match option_env!("PICO_REX_SSH_HOST") {
-    Some(v) => v,
-    None => "",
-};
-const SSH_USER: &str = match option_env!("PICO_REX_SSH_USER") {
-    Some(v) => v,
-    None => "",
-};
-const SSH_PASS: &str = match option_env!("PICO_REX_SSH_PASS") {
-    Some(v) => v,
-    None => "",
-};
-const SSH_KEY_INLINE: &str = match option_env!("PICO_REX_SSH_KEY") {
-    Some(v) => v,
-    None => "",
-};
-const SSH_KEY_FROM_FILE: &str = include_str!(concat!(env!("OUT_DIR"), "/ssh_key.txt"));
-const SSH_CMD: &str = match option_env!("PICO_REX_SSH_CMD") {
-    Some(v) => v,
-    None => DEFAULT_DIAL_STDIO_CMD,
-};
-
-// Plain TCP WebSocket fallback (when PICO_REX_SSH_HOST is empty)
-const REX_SERVER: &str = match option_env!("PICO_REX_SERVER") {
-    Some(v) => v,
-    None => "192.168.1.50:7297",
-};
 
 #[unsafe(link_section = ".start_block")]
 #[used]
@@ -127,7 +88,7 @@ static HEAP: Heap = Heap::empty();
 const HEAP_SIZE: usize = 280 * 1024;
 static mut HEAP_MEM: [MaybeUninit<u8>; HEAP_SIZE] = [MaybeUninit::uninit(); HEAP_SIZE];
 
-/// Shared handle to PicoCalc's 8 MB PIO PSRAM (lower 4 MB snapshots, upper 4 MB IME cache).
+/// Shared handle to PicoCalc's 8 MB PIO PSRAM (lower 3 MB snapshots, 1 MB scrollback, upper 4 MB IME cache).
 #[derive(Clone)]
 struct SharedPsram(Rc<RefCell<PioPsram<'static>>>);
 
@@ -189,6 +150,34 @@ async fn net_task(mut runner: embassy_net::Runner<'static, cyw43::NetDriver<'sta
     runner.run().await
 }
 
+async fn scan_cyw43_aps(control: &mut cyw43::Control<'_>) -> Vec<WifiAp> {
+    let mut aps = Vec::new();
+    let mut scanner = control.scan(Default::default()).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while aps.len() < 32 {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        match with_timeout(deadline - now, scanner.next()).await {
+            Ok(Some(bss)) => {
+                let len = (bss.ssid_len as usize).min(bss.ssid.len());
+                if let Ok(ssid) = core::str::from_utf8(&bss.ssid[..len]) {
+                    let s = ssid.trim();
+                    if !s.is_empty() {
+                        aps.push(WifiAp {
+                            ssid: s.to_string(),
+                            rssi: bss.rssi,
+                        });
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    aps
+}
+
 #[allow(async_fn_in_trait)]
 trait DataOpener {
     type Stream: Read + Write;
@@ -221,12 +210,113 @@ impl<'c, 'buf> DataOpener for SshDataOpener<'_, 'c, 'buf> {
     }
 }
 
-/// Hardware peripherals passed into [`FirmwareHal`].
+/// Hardware peripherals shared between offline Wi-Fi config and online Rex sessions.
 struct HwCtx<'a> {
     display: &'a mut PicoCalcDisplay<'static>,
     kbd: &'a mut PicoCalcKeyboard<'static>,
     psram: &'a mut SharedPsram,
     sd: Option<&'a Rc<RefCell<SdCardStorage>>>,
+    wifi_ctrl: &'a mut cyw43::Control<'static>,
+    cfg: &'a mut PicoConfig,
+    net_status: &'a mut String,
+    reconnect_requested: bool,
+}
+
+/// Offline HAL used when Wi-Fi is not configured yet or connection failed,
+/// running the exact same `PicoRexApp` Wi-Fi configuration screen.
+struct OfflineConfigHal<'a, 'b> {
+    hw: &'a mut HwCtx<'b>,
+}
+
+impl<'a, 'b> PlatformHal for OfflineConfigHal<'a, 'b> {
+    type Display = PicoCalcDisplay<'static>;
+    type Psram = SharedPsram;
+
+    fn display_mut(&mut self) -> &mut Self::Display {
+        self.hw.display
+    }
+
+    fn psram_mut(&mut self) -> &mut Self::Psram {
+        self.hw.psram
+    }
+
+    fn header_label(&self) -> &str {
+        "Offline"
+    }
+
+    async fn poll_key(&mut self) -> Option<Key> {
+        if let Some(k) = self.hw.kbd.poll_key().await {
+            Some(k)
+        } else {
+            Timer::after(Duration::from_millis(15)).await;
+            None
+        }
+    }
+
+    async fn battery_pct(&mut self) -> Option<u8> {
+        self.hw.kbd.battery_pct().await
+    }
+
+    async fn control_rpc_raw(&mut self, _method: &str, _payload: &Value) -> Result<Value, ()> {
+        Err(())
+    }
+
+    async fn poll_control_event(&mut self) -> Result<bool, ()> {
+        Ok(false)
+    }
+
+    async fn open_data_stream(&mut self, _ticket: &str) -> Result<(), ()> {
+        Err(())
+    }
+
+    async fn close_data_stream(&mut self) {}
+
+    async fn poll_data_chunk(&mut self) -> Result<DataPoll, ()> {
+        Ok(DataPoll::None)
+    }
+
+    fn save_userdb(&mut self, bytes: &[u8]) -> bool {
+        self.hw
+            .sd
+            .map(|sd| sd.borrow_mut().save_userdb(bytes))
+            .unwrap_or(false)
+    }
+
+    fn load_config(&mut self) -> PicoConfig {
+        self.hw.cfg.clone()
+    }
+
+    fn save_config(&mut self, cfg: &PicoConfig) -> bool {
+        *self.hw.cfg = cfg.clone();
+        self.hw
+            .sd
+            .map(|sd| sd.borrow_mut().save_config(cfg))
+            .unwrap_or(false)
+    }
+
+    fn net_status_label(&self) -> String {
+        self.hw.net_status.clone()
+    }
+
+    fn storage_tag(&self) -> &str {
+        if self.hw.sd.is_some() { "SD" } else { "RAM" }
+    }
+
+    async fn scan_wifi(&mut self) -> Vec<WifiAp> {
+        scan_cyw43_aps(self.hw.wifi_ctrl).await
+    }
+
+    async fn apply_network_config(&mut self, cfg: &PicoConfig) -> Result<bool, String> {
+        if !cfg.has_wifi() {
+            return Err(String::from("Wi-Fi SSID cannot be empty"));
+        }
+        if !cfg.has_rex_target() {
+            return Err(String::from("Enter SSH Host (IP or IP:port)"));
+        }
+        *self.hw.cfg = cfg.clone();
+        self.hw.reconnect_requested = true;
+        Ok(true)
+    }
 }
 
 /// Thin RP2350 Embassy HAL implementing [`PlatformHal`] over the shared [`PicoRexApp`] core.
@@ -345,6 +435,42 @@ impl<'a, 'b, C: Read + Write, D: DataOpener> PlatformHal for FirmwareHal<'a, 'b,
             .map(|sd| sd.borrow_mut().save_userdb(bytes))
             .unwrap_or(false)
     }
+
+    fn load_config(&mut self) -> PicoConfig {
+        self.hw.cfg.clone()
+    }
+
+    fn save_config(&mut self, cfg: &PicoConfig) -> bool {
+        *self.hw.cfg = cfg.clone();
+        self.hw
+            .sd
+            .map(|sd| sd.borrow_mut().save_config(cfg))
+            .unwrap_or(false)
+    }
+
+    fn net_status_label(&self) -> String {
+        self.hw.net_status.clone()
+    }
+
+    fn storage_tag(&self) -> &str {
+        if self.hw.sd.is_some() { "SD" } else { "RAM" }
+    }
+
+    async fn scan_wifi(&mut self) -> Vec<WifiAp> {
+        scan_cyw43_aps(self.hw.wifi_ctrl).await
+    }
+
+    async fn apply_network_config(&mut self, cfg: &PicoConfig) -> Result<bool, String> {
+        if !cfg.has_wifi() {
+            return Err(String::from("Wi-Fi SSID cannot be empty"));
+        }
+        if !cfg.has_rex_target() {
+            return Err(String::from("Enter SSH Host (IP or IP:port)"));
+        }
+        *self.hw.cfg = cfg.clone();
+        self.hw.reconnect_requested = true;
+        Ok(true)
+    }
 }
 
 /// Runs the shared [`PicoRexApp`] over any already-connected control `WsClient` and `DataOpener`.
@@ -386,6 +512,18 @@ async fn run_rex_session<C, D>(
     app.shutdown(&mut hal).await;
 }
 
+/// Runs the shared `PicoRexApp` Wi-Fi & SSH configuration page offline until the user saves.
+async fn run_offline_wifi_config(
+    app: &mut PicoRexApp<FirmwareDictSource>,
+    hw: &mut HwCtx<'_>,
+    msg: &str,
+) {
+    hw.reconnect_requested = false;
+    let mut hal = OfflineConfigHal { hw };
+    app.init_wifi_config(&mut hal, msg, true);
+    while app.step(&mut hal).await {}
+}
+
 #[embassy_executor::main(executor = "embassy_rp::executor::Executor", entry = "cortex_m_rt::entry")]
 async fn main(spawner: Spawner) {
     unsafe {
@@ -403,7 +541,7 @@ async fn main(spawner: Spawner) {
 
     let mut renderer = StripRenderer::new();
     renderer.draw_picker(&mut display, "PICO-REX (RP2350)", "Booting hardware...", &[], 0);
-    renderer.draw_status_bar(&mut display, "Init I2C + PSRAM...", "libghostty-vt");
+    renderer.draw_status_bar(&mut display, "Init I2C + PSRAM + SD...", "libghostty-vt");
 
     // 2. Initialize STM32 I2C1 keyboard & backlight
     let i2c = I2c::new_async(p.I2C1, p.PIN_7, p.PIN_6, Irqs, PicoCalcKeyboard::i2c_config());
@@ -417,11 +555,16 @@ async fn main(spawner: Spawner) {
     let psram_mb = psram_raw.capacity() / (1024 * 1024);
     let mut psram = SharedPsram(Rc::new(RefCell::new(psram_raw)));
 
-    // 3b. Mount optional SPI0 TF card (GP16-GP19, GP22) + initialize Rime Pinyin IME
+    // 3b. Mount optional SPI0 TF card (GP16-GP19, GP22) + load runtime config & IME
     let sd_storage = SdCardStorage::try_mount(
         p.SPI0, p.PIN_16, p.PIN_17, p.PIN_18, p.PIN_19, p.PIN_22,
     )
     .map(|s| Rc::new(RefCell::new(s)));
+
+    let mut cfg = sd_storage
+        .as_ref()
+        .map(|sd| sd.borrow_mut().load_config())
+        .unwrap_or_default();
 
     let userdb = sd_storage
         .as_ref()
@@ -432,13 +575,16 @@ async fn main(spawner: Spawner) {
         .unwrap_or_else(|| UserDb::new(256));
 
     // Upper 4 MB of PSRAM (4 MB..8 MB): 4 KiB page cache (1024 slots) for TF card RIME.BIN
-    let ime = if let Some(sd_src) = sd_storage.as_ref().and_then(|sd| SdRimeSource::new(Rc::clone(sd))) {
+    let ime = if let Some(sd_src) =
+        sd_storage.as_ref().and_then(|sd| SdRimeSource::new(Rc::clone(sd)))
+    {
         let cached = PsramCachedDict::new(sd_src, psram.clone(), 4 * 1024 * 1024, 1024);
         if let Some(dict) = PrdbDict::open(FirmwareDictSource::SdCached(cached)) {
             PinyinIme::new(dict, userdb, "SD")
         } else {
-            let dict = PrdbDict::open(FirmwareDictSource::Builtin(SliceDictSource(BUILTIN_DICT_BYTES)))
-                .expect("built-in PRDB");
+            let dict =
+                PrdbDict::open(FirmwareDictSource::Builtin(SliceDictSource(BUILTIN_DICT_BYTES)))
+                    .expect("built-in PRDB");
             PinyinIme::new(dict, UserDb::new(256), "ROM")
         }
     } else {
@@ -454,7 +600,7 @@ async fn main(spawner: Spawner) {
         &[],
         0,
     );
-    renderer.draw_status_bar(&mut display, WIFI_SSID, "Wi-Fi init");
+    renderer.draw_status_bar(&mut display, "Initializing Wi-Fi...", "CYW43439");
 
     // 4. Initialize CYW43439 Wi-Fi on PIO0
     let fw = aligned_bytes!("../../poc/cyw43-firmware/43439A0.bin");
@@ -495,91 +641,163 @@ async fn main(spawner: Spawner) {
     );
     spawner.spawn(net_task(net_runner).unwrap());
 
-    if WIFI_SSID.is_empty() {
-        renderer.draw_picker(
-            &mut display,
-            "PICO-REX  NO WIFI CONFIG",
-            "Set PICO_REX_WIFI_SSID & PICO_REX_WIFI_PASS",
-            &[],
-            0,
-        );
-        renderer.draw_status_bar(&mut display, "Set env vars & reflash", "SSH or WS");
-        loop {
-            Timer::after(Duration::from_secs(1)).await;
-        }
-    }
-
-    // Join Wi-Fi network
-    loop {
-        renderer.draw_status_bar(&mut display, &format!("Join {WIFI_SSID}..."), "Wi-Fi");
-        if control
-            .join(WIFI_SSID, cyw43::JoinOptions::new(WIFI_PASS.as_bytes()))
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        Timer::after(Duration::from_secs(2)).await;
-    }
-
-    renderer.draw_status_bar(&mut display, "Waiting DHCP IPv4...", "Wi-Fi");
-    stack.wait_config_up().await;
-    let ip_str = stack
-        .config_v4()
-        .map(|c| format!("{}", c.address.address()))
-        .unwrap_or_else(|| String::from("0.0.0.0"));
-
     let mut app = PicoRexApp::new(ime, AppConfig::rp2350()).unwrap();
+    let mut joined_ssid = String::new();
+    let mut net_status = String::from("Not connected");
 
-    let use_ssh = !SSH_HOST.is_empty();
+    let mut tcp_rx = [0u8; 4096];
+    let mut tcp_tx = [0u8; 4096];
+    let mut ssh_in = [0u8; 4096];
+    let mut ssh_out = [0u8; 4096];
 
-    if use_ssh {
-        let endpoint = match parse_ipv4_endpoint_with_default_port(SSH_HOST, 22) {
-            Ok(ep) => ep,
-            Err(_) => {
-                renderer.draw_picker(&mut display, "BAD PICO_REX_SSH_HOST", SSH_HOST, &[], 0);
-                loop {
-                    Timer::after(Duration::from_secs(1)).await;
-                }
+    // Outer runtime Wi-Fi + Rex connection loop (fully reconfigurable on-device via `W`!)
+    loop {
+        if !cfg.has_wifi() || !cfg.has_rex_target() {
+            let mut hw = HwCtx {
+                display: &mut display,
+                kbd: &mut kbd,
+                psram: &mut psram,
+                sd: sd_storage.as_ref(),
+                wifi_ctrl: &mut control,
+                cfg: &mut cfg,
+                net_status: &mut net_status,
+                reconnect_requested: false,
+            };
+            run_offline_wifi_config(&mut app, &mut hw, "Set Wi-Fi & SSH host to connect").await;
+            continue;
+        }
+
+        // Join (or switch) Wi-Fi network if not yet joined to `cfg.wifi_ssid`
+        if joined_ssid != cfg.wifi_ssid || !stack.is_config_up() {
+            if !joined_ssid.is_empty() {
+                control.leave().await;
+                joined_ssid.clear();
             }
-        };
-
-        let ssh_key = if !SSH_KEY_INLINE.trim().is_empty() {
-            SSH_KEY_INLINE
-        } else {
-            SSH_KEY_FROM_FILE
-        };
-
-        let ssh_cfg = SshConfig {
-            user: SSH_USER,
-            pass: SSH_PASS,
-            key: ssh_key,
-            cmd: SSH_CMD,
-        };
-
-        let mut tcp_rx = [0u8; 4096];
-        let mut tcp_tx = [0u8; 4096];
-        let mut ssh_in = [0u8; 4096];
-        let mut ssh_out = [0u8; 4096];
-        let header = format!("SSH {SSH_USER}@{SSH_HOST}");
-
-        loop {
             renderer.draw_picker(
                 &mut display,
-                &format!("PICO-REX  {ip_str}"),
-                &format!("SSH {SSH_USER}@{SSH_HOST}..."),
+                "PICO-REX  WIFI",
+                &format!("Joining {}...", cfg.wifi_ssid),
                 &[],
                 0,
             );
-            renderer.draw_status_bar(&mut display, SSH_HOST, &format!("PSRAM {psram_mb}M"));
+            renderer.draw_status_bar(&mut display, &cfg.wifi_ssid, "Joining...");
+
+            let join_opts = if cfg.wifi_pass.is_empty() {
+                cyw43::JoinOptions::new_open()
+            } else {
+                cyw43::JoinOptions::new(cfg.wifi_pass.as_bytes())
+            };
+
+            let mut joined = false;
+            for _ in 0..2 {
+                if control.join(&cfg.wifi_ssid, join_opts.clone()).await.is_ok() {
+                    joined = true;
+                    break;
+                }
+                Timer::after(Duration::from_secs(1)).await;
+            }
+            if !joined {
+                net_status = String::from("Wi-Fi join failed");
+                let mut hw = HwCtx {
+                    display: &mut display,
+                    kbd: &mut kbd,
+                    psram: &mut psram,
+                    sd: sd_storage.as_ref(),
+                    wifi_ctrl: &mut control,
+                    cfg: &mut cfg,
+                    net_status: &mut net_status,
+                    reconnect_requested: false,
+                };
+                run_offline_wifi_config(&mut app, &mut hw, "Wi-Fi join failed! Check SSID/Pass")
+                    .await;
+                continue;
+            }
+            joined_ssid = cfg.wifi_ssid.clone();
+
+            renderer.draw_status_bar(&mut display, "Waiting DHCP IPv4...", &cfg.wifi_ssid);
+            if with_timeout(Duration::from_secs(12), stack.wait_config_up())
+                .await
+                .is_err()
+            {
+                net_status = String::from("DHCP timeout");
+                let mut hw = HwCtx {
+                    display: &mut display,
+                    kbd: &mut kbd,
+                    psram: &mut psram,
+                    sd: sd_storage.as_ref(),
+                    wifi_ctrl: &mut control,
+                    cfg: &mut cfg,
+                    net_status: &mut net_status,
+                    reconnect_requested: false,
+                };
+                run_offline_wifi_config(&mut app, &mut hw, "DHCP timeout! Try another Wi-Fi").await;
+                continue;
+            }
+        }
+
+        let ip_str = stack
+            .config_v4()
+            .map(|c| format!("{}", c.address.address()))
+            .unwrap_or_else(|| String::from("0.0.0.0"));
+        net_status = format!("{} ({})", cfg.wifi_ssid, ip_str);
+
+        let use_ssh = !cfg.ssh_host.trim().is_empty();
+        if use_ssh {
+            let Ok(endpoint) = parse_ipv4_endpoint_with_default_port(cfg.ssh_host.trim(), 22)
+            else {
+                let mut hw = HwCtx {
+                    display: &mut display,
+                    kbd: &mut kbd,
+                    psram: &mut psram,
+                    sd: sd_storage.as_ref(),
+                    wifi_ctrl: &mut control,
+                    cfg: &mut cfg,
+                    net_status: &mut net_status,
+                    reconnect_requested: false,
+                };
+                run_offline_wifi_config(&mut app, &mut hw, "Bad SSH Host (use IPv4 or IP:port)")
+                    .await;
+                continue;
+            };
+
+            let ssh_key = sd_storage
+                .as_ref()
+                .map(|sd| sd.borrow_mut().load_ssh_key())
+                .unwrap_or_default();
+
+            let ssh_user = cfg.ssh_user.clone();
+            let ssh_pass = cfg.ssh_pass.clone();
+            let ssh_host = cfg.ssh_host.clone();
+            let header = format!("SSH {ssh_user}@{ssh_host}");
+
+            renderer.draw_picker(
+                &mut display,
+                &format!("PICO-REX  {ip_str}"),
+                &format!("SSH {ssh_user}@{ssh_host}..."),
+                &[],
+                0,
+            );
+            renderer.draw_status_bar(&mut display, &ssh_host, &format!("PSRAM {psram_mb}M"));
 
             let mut hw = HwCtx {
                 display: &mut display,
                 kbd: &mut kbd,
                 psram: &mut psram,
                 sd: sd_storage.as_ref(),
+                wifi_ctrl: &mut control,
+                cfg: &mut cfg,
+                net_status: &mut net_status,
+                reconnect_requested: false,
             };
 
+            let ssh_cfg = SshConfig {
+                user: &ssh_user,
+                pass: &ssh_pass,
+                key: &ssh_key,
+                cmd: DEFAULT_DIAL_STDIO_CMD,
+            };
+
+            let mut connected_once = false;
             run_ssh_tunnel(
                 stack,
                 endpoint,
@@ -604,44 +822,55 @@ async fn main(spawner: Spawner) {
                     else {
                         return;
                     };
+                    connected_once = true;
                     let mut opener = SshDataOpener { tunnel: &tunnel };
                     run_rex_session(&mut app, &mut hw, &header, ctrl_ws, &mut opener).await;
                 },
             )
             .await;
 
-            Timer::after(Duration::from_secs(2)).await;
-        }
-    } else {
-        let endpoint = match parse_ipv4_endpoint_with_default_port(REX_SERVER, 7297) {
-            Ok(ep) => ep,
-            Err(_) => {
-                renderer.draw_picker(&mut display, "BAD REX_SERVER", REX_SERVER, &[], 0);
-                loop {
-                    Timer::after(Duration::from_secs(1)).await;
-                }
+            if hw.reconnect_requested {
+                // Force Wi-Fi re-check in case SSID/password changed
+                joined_ssid.clear();
+                continue;
             }
-        };
+            if !connected_once {
+                run_offline_wifi_config(&mut app, &mut hw, "SSH connect failed! Check settings")
+                    .await;
+                continue;
+            }
+        } else {
+            let ws_target = cfg.ws_server.clone();
+            let Ok(endpoint) = parse_ipv4_endpoint_with_default_port(ws_target.trim(), 7297) else {
+                let mut hw = HwCtx {
+                    display: &mut display,
+                    kbd: &mut kbd,
+                    psram: &mut psram,
+                    sd: sd_storage.as_ref(),
+                    wifi_ctrl: &mut control,
+                    cfg: &mut cfg,
+                    net_status: &mut net_status,
+                    reconnect_requested: false,
+                };
+                run_offline_wifi_config(&mut app, &mut hw, "Bad WS server (use IPv4:port)").await;
+                continue;
+            };
 
-        let mut ctrl_rx = [0u8; 4096];
-        let mut ctrl_tx = [0u8; 2048];
-        let header = format!("REX {REX_SERVER}");
-
-        loop {
+            let header = format!("REX {ws_target}");
             renderer.draw_picker(
                 &mut display,
                 &format!("PICO-REX  {ip_str}"),
-                &format!("Connecting {REX_SERVER}..."),
+                &format!("Connecting {ws_target}..."),
                 &[],
                 0,
             );
-            renderer.draw_status_bar(&mut display, REX_SERVER, &format!("PSRAM {psram_mb}M"));
+            renderer.draw_status_bar(&mut display, &ws_target, &format!("PSRAM {psram_mb}M"));
 
-            let ctrl_sock = TcpSocket::new(stack, &mut ctrl_rx, &mut ctrl_tx);
+            let ctrl_sock = TcpSocket::new(stack, &mut tcp_rx, &mut tcp_tx);
             let Ok(ctrl_ws) = WsClient::connect_tcp(
                 ctrl_sock,
                 endpoint,
-                REX_SERVER,
+                &ws_target,
                 CONTROL_PATH,
                 CONTROL_SUBPROTOCOL,
                 64 * 1024,
@@ -649,35 +878,52 @@ async fn main(spawner: Spawner) {
             )
             .await
             else {
-                Timer::after(Duration::from_secs(2)).await;
+                let mut hw = HwCtx {
+                    display: &mut display,
+                    kbd: &mut kbd,
+                    psram: &mut psram,
+                    sd: sd_storage.as_ref(),
+                    wifi_ctrl: &mut control,
+                    cfg: &mut cfg,
+                    net_status: &mut net_status,
+                    reconnect_requested: false,
+                };
+                run_offline_wifi_config(&mut app, &mut hw, "Connect failed! Check settings").await;
                 continue;
             };
 
-            // Note: Heap-allocated temporary TCP buffers for the fallback WS mode
-            // so opening/closing multiple panes in plain TCP mode reuses buffers cleanly.
             let mut hw = HwCtx {
                 display: &mut display,
                 kbd: &mut kbd,
                 psram: &mut psram,
                 sd: sd_storage.as_ref(),
+                wifi_ctrl: &mut control,
+                cfg: &mut cfg,
+                net_status: &mut net_status,
+                reconnect_requested: false,
             };
             let mut opener = HeapTcpDataOpener {
                 stack,
                 endpoint,
-                host_header: REX_SERVER,
+                host_header: ws_target,
             };
             run_rex_session(&mut app, &mut hw, &header, ctrl_ws, &mut opener).await;
-            Timer::after(Duration::from_secs(2)).await;
+
+            if hw.reconnect_requested {
+                joined_ssid.clear();
+                continue;
+            }
         }
+
+        Timer::after(Duration::from_secs(2)).await;
     }
 }
 
-/// Plain TCP fallback data opener that allocates its 9 KiB socket buffers per data
-/// connection and returns them on drop (only used when `PICO_REX_SSH_HOST` is unset).
+/// Plain TCP fallback data opener (only used when `ws_server` is configured and `ssh_host` is empty).
 struct HeapTcpDataOpener {
     stack: Stack<'static>,
     endpoint: IpEndpoint,
-    host_header: &'static str,
+    host_header: String,
 }
 
 impl DataOpener for HeapTcpDataOpener {
@@ -688,7 +934,7 @@ impl DataOpener for HeapTcpDataOpener {
         owned.connect(self.endpoint).await?;
         WsClient::connect_stream(
             owned,
-            self.host_header,
+            &self.host_header,
             DATA_PATH,
             DATA_SUBPROTOCOL,
             96 * 1024,
@@ -704,8 +950,6 @@ impl DataOpener for HeapTcpDataOpener {
 
 /// Self-contained TCP socket with heap-backed RX/TX buffers for plain TCP fallback.
 struct OwnedTcpSocket {
-    // Safety: `sock` borrows `rx` and `tx` which live at stable heap addresses
-    // in `Box`es dropped AFTER `sock` (struct fields drop in declaration order).
     sock: TcpSocket<'static>,
     _rx: alloc::boxed::Box<[u8; 8192]>,
     _tx: alloc::boxed::Box<[u8; 1024]>,

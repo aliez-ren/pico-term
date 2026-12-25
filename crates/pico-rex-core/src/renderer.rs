@@ -13,6 +13,10 @@
 
 use pico_rex_vt::{CursorInfo, CursorShape, RenderState, Rgb, VtError};
 
+use crate::config::{
+    ACTION_SAVE_CONNECT, ACTION_SCAN_WIFI, AP_LIST_START, FIELD_LABELS, FIELD_SSH_PASS,
+    WifiConfigState,
+};
 use crate::font::{
     is_grid_graphic, is_wide_char, lookup_glyph, lookup_terminal_glyph, measure_str_px,
 };
@@ -728,6 +732,179 @@ impl StripRenderer {
             let screen_y = (TERM_ORIGIN_Y + r * CELL_H) as u16;
             sink.push_strip(screen_y, LINE_H as u16, &self.buf);
         }
+    }
+
+    /// Renders the 8px-aligned Wi-Fi & Connection configuration page (`320x320`:
+    /// Row 0 header, Rows 1..38 form + scanned AP list, Row 39 status bar).
+    pub fn draw_wifi_config<D: DisplaySink>(
+        &mut self,
+        sink: &mut D,
+        state: &WifiConfigState,
+        net_status: &str,
+        storage_tag: &str,
+    ) {
+        let bg = Rgb { r: 14, g: 17, b: 24 }.to_rgb565();
+        let hdr_bg = Rgb { r: 28, g: 38, b: 60 }.to_rgb565();
+        let hdr_fg = Rgb { r: 140, g: 205, b: 255 }.to_rgb565();
+        let sel_bg = Rgb { r: 44, g: 92, b: 168 }.to_rgb565();
+        let edit_bg = Rgb { r: 34, g: 112, b: 84 }.to_rgb565();
+        let sel_fg = Rgb { r: 255, g: 255, b: 255 }.to_rgb565();
+        let label_fg = Rgb { r: 155, g: 175, b: 205 }.to_rgb565();
+        let val_fg = Rgb { r: 235, g: 240, b: 248 }.to_rgb565();
+        let dim_fg = Rgb { r: 118, g: 132, b: 156 }.to_rgb565();
+        let save_fg = Rgb { r: 110, g: 232, b: 165 }.to_rgb565();
+        let scan_fg = Rgb { r: 120, g: 210, b: 255 }.to_rgb565();
+        let warn_fg = Rgb { r: 245, g: 200, b: 108 }.to_rgb565();
+
+        // Row 0: Header
+        self.fill_strip(hdr_bg);
+        self.draw_ui_str("WIFI & CONNECTION CONFIG", 3, SCREEN_W - 2, hdr_fg, hdr_bg);
+        sink.push_strip(0, LINE_H as u16, &self.buf);
+
+        // Row 1: Current network status
+        self.fill_strip(bg);
+        let x = self.draw_ui_str("Status:", 4, SCREEN_W - 2, label_fg, bg);
+        self.draw_ui_str(net_status, x + 4, SCREEN_W - 2, scan_fg, bg);
+        sink.push_strip(LINE_H as u16, LINE_H as u16, &self.buf);
+
+        // Row 2: Thin horizontal divider
+        self.fill_strip(bg);
+        for px in 4..(SCREEN_W - 4) {
+            self.set_px(px, 3, Rgb { r: 42, g: 52, b: 72 }.to_rgb565());
+        }
+        sink.push_strip((2 * LINE_H) as u16, LINE_H as u16, &self.buf);
+
+        // Rows 3..7: 5 editable fields
+        for idx in 0..=FIELD_SSH_PASS {
+            let y = ((3 + idx) * LINE_H) as u16;
+            let is_sel = state.selected == idx;
+            let is_edit = is_sel && state.editing;
+            let rbg = if is_edit {
+                edit_bg
+            } else if is_sel {
+                sel_bg
+            } else {
+                bg
+            };
+            let lfg = if is_sel { sel_fg } else { label_fg };
+            let vfg = if is_sel { sel_fg } else { val_fg };
+            self.fill_strip(rbg);
+
+            let marker = if is_edit { "*" } else if is_sel { ">" } else { " " };
+            self.draw_ui_str(marker, 2, 12, lfg, rbg);
+            self.draw_ui_str(FIELD_LABELS[idx], 10, 74, lfg, rbg);
+            self.draw_ui_str(":", 74, 80, lfg, rbg);
+
+            let raw = state.field_value(idx);
+            let display_val: alloc::string::String = if raw.is_empty() && !is_edit {
+                alloc::string::String::from("(empty)")
+            } else if WifiConfigState::is_secret_field(idx) && !is_edit {
+                alloc::string::String::from("*").repeat(raw.chars().count().min(20))
+            } else if is_edit {
+                alloc::format!("{raw}_")
+            } else {
+                alloc::string::String::from(raw)
+            };
+            let val_col = if raw.is_empty() && !is_edit {
+                if is_sel {
+                    Rgb { r: 195, g: 215, b: 245 }.to_rgb565()
+                } else {
+                    dim_fg
+                }
+            } else {
+                vfg
+            };
+            self.draw_ui_str(&display_val, 82, SCREEN_W - 3, val_col, rbg);
+            sink.push_strip(y, LINE_H as u16, &self.buf);
+        }
+
+        // Row 8: [ Save & Connect ]
+        {
+            let is_sel = state.selected == ACTION_SAVE_CONNECT;
+            let rbg = if is_sel { sel_bg } else { bg };
+            let fg = if is_sel { sel_fg } else { save_fg };
+            self.fill_strip(rbg);
+            let marker = if is_sel { ">" } else { " " };
+            self.draw_ui_str(marker, 2, 12, fg, rbg);
+            self.draw_ui_str("[ Save & Connect ]", 12, SCREEN_W - 2, fg, rbg);
+            sink.push_strip((8 * LINE_H) as u16, LINE_H as u16, &self.buf);
+        }
+
+        // Row 9: [ Scan Wi-Fi Networks ]
+        {
+            let is_sel = state.selected == ACTION_SCAN_WIFI;
+            let rbg = if is_sel { sel_bg } else { bg };
+            let fg = if is_sel { sel_fg } else { scan_fg };
+            self.fill_strip(rbg);
+            let marker = if is_sel { ">" } else { " " };
+            self.draw_ui_str(marker, 2, 12, fg, rbg);
+            self.draw_ui_str("[ Scan Wi-Fi Networks ]", 12, SCREEN_W - 2, fg, rbg);
+            sink.push_strip((9 * LINE_H) as u16, LINE_H as u16, &self.buf);
+        }
+
+        // Row 10: Feedback / status message
+        self.fill_strip(bg);
+        if !state.status_msg.is_empty() {
+            self.draw_ui_str(&state.status_msg, 4, SCREEN_W - 2, warn_fg, bg);
+        }
+        sink.push_strip((10 * LINE_H) as u16, LINE_H as u16, &self.buf);
+
+        // Row 11: Nearby Wi-Fi section header
+        self.fill_strip(bg);
+        let ap_hdr = if state.scanned_aps.is_empty() {
+            "Nearby Wi-Fi: (select Scan above)"
+        } else {
+            "Nearby Wi-Fi (Enter to fill SSID):"
+        };
+        self.draw_ui_str(ap_hdr, 4, SCREEN_W - 2, dim_fg, bg);
+        sink.push_strip((11 * LINE_H) as u16, LINE_H as u16, &self.buf);
+
+        // Rows 12..39: up to 27 visible scanned AP rows
+        let ap_visible = 27usize;
+        let ap_sel = state.selected.checked_sub(AP_LIST_START);
+        let ap_scroll = match ap_sel {
+            Some(i) if i >= ap_visible => i - ap_visible + 1,
+            _ => 0,
+        };
+        for r in 0..ap_visible {
+            let y = ((12 + r) * LINE_H) as u16;
+            let ap_idx = ap_scroll + r;
+            if let Some(ap) = state.scanned_aps.get(ap_idx) {
+                let is_sel = ap_sel == Some(ap_idx);
+                let rbg = if is_sel { sel_bg } else { bg };
+                let fg = if is_sel { sel_fg } else { val_fg };
+                let rssi_fg = if is_sel {
+                    sel_fg
+                } else if ap.rssi >= -60 {
+                    save_fg
+                } else if ap.rssi >= -75 {
+                    warn_fg
+                } else {
+                    dim_fg
+                };
+                self.fill_strip(rbg);
+                let rssi_txt = alloc::format!("{}dBm", ap.rssi);
+                let rssi_w = measure_str_px(&rssi_txt);
+                let rssi_x = SCREEN_W.saturating_sub(rssi_w + 3);
+                let marker = if is_sel { ">" } else { " " };
+                self.draw_ui_str(marker, 4, 14, fg, rbg);
+                self.draw_ui_str(&ap.ssid, 14, rssi_x.saturating_sub(4), fg, rbg);
+                self.draw_ui_str(&rssi_txt, rssi_x, SCREEN_W - 2, rssi_fg, rbg);
+            } else {
+                self.fill_strip(bg);
+            }
+            sink.push_strip(y, LINE_H as u16, &self.buf);
+        }
+
+        // Row 39: Bottom 8px status bar
+        let left_hint = if state.editing {
+            "Type text  Ent:Next  Ctrl+U:Clr  Esc:Done"
+        } else if state.mandatory {
+            "Ent:Edit/Run  ↑↓:Move  (Save to connect)"
+        } else {
+            "Ent:Edit/Run  Esc:Back  ↑↓:Move"
+        };
+        self.draw_status_bar(sink, left_hint, storage_tag);
     }
 }
 

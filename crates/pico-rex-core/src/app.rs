@@ -12,6 +12,7 @@ use alloc::vec::Vec;
 use pico_rex_vt::{DirtyState, RenderState, Terminal, memory_stats};
 use serde_json::Value;
 
+use crate::config::{PicoConfig, WifiAp, WifiConfigAction, WifiConfigState};
 use crate::ime::{DictSource, ImeAction, PinyinIme};
 use crate::key::Key;
 use crate::protocol::{
@@ -73,6 +74,38 @@ pub trait PlatformHal {
 
     /// Persists updated `UserDb` binary bytes to TF card / host storage.
     fn save_userdb(&mut self, bytes: &[u8]) -> bool;
+
+    /// Loads saved Wi-Fi & Rex connection configuration from TF card / host disk.
+    fn load_config(&mut self) -> PicoConfig {
+        PicoConfig::default()
+    }
+
+    /// Saves Wi-Fi & Rex connection configuration to TF card / host disk.
+    fn save_config(&mut self, _cfg: &PicoConfig) -> bool {
+        false
+    }
+
+    /// Human-readable current Wi-Fi / network status shown on the config screen.
+    fn net_status_label(&self) -> String {
+        String::from("Connected")
+    }
+
+    /// Storage indicator shown in the bottom-right of the config screen (`"SD"`, `"Disk"`, `"RAM"`).
+    fn storage_tag(&self) -> &str {
+        "RAM"
+    }
+
+    /// Scans nearby Wi-Fi networks (CYW43439 on RP2350, host Wi-Fi on simulator).
+    async fn scan_wifi(&mut self) -> Vec<WifiAp> {
+        Vec::new()
+    }
+
+    /// Applies updated Wi-Fi / Rex configuration. Returns `Ok(true)` if the caller should
+    /// reconnect the Rex session with the new settings, `Ok(false)` to stay on the current
+    /// connection, or `Err(msg)` to display an error on the config screen.
+    async fn apply_network_config(&mut self, _cfg: &PicoConfig) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 /// Platform memory limits for `PicoRexApp` (defaults match PicoCalc hardware constraints).
@@ -216,6 +249,7 @@ enum AppMode {
     Picker {
         status: String,
     },
+    WifiConfig(WifiConfigState),
     Terminal {
         pane: PaneEntry,
         assembler: Option<SnapshotAssembler>,
@@ -363,6 +397,21 @@ impl<D: DictSource> PicoRexApp<D> {
         let mut new_panes = Vec::new();
         extract_panes_from_view(&view, &mut new_panes);
         new_panes.into_iter().next().ok_or(())
+    }
+
+    /// Initializes the app directly on the Wi-Fi & Connection configuration page
+    /// (used when Wi-Fi is not yet configured or offline, without needing a Rex connection).
+    pub fn init_wifi_config<H: PlatformHal>(
+        &mut self,
+        hal: &mut H,
+        status_msg: impl Into<String>,
+        mandatory: bool,
+    ) {
+        self.ime.clear();
+        self.ime_bar_dirty = false;
+        let cfg = hal.load_config();
+        self.mode = AppMode::WifiConfig(WifiConfigState::new(cfg, status_msg, mandatory));
+        self.need_full_redraw = true;
     }
 
     /// Runs `session.bootstrap` once per control connection and loads the initial session tree.
@@ -523,7 +572,7 @@ impl<D: DictSource> PicoRexApp<D> {
         );
         self.renderer.draw_status_bar(
             hal.display_mut(),
-            "Ent:Open F2-10:Jump ←→:Fold",
+            "Ent:Open W:WiFi F2-10:Sw",
             &right,
         );
     }
@@ -612,11 +661,103 @@ impl<D: DictSource> PicoRexApp<D> {
     }
 
     /// Executes one frame/tick of the application loop.
-    /// Returns `true` to continue running, or `false` if the control connection dropped.
+    /// Returns `true` to continue running, or `false` if the control connection dropped
+    /// or a reconnect was requested after saving new Wi-Fi/SSH settings.
     pub async fn step<H: PlatformHal>(&mut self, hal: &mut H) -> bool {
         match &self.mode {
             AppMode::Picker { .. } => self.step_picker(hal).await,
+            AppMode::WifiConfig(_) => self.step_wifi_config(hal).await,
             AppMode::Terminal { .. } => self.step_terminal(hal).await,
+        }
+    }
+
+    async fn step_wifi_config<H: PlatformHal>(&mut self, hal: &mut H) -> bool {
+        let mut pending_action = WifiConfigAction::None;
+        while let Some(key) = hal.poll_key().await {
+            if let AppMode::WifiConfig(st) = &mut self.mode {
+                match st.handle_key(key) {
+                    WifiConfigAction::None => {}
+                    WifiConfigAction::Redraw => self.need_full_redraw = true,
+                    other => {
+                        pending_action = other;
+                        break;
+                    }
+                }
+            }
+        }
+
+        match pending_action {
+            WifiConfigAction::Back => {
+                self.mode = AppMode::Picker {
+                    status: String::from("Press Enter to create shell"),
+                };
+                self.need_full_redraw = true;
+                return true;
+            }
+            WifiConfigAction::ScanWifi => {
+                if let AppMode::WifiConfig(st) = &mut self.mode {
+                    st.status_msg = String::from("Scanning Wi-Fi...");
+                }
+                self.draw_wifi_config_screen(hal);
+                let aps = hal.scan_wifi().await;
+                if let AppMode::WifiConfig(st) = &mut self.mode {
+                    st.set_scanned_aps(aps);
+                }
+                self.need_full_redraw = true;
+            }
+            WifiConfigAction::SaveAndConnect => {
+                let cfg = match &self.mode {
+                    AppMode::WifiConfig(st) => st.cfg.clone(),
+                    _ => return true,
+                };
+                let saved = hal.save_config(&cfg);
+                if let AppMode::WifiConfig(st) = &mut self.mode {
+                    st.status_msg = if saved {
+                        String::from("Saved! Connecting...")
+                    } else {
+                        String::from("Saved (RAM). Connecting...")
+                    };
+                }
+                self.draw_wifi_config_screen(hal);
+                match hal.apply_network_config(&cfg).await {
+                    Ok(true) => {
+                        // Signal outer runner to reconnect with the newly saved config!
+                        return false;
+                    }
+                    Ok(false) => {
+                        if let AppMode::WifiConfig(st) = &mut self.mode {
+                            st.status_msg = if saved {
+                                String::from("Saved to config!")
+                            } else {
+                                String::from("Updated in RAM")
+                            };
+                        }
+                        self.need_full_redraw = true;
+                    }
+                    Err(msg) => {
+                        if let AppMode::WifiConfig(st) = &mut self.mode {
+                            st.status_msg = msg;
+                        }
+                        self.need_full_redraw = true;
+                    }
+                }
+            }
+            WifiConfigAction::None | WifiConfigAction::Redraw => {}
+        }
+
+        if self.need_full_redraw {
+            self.draw_wifi_config_screen(hal);
+            self.need_full_redraw = false;
+        }
+        true
+    }
+
+    fn draw_wifi_config_screen<H: PlatformHal>(&mut self, hal: &mut H) {
+        let net_status = hal.net_status_label();
+        let storage_tag = hal.storage_tag().to_string();
+        if let AppMode::WifiConfig(st) = &self.mode {
+            self.renderer
+                .draw_wifi_config(hal.display_mut(), st, &net_status, &storage_tag);
         }
     }
 
@@ -643,6 +784,16 @@ impl<D: DictSource> PicoRexApp<D> {
                     if self.tree.handle_right() {
                         self.need_full_redraw = true;
                     }
+                }
+                Key::Char('w') | Key::Char('W') => {
+                    let cfg = hal.load_config();
+                    self.mode = AppMode::WifiConfig(WifiConfigState::new(
+                        cfg,
+                        "Edit Wi-Fi / SSH & Save",
+                        false,
+                    ));
+                    self.need_full_redraw = true;
+                    return true;
                 }
                 Key::Char('r') | Key::Char('R') => match Self::fetch_sessions(hal).await {
                     Ok(sessions) => {

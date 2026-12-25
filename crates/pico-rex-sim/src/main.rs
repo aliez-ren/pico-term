@@ -28,6 +28,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use minifb::{Key as FbKey, KeyRepeat, Scale, Window, WindowOptions};
 use crate::chassis::{PicoCalcChassis, WIN_H, WIN_W};
 use pico_rex_core::app::{AppConfig, DataPoll, PicoRexApp, PlatformHal};
+use pico_rex_core::config::{PicoConfig, WifiAp};
 use pico_rex_core::ime::{
     BUILTIN_DICT_BYTES, DictSource, ImeAction, PinyinIme, PrdbDict, PsramCachedDict,
     SliceDictSource, UserDb,
@@ -918,6 +919,38 @@ fn default_userdb_path() -> Option<PathBuf> {
     env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/pico-rex/userdb.bin"))
 }
 
+fn default_config_path() -> Option<PathBuf> {
+    env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/pico-rex/config.json"))
+}
+
+/// Best-effort host Wi-Fi query for the macOS simulator (fast & non-fatal).
+fn scan_host_wifi() -> Vec<WifiAp> {
+    let mut aps = Vec::new();
+    for iface in ["en0", "en1"] {
+        if let Ok(out) = Command::new("networksetup")
+            .args(["-getairportnetwork", iface])
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(ssid) = text
+                    .trim()
+                    .strip_prefix("Current Wi-Fi Network:")
+                    .map(str::trim)
+                {
+                    if !ssid.is_empty() && !aps.iter().any(|a: &WifiAp| a.ssid == ssid) {
+                        aps.push(WifiAp {
+                            ssid: ssid.to_string(),
+                            rssi: -45,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    aps
+}
+
 fn load_sim_ime(
     psram: SharedMockPsram,
     dict_override: Option<&str>,
@@ -991,6 +1024,7 @@ struct SimHal {
     data_rx: Option<Receiver<DataEvent>>,
     data_handle: Option<DataStreamHandle>,
     userdb_path: Option<PathBuf>,
+    config_path: Option<PathBuf>,
 }
 
 impl SimHal {
@@ -998,6 +1032,7 @@ impl SimHal {
         ep: EndpointSpec,
         psram: SharedMockPsram,
         userdb_path: Option<PathBuf>,
+        config_path: Option<PathBuf>,
     ) -> Result<Self, String> {
         let label = ep.display_label();
         let ctrl = ControlClient::connect_raw(&ep)?;
@@ -1011,6 +1046,7 @@ impl SimHal {
             data_rx: None,
             data_handle: None,
             userdb_path,
+            config_path,
         })
     }
 
@@ -1086,6 +1122,45 @@ impl PlatformHal for SimHal {
             let _ = fs::create_dir_all(parent);
         }
         fs::write(p, bytes).is_ok()
+    }
+
+    fn load_config(&mut self) -> PicoConfig {
+        self.config_path
+            .as_ref()
+            .and_then(|p| fs::read(p).ok())
+            .map(|b| PicoConfig::from_json_bytes(&b))
+            .unwrap_or_default()
+    }
+
+    fn save_config(&mut self, cfg: &PicoConfig) -> bool {
+        let Some(p) = self.config_path.as_ref() else {
+            return false;
+        };
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let bytes = cfg.to_json_bytes();
+        fs::write(p, bytes).is_ok()
+    }
+
+    fn net_status_label(&self) -> String {
+        format!("Host ({})", self.label)
+    }
+
+    fn storage_tag(&self) -> &str {
+        if self.config_path.is_some() {
+            "Disk"
+        } else {
+            "RAM"
+        }
+    }
+
+    async fn scan_wifi(&mut self) -> Vec<WifiAp> {
+        scan_host_wifi()
+    }
+
+    async fn apply_network_config(&mut self, _cfg: &PicoConfig) -> Result<bool, String> {
+        Ok(false)
     }
 }
 
@@ -1335,7 +1410,7 @@ fn run_gui(
     let mut last_os_caps = macos_capslock_flag();
 
     if let Some(ep) = endpoint {
-        let mut hal = SimHal::connect(ep, psram, ime_userdb)?;
+        let mut hal = SimHal::connect(ep, psram, ime_userdb, default_config_path())?;
         let mut app = PicoRexApp::new(ime, AppConfig::default())
             .map_err(|_| String::from("init PicoRexApp"))?;
         block_on_ready(app.init(&mut hal)).map_err(|_| String::from("bootstrap Rex session"))?;
@@ -1498,7 +1573,7 @@ fn render_demo_chassis_ppm(path: &str, ime_dict: Option<&str>) -> Result<(), Str
 fn render_tree_chassis_ppm(ep: &EndpointSpec, path: &str) -> Result<(), String> {
     let psram = SharedMockPsram(Rc::new(RefCell::new(MockPsram::new(PICOCALC_PSRAM_BYTES))));
     let ime = load_sim_ime(psram.clone(), None, None);
-    let mut hal = SimHal::connect(ep.clone(), psram, None)?;
+    let mut hal = SimHal::connect(ep.clone(), psram, None, default_config_path())?;
     let mut app =
         PicoRexApp::new(ime, AppConfig::default()).map_err(|_| String::from("init app"))?;
     block_on_ready(app.init(&mut hal)).map_err(|_| String::from("bootstrap Rex"))?;
@@ -1512,6 +1587,26 @@ fn render_tree_chassis_ppm(ep: &EndpointSpec, path: &str) -> Result<(), String> 
     Ok(())
 }
 
+fn render_wifi_chassis_ppm(ep: &EndpointSpec, path: &str) -> Result<(), String> {
+    let psram = SharedMockPsram(Rc::new(RefCell::new(MockPsram::new(PICOCALC_PSRAM_BYTES))));
+    let ime = load_sim_ime(psram.clone(), None, None);
+    let mut hal = SimHal::connect(ep.clone(), psram, None, default_config_path())?;
+    let mut app =
+        PicoRexApp::new(ime, AppConfig::default()).map_err(|_| String::from("init app"))?;
+    block_on_ready(app.init(&mut hal)).map_err(|_| String::from("bootstrap Rex"))?;
+    hal.push_keys(vec![Key::Char('w')]);
+    let _ = block_on_ready(app.step(&mut hal));
+    let _ = block_on_ready(app.step(&mut hal));
+
+    let mut ch = PicoCalcChassis::new();
+    let now = Instant::now();
+    ch.flash_key(FbKey::W, now);
+    ch.compose(&hal.display.argb, now);
+    ch.save_ppm(path).map_err(|e| format!("save {path}: {e}"))?;
+    println!("[wifi-ppm] saved {WIN_W}x{WIN_H} live PicoRexApp Wi-Fi config preview to {path}");
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mut url: Option<String> = None;
@@ -1519,6 +1614,7 @@ fn main() {
     let mut ppm_out: Option<String> = None;
     let mut demo_ppm: Option<String> = None;
     let mut tree_ppm: Option<String> = None;
+    let mut wifi_ppm: Option<String> = None;
     let mut ime_dict: Option<String> = None;
     let mut ime_userdb: Option<PathBuf> = default_userdb_path();
     let mut bare = false;
@@ -1545,6 +1641,10 @@ fn main() {
                 i += 1;
                 tree_ppm = args.get(i).cloned();
             }
+            "--wifi-ppm" => {
+                i += 1;
+                wifi_ppm = args.get(i).cloned();
+            }
             "--ime-dict" => {
                 i += 1;
                 ime_dict = args.get(i).cloned();
@@ -1559,7 +1659,10 @@ fn main() {
         i += 1;
     }
 
-    let res = if let Some(path) = tree_ppm {
+    let res = if let Some(path) = wifi_ppm {
+        let raw = url.unwrap_or_else(|| "local".into());
+        EndpointSpec::parse(&raw).and_then(|ep| render_wifi_chassis_ppm(&ep, &path))
+    } else if let Some(path) = tree_ppm {
         let raw = url.unwrap_or_else(|| "local".into());
         EndpointSpec::parse(&raw).and_then(|ep| render_tree_chassis_ppm(&ep, &path))
     } else if let Some(path) = demo_ppm {

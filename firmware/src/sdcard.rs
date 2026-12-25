@@ -12,6 +12,7 @@
 //! - `/PICO-REX/USERDB.BIN` (persistent user frequency & learned phrases, PRUD v1)
 
 use alloc::rc::Rc;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
@@ -24,6 +25,7 @@ use embedded_hal_bus::spi::ExclusiveDevice;
 use embedded_sdmmc::{
     Mode, RawDirectory, RawFile, RawVolume, SdCard, TimeSource, Timestamp, VolumeIdx, VolumeManager,
 };
+use pico_rex_core::config::PicoConfig;
 use pico_rex_core::ime::DictSource;
 
 type SdSpiDev = ExclusiveDevice<Spi<'static, SPI0, Blocking>, Output<'static>, Delay>;
@@ -175,9 +177,50 @@ impl SdCardStorage {
 
     /// Persists `UserDb` binary bytes to `/PICO-REX/USERDB.BIN`.
     pub fn save_userdb(&mut self, data: &[u8]) -> bool {
+        self.write_small_file("USERDB.BIN", data)
+    }
+
+    /// Loads `/PICO-REX/CONFIG.JSON` (Wi-Fi & Rex SSH configuration).
+    pub fn load_config(&mut self) -> PicoConfig {
+        let bytes = self.read_small_file("CONFIG.JSON", 8 * 1024);
+        PicoConfig::from_json_bytes(&bytes)
+    }
+
+    /// Saves `/PICO-REX/CONFIG.JSON` (Wi-Fi & Rex SSH configuration).
+    pub fn save_config(&mut self, cfg: &PicoConfig) -> bool {
+        let bytes = cfg.to_json_bytes();
+        self.write_small_file("CONFIG.JSON", &bytes)
+    }
+
+    /// Loads optional OpenSSH Ed25519 private key from `/PICO-REX/ID_ED25519`.
+    pub fn load_ssh_key(&mut self) -> String {
+        let bytes = self.read_small_file("ID_ED25519", 4 * 1024);
+        String::from_utf8(bytes).unwrap_or_default()
+    }
+
+    fn read_small_file(&mut self, name: &str, max_bytes: usize) -> Vec<u8> {
+        let Ok(file) = self.mgr.open_file_in_dir(self.app_dir, name, Mode::ReadOnly) else {
+            return Vec::new();
+        };
+        let len = (self.mgr.file_length(file).unwrap_or(0) as usize).min(max_bytes);
+        let mut buf = alloc::vec![0u8; len];
+        let mut done = 0usize;
+        while done < len {
+            match self.mgr.read(file, &mut buf[done..]) {
+                Ok(0) => break,
+                Ok(n) => done += n,
+                Err(_) => break,
+            }
+        }
+        buf.truncate(done);
+        let _ = self.mgr.close_file(file);
+        buf
+    }
+
+    fn write_small_file(&mut self, name: &str, data: &[u8]) -> bool {
         let Ok(file) = self.mgr.open_file_in_dir(
             self.app_dir,
-            "USERDB.BIN",
+            name,
             Mode::ReadWriteCreateOrTruncate,
         ) else {
             return false;

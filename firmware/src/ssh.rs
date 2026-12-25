@@ -5,7 +5,9 @@
 //! WebSockets — matching official Rex SSH transport without needing `--allow-anonymous`
 //! or any plain HTTP listener on the host.
 
-use embassy_futures::select::select3;
+use core::cell::Cell;
+
+use embassy_futures::select::{Either3, select3};
 use embassy_net::tcp::TcpSocket;
 use embassy_net::{IpEndpoint, Stack};
 use embassy_rp::clocks::RoscRng;
@@ -16,6 +18,46 @@ use sunset::{CliEvent, SignKey};
 use sunset_async::{ChanInOut, ProgressHolder, SSHClient};
 
 use crate::ws_client::NetError;
+
+/// Exact connection stage failure reported back to the Server Config UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SshFailReason {
+    MissingUser,
+    TcpTimeout,
+    TcpRefused,
+    KeyParseFailed,
+    NoCredentials,
+    AuthRejected,
+    AuthTimeout,
+    Disconnected,
+    ChannelTimeout,
+    ChannelFailed,
+    WsHandshakeTimeout,
+    WsHandshakeFailed,
+    RexHelloFailed,
+    RexBootstrapFailed,
+}
+
+impl SshFailReason {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::MissingUser => "SSH: username is empty",
+            Self::TcpTimeout => "SSH: TCP connect timeout",
+            Self::TcpRefused => "SSH: TCP connect refused",
+            Self::KeyParseFailed => "SSH: invalid SSH.KEY format",
+            Self::NoCredentials => "SSH: set SSH Pass or SSH.KEY",
+            Self::AuthRejected => "SSH: auth rejected (user/pass/key)",
+            Self::AuthTimeout => "SSH: handshake/auth timeout",
+            Self::Disconnected => "SSH: peer disconnected",
+            Self::ChannelTimeout => "SSH: dial-stdio channel timeout",
+            Self::ChannelFailed => "SSH: exec rex dial-stdio failed",
+            Self::WsHandshakeTimeout => "SSH: rex WS handshake timeout",
+            Self::WsHandshakeFailed => "SSH: rex not running or bad WS",
+            Self::RexHelloFailed => "SSH: rex control hello failed",
+            Self::RexBootstrapFailed => "SSH: rex session bootstrap failed",
+        }
+    }
+}
 
 /// Custom `getrandom` backend backed by RP2350's hardware ring oscillator RNG.
 #[unsafe(no_mangle)]
@@ -60,10 +102,9 @@ impl<'c, 'buf> SshTunnel<'c, 'buf> {
     /// encrypted SSH connection.
     pub async fn open_dial_stdio(&self) -> Result<ChanInOut<'c>, NetError> {
         self.session_opened.reset();
-        let (io, _stderr) = self
-            .client
-            .open_session_nopty()
+        let (io, _stderr) = with_timeout(Duration::from_secs(10), self.client.open_session_nopty())
             .await
+            .map_err(|_| NetError::Timeout)?
             .map_err(|_| NetError::Connect)?;
         with_timeout(Duration::from_secs(10), self.session_opened.wait())
             .await
@@ -84,18 +125,20 @@ pub async fn run_ssh_tunnel<'buf, F>(
     ssh_in_buf: &'buf mut [u8],
     ssh_out_buf: &'buf mut [u8],
     app: F,
-) where
-    F: AsyncFnOnce(SshTunnel<'_, 'buf>),
+) -> Result<(), SshFailReason>
+where
+    F: AsyncFnOnce(SshTunnel<'_, 'buf>) -> Result<(), SshFailReason>,
 {
+    if cfg.user.is_empty() {
+        return Err(SshFailReason::MissingUser);
+    }
+
     let mut sock = TcpSocket::new(stack, tcp_rx_buf, tcp_tx_buf);
     sock.set_timeout(Some(Duration::from_secs(30)));
-    if with_timeout(Duration::from_secs(10), sock.connect(endpoint))
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .is_none()
-    {
-        return;
+    match with_timeout(Duration::from_secs(10), sock.connect(endpoint)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => return Err(SshFailReason::TcpRefused),
+        Err(_) => return Err(SshFailReason::TcpTimeout),
     }
 
     let (mut tcp_rx, mut tcp_tx) = sock.split();
@@ -103,60 +146,98 @@ pub async fn run_ssh_tunnel<'buf, F>(
     let auth_ready = Signal::<NoopRawMutex, ()>::new();
     let session_opened = Signal::<NoopRawMutex, ()>::new();
 
+    let authenticated = Cell::new(false);
+    let pubkey_tried = Cell::new(false);
+    let pass_tried = Cell::new(false);
+    let key_parse_failed = Cell::new(false);
+    let fail_reason = Cell::new(None::<SshFailReason>);
+
+    let set_fail = |r: SshFailReason| {
+        if fail_reason.get().is_none() {
+            fail_reason.set(Some(r));
+        }
+    };
+
+    let classify_disconnect = || {
+        if authenticated.get() {
+            SshFailReason::Disconnected
+        } else if key_parse_failed.get() && !pass_tried.get() {
+            SshFailReason::KeyParseFailed
+        } else if pubkey_tried.get() || pass_tried.get() {
+            SshFailReason::AuthRejected
+        } else if cfg.pass.is_empty() && cfg.key.trim().is_empty() {
+            SshFailReason::NoCredentials
+        } else {
+            SshFailReason::Disconnected
+        }
+    };
+
     let ssh_io = async {
         let _ = client.run(&mut tcp_rx, &mut tcp_tx).await;
     };
 
     let ssh_events = async {
-        let mut pubkey_tried = false;
-        let mut pass_tried = false;
         loop {
             let mut ph = ProgressHolder::new();
             match client.progress(&mut ph).await {
                 Ok(CliEvent::Hostkey(r)) => {
                     if r.accept().is_err() {
+                        set_fail(SshFailReason::Disconnected);
                         return;
                     }
                 }
                 Ok(CliEvent::Username(r)) => {
                     if r.username(cfg.user).is_err() {
+                        set_fail(SshFailReason::Disconnected);
                         return;
                     }
                 }
                 Ok(CliEvent::Pubkey(r)) => {
-                    if !pubkey_tried && !cfg.key.trim().is_empty() {
-                        pubkey_tried = true;
-                        if let Ok(sign_key) = SignKey::from_openssh(cfg.key.trim()) {
-                            if r.pubkey(sign_key).is_err() {
-                                return;
+                    if !pubkey_tried.get() && !cfg.key.trim().is_empty() {
+                        pubkey_tried.set(true);
+                        match SignKey::from_openssh(cfg.key.trim()) {
+                            Ok(sign_key) => {
+                                if r.pubkey(sign_key).is_err() {
+                                    set_fail(SshFailReason::AuthRejected);
+                                    return;
+                                }
+                                continue;
                             }
-                            continue;
+                            Err(_) => {
+                                key_parse_failed.set(true);
+                            }
                         }
                     }
                     if r.skip().is_err() {
+                        set_fail(classify_disconnect());
                         return;
                     }
                 }
                 Ok(CliEvent::Password(r)) => {
-                    if !pass_tried && !cfg.pass.is_empty() {
-                        pass_tried = true;
+                    if !pass_tried.get() && !cfg.pass.is_empty() {
+                        pass_tried.set(true);
                         if r.password(cfg.pass).is_err() {
+                            set_fail(SshFailReason::AuthRejected);
                             return;
                         }
                     } else if r.skip().is_err() {
+                        set_fail(classify_disconnect());
                         return;
                     }
                 }
                 Ok(CliEvent::Authenticated) => {
+                    authenticated.set(true);
                     auth_ready.signal(());
                 }
                 Ok(CliEvent::SessionOpened(mut opener)) => {
                     if opener.exec(cfg.cmd).is_err() {
+                        set_fail(SshFailReason::ChannelFailed);
                         return;
                     }
                     session_opened.signal(());
                 }
                 Ok(CliEvent::Defunct) | Ok(CliEvent::Disconnected(_)) | Err(_) => {
+                    set_fail(classify_disconnect());
                     return;
                 }
                 Ok(_) => {}
@@ -169,14 +250,19 @@ pub async fn run_ssh_tunnel<'buf, F>(
             .await
             .is_err()
         {
-            return;
+            return Err(SshFailReason::AuthTimeout);
         }
         let tunnel = SshTunnel {
             client: &client,
             session_opened: &session_opened,
         };
-        app(tunnel).await;
+        app(tunnel).await
     };
 
-    let _ = select3(ssh_io, ssh_events, app_fut).await;
+    match select3(ssh_io, ssh_events, app_fut).await {
+        Either3::Third(res) => res,
+        Either3::First(()) | Either3::Second(()) => {
+            Err(fail_reason.get().unwrap_or_else(classify_disconnect))
+        }
+    }
 }

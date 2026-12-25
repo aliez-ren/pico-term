@@ -5,7 +5,7 @@
 use alloc::vec::Vec;
 use embassy_net::tcp::TcpSocket;
 use embassy_net::{IpAddress, IpEndpoint, Ipv4Address};
-use embassy_time::{Duration, with_timeout};
+use embassy_time::{Duration, Instant, with_timeout};
 use embedded_io_async::{Read, Write};
 use pico_rex_core::ws::{
     WsDecoder, WsMessage, build_upgrade_request, encode_binary, encode_close, encode_pong,
@@ -16,10 +16,27 @@ use pico_rex_core::ws::{
 pub enum NetError {
     BadAddress,
     Connect,
+    ConnectTimeout,
     Handshake,
+    HandshakeTimeout,
     Io,
     Protocol,
     Timeout,
+}
+
+impl NetError {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::BadAddress => "WS: bad IPv4/port",
+            Self::Connect => "WS: TCP connect refused",
+            Self::ConnectTimeout => "WS: TCP connect timeout",
+            Self::Handshake => "WS: HTTP 101 handshake failed",
+            Self::HandshakeTimeout => "WS: HTTP 101 handshake timeout",
+            Self::Io => "WS: network I/O error",
+            Self::Protocol => "WS: frame protocol error",
+            Self::Timeout => "WS: read/write timeout",
+        }
+    }
 }
 
 /// Parses `"192.168.1.50:7297"` or `"192.168.1.50"` (using `default_port`) into an `IpEndpoint`.
@@ -65,7 +82,7 @@ impl<'a> WsClient<TcpSocket<'a>> {
         sock.set_timeout(Some(Duration::from_secs(15)));
         with_timeout(Duration::from_secs(8), sock.connect(endpoint))
             .await
-            .map_err(|_| NetError::Timeout)?
+            .map_err(|_| NetError::ConnectTimeout)?
             .map_err(|_| NetError::Connect)?;
         Self::connect_stream(sock, host_header, path, subprotocol, max_frame_bytes, seed).await
     }
@@ -90,18 +107,26 @@ impl<S: Read + Write> WsClient<S> {
         }
 
         let req = build_upgrade_request(host_header, path, subprotocol, &nonce);
-        stream
-            .write_all(req.as_bytes())
+        with_timeout(Duration::from_secs(10), stream.write_all(req.as_bytes()))
             .await
+            .map_err(|_| NetError::HandshakeTimeout)?
             .map_err(|_| NetError::Io)?;
-        stream.flush().await.map_err(|_| NetError::Io)?;
+        with_timeout(Duration::from_secs(10), stream.flush())
+            .await
+            .map_err(|_| NetError::HandshakeTimeout)?
+            .map_err(|_| NetError::Io)?;
 
         let mut resp_buf = Vec::new();
         let mut tmp = [0u8; 256];
+        let deadline = Instant::now() + Duration::from_secs(10);
         let leftover = loop {
-            let n = with_timeout(Duration::from_secs(10), stream.read(&mut tmp))
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(NetError::HandshakeTimeout);
+            }
+            let n = with_timeout(deadline - now, stream.read(&mut tmp))
                 .await
-                .map_err(|_| NetError::Timeout)?
+                .map_err(|_| NetError::HandshakeTimeout)?
                 .map_err(|_| NetError::Io)?;
             if n == 0 {
                 return Err(NetError::Handshake);
@@ -142,41 +167,62 @@ impl<S: Read + Write> WsClient<S> {
     pub async fn send_text(&mut self, text: &str) -> Result<(), NetError> {
         let mask = self.next_mask();
         let frame = encode_text(text, mask);
-        self.stream.write_all(&frame).await.map_err(|_| NetError::Io)?;
-        self.stream.flush().await.map_err(|_| NetError::Io)
+        with_timeout(Duration::from_secs(10), self.stream.write_all(&frame))
+            .await
+            .map_err(|_| NetError::Timeout)?
+            .map_err(|_| NetError::Io)?;
+        with_timeout(Duration::from_secs(10), self.stream.flush())
+            .await
+            .map_err(|_| NetError::Timeout)?
+            .map_err(|_| NetError::Io)
     }
 
     pub async fn send_binary(&mut self, data: &[u8]) -> Result<(), NetError> {
         let mask = self.next_mask();
         let frame = encode_binary(data, mask);
-        self.stream.write_all(&frame).await.map_err(|_| NetError::Io)?;
-        self.stream.flush().await.map_err(|_| NetError::Io)
+        with_timeout(Duration::from_secs(10), self.stream.write_all(&frame))
+            .await
+            .map_err(|_| NetError::Timeout)?
+            .map_err(|_| NetError::Io)?;
+        with_timeout(Duration::from_secs(10), self.stream.flush())
+            .await
+            .map_err(|_| NetError::Timeout)?
+            .map_err(|_| NetError::Io)
     }
 
     pub async fn send_close(&mut self) {
         let mask = self.next_mask();
         let frame = encode_close(1000, mask);
-        let _ = self.stream.write_all(&frame).await;
-        let _ = self.stream.flush().await;
+        let _ = with_timeout(Duration::from_secs(2), self.stream.write_all(&frame)).await;
+        let _ = with_timeout(Duration::from_secs(2), self.stream.flush()).await;
     }
 
-    /// Reads the next WebSocket message (auto-replying to Ping frames).
+    /// Reads the next WebSocket message (auto-replying to Ping frames) with a 12s deadline.
     pub async fn recv(&mut self) -> Result<WsMessage, NetError> {
         let mut tmp = [0u8; 1024];
+        let deadline = Instant::now() + Duration::from_secs(12);
         loop {
             match self.decoder.next_message() {
                 Ok(Some(WsMessage::Ping(p))) => {
                     let mask = self.next_mask();
                     let pong = encode_pong(&p, mask);
-                    let _ = self.stream.write_all(&pong).await;
-                    let _ = self.stream.flush().await;
+                    let _ =
+                        with_timeout(Duration::from_secs(2), self.stream.write_all(&pong)).await;
+                    let _ = with_timeout(Duration::from_secs(2), self.stream.flush()).await;
                     continue;
                 }
                 Ok(Some(msg)) => return Ok(msg),
                 Ok(None) => {}
                 Err(_) => return Err(NetError::Protocol),
             }
-            let n = self.stream.read(&mut tmp).await.map_err(|_| NetError::Io)?;
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(NetError::Timeout);
+            }
+            let n = with_timeout(deadline - now, self.stream.read(&mut tmp))
+                .await
+                .map_err(|_| NetError::Timeout)?
+                .map_err(|_| NetError::Io)?;
             if n == 0 {
                 return Err(NetError::Io);
             }
@@ -190,8 +236,8 @@ impl<S: Read + Write> WsClient<S> {
             Ok(Some(WsMessage::Ping(p))) => {
                 let mask = self.next_mask();
                 let pong = encode_pong(&p, mask);
-                let _ = self.stream.write_all(&pong).await;
-                let _ = self.stream.flush().await;
+                let _ = with_timeout(Duration::from_secs(2), self.stream.write_all(&pong)).await;
+                let _ = with_timeout(Duration::from_secs(2), self.stream.flush()).await;
                 return Ok(None);
             }
             Ok(Some(msg)) => return Ok(Some(msg)),
@@ -208,8 +254,10 @@ impl<S: Read + Write> WsClient<S> {
                     Ok(Some(WsMessage::Ping(p))) => {
                         let mask = self.next_mask();
                         let pong = encode_pong(&p, mask);
-                        let _ = self.stream.write_all(&pong).await;
-                        let _ = self.stream.flush().await;
+                        let _ =
+                            with_timeout(Duration::from_secs(2), self.stream.write_all(&pong))
+                                .await;
+                        let _ = with_timeout(Duration::from_secs(2), self.stream.flush()).await;
                         Ok(None)
                     }
                     Ok(other) => Ok(other),

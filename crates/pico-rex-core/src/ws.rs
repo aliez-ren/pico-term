@@ -120,6 +120,7 @@ pub struct WsDecoder {
     max_frame_bytes: usize,
     frag_opcode: Option<u8>,
     frag_buf: Vec<u8>,
+    stream_bin_remaining: usize,
 }
 
 impl WsDecoder {
@@ -129,11 +130,82 @@ impl WsDecoder {
             max_frame_bytes,
             frag_opcode: None,
             frag_buf: Vec::new(),
+            stream_bin_remaining: 0,
         }
     }
 
     pub fn push_bytes(&mut self, data: &[u8]) {
         self.buf.extend_from_slice(data);
+    }
+
+    fn maybe_shrink_buf(&mut self) {
+        if self.buf.is_empty() && self.buf.capacity() > 4096 {
+            self.buf = Vec::new();
+        }
+    }
+
+    /// Streaming decoder for binary data channels (`/api/data`): yields unmasked
+    /// server->client binary frame payloads incrementally as bytes arrive without
+    /// ever buffering a whole 64 KiB+ WebSocket frame in SRAM.
+    pub fn next_stream_event(&mut self) -> Result<Option<WsMessage>, WsError> {
+        loop {
+            if self.stream_bin_remaining > 0 {
+                if self.buf.is_empty() {
+                    return Ok(None);
+                }
+                let n = self.buf.len().min(self.stream_bin_remaining);
+                let chunk = self.buf[..n].to_vec();
+                self.buf.drain(..n);
+                self.maybe_shrink_buf();
+                self.stream_bin_remaining -= n;
+                return Ok(Some(WsMessage::Binary(chunk)));
+            }
+
+            if self.buf.len() < 2 {
+                return Ok(None);
+            }
+            let b0 = self.buf[0];
+            let b1 = self.buf[1];
+            let opcode = b0 & 0x0F;
+            let masked = (b1 & 0x80) != 0;
+            let len7 = (b1 & 0x7F) as usize;
+
+            let mut offset = 2usize;
+            let payload_len = if len7 < 126 {
+                len7
+            } else if len7 == 126 {
+                if self.buf.len() < 4 {
+                    return Ok(None);
+                }
+                offset = 4;
+                u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize
+            } else {
+                if self.buf.len() < 10 {
+                    return Ok(None);
+                }
+                offset = 10;
+                let len64 = u64::from_be_bytes([
+                    self.buf[2],
+                    self.buf[3],
+                    self.buf[4],
+                    self.buf[5],
+                    self.buf[6],
+                    self.buf[7],
+                    self.buf[8],
+                    self.buf[9],
+                ]);
+                usize::try_from(len64).map_err(|_| WsError::FrameTooLarge)?
+            };
+
+            if !masked && (opcode == OP_BINARY || opcode == OP_CONT) {
+                self.buf.drain(..offset);
+                self.maybe_shrink_buf();
+                self.stream_bin_remaining = payload_len;
+                continue;
+            }
+
+            return self.next_message();
+        }
     }
 
     /// Pops the next complete WebSocket message if available in the internal buffer.
@@ -199,6 +271,7 @@ impl WsDecoder {
                 }
             }
             self.buf.drain(..total_len);
+            self.maybe_shrink_buf();
 
             // Control frames may be interleaved inside fragmented data messages.
             match opcode {
@@ -288,5 +361,27 @@ mod tests {
             dec.next_message().unwrap(),
             Some(WsMessage::Binary(b"abcde".to_vec()))
         );
+    }
+
+    #[test]
+    fn streaming_binary_frame_yields_incremental_chunks_without_buffering() {
+        // 200-byte unmasked binary frame header (len7=126, len=200)
+        let mut dec = WsDecoder::new(64); // max_frame_bytes < 200: streaming ignores cap!
+        let hdr = [0x82u8, 126, 0, 200];
+        dec.push_bytes(&hdr);
+        assert_eq!(dec.next_stream_event().unwrap(), None);
+
+        let mut collected = Vec::new();
+        for i in 0..20u8 {
+            dec.push_bytes(&[i; 10]);
+            if let Some(WsMessage::Binary(chunk)) = dec.next_stream_event().unwrap() {
+                assert_eq!(chunk.len(), 10);
+                collected.extend_from_slice(&chunk);
+            }
+        }
+        assert_eq!(collected.len(), 200);
+        // Followed immediately by a Close frame
+        dec.push_bytes(&[0x88u8, 2, 0x03, 0xE8]);
+        assert_eq!(dec.next_stream_event().unwrap(), Some(WsMessage::Close(1000)));
     }
 }

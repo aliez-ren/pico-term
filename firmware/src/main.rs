@@ -83,9 +83,9 @@ pub static PICOTOOL_ENTRIES: [embassy_rp::binary_info::EntryAddr; 4] = [
 #[global_allocator]
 static HEAP: Heap = Heap::empty();
 
-/// 280 KiB heap in on-chip SRAM for 80x39 libghostty-vt (~217 KiB) + IME/JSON/WS buffers,
-/// leaving ~185 KiB free SRAM for stack + `sunset` SSH Curve25519/Ed25519 crypto.
-const HEAP_SIZE: usize = 280 * 1024;
+/// 368 KiB heap in on-chip SRAM for libghostty-vt (primary + alt screen) + IME/JSON/WS
+/// buffers, leaving ~88 KiB free SRAM for stack + `sunset` SSH crypto.
+const HEAP_SIZE: usize = 368 * 1024;
 static mut HEAP_MEM: [MaybeUninit<u8>; HEAP_SIZE] = [MaybeUninit::uninit(); HEAP_SIZE];
 
 /// Shared handle to PicoCalc's 8 MB PIO PSRAM (lower 3 MB snapshots, 1 MB scrollback, upper 4 MB IME cache).
@@ -430,7 +430,7 @@ impl<'a, 'b, C: Read + Write, D: DataOpener> PlatformHal for FirmwareHal<'a, 'b,
         let Some(ws) = self.data_ws.as_mut() else {
             return Ok(DataPoll::None);
         };
-        match ws.recv_timeout(Duration::from_millis(12)).await {
+        match ws.recv_stream_timeout(Duration::from_millis(12)).await {
             Ok(Some(WsMessage::Binary(bytes))) => Ok(DataPoll::Chunk(bytes)),
             Ok(Some(WsMessage::Close(_))) | Err(_) => Ok(DataPoll::Closed),
             Ok(_) => Ok(DataPoll::None),

@@ -268,4 +268,47 @@ impl<S: Read + Write> WsClient<S> {
             Err(_) => Ok(None),
         }
     }
+
+    /// Streaming non-blocking poll for `/api/data`: yields incremental binary payload chunks
+    /// directly as bytes arrive without ever buffering whole 64 KiB+ WebSocket frames in SRAM.
+    pub async fn recv_stream_timeout(
+        &mut self,
+        dur: Duration,
+    ) -> Result<Option<WsMessage>, NetError> {
+        match self.decoder.next_stream_event() {
+            Ok(Some(WsMessage::Ping(p))) => {
+                let mask = self.next_mask();
+                let pong = encode_pong(&p, mask);
+                let _ = with_timeout(Duration::from_secs(2), self.stream.write_all(&pong)).await;
+                let _ = with_timeout(Duration::from_secs(2), self.stream.flush()).await;
+                return Ok(None);
+            }
+            Ok(Some(msg)) => return Ok(Some(msg)),
+            Ok(None) => {}
+            Err(_) => return Err(NetError::Protocol),
+        }
+
+        let mut tmp = [0u8; 1024];
+        match with_timeout(dur, self.stream.read(&mut tmp)).await {
+            Ok(Ok(0)) => Err(NetError::Io),
+            Ok(Ok(n)) => {
+                self.decoder.push_bytes(&tmp[..n]);
+                match self.decoder.next_stream_event() {
+                    Ok(Some(WsMessage::Ping(p))) => {
+                        let mask = self.next_mask();
+                        let pong = encode_pong(&p, mask);
+                        let _ =
+                            with_timeout(Duration::from_secs(2), self.stream.write_all(&pong))
+                                .await;
+                        let _ = with_timeout(Duration::from_secs(2), self.stream.flush()).await;
+                        Ok(None)
+                    }
+                    Ok(other) => Ok(other),
+                    Err(_) => Err(NetError::Protocol),
+                }
+            }
+            Ok(Err(_)) => Err(NetError::Io),
+            Err(_) => Ok(None),
+        }
+    }
 }

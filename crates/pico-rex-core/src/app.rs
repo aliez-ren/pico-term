@@ -30,7 +30,7 @@ use crate::protocol::{
 };
 use crate::psram::{PsramSnapshotCache, PsramStore};
 use crate::renderer::{CELL_H, CELL_W, DisplaySink, StripRenderer, TERM_COLS, TERM_ROWS};
-use crate::snapshot_stream::SnapshotAssembler;
+use crate::snapshot_stream::{SnapshotAssembler, SnapshotError};
 
 /// Result of a non-blocking (or short-timeout) poll on `/api/data`.
 pub enum DataPoll {
@@ -137,7 +137,9 @@ impl Default for AppConfig {
 impl AppConfig {
     pub const fn rp2350() -> Self {
         Self {
-            max_snapshot_bytes: 96 * 1024,
+            // Applies only to the up-to-READY active viewport prefix; history records
+            // after TAG_READY are streamed & skipped with 0 bytes of SRAM.
+            max_snapshot_bytes: 160 * 1024,
             max_history_pages: Some(0),
         }
     }
@@ -528,7 +530,11 @@ impl<D: DictSource> PicoRexApp<D> {
     }
 
     async fn open_pane<H: PlatformHal>(&mut self, hal: &mut H, pane: PaneEntry) -> Result<(), ()> {
-        // 1. Claim ownership first so Rex applies our 80x39 resize immediately on the PTY.
+        let open_msg = format!("Opening {}/{}...", pane.session_label, pane.title);
+        self.renderer
+            .draw_status_bar(hal.display_mut(), &open_msg, "Resize + Ticket");
+
+        // 1. Claim ownership first so Rex applies our resize immediately on the PTY.
         let _ = Self::rpc(
             hal,
             "session.own_block",
@@ -570,6 +576,9 @@ impl<D: DictSource> PicoRexApp<D> {
         .await?;
         let parsed: DataConnectResponse = serde_json::from_value(ticket_resp).map_err(|_| ())?;
         hal.open_data_stream(&parsed.ticket).await?;
+
+        self.renderer
+            .draw_status_bar(hal.display_mut(), &open_msg, "Loading snap...");
 
         self.ime.clear();
         self.ime_bar_dirty = false;
@@ -1442,12 +1451,23 @@ impl<D: DictSource> PicoRexApp<D> {
         }
 
         // 2. Drain available `/api/data` binary chunks (even while viewing scrollback!)
-        let mut closed = false;
-        for _ in 0..32 {
+        let mut close_reason: Option<&'static str> = None;
+        let max_chunks = if matches!(self.mode, AppMode::Terminal { assembler: Some(_), .. }) {
+            64
+        } else {
+            32
+        };
+        for _ in 0..max_chunks {
             match hal.poll_data_chunk().await {
                 Ok(DataPoll::None) => break,
                 Ok(DataPoll::Closed) | Err(()) => {
-                    closed = true;
+                    close_reason = Some(
+                        if matches!(self.mode, AppMode::Terminal { term: None, .. }) {
+                            "Data stream closed"
+                        } else {
+                            "Pane closed"
+                        },
+                    );
                     break;
                 }
                 Ok(DataPoll::Chunk(bytes)) => {
@@ -1461,7 +1481,9 @@ impl<D: DictSource> PicoRexApp<D> {
                         if let Some(asm) = assembler.as_mut() {
                             match asm.push(&bytes) {
                                 Ok(Some(res)) => {
-                                    if hal.psram_mut().capacity() > 0 {
+                                    if !res.snapshot_bytes.is_empty()
+                                        && hal.psram_mut().capacity() > 0
+                                    {
                                         let _ = self.snap_cache.put(
                                             hal.psram_mut(),
                                             &pane_clone.block_id,
@@ -1479,8 +1501,12 @@ impl<D: DictSource> PicoRexApp<D> {
                                     }
                                 }
                                 Ok(None) => {}
-                                Err(_) => {
-                                    closed = true;
+                                Err(err) => {
+                                    close_reason = Some(match err {
+                                        SnapshotError::TooLarge => "Snap: too large",
+                                        SnapshotError::InvalidEnvelope => "Snap: bad header",
+                                        SnapshotError::Vt(_) => "Snap: OOM/VT err",
+                                    });
                                     break;
                                 }
                             }
@@ -1492,8 +1518,8 @@ impl<D: DictSource> PicoRexApp<D> {
             }
         }
 
-        if closed {
-            return self.leave_pane(hal, pane_clone, "Pane closed", false).await;
+        if let Some(reason) = close_reason {
+            return self.leave_pane(hal, pane_clone, reason, false).await;
         }
 
         // 3. Render either the PSRAM scrollback viewer or the live terminal + status bar

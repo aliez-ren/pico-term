@@ -748,7 +748,7 @@ fn run_smoke_test(ep: &EndpointSpec, ppm_out: Option<&str>) -> Result<(), String
         (p, true)
     };
 
-    let (mut term, tail, raw_snap) = {
+    let (mut term, tail, total_snap_bytes) = {
         let ticket = ctrl.request_terminal_ticket(&pane)?;
         let (tx, rx) = mpsc::channel();
         let _handle = spawn_data_stream(ep.clone(), ticket, tx);
@@ -766,7 +766,7 @@ fn run_smoke_test(ep: &EndpointSpec, ppm_out: Option<&str>) -> Result<(), String
                         .push(&chunk)
                         .map_err(|e| format!("snapshot decode: {e:?}"))?
                     {
-                        break (res.terminal, res.tail_vt, res.snapshot_bytes);
+                        break (res.terminal, res.tail_vt, res.total_bytes);
                     }
                 }
                 Ok(DataEvent::Closed(reason)) => {
@@ -811,7 +811,7 @@ fn run_smoke_test(ep: &EndpointSpec, ppm_out: Option<&str>) -> Result<(), String
     let mut psram = MockPsram::new(PICOCALC_PSRAM_BYTES);
     let mut cache = PsramSnapshotCache::new(0, 256 * 1024, 16);
 
-    let cached = cache.put(&mut psram, &pane.block_id, &raw_snap);
+    let cached = cache.put(&mut psram, &pane.block_id, b"smoke-ok");
     if !tail.is_empty() {
         term.vt_write(&tail);
     }
@@ -822,7 +822,7 @@ fn run_smoke_test(ep: &EndpointSpec, ppm_out: Option<&str>) -> Result<(), String
     let (live, peak) = memory_stats();
     println!(
         "[smoke] GHOSTSNP restored! raw={} B (psram_cached={}), dims={}x{}, vt_live={} B, vt_peak={} B",
-        raw_snap.len(),
+        total_snap_bytes,
         cached,
         cols,
         rows,

@@ -36,10 +36,9 @@ use pico_rex_core::key::Key;
 use pico_rex_core::protocol::{
     BootstrapPayload, CONTROL_PATH, CONTROL_SUBPROTOCOL, ControlIncoming, DATA_PATH,
     DATA_SUBPROTOCOL, DataConnectPayload, DataConnectResponse, EmptyPayload, PaneEntry,
-    SessionAttachPayload, SessionNode, TERMINAL_DATA_REF, TerminalWriteArgs, TerminalWritePayload,
-    TreePickerState, decode_control_incoming, decode_data_welcome, encode_control_hello,
-    encode_control_request, encode_data_hello, extract_panes_from_view, parse_session_list,
-    parse_session_view, session_create_shell_payload,
+    SessionAttachPayload, TERMINAL_DATA_REF, TerminalWriteArgs, TerminalWritePayload,
+    decode_control_incoming, decode_data_welcome, encode_control_hello, encode_control_request,
+    encode_data_hello, extract_panes_from_view, parse_session_list, session_create_shell_payload,
 };
 use pico_rex_core::psram::{MockPsram, PICOCALC_PSRAM_BYTES, PsramSnapshotCache, PsramStore};
 use pico_rex_core::renderer::{
@@ -526,25 +525,6 @@ impl ControlClient {
             }
         }
         saw
-    }
-
-    fn list_all_sessions(&mut self) -> Result<Vec<SessionNode>, String> {
-        let resp = self.call("session.list", &EmptyPayload {})?;
-        let summaries = parse_session_list(&resp);
-        let mut nodes = Vec::new();
-        for s in summaries {
-            if let Ok(view) = self.call(
-                "session.attach",
-                &SessionAttachPayload {
-                    session_id: &s.session_id,
-                },
-            ) {
-                if let Some(node) = parse_session_view(&view) {
-                    nodes.push(node);
-                }
-            }
-        }
-        Ok(nodes)
     }
 
     fn list_all_panes(&mut self) -> Result<Vec<PaneEntry>, String> {
@@ -1516,30 +1496,19 @@ fn render_demo_chassis_ppm(path: &str, ime_dict: Option<&str>) -> Result<(), Str
 }
 
 fn render_tree_chassis_ppm(ep: &EndpointSpec, path: &str) -> Result<(), String> {
-    let mut ctrl = ControlClient::connect(ep)?;
-    let mut tree = TreePickerState::new();
-    tree.set_sessions(ctrl.list_all_sessions()?, None);
-
-    let mut display = SimDisplay::new();
-    let mut renderer = StripRenderer::new();
-    renderer.draw_tree_picker(
-        &mut display,
-        &format!("PICO-REX  {}", ep.display_label()),
-        "Press Enter to create shell",
-        &tree.rows,
-        tree.selected,
-    );
-    renderer.draw_status_bar(
-        &mut display,
-        "Ent:Open/Fold ←→:Tree N:New R:Ref",
-        &format!("{}s {}p", tree.sessions.len(), tree.total_panes()),
-    );
+    let psram = SharedMockPsram(Rc::new(RefCell::new(MockPsram::new(PICOCALC_PSRAM_BYTES))));
+    let ime = load_sim_ime(psram.clone(), None, None);
+    let mut hal = SimHal::connect(ep.clone(), psram, None)?;
+    let mut app =
+        PicoRexApp::new(ime, AppConfig::default()).map_err(|_| String::from("init app"))?;
+    block_on_ready(app.init(&mut hal)).map_err(|_| String::from("bootstrap Rex"))?;
+    let _ = block_on_ready(app.step(&mut hal));
 
     let mut ch = PicoCalcChassis::new();
     let now = Instant::now();
-    ch.compose(&display.argb, now);
+    ch.compose(&hal.display.argb, now);
     ch.save_ppm(path).map_err(|e| format!("save {path}: {e}"))?;
-    println!("[tree-ppm] saved {WIN_W}x{WIN_H} tree picker preview ({} rows) to {path}", tree.rows.len());
+    println!("[tree-ppm] saved {WIN_W}x{WIN_H} live PicoRexApp tree preview to {path}");
     Ok(())
 }
 

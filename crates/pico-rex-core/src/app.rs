@@ -18,10 +18,12 @@ use crate::protocol::{
     BootstrapPayload, DATA_SUBPROTOCOL, DataConnectPayload, DataConnectResponse, EmptyPayload,
     PaneEntry, PickerRowKind, SessionAttachPayload, SessionDisownBlockPayload, SessionNode,
     SessionOwnBlockPayload, TERMINAL_DATA_REF, TerminalBlobReadArgs, TerminalBlobReadPayload,
-    TerminalBlobReadResponse, TerminalFormatArgs, TerminalFormatPayload, TerminalFormatResponse,
-    TerminalModesPayload, TerminalResizeArgs, TerminalResizePayload, TerminalWriteArgs,
-    TerminalWritePayload, TreePickerState, extract_panes_from_view, is_alternate_screen,
-    parse_session_list, parse_session_view, session_create_shell_payload,
+    TerminalBlobReadResponse, TerminalBlockMeta, TerminalFormatArgs, TerminalFormatPayload,
+    TerminalFormatResponse, TerminalModesPayload, TerminalProcessPayload, TerminalResizeArgs,
+    TerminalResizePayload, TerminalTitlePayload, TerminalWriteArgs, TerminalWritePayload,
+    TreePickerState, extract_panes_from_view, format_pane_display_title, is_alternate_screen,
+    parse_session_list, parse_session_view, parse_terminal_process_resp, parse_terminal_title_resp,
+    refresh_window_titles, session_create_shell_payload,
 };
 use crate::psram::{PsramSnapshotCache, PsramStore};
 use crate::renderer::{CELL_H, CELL_W, DisplaySink, StripRenderer, TERM_COLS, TERM_ROWS};
@@ -293,12 +295,57 @@ impl<D: DictSource> PicoRexApp<D> {
             )
             .await
             {
-                if let Some(node) = parse_session_view(&view) {
+                if let Some(mut node) = parse_session_view(&view) {
+                    Self::enrich_session_titles(hal, &mut node).await;
                     nodes.push(node);
                 }
             }
         }
         Ok(nodes)
+    }
+
+    /// Queries `com.superlogical.terminal.title` and `com.superlogical.terminal.process`
+    /// for each terminal block so Window/Tab and Pane rows display real titles (matching desktop Rex).
+    async fn enrich_session_titles<H: PlatformHal>(hal: &mut H, session: &mut SessionNode) {
+        let sid = session.session_id.clone();
+        for win in &mut session.windows {
+            for layer in &mut win.layers {
+                for block in &mut layer.blocks {
+                    if !block.is_terminal {
+                        continue;
+                    }
+                    let mut meta = TerminalBlockMeta::default();
+                    if let Ok(val) = Self::rpc(
+                        hal,
+                        "com.superlogical.terminal.title",
+                        &TerminalTitlePayload {
+                            session_id: &sid,
+                            block_id: &block.block_id,
+                            args: EmptyPayload {},
+                        },
+                    )
+                    .await
+                    {
+                        parse_terminal_title_resp(&val, &mut meta);
+                    }
+                    if let Ok(val) = Self::rpc(
+                        hal,
+                        "com.superlogical.terminal.process",
+                        &TerminalProcessPayload {
+                            session_id: &sid,
+                            block_id: &block.block_id,
+                            args: EmptyPayload {},
+                        },
+                    )
+                    .await
+                    {
+                        parse_terminal_process_resp(&val, &mut meta);
+                    }
+                    block.title = format_pane_display_title(&block.title, &meta);
+                }
+            }
+        }
+        refresh_window_titles(session);
     }
 
     async fn create_shell_pane<H: PlatformHal>(hal: &mut H) -> Result<PaneEntry, ()> {

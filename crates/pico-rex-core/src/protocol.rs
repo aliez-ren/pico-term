@@ -261,6 +261,149 @@ pub struct TerminalModesPayload<'a> {
     pub args: EmptyPayload,
 }
 
+#[derive(Serialize)]
+pub struct TerminalTitlePayload<'a> {
+    pub session_id: &'a str,
+    pub block_id: &'a str,
+    pub args: EmptyPayload,
+}
+
+#[derive(Serialize)]
+pub struct TerminalProcessPayload<'a> {
+    pub session_id: &'a str,
+    pub block_id: &'a str,
+    pub args: EmptyPayload,
+}
+
+/// Extracted metadata from `com.superlogical.terminal.title` and `com.superlogical.terminal.process`.
+#[derive(Debug, Clone, Default)]
+pub struct TerminalBlockMeta {
+    pub osc_title: String,
+    pub title_owner_pid: Option<u32>,
+    pub fg_name: String,
+    pub fg_pid: Option<u32>,
+    pub cwd: String,
+}
+
+pub fn parse_terminal_title_resp(val: &Value, meta: &mut TerminalBlockMeta) {
+    if let Some(t) = val.get("title").and_then(|v| v.as_str()) {
+        meta.osc_title = t.trim().to_string();
+    }
+    meta.title_owner_pid = val
+        .get("owner")
+        .and_then(|o| o.get("pid"))
+        .and_then(|p| p.as_u64())
+        .map(|p| p as u32);
+}
+
+pub fn parse_terminal_process_resp(val: &Value, meta: &mut TerminalBlockMeta) {
+    let home = val.get("home").and_then(|v| v.as_str()).unwrap_or("");
+    if let Some(fg) = val.get("foreground") {
+        if let Some(name) = fg.get("name").and_then(|v| v.as_str()) {
+            meta.fg_name = name.trim().to_string();
+        }
+        meta.fg_pid = fg.get("pid").and_then(|p| p.as_u64()).map(|p| p as u32);
+        if let Some(cwd) = fg.get("cwd").and_then(|v| v.as_str()) {
+            meta.cwd = shorten_home(cwd, home);
+        }
+    }
+}
+
+fn shorten_home(path: &str, home: &str) -> String {
+    if !home.is_empty() && path.starts_with(home) {
+        let rest = &path[home.len()..];
+        if rest.is_empty() {
+            return String::from("~");
+        }
+        if rest.starts_with('/') {
+            return format!("~{rest}");
+        }
+    }
+    path.to_string()
+}
+
+/// Returns true if `window.label` is Rex's auto-generated placeholder `"Window <id_suffix>"`.
+fn is_default_window_label(window_id: &str, label: &str) -> bool {
+    let raw = window_id.rsplit(':').next().unwrap_or(window_id);
+    if let Some(rest) = label.strip_prefix("Window ") {
+        if rest.len() == 8 && raw.ends_with(rest) {
+            return true;
+        }
+    }
+    label.is_empty() || label == window_id
+}
+
+/// Formats a human-friendly pane title from its Rex block label + live OSC title + foreground process.
+pub fn format_pane_display_title(raw_label: &str, meta: &TerminalBlockMeta) -> String {
+    let custom_label = !raw_label.is_empty() && raw_label != "shell";
+    if custom_label {
+        return raw_label.to_string();
+    }
+
+    let fg = meta.fg_name.trim();
+    let osc = meta.osc_title.trim();
+    let fg_set_title = meta.fg_pid.is_some() && meta.fg_pid == meta.title_owner_pid;
+
+    if !osc.is_empty() && fg_set_title {
+        // Foreground process itself set the OSC title (e.g. `claude`, `vim foo.rs`, or `zsh` -> `~/Projects/pico-rex`)
+        if !fg.is_empty() && !osc.contains(fg) && (osc.starts_with('~') || osc.starts_with('/')) {
+            return format!("{fg} · {osc}");
+        }
+        return osc.to_string();
+    }
+
+    if !fg.is_empty() {
+        let ctx = if !osc.is_empty() {
+            osc
+        } else if !meta.cwd.is_empty() {
+            meta.cwd.as_str()
+        } else {
+            ""
+        };
+        if !ctx.is_empty() && !ctx.contains(fg) {
+            return format!("{fg} · {ctx}");
+        }
+        return fg.to_string();
+    }
+
+    if !osc.is_empty() {
+        return osc.to_string();
+    }
+    if !meta.cwd.is_empty() {
+        return meta.cwd.clone();
+    }
+    if !raw_label.is_empty() {
+        raw_label.to_string()
+    } else {
+        String::from("shell")
+    }
+}
+
+/// Applies derived tab/window titles for windows that still have Rex's auto-generated
+/// `"Window <hex8>"` label, using the window's focused (or first) terminal block title.
+pub fn refresh_window_titles(session: &mut SessionNode) {
+    for win in &mut session.windows {
+        if !is_default_window_label(&win.window_id, &win.label) {
+            continue;
+        }
+        let focused_title = win
+            .layers
+            .iter()
+            .flat_map(|l| l.blocks.iter())
+            .find(|b| b.is_terminal && b.focused && !b.title.is_empty() && b.title != "shell")
+            .or_else(|| {
+                win.layers
+                    .iter()
+                    .flat_map(|l| l.blocks.iter())
+                    .find(|b| b.is_terminal && !b.title.is_empty() && b.title != "shell")
+            })
+            .map(|b| b.title.clone());
+        if let Some(t) = focused_title {
+            win.label = t;
+        }
+    }
+}
+
 /// Returns true if `com.superlogical.terminal.modes` reports the alternate screen
 /// (e.g. `vim`, `less`, `htop`, full-screen TUI apps).
 pub fn is_alternate_screen(modes_resp: &Value) -> bool {
@@ -629,13 +772,7 @@ fn push_block_row(
             title: block.title.clone(),
             focused: block.focused,
         };
-        let flavor_tag = block
-            .flavor
-            .rsplit('.')
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("term");
-        let badge = format!("{flavor_tag} {suffix}");
+        let badge = suffix.to_string();
         out.push(PickerRow {
             id: block.block_id.clone(),
             parent_idx: Some(parent_idx),

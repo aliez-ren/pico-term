@@ -253,6 +253,13 @@ pub fn is_grid_graphic(ch: char) -> bool {
 fn procedural_grid(ch: char) -> Option<Glyph> {
     let cp = ch as u32;
     #[cfg(feature = "font-boutique9")]
+    if matches!(cp, 0x2800..=0x28FF) {
+        return Some(Glyph {
+            advance: FONT_CELL_W as u8,
+            rows: render_braille_5x10((cp - 0x2800) as u8),
+        });
+    }
+    #[cfg(feature = "font-boutique9")]
     if matches!(cp, 0x256D..=0x2573) {
         // Exact 5x10 rounded corners & diagonals (center cx=2, cy=4)
         let rows: [u16; 10] = match cp {
@@ -360,6 +367,24 @@ fn render_block_element_4x8(cp: u32) -> [u8; 8] {
         }
         _ => {}
     }
+    r
+}
+
+/// Renders all 256 Unicode Braille Patterns (`U+2800..=U+28FF`) as an equidistant
+/// 2x4 dot matrix in `5x10` (cols 1 & 3, rows 1, 3, 5, 7 -> uniform 2px x 2px pitch,
+/// aligned to BoutiqueBitmap 9x9 cap-to-baseline rows `1..=7`).
+#[cfg(feature = "font-boutique9")]
+fn render_braille_5x10(bits: u8) -> [u16; 10] {
+    // Left dot = col 1 (0x4000), right dot = col 3 (0x1000)
+    let mut r = [0u16; 10];
+    if (bits & 0x01) != 0 { r[1] |= 0x4000; }
+    if (bits & 0x02) != 0 { r[3] |= 0x4000; }
+    if (bits & 0x04) != 0 { r[5] |= 0x4000; }
+    if (bits & 0x08) != 0 { r[1] |= 0x1000; }
+    if (bits & 0x10) != 0 { r[3] |= 0x1000; }
+    if (bits & 0x20) != 0 { r[5] |= 0x1000; }
+    if (bits & 0x40) != 0 { r[7] |= 0x4000; }
+    if (bits & 0x80) != 0 { r[7] |= 0x1000; }
     r
 }
 
@@ -997,6 +1022,18 @@ mod tests {
             assert_ne!(g.rows, FALLBACK_GLYPH.rows, "missing glyph for {ch:?}");
             assert_ne!(g.rows, [0; FONT_LINE_H], "blank glyph for {ch:?}");
         }
+
+        // Verify full 8-dot Braille (`⣿`) has strictly equidistant 2px vertical & horizontal pitch
+        let full_braille = lookup_terminal_glyph('⣿', false);
+        let lit_rows: alloc::vec::Vec<usize> = full_braille
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &b)| if b != 0 { Some(i) } else { None })
+            .collect();
+        assert_eq!(lit_rows.len(), 4);
+        assert_eq!(lit_rows[1] - lit_rows[0], lit_rows[2] - lit_rows[1]);
+        assert_eq!(lit_rows[2] - lit_rows[1], lit_rows[3] - lit_rows[2]);
 
         // Grid graphics must stay strictly in sync with procedural_grid and advance=FONT_CELL_W
         for cp in (0x2300u32..=0x28FF).chain(0xFFE0..=0xFFEF).chain(0x1FB00..=0x1FBBF) {

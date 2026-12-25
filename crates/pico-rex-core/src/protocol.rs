@@ -529,8 +529,24 @@ pub struct BlockNode {
     pub is_terminal: bool,
 }
 
+/// One saved/connected Rex server entry rendered as a root node (`depth = 0`) in the tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerTreeItem {
+    pub id: String,
+    pub label: String,
+    pub connected: bool,
+    pub config_idx: Option<usize>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PickerRowKind {
+    Server {
+        server_id: String,
+        connected: bool,
+        config_idx: Option<usize>,
+        session_count: usize,
+        pane_count: usize,
+    },
     Session {
         session_id: String,
         tab_count: usize,
@@ -967,172 +983,231 @@ fn walk_layout_rows(
     }
 }
 
-/// Builds the flat visible tree rows for the hierarchical Session/Tab/Layer/Split/Pane picker.
-pub fn build_picker_rows(sessions: &[SessionNode], collapsed_ids: &[String]) -> Vec<PickerRow> {
+/// Builds the flat visible tree rows for the hierarchical
+/// `Server -> Session -> Tab/Window -> Layer/Split -> Block/Pane` picker.
+pub fn build_picker_rows(
+    active_server_label: &str,
+    other_servers: &[ServerTreeItem],
+    sessions: &[SessionNode],
+    collapsed_ids: &[String],
+) -> Vec<PickerRow> {
     let ordered_pane_ids: Vec<String> = collect_ordered_panes(sessions)
         .into_iter()
         .map(|p| p.block_id)
         .collect();
     let mut out = Vec::new();
 
-    for session in sessions {
-        let s_collapsed = collapsed_ids.iter().any(|c| c == &session.session_id);
-        let tab_count = session.windows.len();
-        let pane_count = session.pane_count();
-        let s_idx = out.len();
-        out.push(PickerRow {
-            id: session.session_id.clone(),
-            parent_idx: None,
-            ancestor_cont: Vec::new(),
-            depth: 0,
-            is_last: false,
-            has_children: !session.windows.is_empty(),
-            collapsed: s_collapsed,
-            label: session.label.clone(),
-            badge: format!("{tab_count}t {pane_count}p"),
-            kind: PickerRowKind::Session {
-                session_id: session.session_id.clone(),
-                tab_count,
-                pane_count,
-            },
-        });
-        if s_collapsed {
-            continue;
-        }
-
-        let win_total = session.windows.len();
-        for (wi, win) in session.windows.iter().enumerate() {
-            let w_last = wi + 1 == win_total;
-            let w_collapsed = collapsed_ids.iter().any(|c| c == &win.window_id);
-            let w_has_children = win.layers.iter().any(|l| !l.blocks.is_empty());
-            let w_panes = win.pane_count();
-            let w_idx = out.len();
-            let w_badge = if win.active {
-                format!("* {w_panes}p")
-            } else {
-                format!("{w_panes}p")
-            };
-            out.push(PickerRow {
-                id: win.window_id.clone(),
-                parent_idx: Some(s_idx),
-                ancestor_cont: Vec::new(),
-                depth: 1,
-                is_last: w_last,
-                has_children: w_has_children,
-                collapsed: w_collapsed,
-                label: win.label.clone(),
-                badge: w_badge,
-                kind: PickerRowKind::Tab {
-                    window_id: win.window_id.clone(),
-                    active: win.active,
-                    pane_count: w_panes,
-                },
-            });
-            if w_collapsed {
-                continue;
-            }
-
-            let show_layer_nodes =
-                win.layers.len() > 1 || win.layers.iter().any(|l| l.kind != "tiled");
-            let w_child_cont = alloc::vec![!w_last];
-            let layer_total = win.layers.len();
-
-            for (li, layer) in win.layers.iter().enumerate() {
-                let l_last = li + 1 == layer_total;
-                let (container_idx, container_cont, child_depth) = if show_layer_nodes {
-                    let l_collapsed = collapsed_ids.iter().any(|c| c == &layer.layer_id);
-                    let l_idx = out.len();
-                    out.push(PickerRow {
-                        id: layer.layer_id.clone(),
-                        parent_idx: Some(w_idx),
-                        ancestor_cont: w_child_cont.clone(),
-                        depth: 2,
-                        is_last: l_last,
-                        has_children: !layer.blocks.is_empty(),
-                        collapsed: l_collapsed,
-                        label: layer.kind.clone(),
-                        badge: format!("{}b", layer.blocks.len()),
-                        kind: PickerRowKind::Layer {
-                            layer_id: layer.layer_id.clone(),
-                            kind: layer.kind.clone(),
-                        },
-                    });
-                    if l_collapsed {
-                        continue;
-                    }
-                    let mut next_cont = w_child_cont.clone();
-                    next_cont.push(!l_last);
-                    (l_idx, next_cont, 3usize)
-                } else {
-                    (w_idx, w_child_cont.clone(), 2usize)
-                };
-
-                let mut visited = Vec::new();
-                if let Some(layout) = layer.layout.as_ref() {
-                    let extra_after = layer.blocks.iter().any(|b| {
-                        // check if layout omits any block
-                        !layout_contains_block(layout, &b.block_id)
-                    });
-                    walk_layout_rows(
-                        &mut out,
-                        session,
-                        win,
-                        layer,
-                        layout,
-                        container_idx,
-                        &container_cont,
-                        child_depth,
-                        !extra_after,
-                        collapsed_ids,
-                        &mut visited,
-                        &ordered_pane_ids,
-                    );
-                }
-
-                // Append any blocks not present in `layout` (e.g. unsplit or detached blocks),
-                // WITHOUT leaking children of collapsed splits.
-                let remaining: Vec<&BlockNode> = layer
-                    .blocks
-                    .iter()
-                    .filter(|b| {
-                        let in_layout = layer
-                            .layout
-                            .as_ref()
-                            .is_some_and(|l| layout_contains_block(l, &b.block_id));
-                        !in_layout && !visited.iter().any(|v| v == &b.block_id)
-                    })
-                    .collect();
-                let rem_len = remaining.len();
-                for (bi, block) in remaining.into_iter().enumerate() {
-                    let hk = ordered_pane_ids.iter().position(|id| id == &block.block_id);
-                    push_block_row(
-                        &mut out,
-                        session,
-                        win,
-                        block,
-                        container_idx,
-                        &container_cont,
-                        child_depth,
-                        bi + 1 == rem_len,
-                        hk,
-                    );
-                }
-            }
-        }
-    }
-
+    // Root Level (depth 0): Active connected Rex server
+    let srv_id = String::from("__active_server__");
+    let srv_collapsed = collapsed_ids.iter().any(|c| c == &srv_id);
+    let srv_panes: usize = sessions.iter().map(SessionNode::pane_count).sum();
+    let srv_idx = out.len();
     out.push(PickerRow {
-        id: String::from("__new_shell__"),
+        id: srv_id.clone(),
         parent_idx: None,
         ancestor_cont: Vec::new(),
         depth: 0,
-        is_last: true,
-        has_children: false,
-        collapsed: false,
-        label: String::from("+ New Shell Session"),
-        badge: String::new(),
-        kind: PickerRowKind::NewShell,
+        is_last: other_servers.is_empty(),
+        has_children: true,
+        collapsed: srv_collapsed,
+        label: active_server_label.to_string(),
+        badge: format!("{}s {}p", sessions.len(), srv_panes),
+        kind: PickerRowKind::Server {
+            server_id: srv_id,
+            connected: true,
+            config_idx: None,
+            session_count: sessions.len(),
+            pane_count: srv_panes,
+        },
     });
+
+    if !srv_collapsed {
+        for session in sessions {
+            // `+ New Shell Session` is always appended after sessions under the active server.
+            let s_last = false;
+            let s_collapsed = collapsed_ids.iter().any(|c| c == &session.session_id);
+            let tab_count = session.windows.len();
+            let pane_count = session.pane_count();
+            let s_idx = out.len();
+            out.push(PickerRow {
+                id: session.session_id.clone(),
+                parent_idx: Some(srv_idx),
+                ancestor_cont: Vec::new(),
+                depth: 1,
+                is_last: s_last,
+                has_children: !session.windows.is_empty(),
+                collapsed: s_collapsed,
+                label: session.label.clone(),
+                badge: format!("{tab_count}t {pane_count}p"),
+                kind: PickerRowKind::Session {
+                    session_id: session.session_id.clone(),
+                    tab_count,
+                    pane_count,
+                },
+            });
+            if s_collapsed {
+                continue;
+            }
+
+            let s_child_cont = alloc::vec![!s_last];
+            let win_total = session.windows.len();
+            for (wi, win) in session.windows.iter().enumerate() {
+                let w_last = wi + 1 == win_total;
+                let w_collapsed = collapsed_ids.iter().any(|c| c == &win.window_id);
+                let w_has_children = win.layers.iter().any(|l| !l.blocks.is_empty());
+                let w_panes = win.pane_count();
+                let w_idx = out.len();
+                let w_badge = if win.active {
+                    format!("* {w_panes}p")
+                } else {
+                    format!("{w_panes}p")
+                };
+                out.push(PickerRow {
+                    id: win.window_id.clone(),
+                    parent_idx: Some(s_idx),
+                    ancestor_cont: s_child_cont.clone(),
+                    depth: 2,
+                    is_last: w_last,
+                    has_children: w_has_children,
+                    collapsed: w_collapsed,
+                    label: win.label.clone(),
+                    badge: w_badge,
+                    kind: PickerRowKind::Tab {
+                        window_id: win.window_id.clone(),
+                        active: win.active,
+                        pane_count: w_panes,
+                    },
+                });
+                if w_collapsed {
+                    continue;
+                }
+
+                let show_layer_nodes =
+                    win.layers.len() > 1 || win.layers.iter().any(|l| l.kind != "tiled");
+                let mut w_child_cont = s_child_cont.clone();
+                w_child_cont.push(!w_last);
+                let layer_total = win.layers.len();
+
+                for (li, layer) in win.layers.iter().enumerate() {
+                    let l_last = li + 1 == layer_total;
+                    let (container_idx, container_cont, child_depth) = if show_layer_nodes {
+                        let l_collapsed = collapsed_ids.iter().any(|c| c == &layer.layer_id);
+                        let l_idx = out.len();
+                        out.push(PickerRow {
+                            id: layer.layer_id.clone(),
+                            parent_idx: Some(w_idx),
+                            ancestor_cont: w_child_cont.clone(),
+                            depth: 3,
+                            is_last: l_last,
+                            has_children: !layer.blocks.is_empty(),
+                            collapsed: l_collapsed,
+                            label: layer.kind.clone(),
+                            badge: format!("{}b", layer.blocks.len()),
+                            kind: PickerRowKind::Layer {
+                                layer_id: layer.layer_id.clone(),
+                                kind: layer.kind.clone(),
+                            },
+                        });
+                        if l_collapsed {
+                            continue;
+                        }
+                        let mut next_cont = w_child_cont.clone();
+                        next_cont.push(!l_last);
+                        (l_idx, next_cont, 4usize)
+                    } else {
+                        (w_idx, w_child_cont.clone(), 3usize)
+                    };
+
+                    let mut visited = Vec::new();
+                    if let Some(layout) = layer.layout.as_ref() {
+                        let extra_after = layer
+                            .blocks
+                            .iter()
+                            .any(|b| !layout_contains_block(layout, &b.block_id));
+                        walk_layout_rows(
+                            &mut out,
+                            session,
+                            win,
+                            layer,
+                            layout,
+                            container_idx,
+                            &container_cont,
+                            child_depth,
+                            !extra_after,
+                            collapsed_ids,
+                            &mut visited,
+                            &ordered_pane_ids,
+                        );
+                    }
+
+                    // Append any blocks not present in `layout` (e.g. unsplit or detached blocks),
+                    // WITHOUT leaking children of collapsed splits.
+                    let remaining: Vec<&BlockNode> = layer
+                        .blocks
+                        .iter()
+                        .filter(|b| {
+                            let in_layout = layer
+                                .layout
+                                .as_ref()
+                                .is_some_and(|l| layout_contains_block(l, &b.block_id));
+                            !in_layout && !visited.iter().any(|v| v == &b.block_id)
+                        })
+                        .collect();
+                    let rem_len = remaining.len();
+                    for (bi, block) in remaining.into_iter().enumerate() {
+                        let hk = ordered_pane_ids.iter().position(|id| id == &block.block_id);
+                        push_block_row(
+                            &mut out,
+                            session,
+                            win,
+                            block,
+                            container_idx,
+                            &container_cont,
+                            child_depth,
+                            bi + 1 == rem_len,
+                            hk,
+                        );
+                    }
+                }
+            }
+        }
+
+        out.push(PickerRow {
+            id: String::from("__new_shell__"),
+            parent_idx: Some(srv_idx),
+            ancestor_cont: Vec::new(),
+            depth: 1,
+            is_last: true,
+            has_children: false,
+            collapsed: false,
+            label: String::from("+ New Shell Session"),
+            badge: String::new(),
+            kind: PickerRowKind::NewShell,
+        });
+    }
+
+    // Other saved servers (disconnected) at depth 0 below the active server
+    let other_len = other_servers.len();
+    for (oi, srv) in other_servers.iter().enumerate() {
+        out.push(PickerRow {
+            id: srv.id.clone(),
+            parent_idx: None,
+            ancestor_cont: Vec::new(),
+            depth: 0,
+            is_last: oi + 1 == other_len,
+            has_children: false,
+            collapsed: false,
+            label: srv.label.clone(),
+            badge: String::from("Connect"),
+            kind: PickerRowKind::Server {
+                server_id: srv.id.clone(),
+                connected: false,
+                config_idx: srv.config_idx,
+                session_count: 0,
+                pane_count: 0,
+            },
+        });
+    }
 
     out
 }
@@ -1147,7 +1222,7 @@ fn layout_contains_block(node: &LayoutTree, block_id: &str) -> bool {
 }
 
 /// Finds the best initial row to select in the tree picker:
-/// first focused terminal pane -> first terminal pane -> `+ New Shell Session`.
+/// first focused terminal pane -> first terminal pane -> `+ New Shell Session` -> row 0.
 pub fn default_picker_selection(rows: &[PickerRow]) -> usize {
     if let Some(i) = rows
         .iter()
@@ -1161,11 +1236,20 @@ pub fn default_picker_selection(rows: &[PickerRow]) -> usize {
     {
         return i;
     }
-    rows.len().saturating_sub(1)
+    if let Some(i) = rows
+        .iter()
+        .position(|r| matches!(&r.kind, PickerRowKind::NewShell))
+    {
+        return i;
+    }
+    0
 }
 
-/// Shared `#![no_std]` interactive state for the hierarchical Session/Tab/Layer/Split/Pane picker.
+/// Shared `#![no_std]` interactive state for the hierarchical
+/// `Server -> Session -> Tab/Window -> Layer/Split -> Block/Pane` picker.
 pub struct TreePickerState {
+    pub active_server_label: String,
+    pub other_servers: Vec<ServerTreeItem>,
     pub sessions: Vec<SessionNode>,
     pub collapsed_ids: Vec<String>,
     pub rows: Vec<PickerRow>,
@@ -1182,12 +1266,23 @@ impl Default for TreePickerState {
 impl TreePickerState {
     pub fn new() -> Self {
         Self {
+            active_server_label: String::from("Rex Server"),
+            other_servers: Vec::new(),
             sessions: Vec::new(),
             collapsed_ids: Vec::new(),
             rows: Vec::new(),
             ordered_panes: Vec::new(),
             selected: 0,
         }
+    }
+
+    pub fn set_server_info(
+        &mut self,
+        active_label: String,
+        other_servers: Vec<ServerTreeItem>,
+    ) {
+        self.active_server_label = active_label;
+        self.other_servers = other_servers;
     }
 
     pub fn total_panes(&self) -> usize {
@@ -1220,7 +1315,12 @@ impl TreePickerState {
             .map(ToString::to_string)
             .or_else(|| self.rows.get(self.selected).map(|r| r.id.clone()));
         self.ordered_panes = collect_ordered_panes(&self.sessions);
-        self.rows = build_picker_rows(&self.sessions, &self.collapsed_ids);
+        self.rows = build_picker_rows(
+            &self.active_server_label,
+            &self.other_servers,
+            &self.sessions,
+            &self.collapsed_ids,
+        );
         if let Some(id) = prev_id {
             if let Some(idx) = self.rows.iter().position(|r| r.id == id) {
                 self.selected = idx;
@@ -1235,7 +1335,12 @@ impl TreePickerState {
         self.sessions = sessions;
         if first_load && prefer_id.is_none() {
             self.ordered_panes = collect_ordered_panes(&self.sessions);
-            self.rows = build_picker_rows(&self.sessions, &self.collapsed_ids);
+            self.rows = build_picker_rows(
+                &self.active_server_label,
+                &self.other_servers,
+                &self.sessions,
+                &self.collapsed_ids,
+            );
             self.selected = default_picker_selection(&self.rows);
         } else {
             self.rebuild_rows(prefer_id);
@@ -1561,20 +1666,32 @@ mod tests {
         let node = parse_session_view(&raw).expect("parse session view");
         assert_eq!(node.pane_count(), 2);
 
-        let rows = build_picker_rows(&[node.clone()], &[]);
-        // Session -> Tab -> H-split -> Pane1 -> Pane2 -> + New Shell
-        assert_eq!(rows.len(), 6);
-        assert!(matches!(rows[0].kind, PickerRowKind::Session { .. }));
-        assert!(matches!(rows[1].kind, PickerRowKind::Tab { active: true, .. }));
-        assert!(matches!(rows[2].kind, PickerRowKind::Split { horizontal: true, .. }));
-        assert!(matches!(&rows[3].kind, PickerRowKind::Pane(p) if p.focused));
-        assert_eq!(rows[3].badge, "F2");
-        assert!(matches!(&rows[4].kind, PickerRowKind::Pane(p) if !p.focused));
-        assert_eq!(rows[4].badge, "F3");
-        assert!(matches!(rows[5].kind, PickerRowKind::NewShell));
-        assert_eq!(default_picker_selection(&rows), 3);
+        let saved_other = alloc::vec![ServerTreeItem {
+            id: String::from("saved:1"),
+            label: String::from("Home Lab · 192.168.1.80"),
+            connected: false,
+            config_idx: Some(1),
+        }];
+        let rows = build_picker_rows("MacBook · user@192.168.1.50", &saved_other, &[node.clone()], &[]);
+        // Server -> Session -> Tab -> H-split -> Pane1 -> Pane2 -> + New Shell -> Other Server
+        assert_eq!(rows.len(), 8);
+        assert!(matches!(rows[0].kind, PickerRowKind::Server { connected: true, .. }));
+        assert_eq!(rows[0].depth, 0);
+        assert!(matches!(rows[1].kind, PickerRowKind::Session { .. }));
+        assert_eq!(rows[1].depth, 1);
+        assert!(matches!(rows[2].kind, PickerRowKind::Tab { active: true, .. }));
+        assert!(matches!(rows[3].kind, PickerRowKind::Split { horizontal: true, .. }));
+        assert!(matches!(&rows[4].kind, PickerRowKind::Pane(p) if p.focused));
+        assert_eq!(rows[4].badge, "F2");
+        assert!(matches!(&rows[5].kind, PickerRowKind::Pane(p) if !p.focused));
+        assert_eq!(rows[5].badge, "F3");
+        assert!(matches!(rows[6].kind, PickerRowKind::NewShell));
+        assert_eq!(rows[6].depth, 1);
+        assert!(matches!(rows[7].kind, PickerRowKind::Server { connected: false, config_idx: Some(1), .. }));
+        assert_eq!(default_picker_selection(&rows), 4);
 
         let mut st = TreePickerState::new();
+        st.set_server_info(String::from("MacBook"), saved_other);
         st.set_sessions(alloc::vec![node.clone()], None);
         assert_eq!(st.pane_for_hotkey(2).unwrap().block_id, "block:aaaa1111");
         assert_eq!(st.pane_for_hotkey(3).unwrap().block_id, "block:bbbb2222");
@@ -1583,7 +1700,11 @@ mod tests {
         assert_eq!(st.hotkey_for_block("block:bbbb2222"), Some(3));
 
         // Collapsing split hides its 2 child panes
-        let collapsed = build_picker_rows(&[node], &[String::from("split:sp1")]);
-        assert_eq!(collapsed.len(), 4);
+        let collapsed = build_picker_rows("MacBook", &[], &[node.clone()], &[String::from("split:sp1")]);
+        assert_eq!(collapsed.len(), 5);
+
+        // Collapsing active server hides all sessions and + New Shell
+        let srv_collapsed = build_picker_rows("MacBook", &[], &[node], &[String::from("__active_server__")]);
+        assert_eq!(srv_collapsed.len(), 1);
     }
 }

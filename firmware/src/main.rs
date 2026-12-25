@@ -210,7 +210,7 @@ impl<'c, 'buf> DataOpener for SshDataOpener<'_, 'c, 'buf> {
     }
 }
 
-/// Hardware peripherals shared between offline Wi-Fi config and online Rex sessions.
+/// Hardware peripherals shared between offline config pages and online Rex sessions.
 struct HwCtx<'a> {
     display: &'a mut PicoCalcDisplay<'static>,
     kbd: &'a mut PicoCalcKeyboard<'static>,
@@ -219,7 +219,8 @@ struct HwCtx<'a> {
     wifi_ctrl: &'a mut cyw43::Control<'static>,
     cfg: &'a mut PicoConfig,
     net_status: &'a mut String,
-    reconnect_requested: bool,
+    wifi_reconnect_requested: bool,
+    server_reconnect_requested: bool,
 }
 
 /// Offline HAL used when Wi-Fi is not configured yet or connection failed,
@@ -306,15 +307,21 @@ impl<'a, 'b> PlatformHal for OfflineConfigHal<'a, 'b> {
         scan_cyw43_aps(self.hw.wifi_ctrl).await
     }
 
-    async fn apply_network_config(&mut self, cfg: &PicoConfig) -> Result<bool, String> {
+    async fn apply_wifi_config(&mut self, cfg: &PicoConfig) -> Result<bool, String> {
         if !cfg.has_wifi() {
             return Err(String::from("Wi-Fi SSID cannot be empty"));
         }
+        *self.hw.cfg = cfg.clone();
+        self.hw.wifi_reconnect_requested = true;
+        Ok(true)
+    }
+
+    async fn apply_server_config(&mut self, cfg: &PicoConfig) -> Result<bool, String> {
         if !cfg.has_rex_target() {
-            return Err(String::from("Enter SSH Host (IP or IP:port)"));
+            return Err(String::from("Host cannot be empty"));
         }
         *self.hw.cfg = cfg.clone();
-        self.hw.reconnect_requested = true;
+        self.hw.server_reconnect_requested = true;
         Ok(true)
     }
 }
@@ -322,7 +329,8 @@ impl<'a, 'b> PlatformHal for OfflineConfigHal<'a, 'b> {
 /// Thin RP2350 Embassy HAL implementing [`PlatformHal`] over the shared [`PicoRexApp`] core.
 struct FirmwareHal<'a, 'b, C, D: DataOpener> {
     hw: &'a mut HwCtx<'b>,
-    header: &'a str,
+    server_label: String,
+    active_endpoint_key: String,
     ctrl_ws: WsClient<C>,
     next_id: u64,
     opener: &'a mut D,
@@ -342,7 +350,7 @@ impl<'a, 'b, C: Read + Write, D: DataOpener> PlatformHal for FirmwareHal<'a, 'b,
     }
 
     fn header_label(&self) -> &str {
-        self.header
+        &self.server_label
     }
 
     async fn poll_key(&mut self) -> Option<Key> {
@@ -460,15 +468,27 @@ impl<'a, 'b, C: Read + Write, D: DataOpener> PlatformHal for FirmwareHal<'a, 'b,
         scan_cyw43_aps(self.hw.wifi_ctrl).await
     }
 
-    async fn apply_network_config(&mut self, cfg: &PicoConfig) -> Result<bool, String> {
+    async fn apply_wifi_config(&mut self, cfg: &PicoConfig) -> Result<bool, String> {
         if !cfg.has_wifi() {
             return Err(String::from("Wi-Fi SSID cannot be empty"));
         }
-        if !cfg.has_rex_target() {
-            return Err(String::from("Enter SSH Host (IP or IP:port)"));
-        }
         *self.hw.cfg = cfg.clone();
-        self.hw.reconnect_requested = true;
+        self.hw.wifi_reconnect_requested = true;
+        Ok(true)
+    }
+
+    async fn apply_server_config(&mut self, cfg: &PicoConfig) -> Result<bool, String> {
+        let Some(prof) = cfg.active_profile() else {
+            return Err(String::from("Host cannot be empty"));
+        };
+        *self.hw.cfg = cfg.clone();
+        let new_key = format!("{}|{}|{}", prof.host.trim(), prof.user.trim(), prof.pass);
+        self.server_label = prof.tree_label();
+        if new_key == self.active_endpoint_key {
+            // Only alias changed — update tree label in-place without dropping SSH!
+            return Ok(false);
+        }
+        self.hw.server_reconnect_requested = true;
         Ok(true)
     }
 }
@@ -477,7 +497,8 @@ impl<'a, 'b, C: Read + Write, D: DataOpener> PlatformHal for FirmwareHal<'a, 'b,
 async fn run_rex_session<C, D>(
     app: &mut PicoRexApp<FirmwareDictSource>,
     hw: &mut HwCtx<'_>,
-    header_label: &str,
+    server_label: String,
+    active_endpoint_key: String,
     mut ctrl_ws: WsClient<C>,
     opener: &mut D,
 ) where
@@ -498,7 +519,8 @@ async fn run_rex_session<C, D>(
 
     let mut hal = FirmwareHal {
         hw,
-        header: header_label,
+        server_label,
+        active_endpoint_key,
         ctrl_ws,
         next_id: 1,
         opener,
@@ -512,15 +534,29 @@ async fn run_rex_session<C, D>(
     app.shutdown(&mut hal).await;
 }
 
-/// Runs the shared `PicoRexApp` Wi-Fi & SSH configuration page offline until the user saves.
+/// Runs the shared `PicoRexApp` Wi-Fi configuration page (`W`) offline until saved.
 async fn run_offline_wifi_config(
     app: &mut PicoRexApp<FirmwareDictSource>,
     hw: &mut HwCtx<'_>,
     msg: &str,
 ) {
-    hw.reconnect_requested = false;
+    hw.wifi_reconnect_requested = false;
+    hw.server_reconnect_requested = false;
     let mut hal = OfflineConfigHal { hw };
     app.init_wifi_config(&mut hal, msg, true);
+    while app.step(&mut hal).await {}
+}
+
+/// Runs the shared `PicoRexApp` Rex Server configuration page (`C`) offline until saved.
+async fn run_offline_server_config(
+    app: &mut PicoRexApp<FirmwareDictSource>,
+    hw: &mut HwCtx<'_>,
+    msg: &str,
+) {
+    hw.wifi_reconnect_requested = false;
+    hw.server_reconnect_requested = false;
+    let mut hal = OfflineConfigHal { hw };
+    app.init_server_config(&mut hal, msg, true);
     while app.step(&mut hal).await {}
 }
 
@@ -650,9 +686,10 @@ async fn main(spawner: Spawner) {
     let mut ssh_in = [0u8; 4096];
     let mut ssh_out = [0u8; 4096];
 
-    // Outer runtime Wi-Fi + Rex connection loop (fully reconfigurable on-device via `W`!)
+    // Outer runtime Wi-Fi (`W`) + Rex Server (`C`) connection loop
     loop {
-        if !cfg.has_wifi() || !cfg.has_rex_target() {
+        // 1. Ensure Wi-Fi SSID is configured
+        if !cfg.has_wifi() {
             let mut hw = HwCtx {
                 display: &mut display,
                 kbd: &mut kbd,
@@ -661,13 +698,14 @@ async fn main(spawner: Spawner) {
                 wifi_ctrl: &mut control,
                 cfg: &mut cfg,
                 net_status: &mut net_status,
-                reconnect_requested: false,
+                wifi_reconnect_requested: false,
+                server_reconnect_requested: false,
             };
-            run_offline_wifi_config(&mut app, &mut hw, "Set Wi-Fi & SSH host to connect").await;
+            run_offline_wifi_config(&mut app, &mut hw, "Select Scan or enter Wi-Fi").await;
             continue;
         }
 
-        // Join (or switch) Wi-Fi network if not yet joined to `cfg.wifi_ssid`
+        // 2. Join (or switch) Wi-Fi network if not yet joined to `cfg.wifi_ssid`
         if joined_ssid != cfg.wifi_ssid || !stack.is_config_up() {
             if !joined_ssid.is_empty() {
                 control.leave().await;
@@ -706,7 +744,8 @@ async fn main(spawner: Spawner) {
                     wifi_ctrl: &mut control,
                     cfg: &mut cfg,
                     net_status: &mut net_status,
-                    reconnect_requested: false,
+                    wifi_reconnect_requested: false,
+                    server_reconnect_requested: false,
                 };
                 run_offline_wifi_config(&mut app, &mut hw, "Wi-Fi join failed! Check SSID/Pass")
                     .await;
@@ -728,7 +767,8 @@ async fn main(spawner: Spawner) {
                     wifi_ctrl: &mut control,
                     cfg: &mut cfg,
                     net_status: &mut net_status,
-                    reconnect_requested: false,
+                    wifi_reconnect_requested: false,
+                    server_reconnect_requested: false,
                 };
                 run_offline_wifi_config(&mut app, &mut hw, "DHCP timeout! Try another Wi-Fi").await;
                 continue;
@@ -741,9 +781,73 @@ async fn main(spawner: Spawner) {
             .unwrap_or_else(|| String::from("0.0.0.0"));
         net_status = format!("{} ({})", cfg.wifi_ssid, ip_str);
 
-        let use_ssh = !cfg.ssh_host.trim().is_empty();
-        if use_ssh {
-            let Ok(endpoint) = parse_ipv4_endpoint_with_default_port(cfg.ssh_host.trim(), 22)
+        // 3. Ensure an active Rex server profile is configured
+        let Some(profile) = cfg.active_profile().cloned() else {
+            let mut hw = HwCtx {
+                display: &mut display,
+                kbd: &mut kbd,
+                psram: &mut psram,
+                sd: sd_storage.as_ref(),
+                wifi_ctrl: &mut control,
+                cfg: &mut cfg,
+                net_status: &mut net_status,
+                wifi_reconnect_requested: false,
+                server_reconnect_requested: false,
+            };
+            run_offline_server_config(&mut app, &mut hw, "Add a Rex Server to connect").await;
+            if hw.wifi_reconnect_requested {
+                joined_ssid.clear();
+            }
+            continue;
+        };
+
+        let server_label = profile.tree_label();
+        let active_key = format!(
+            "{}|{}|{}",
+            profile.host.trim(),
+            profile.user.trim(),
+            profile.pass
+        );
+
+        if let Some(ws_addr) = profile.ws_addr() {
+            let ws_target = String::from(ws_addr);
+            let Ok(endpoint) = parse_ipv4_endpoint_with_default_port(&ws_target, 7297) else {
+                let mut hw = HwCtx {
+                    display: &mut display,
+                    kbd: &mut kbd,
+                    psram: &mut psram,
+                    sd: sd_storage.as_ref(),
+                    wifi_ctrl: &mut control,
+                    cfg: &mut cfg,
+                    net_status: &mut net_status,
+                    wifi_reconnect_requested: false,
+                    server_reconnect_requested: false,
+                };
+                run_offline_server_config(&mut app, &mut hw, "Bad WS Host (use ws://IP:port)")
+                    .await;
+                continue;
+            };
+
+            renderer.draw_picker(
+                &mut display,
+                &format!("PICO-REX  {ip_str}"),
+                &format!("Connecting {server_label}..."),
+                &[],
+                0,
+            );
+            renderer.draw_status_bar(&mut display, &server_label, &format!("PSRAM {psram_mb}M"));
+
+            let ctrl_sock = TcpSocket::new(stack, &mut tcp_rx, &mut tcp_tx);
+            let Ok(ctrl_ws) = WsClient::connect_tcp(
+                ctrl_sock,
+                endpoint,
+                &ws_target,
+                CONTROL_PATH,
+                CONTROL_SUBPROTOCOL,
+                64 * 1024,
+                Instant::now().as_ticks() as u32,
+            )
+            .await
             else {
                 let mut hw = HwCtx {
                     display: &mut display,
@@ -753,31 +857,16 @@ async fn main(spawner: Spawner) {
                     wifi_ctrl: &mut control,
                     cfg: &mut cfg,
                     net_status: &mut net_status,
-                    reconnect_requested: false,
+                    wifi_reconnect_requested: false,
+                    server_reconnect_requested: false,
                 };
-                run_offline_wifi_config(&mut app, &mut hw, "Bad SSH Host (use IPv4 or IP:port)")
+                run_offline_server_config(&mut app, &mut hw, "WS connect failed! Check server")
                     .await;
+                if hw.wifi_reconnect_requested {
+                    joined_ssid.clear();
+                }
                 continue;
             };
-
-            let ssh_key = sd_storage
-                .as_ref()
-                .map(|sd| sd.borrow_mut().load_ssh_key())
-                .unwrap_or_default();
-
-            let ssh_user = cfg.ssh_user.clone();
-            let ssh_pass = cfg.ssh_pass.clone();
-            let ssh_host = cfg.ssh_host.clone();
-            let header = format!("SSH {ssh_user}@{ssh_host}");
-
-            renderer.draw_picker(
-                &mut display,
-                &format!("PICO-REX  {ip_str}"),
-                &format!("SSH {ssh_user}@{ssh_host}..."),
-                &[],
-                0,
-            );
-            renderer.draw_status_bar(&mut display, &ssh_host, &format!("PSRAM {psram_mb}M"));
 
             let mut hw = HwCtx {
                 display: &mut display,
@@ -787,12 +876,72 @@ async fn main(spawner: Spawner) {
                 wifi_ctrl: &mut control,
                 cfg: &mut cfg,
                 net_status: &mut net_status,
-                reconnect_requested: false,
+                wifi_reconnect_requested: false,
+                server_reconnect_requested: false,
+            };
+            let mut opener = HeapTcpDataOpener {
+                stack,
+                endpoint,
+                host_header: ws_target,
+            };
+            run_rex_session(&mut app, &mut hw, server_label, active_key, ctrl_ws, &mut opener)
+                .await;
+
+            if hw.wifi_reconnect_requested {
+                joined_ssid.clear();
+                continue;
+            }
+            if hw.server_reconnect_requested {
+                continue;
+            }
+        } else {
+            let Ok(endpoint) = parse_ipv4_endpoint_with_default_port(profile.host.trim(), 22)
+            else {
+                let mut hw = HwCtx {
+                    display: &mut display,
+                    kbd: &mut kbd,
+                    psram: &mut psram,
+                    sd: sd_storage.as_ref(),
+                    wifi_ctrl: &mut control,
+                    cfg: &mut cfg,
+                    net_status: &mut net_status,
+                    wifi_reconnect_requested: false,
+                    server_reconnect_requested: false,
+                };
+                run_offline_server_config(&mut app, &mut hw, "Bad SSH Host (use IP or IP:port)")
+                    .await;
+                continue;
+            };
+
+            let ssh_key = sd_storage
+                .as_ref()
+                .map(|sd| sd.borrow_mut().load_ssh_key())
+                .unwrap_or_default();
+
+            renderer.draw_picker(
+                &mut display,
+                &format!("PICO-REX  {ip_str}"),
+                &format!("SSH {server_label}..."),
+                &[],
+                0,
+            );
+            renderer.draw_status_bar(&mut display, &server_label, &format!("PSRAM {psram_mb}M"));
+
+            let mut hw = HwCtx {
+                display: &mut display,
+                kbd: &mut kbd,
+                psram: &mut psram,
+                sd: sd_storage.as_ref(),
+                wifi_ctrl: &mut control,
+                cfg: &mut cfg,
+                net_status: &mut net_status,
+                wifi_reconnect_requested: false,
+                server_reconnect_requested: false,
             };
 
             let ssh_cfg = SshConfig {
-                user: &ssh_user,
-                pass: &ssh_pass,
+                user: profile.user.trim(),
+                pass: &profile.pass,
                 key: &ssh_key,
                 cmd: DEFAULT_DIAL_STDIO_CMD,
             };
@@ -824,93 +973,32 @@ async fn main(spawner: Spawner) {
                     };
                     connected_once = true;
                     let mut opener = SshDataOpener { tunnel: &tunnel };
-                    run_rex_session(&mut app, &mut hw, &header, ctrl_ws, &mut opener).await;
+                    run_rex_session(
+                        &mut app,
+                        &mut hw,
+                        server_label.clone(),
+                        active_key.clone(),
+                        ctrl_ws,
+                        &mut opener,
+                    )
+                    .await;
                 },
             )
             .await;
 
-            if hw.reconnect_requested {
-                // Force Wi-Fi re-check in case SSID/password changed
+            if hw.wifi_reconnect_requested {
                 joined_ssid.clear();
+                continue;
+            }
+            if hw.server_reconnect_requested {
                 continue;
             }
             if !connected_once {
-                run_offline_wifi_config(&mut app, &mut hw, "SSH connect failed! Check settings")
+                run_offline_server_config(&mut app, &mut hw, "SSH connect failed! Check server")
                     .await;
-                continue;
-            }
-        } else {
-            let ws_target = cfg.ws_server.clone();
-            let Ok(endpoint) = parse_ipv4_endpoint_with_default_port(ws_target.trim(), 7297) else {
-                let mut hw = HwCtx {
-                    display: &mut display,
-                    kbd: &mut kbd,
-                    psram: &mut psram,
-                    sd: sd_storage.as_ref(),
-                    wifi_ctrl: &mut control,
-                    cfg: &mut cfg,
-                    net_status: &mut net_status,
-                    reconnect_requested: false,
-                };
-                run_offline_wifi_config(&mut app, &mut hw, "Bad WS server (use IPv4:port)").await;
-                continue;
-            };
-
-            let header = format!("REX {ws_target}");
-            renderer.draw_picker(
-                &mut display,
-                &format!("PICO-REX  {ip_str}"),
-                &format!("Connecting {ws_target}..."),
-                &[],
-                0,
-            );
-            renderer.draw_status_bar(&mut display, &ws_target, &format!("PSRAM {psram_mb}M"));
-
-            let ctrl_sock = TcpSocket::new(stack, &mut tcp_rx, &mut tcp_tx);
-            let Ok(ctrl_ws) = WsClient::connect_tcp(
-                ctrl_sock,
-                endpoint,
-                &ws_target,
-                CONTROL_PATH,
-                CONTROL_SUBPROTOCOL,
-                64 * 1024,
-                Instant::now().as_ticks() as u32,
-            )
-            .await
-            else {
-                let mut hw = HwCtx {
-                    display: &mut display,
-                    kbd: &mut kbd,
-                    psram: &mut psram,
-                    sd: sd_storage.as_ref(),
-                    wifi_ctrl: &mut control,
-                    cfg: &mut cfg,
-                    net_status: &mut net_status,
-                    reconnect_requested: false,
-                };
-                run_offline_wifi_config(&mut app, &mut hw, "Connect failed! Check settings").await;
-                continue;
-            };
-
-            let mut hw = HwCtx {
-                display: &mut display,
-                kbd: &mut kbd,
-                psram: &mut psram,
-                sd: sd_storage.as_ref(),
-                wifi_ctrl: &mut control,
-                cfg: &mut cfg,
-                net_status: &mut net_status,
-                reconnect_requested: false,
-            };
-            let mut opener = HeapTcpDataOpener {
-                stack,
-                endpoint,
-                host_header: ws_target,
-            };
-            run_rex_session(&mut app, &mut hw, &header, ctrl_ws, &mut opener).await;
-
-            if hw.reconnect_requested {
-                joined_ssid.clear();
+                if hw.wifi_reconnect_requested {
+                    joined_ssid.clear();
+                }
                 continue;
             }
         }

@@ -14,8 +14,9 @@
 use pico_rex_vt::{CursorInfo, CursorShape, RenderState, Rgb, VtError};
 
 use crate::config::{
-    ACTION_SAVE_CONNECT, ACTION_SCAN_WIFI, AP_LIST_START, FIELD_LABELS, FIELD_SSH_PASS,
-    WifiConfigState,
+    SRV_ACTION_NEW, SRV_ACTION_SAVE_CONNECT, SRV_FIELD_LABELS, SRV_FIELD_PASS, SRV_LIST_START,
+    ServerConfigState, WIFI_ACTION_SAVE, WIFI_ACTION_SCAN, WIFI_AP_LIST_START, WIFI_FIELD_LABELS,
+    WIFI_FIELD_PASS, WifiConfigState,
 };
 use crate::font::{
     is_grid_graphic, is_wide_char, lookup_glyph, lookup_terminal_glyph, measure_str_px,
@@ -416,6 +417,25 @@ impl StripRenderer {
 
                 // Type badge + label styled by Rex hierarchy level
                 match &row.kind {
+                    PickerRowKind::Server { connected, .. } => {
+                        let icon_col = if is_sel {
+                            sel_fg
+                        } else if *connected {
+                            focus_fg
+                        } else {
+                            dim_fg
+                        };
+                        let text_col = if is_sel {
+                            sel_fg
+                        } else if *connected {
+                            hdr_fg
+                        } else {
+                            dim_fg
+                        };
+                        let icon = if *connected { "◆" } else { "◇" };
+                        let nx = self.draw_ui_str(icon, x, right_limit, icon_col, rbg);
+                        self.draw_ui_str(&row.label, nx + 2, right_limit, text_col, rbg);
+                    }
                     PickerRowKind::Session { .. } => {
                         let fg = if is_sel { sel_fg } else { sess_fg };
                         let nx = self.draw_ui_str("S", x, right_limit, fg, rbg);
@@ -459,9 +479,7 @@ impl StripRenderer {
                     }
                     PickerRowKind::NewShell => {
                         let fg = if is_sel { sel_fg } else { new_fg };
-                        let prefix = if is_sel { ">" } else { " " };
-                        let nx = self.draw_ui_str(prefix, 2, right_limit, fg, rbg);
-                        self.draw_ui_str(&row.label, nx + 2, right_limit, fg, rbg);
+                        self.draw_ui_str(&row.label, x + 2, right_limit, fg, rbg);
                     }
                 }
             } else {
@@ -728,8 +746,10 @@ impl StripRenderer {
         }
     }
 
-    /// Renders the 8px-aligned Wi-Fi & Connection configuration page (`320x320`:
-    /// Row 0 status bar, Row 1 header, Rows 2..39 form + scanned AP list).
+    /// Renders the 8px-aligned Wi-Fi configuration page (`W`):
+    /// Row 0 status bar, Row 1 header, Row 2 Wi-Fi status, Row 3 divider,
+    /// Rows 4..5 SSID/Pass, Rows 6..7 Save/Scan, Row 8 feedback, Row 9 AP header,
+    /// Rows 10..39 up to 30 scrollable scanned Wi-Fi APs.
     pub fn draw_wifi_config<D: DisplaySink>(
         &mut self,
         sink: &mut D,
@@ -746,6 +766,7 @@ impl StripRenderer {
         let label_fg = Rgb { r: 155, g: 175, b: 205 }.to_rgb565();
         let val_fg = Rgb { r: 235, g: 240, b: 248 }.to_rgb565();
         let dim_fg = Rgb { r: 118, g: 132, b: 156 }.to_rgb565();
+        let sel_dim_fg = Rgb { r: 195, g: 215, b: 245 }.to_rgb565();
         let save_fg = Rgb { r: 110, g: 232, b: 165 }.to_rgb565();
         let scan_fg = Rgb { r: 120, g: 210, b: 255 }.to_rgb565();
         let warn_fg = Rgb { r: 245, g: 200, b: 108 }.to_rgb565();
@@ -754,7 +775,7 @@ impl StripRenderer {
         let left_hint = if state.editing {
             "Type text  Ent:Next  Ctrl+U:Clr  Esc:Done"
         } else if state.mandatory {
-            "Ent:Edit/Run  ↑↓:Move  (Save to connect)"
+            "Ent:Edit/Run  ↑↓:Move  (Save to join Wi-Fi)"
         } else {
             "Ent:Edit/Run  Esc:Back  ↑↓:Move"
         };
@@ -762,12 +783,12 @@ impl StripRenderer {
 
         // Row 1: Header
         self.fill_strip(hdr_bg);
-        self.draw_ui_str("WIFI & CONNECTION CONFIG", 3, SCREEN_W - 2, hdr_fg, hdr_bg);
+        self.draw_ui_str("WIFI CONFIGURATION", 3, SCREEN_W - 2, hdr_fg, hdr_bg);
         sink.push_strip(LINE_H as u16, LINE_H as u16, &self.buf);
 
-        // Row 2: Current network status
+        // Row 2: Current Wi-Fi status
         self.fill_strip(bg);
-        let x = self.draw_ui_str("Status:", 4, SCREEN_W - 2, label_fg, bg);
+        let x = self.draw_ui_str("Wi-Fi:", 4, SCREEN_W - 2, label_fg, bg);
         self.draw_ui_str(net_status, x + 4, SCREEN_W - 2, scan_fg, bg);
         sink.push_strip((2 * LINE_H) as u16, LINE_H as u16, &self.buf);
 
@@ -778,8 +799,8 @@ impl StripRenderer {
         }
         sink.push_strip((3 * LINE_H) as u16, LINE_H as u16, &self.buf);
 
-        // Rows 4..8: 5 editable fields
-        for idx in 0..=FIELD_SSH_PASS {
+        // Rows 4..5: Wi-Fi SSID & Password
+        for idx in 0..=WIFI_FIELD_PASS {
             let y = ((4 + idx) * LINE_H) as u16;
             let is_sel = state.selected == idx;
             let is_edit = is_sel && state.editing;
@@ -796,7 +817,7 @@ impl StripRenderer {
 
             let marker = if is_edit { "*" } else if is_sel { ">" } else { " " };
             self.draw_ui_str(marker, 2, 12, lfg, rbg);
-            self.draw_ui_str(FIELD_LABELS[idx], 10, 74, lfg, rbg);
+            self.draw_ui_str(WIFI_FIELD_LABELS[idx], 10, 74, lfg, rbg);
             self.draw_ui_str(":", 74, 80, lfg, rbg);
 
             let raw = state.field_value(idx);
@@ -810,11 +831,7 @@ impl StripRenderer {
                 alloc::string::String::from(raw)
             };
             let val_col = if raw.is_empty() && !is_edit {
-                if is_sel {
-                    Rgb { r: 195, g: 215, b: 245 }.to_rgb565()
-                } else {
-                    dim_fg
-                }
+                if is_sel { sel_dim_fg } else { dim_fg }
             } else {
                 vfg
             };
@@ -822,38 +839,38 @@ impl StripRenderer {
             sink.push_strip(y, LINE_H as u16, &self.buf);
         }
 
-        // Row 9: [ Save & Connect ]
+        // Row 6: [ Save & Connect Wi-Fi ]
         {
-            let is_sel = state.selected == ACTION_SAVE_CONNECT;
+            let is_sel = state.selected == WIFI_ACTION_SAVE;
             let rbg = if is_sel { sel_bg } else { bg };
             let fg = if is_sel { sel_fg } else { save_fg };
             self.fill_strip(rbg);
             let marker = if is_sel { ">" } else { " " };
             self.draw_ui_str(marker, 2, 12, fg, rbg);
-            self.draw_ui_str("[ Save & Connect ]", 12, SCREEN_W - 2, fg, rbg);
-            sink.push_strip((9 * LINE_H) as u16, LINE_H as u16, &self.buf);
+            self.draw_ui_str("[ Save & Connect Wi-Fi ]", 12, SCREEN_W - 2, fg, rbg);
+            sink.push_strip((6 * LINE_H) as u16, LINE_H as u16, &self.buf);
         }
 
-        // Row 10: [ Scan Wi-Fi Networks ]
+        // Row 7: [ Scan Wi-Fi Networks ]
         {
-            let is_sel = state.selected == ACTION_SCAN_WIFI;
+            let is_sel = state.selected == WIFI_ACTION_SCAN;
             let rbg = if is_sel { sel_bg } else { bg };
             let fg = if is_sel { sel_fg } else { scan_fg };
             self.fill_strip(rbg);
             let marker = if is_sel { ">" } else { " " };
             self.draw_ui_str(marker, 2, 12, fg, rbg);
             self.draw_ui_str("[ Scan Wi-Fi Networks ]", 12, SCREEN_W - 2, fg, rbg);
-            sink.push_strip((10 * LINE_H) as u16, LINE_H as u16, &self.buf);
+            sink.push_strip((7 * LINE_H) as u16, LINE_H as u16, &self.buf);
         }
 
-        // Row 11: Feedback / status message
+        // Row 8: Feedback / status message
         self.fill_strip(bg);
         if !state.status_msg.is_empty() {
             self.draw_ui_str(&state.status_msg, 4, SCREEN_W - 2, warn_fg, bg);
         }
-        sink.push_strip((11 * LINE_H) as u16, LINE_H as u16, &self.buf);
+        sink.push_strip((8 * LINE_H) as u16, LINE_H as u16, &self.buf);
 
-        // Row 12: Nearby Wi-Fi section header
+        // Row 9: Nearby Wi-Fi section header
         self.fill_strip(bg);
         let ap_hdr = if state.scanned_aps.is_empty() {
             "Nearby Wi-Fi: (select Scan above)"
@@ -861,17 +878,17 @@ impl StripRenderer {
             "Nearby Wi-Fi (Enter to fill SSID):"
         };
         self.draw_ui_str(ap_hdr, 4, SCREEN_W - 2, dim_fg, bg);
-        sink.push_strip((12 * LINE_H) as u16, LINE_H as u16, &self.buf);
+        sink.push_strip((9 * LINE_H) as u16, LINE_H as u16, &self.buf);
 
-        // Rows 13..40: up to 27 visible scanned AP rows
-        let ap_visible = 27usize;
-        let ap_sel = state.selected.checked_sub(AP_LIST_START);
+        // Rows 10..40: up to 30 visible scanned AP rows
+        let ap_visible = 30usize;
+        let ap_sel = state.selected.checked_sub(WIFI_AP_LIST_START);
         let ap_scroll = match ap_sel {
             Some(i) if i >= ap_visible => i - ap_visible + 1,
             _ => 0,
         };
         for r in 0..ap_visible {
-            let y = ((13 + r) * LINE_H) as u16;
+            let y = ((10 + r) * LINE_H) as u16;
             let ap_idx = ap_scroll + r;
             if let Some(ap) = state.scanned_aps.get(ap_idx) {
                 let is_sel = ap_sel == Some(ap_idx);
@@ -894,6 +911,199 @@ impl StripRenderer {
                 self.draw_ui_str(marker, 4, 14, fg, rbg);
                 self.draw_ui_str(&ap.ssid, 14, rssi_x.saturating_sub(4), fg, rbg);
                 self.draw_ui_str(&rssi_txt, rssi_x, SCREEN_W - 2, rssi_fg, rbg);
+            } else {
+                self.fill_strip(bg);
+            }
+            sink.push_strip(y, LINE_H as u16, &self.buf);
+        }
+    }
+
+    /// Renders the 8px-aligned Rex Server Connection & Alias page (`C`):
+    /// Row 0 status bar, Row 1 header, Row 2 active server, Row 3 divider,
+    /// Rows 4..7 Alias/Host/SSH User/SSH Pass, Rows 8..9 Save/New, Row 10 feedback,
+    /// Row 11 Saved Servers header, Rows 12..39 up to 28 scrollable saved servers.
+    pub fn draw_server_config<D: DisplaySink>(
+        &mut self,
+        sink: &mut D,
+        state: &ServerConfigState,
+        current_server: &str,
+        storage_tag: &str,
+    ) {
+        let bg = Rgb { r: 14, g: 17, b: 24 }.to_rgb565();
+        let hdr_bg = Rgb { r: 28, g: 38, b: 60 }.to_rgb565();
+        let hdr_fg = Rgb { r: 140, g: 205, b: 255 }.to_rgb565();
+        let sel_bg = Rgb { r: 44, g: 92, b: 168 }.to_rgb565();
+        let edit_bg = Rgb { r: 34, g: 112, b: 84 }.to_rgb565();
+        let sel_fg = Rgb { r: 255, g: 255, b: 255 }.to_rgb565();
+        let label_fg = Rgb { r: 155, g: 175, b: 205 }.to_rgb565();
+        let val_fg = Rgb { r: 235, g: 240, b: 248 }.to_rgb565();
+        let dim_fg = Rgb { r: 118, g: 132, b: 156 }.to_rgb565();
+        let sel_dim_fg = Rgb { r: 195, g: 215, b: 245 }.to_rgb565();
+        let save_fg = Rgb { r: 110, g: 232, b: 165 }.to_rgb565();
+        let scan_fg = Rgb { r: 120, g: 210, b: 255 }.to_rgb565();
+        let warn_fg = Rgb { r: 245, g: 200, b: 108 }.to_rgb565();
+
+        // Row 0: Top 8px status bar
+        let left_hint = if state.editing {
+            "Type text  Ent:Next  Ctrl+U:Clr  Esc:Done"
+        } else if state.selected >= SRV_LIST_START {
+            if state.mandatory {
+                "Ent:Conn  E:Edit  D:Del  W:WiFi"
+            } else {
+                "Ent:Conn  E:Edit  D:Del  Esc:Back"
+            }
+        } else if state.mandatory {
+            "Ent:Edit/Run  W:WiFi  ↑↓:Move"
+        } else {
+            "Ent:Edit/Run  Esc:Back  ↑↓:Move"
+        };
+        self.draw_status_bar(sink, left_hint, storage_tag);
+
+        // Row 1: Header
+        self.fill_strip(hdr_bg);
+        let hdr = if state.editing_server_idx.is_some() {
+            "REX SERVER CONFIG (EDIT)"
+        } else {
+            "REX SERVER CONFIG (NEW)"
+        };
+        self.draw_ui_str(hdr, 3, SCREEN_W - 2, hdr_fg, hdr_bg);
+        sink.push_strip(LINE_H as u16, LINE_H as u16, &self.buf);
+
+        // Row 2: Active server status
+        self.fill_strip(bg);
+        let x = self.draw_ui_str("Current:", 4, SCREEN_W - 2, label_fg, bg);
+        self.draw_ui_str(current_server, x + 4, SCREEN_W - 2, scan_fg, bg);
+        sink.push_strip((2 * LINE_H) as u16, LINE_H as u16, &self.buf);
+
+        // Row 3: Thin horizontal divider
+        self.fill_strip(bg);
+        for px in 4..(SCREEN_W - 4) {
+            self.set_px(px, 3, Rgb { r: 42, g: 52, b: 72 }.to_rgb565());
+        }
+        sink.push_strip((3 * LINE_H) as u16, LINE_H as u16, &self.buf);
+
+        // Rows 4..7: Alias, Host, SSH User, SSH Pass
+        for idx in 0..=SRV_FIELD_PASS {
+            let y = ((4 + idx) * LINE_H) as u16;
+            let is_sel = state.selected == idx;
+            let is_edit = is_sel && state.editing;
+            let rbg = if is_edit {
+                edit_bg
+            } else if is_sel {
+                sel_bg
+            } else {
+                bg
+            };
+            let lfg = if is_sel { sel_fg } else { label_fg };
+            let vfg = if is_sel { sel_fg } else { val_fg };
+            self.fill_strip(rbg);
+
+            let marker = if is_edit { "*" } else if is_sel { ">" } else { " " };
+            self.draw_ui_str(marker, 2, 12, lfg, rbg);
+            self.draw_ui_str(SRV_FIELD_LABELS[idx], 10, 74, lfg, rbg);
+            self.draw_ui_str(":", 74, 80, lfg, rbg);
+
+            let raw = state.field_value(idx);
+            let display_val: alloc::string::String = if raw.is_empty() && !is_edit {
+                let placeholder = match idx {
+                    0 => "(optional alias)",
+                    1 => "(IP[:port] / ws://...)",
+                    _ => "(empty)",
+                };
+                alloc::string::String::from(placeholder)
+            } else if ServerConfigState::is_secret_field(idx) && !is_edit {
+                alloc::string::String::from("*").repeat(raw.chars().count().min(20))
+            } else if is_edit {
+                alloc::format!("{raw}_")
+            } else {
+                alloc::string::String::from(raw)
+            };
+            let val_col = if raw.is_empty() && !is_edit {
+                if is_sel { sel_dim_fg } else { dim_fg }
+            } else {
+                vfg
+            };
+            self.draw_ui_str(&display_val, 82, SCREEN_W - 3, val_col, rbg);
+            sink.push_strip(y, LINE_H as u16, &self.buf);
+        }
+
+        // Row 8: [ Save & Connect ]
+        {
+            let is_sel = state.selected == SRV_ACTION_SAVE_CONNECT;
+            let rbg = if is_sel { sel_bg } else { bg };
+            let fg = if is_sel { sel_fg } else { save_fg };
+            self.fill_strip(rbg);
+            let marker = if is_sel { ">" } else { " " };
+            self.draw_ui_str(marker, 2, 12, fg, rbg);
+            self.draw_ui_str("[ Save & Connect ]", 12, SCREEN_W - 2, fg, rbg);
+            sink.push_strip((8 * LINE_H) as u16, LINE_H as u16, &self.buf);
+        }
+
+        // Row 9: [ + New Server ]
+        {
+            let is_sel = state.selected == SRV_ACTION_NEW;
+            let rbg = if is_sel { sel_bg } else { bg };
+            let fg = if is_sel { sel_fg } else { scan_fg };
+            self.fill_strip(rbg);
+            let marker = if is_sel { ">" } else { " " };
+            self.draw_ui_str(marker, 2, 12, fg, rbg);
+            self.draw_ui_str("[ + New Server ]", 12, SCREEN_W - 2, fg, rbg);
+            sink.push_strip((9 * LINE_H) as u16, LINE_H as u16, &self.buf);
+        }
+
+        // Row 10: Feedback / status message
+        self.fill_strip(bg);
+        if !state.status_msg.is_empty() {
+            self.draw_ui_str(&state.status_msg, 4, SCREEN_W - 2, warn_fg, bg);
+        }
+        sink.push_strip((10 * LINE_H) as u16, LINE_H as u16, &self.buf);
+
+        // Row 11: Saved Servers header
+        self.fill_strip(bg);
+        let list_hdr = if state.cfg.servers.is_empty() {
+            "Saved Servers: (none yet — save above)"
+        } else {
+            "Saved Servers (Ent:Connect  E:Edit  D:Del):"
+        };
+        self.draw_ui_str(list_hdr, 4, SCREEN_W - 2, dim_fg, bg);
+        sink.push_strip((11 * LINE_H) as u16, LINE_H as u16, &self.buf);
+
+        // Rows 12..40: up to 28 visible saved server rows
+        let srv_visible = 28usize;
+        let srv_sel = state.selected.checked_sub(SRV_LIST_START);
+        let srv_scroll = match srv_sel {
+            Some(i) if i >= srv_visible => i - srv_visible + 1,
+            _ => 0,
+        };
+        for r in 0..srv_visible {
+            let y = ((12 + r) * LINE_H) as u16;
+            let srv_idx = srv_scroll + r;
+            if let Some(srv) = state.cfg.servers.get(srv_idx) {
+                let is_sel = srv_sel == Some(srv_idx);
+                let is_active = srv_idx == state.cfg.active_server;
+                let rbg = if is_sel { sel_bg } else { bg };
+                let fg = if is_sel { sel_fg } else { val_fg };
+                let icon_col = if is_sel {
+                    sel_fg
+                } else if is_active {
+                    save_fg
+                } else {
+                    dim_fg
+                };
+                let ep_col = if is_sel { sel_dim_fg } else { dim_fg };
+                self.fill_strip(rbg);
+
+                let ep = srv.endpoint_label();
+                let ep_w = measure_str_px(&ep);
+                let ep_x = SCREEN_W.saturating_sub(ep_w + 3);
+                let marker = if is_sel { ">" } else { " " };
+                let icon = if is_active { "◆" } else { "◇" };
+                self.draw_ui_str(marker, 2, 10, fg, rbg);
+                let nx = self.draw_ui_str(icon, 10, 20, icon_col, rbg);
+                self.draw_ui_str(srv.display_name(), nx + 2, ep_x.saturating_sub(4), fg, rbg);
+                if ep_w + 24 < SCREEN_W {
+                    self.draw_ui_str(&ep, ep_x, SCREEN_W - 2, ep_col, rbg);
+                }
             } else {
                 self.fill_strip(bg);
             }

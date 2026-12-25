@@ -49,8 +49,9 @@ cargo run -p pico-rex-sim -- --url ws://127.0.0.1:7297
 ```
 
 Controls in simulator & on PicoCalc:
-- **Picker screen**: `↑` / `↓` select row, `←` / `→` collapse/expand tree, `Enter` open pane or toggle fold, **`W`** open Wi-Fi & SSH settings, **`F2–F10`** jump directly to pane, `N` create new shell, `R` refresh tree
-- **Wi-Fi & SSH config screen (`W`)**: `↑` / `↓` navigate fields / buttons / scanned AP list, `Enter` edit field / select AP / run `[ Scan Wi-Fi Networks ]` or `[ Save & Connect ]`, `Ctrl+U` clear text while editing, `Esc` cancel edit or return to picker
+- **Picker screen (`Server -> Session -> Tab -> Split -> Pane`)**: `↑` / `↓` select row, `←` / `→` collapse/expand tree, `Enter` open pane / switch saved server / toggle fold, **`W`** open Wi-Fi config, **`C`** open Rex server config (with alias & saved server list), **`F2–F10`** jump directly to pane, `N` create new shell, `R` refresh tree
+- **Wi-Fi config screen (`W`)**: `↑` / `↓` navigate SSID/Pass, `[ Save & Connect Wi-Fi ]`, `[ Scan Wi-Fi Networks ]`, and scanned AP list; `Enter` edit / select AP / connect; `Ctrl+U` clear text; `Esc` cancel or return
+- **Rex server config screen (`C`)**: `↑` / `↓` navigate `Alias`, `Host` (`IP[:port]` / `ws://IP:port` / `local`), `SSH User`, `SSH Pass`, `[ Save & Connect ]`, `[ + New Server ]`, and saved servers (`Enter` connect, `E` edit, `D` delete); `Esc` cancel or return
 - **Terminal screen**: type normally, `F1` return to tree picker, **`F2–F10`** switch directly between panes, **`CapsLock` / `Ctrl+Space` / `Shift+Space`** toggle Chinese Pinyin IME (全拼), **`PageUp` (`Shift+↑`)** enter PSRAM scrollback history (`↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End`/`Esc`, automatically passes through to `vim`/`less` in alternate screen)
 - **Chinese IME (reuses top 8 px status bar)**: `a–z` / `'` type pinyin, `Space` / `1–5` commit candidate, `-`/`=` or `,`/`.` or `↑`/`↓` flip pages, `←`/`→` move highlight, `Enter` commit raw pinyin, `Esc` cancel
 
@@ -76,9 +77,9 @@ No compile-time environment variables are required—Wi-Fi and Rex SSH settings 
 
 Hold **BOOTSEL** on the Pico 2 W, plug in USB, and copy `pico-rex.uf2` to the `RP2350` mass-storage drive (or flash with `picotool load -f pico-rex.uf2`).
 
-### 4. On-Device Wi-Fi & SSH Configuration
+### 4. On-Device Wi-Fi (`W`) & Rex Server (`C`) Configuration
 
-- On first boot (or whenever Wi-Fi/SSH connection fails), PicoCalc automatically opens the **Wi-Fi & SSH Configuration** screen. You can also press **`W`** at any time on the tree picker list to reconfigure.
-- Use **`[ Scan Wi-Fi Networks ]`** to scan nearby APs with CYW43439, select an SSID, enter the Wi-Fi password and your Rex host (`192.168.1.50` or `192.168.1.50:2222` for SSH, or `ws://192.168.1.50:7297` for plain LAN WebSocket), then select **`[ Save & Connect ]`**.
+- **Wi-Fi (`W`)**: On first boot (or if Wi-Fi fails), PicoCalc opens the **Wi-Fi Configuration** screen. Press **`W`** on the homepage tree at any time to scan nearby APs (`[ Scan Wi-Fi Networks ]`) and join another network.
+- **Rex Server (`C`)**: Press **`C`** on the homepage tree (or automatically when no server is configured yet) to add/edit Rex servers with a custom **Alias**, `Host` (`192.168.1.50` / `192.168.1.50:2222` for SSH, `ws://192.168.1.50:7297` for plain LAN WebSocket, or `local` in simulator), `SSH User`, and `SSH Pass`. Saved servers appear as top-level nodes (`◆` / `◇`) in the homepage tree.
 - Settings are persisted on the FAT32 TF card at `/PICO-REX/CONFIG.JSON` (and `~/.config/pico-rex/config.json` in the macOS simulator).
 - For key-based SSH authentication (instead of SSH password), copy your OpenSSH Ed25519 private key to `/PICO-REX/ID_ED25519` on the TF card.

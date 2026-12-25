@@ -28,7 +28,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use minifb::{Key as FbKey, KeyRepeat, Scale, Window, WindowOptions};
 use crate::chassis::{PicoCalcChassis, WIN_H, WIN_W};
 use pico_rex_core::app::{AppConfig, DataPoll, PicoRexApp, PlatformHal};
-use pico_rex_core::config::{PicoConfig, WifiAp};
+use pico_rex_core::config::{PicoConfig, RexServerProfile, WifiAp};
 use pico_rex_core::ime::{
     BUILTIN_DICT_BYTES, DictSource, ImeAction, PinyinIme, PrdbDict, PsramCachedDict,
     SliceDictSource, UserDb,
@@ -109,7 +109,7 @@ impl DisplaySink for SimDisplay {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum EndpointSpec {
     /// Local `rex __internal dial-stdio` (direct Unix socket, no --allow-anonymous)
     Local,
@@ -152,6 +152,25 @@ impl EndpointSpec {
             return Err(format!("invalid endpoint: {raw}"));
         }
         Ok(Self::Ws { addr })
+    }
+
+    fn from_profile(profile: &RexServerProfile) -> Result<Self, String> {
+        let host = profile.host.trim();
+        if host.is_empty() {
+            return Err("Host cannot be empty".into());
+        }
+        if profile.is_local() {
+            return Ok(Self::Local);
+        }
+        if profile.is_ws() {
+            return Self::parse(host);
+        }
+        let target = if !profile.user.trim().is_empty() && !host.contains('@') {
+            format!("ssh://{}@{host}", profile.user.trim())
+        } else {
+            format!("ssh://{host}")
+        };
+        Self::parse(&target)
     }
 
     fn display_label(&self) -> String {
@@ -1025,16 +1044,35 @@ struct SimHal {
     data_handle: Option<DataStreamHandle>,
     userdb_path: Option<PathBuf>,
     config_path: Option<PathBuf>,
+    pending_reconnect: Option<(EndpointSpec, String)>,
 }
 
 impl SimHal {
+    fn resolve_label_for_ep(ep: &EndpointSpec, config_path: Option<&PathBuf>) -> String {
+        if let Some(cfg) = config_path
+            .and_then(|p| fs::read(p).ok())
+            .map(|b| PicoConfig::from_json_bytes(&b))
+        {
+            if let Some(p) = cfg
+                .servers
+                .iter()
+                .find(|s| EndpointSpec::from_profile(s).ok().as_ref() == Some(ep))
+            {
+                return p.tree_label();
+            }
+        }
+        ep.display_label()
+    }
+
     fn connect(
         ep: EndpointSpec,
         psram: SharedMockPsram,
         userdb_path: Option<PathBuf>,
         config_path: Option<PathBuf>,
+        label_override: Option<String>,
     ) -> Result<Self, String> {
-        let label = ep.display_label();
+        let label = label_override
+            .unwrap_or_else(|| Self::resolve_label_for_ep(&ep, config_path.as_ref()));
         let ctrl = ControlClient::connect_raw(&ep)?;
         Ok(Self {
             ep,
@@ -1047,6 +1085,7 @@ impl SimHal {
             data_handle: None,
             userdb_path,
             config_path,
+            pending_reconnect: None,
         })
     }
 
@@ -1144,7 +1183,7 @@ impl PlatformHal for SimHal {
     }
 
     fn net_status_label(&self) -> String {
-        format!("Host ({})", self.label)
+        String::from("Host Network")
     }
 
     fn storage_tag(&self) -> &str {
@@ -1159,8 +1198,22 @@ impl PlatformHal for SimHal {
         scan_host_wifi()
     }
 
-    async fn apply_network_config(&mut self, _cfg: &PicoConfig) -> Result<bool, String> {
+    async fn apply_wifi_config(&mut self, _cfg: &PicoConfig) -> Result<bool, String> {
         Ok(false)
+    }
+
+    async fn apply_server_config(&mut self, cfg: &PicoConfig) -> Result<bool, String> {
+        let Some(prof) = cfg.active_profile() else {
+            return Err(String::from("Host cannot be empty"));
+        };
+        let target_ep = EndpointSpec::from_profile(prof)?;
+        let new_label = prof.tree_label();
+        if target_ep == self.ep {
+            self.label = new_label;
+            return Ok(false);
+        }
+        self.pending_reconnect = Some((target_ep, new_label));
+        Ok(true)
     }
 }
 
@@ -1409,36 +1462,57 @@ fn run_gui(
     let ime = load_sim_ime(psram.clone(), ime_dict, ime_userdb.as_ref());
     let mut last_os_caps = macos_capslock_flag();
 
-    if let Some(ep) = endpoint {
-        let mut hal = SimHal::connect(ep, psram, ime_userdb, default_config_path())?;
+    if let Some(mut ep) = endpoint {
+        let mut label_override: Option<String> = None;
         let mut app = PicoRexApp::new(ime, AppConfig::default())
             .map_err(|_| String::from("init PicoRexApp"))?;
-        block_on_ready(app.init(&mut hal)).map_err(|_| String::from("bootstrap Rex session"))?;
+        let config_path = default_config_path();
 
-        while window.is_open() {
-            let now = Instant::now();
-            let input_keys =
-                collect_input_keys(&mut window, chassis.as_mut(), &mut last_os_caps, now);
-            hal.push_keys(input_keys);
+        'session: while window.is_open() {
+            let mut hal = match SimHal::connect(
+                ep.clone(),
+                psram.clone(),
+                ime_userdb.clone(),
+                config_path.clone(),
+                label_override.take(),
+            ) {
+                Ok(h) => h,
+                Err(e) => return Err(e),
+            };
+            block_on_ready(app.init(&mut hal))
+                .map_err(|_| String::from("bootstrap Rex session"))?;
 
-            if !block_on_ready(app.step(&mut hal)) {
-                break;
+            while window.is_open() {
+                let now = Instant::now();
+                let input_keys =
+                    collect_input_keys(&mut window, chassis.as_mut(), &mut last_os_caps, now);
+                hal.push_keys(input_keys);
+
+                if !block_on_ready(app.step(&mut hal)) {
+                    break;
+                }
+
+                if let Some(ch) = chassis.as_mut() {
+                    ch.ime_active = app.is_ime_enabled();
+                    let frame = ch.compose(&hal.display.argb, now);
+                    window
+                        .update_with_buffer(frame, WIN_W, WIN_H)
+                        .map_err(|e| format!("window update: {e}"))?;
+                } else {
+                    window
+                        .update_with_buffer(&hal.display.argb, SCREEN_W, SCREEN_H)
+                        .map_err(|e| format!("window update: {e}"))?;
+                }
             }
 
-            if let Some(ch) = chassis.as_mut() {
-                ch.ime_active = app.is_ime_enabled();
-                let frame = ch.compose(&hal.display.argb, now);
-                window
-                    .update_with_buffer(frame, WIN_W, WIN_H)
-                    .map_err(|e| format!("window update: {e}"))?;
-            } else {
-                window
-                    .update_with_buffer(&hal.display.argb, SCREEN_W, SCREEN_H)
-                    .map_err(|e| format!("window update: {e}"))?;
+            block_on_ready(app.shutdown(&mut hal));
+            if let Some((next_ep, next_label)) = hal.pending_reconnect.take() {
+                ep = next_ep;
+                label_override = Some(next_label);
+                continue 'session;
             }
+            break;
         }
-
-        block_on_ready(app.shutdown(&mut hal));
     } else {
         let mut display = SimDisplay::new();
         let mut renderer = StripRenderer::new();
@@ -1576,6 +1650,7 @@ enum PpmTarget {
     Demo,
     Tree,
     Wifi,
+    Server,
 }
 
 fn parse_ppm_spec(raw: &str) -> (PpmTarget, &str) {
@@ -1585,6 +1660,8 @@ fn parse_ppm_spec(raw: &str) -> (PpmTarget, &str) {
         (PpmTarget::Tree, p)
     } else if let Some(p) = raw.strip_prefix("wifi:") {
         (PpmTarget::Wifi, p)
+    } else if let Some(p) = raw.strip_prefix("server:") {
+        (PpmTarget::Server, p)
     } else {
         (PpmTarget::Auto, raw)
     }
@@ -1609,21 +1686,29 @@ fn render_chassis_ppm(
 
     match resolved {
         PpmTarget::Demo => render_demo_chassis_ppm(path, ime_dict),
-        PpmTarget::Tree | PpmTarget::Wifi => {
+        PpmTarget::Tree | PpmTarget::Wifi | PpmTarget::Server => {
             let ep = EndpointSpec::parse(url.unwrap_or("local"))?;
             let psram = SharedMockPsram(Rc::new(RefCell::new(MockPsram::new(PICOCALC_PSRAM_BYTES))));
             let ime = load_sim_ime(psram.clone(), ime_dict, None);
-            let mut hal = SimHal::connect(ep, psram, None, default_config_path())?;
+            let mut hal = SimHal::connect(ep, psram, None, default_config_path(), None)?;
             let mut app = PicoRexApp::new(ime, AppConfig::default())
                 .map_err(|_| String::from("init app"))?;
             block_on_ready(app.init(&mut hal)).map_err(|_| String::from("bootstrap Rex"))?;
 
             let mut ch = PicoCalcChassis::new();
             let now = Instant::now();
-            if matches!(resolved, PpmTarget::Wifi) {
-                hal.push_keys(vec![Key::Char('w')]);
-                let _ = block_on_ready(app.step(&mut hal));
-                ch.flash_key(FbKey::W, now);
+            match resolved {
+                PpmTarget::Wifi => {
+                    hal.push_keys(vec![Key::Char('w')]);
+                    let _ = block_on_ready(app.step(&mut hal));
+                    ch.flash_key(FbKey::W, now);
+                }
+                PpmTarget::Server => {
+                    hal.push_keys(vec![Key::Char('c')]);
+                    let _ = block_on_ready(app.step(&mut hal));
+                    ch.flash_key(FbKey::C, now);
+                }
+                _ => {}
             }
             let _ = block_on_ready(app.step(&mut hal));
 

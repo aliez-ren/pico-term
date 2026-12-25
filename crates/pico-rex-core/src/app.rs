@@ -12,19 +12,21 @@ use alloc::vec::Vec;
 use pico_rex_vt::{DirtyState, RenderState, Terminal, memory_stats};
 use serde_json::Value;
 
-use crate::config::{PicoConfig, WifiAp, WifiConfigAction, WifiConfigState};
+use crate::config::{
+    PicoConfig, ServerConfigAction, ServerConfigState, WifiAp, WifiConfigAction, WifiConfigState,
+};
 use crate::ime::{DictSource, ImeAction, PinyinIme};
 use crate::key::Key;
 use crate::protocol::{
     BootstrapPayload, DATA_SUBPROTOCOL, DataConnectPayload, DataConnectResponse, EmptyPayload,
-    PaneEntry, PickerRowKind, SessionAttachPayload, SessionDisownBlockPayload, SessionNode,
-    SessionOwnBlockPayload, TERMINAL_DATA_REF, TerminalBlobReadArgs, TerminalBlobReadPayload,
-    TerminalBlobReadResponse, TerminalBlockMeta, TerminalFormatArgs, TerminalFormatPayload,
-    TerminalFormatResponse, TerminalModesPayload, TerminalProcessPayload, TerminalResizeArgs,
-    TerminalResizePayload, TerminalTitlePayload, TerminalWriteArgs, TerminalWritePayload,
-    TreePickerState, extract_panes_from_view, format_pane_display_title, is_alternate_screen,
-    parse_session_list, parse_session_view, parse_terminal_process_resp, parse_terminal_title_resp,
-    refresh_window_titles, session_create_shell_payload,
+    PaneEntry, PickerRowKind, ServerTreeItem, SessionAttachPayload, SessionDisownBlockPayload,
+    SessionNode, SessionOwnBlockPayload, TERMINAL_DATA_REF, TerminalBlobReadArgs,
+    TerminalBlobReadPayload, TerminalBlobReadResponse, TerminalBlockMeta, TerminalFormatArgs,
+    TerminalFormatPayload, TerminalFormatResponse, TerminalModesPayload, TerminalProcessPayload,
+    TerminalResizeArgs, TerminalResizePayload, TerminalTitlePayload, TerminalWriteArgs,
+    TerminalWritePayload, TreePickerState, extract_panes_from_view, format_pane_display_title,
+    is_alternate_screen, parse_session_list, parse_session_view, parse_terminal_process_resp,
+    parse_terminal_title_resp, refresh_window_titles, session_create_shell_payload,
 };
 use crate::psram::{PsramSnapshotCache, PsramStore};
 use crate::renderer::{CELL_H, CELL_W, DisplaySink, StripRenderer, TERM_COLS, TERM_ROWS};
@@ -100,10 +102,16 @@ pub trait PlatformHal {
         Vec::new()
     }
 
-    /// Applies updated Wi-Fi / Rex configuration. Returns `Ok(true)` if the caller should
-    /// reconnect the Rex session with the new settings, `Ok(false)` to stay on the current
-    /// connection, or `Err(msg)` to display an error on the config screen.
-    async fn apply_network_config(&mut self, _cfg: &PicoConfig) -> Result<bool, String> {
+    /// Applies updated Wi-Fi settings (`W` page). Returns `Ok(true)` if the caller should
+    /// reconnect Wi-Fi + Rex session, `Ok(false)` to stay on the current connection, or `Err(msg)`.
+    async fn apply_wifi_config(&mut self, _cfg: &PicoConfig) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    /// Applies updated Rex server profile / active server (`C` page or selecting another server
+    /// in the homepage tree). Returns `Ok(true)` to reconnect to the new server, `Ok(false)` if
+    /// already connected to the same server (e.g. alias updated in-place), or `Err(msg)`.
+    async fn apply_server_config(&mut self, _cfg: &PicoConfig) -> Result<bool, String> {
         Ok(false)
     }
 }
@@ -250,6 +258,7 @@ enum AppMode {
         status: String,
     },
     WifiConfig(WifiConfigState),
+    ServerConfig(ServerConfigState),
     Terminal {
         pane: PaneEntry,
         assembler: Option<SnapshotAssembler>,
@@ -399,8 +408,7 @@ impl<D: DictSource> PicoRexApp<D> {
         new_panes.into_iter().next().ok_or(())
     }
 
-    /// Initializes the app directly on the Wi-Fi & Connection configuration page
-    /// (used when Wi-Fi is not yet configured or offline, without needing a Rex connection).
+    /// Initializes the app directly on the Wi-Fi configuration page (`W`).
     pub fn init_wifi_config<H: PlatformHal>(
         &mut self,
         hal: &mut H,
@@ -412,6 +420,53 @@ impl<D: DictSource> PicoRexApp<D> {
         let cfg = hal.load_config();
         self.mode = AppMode::WifiConfig(WifiConfigState::new(cfg, status_msg, mandatory));
         self.need_full_redraw = true;
+    }
+
+    /// Initializes the app directly on the Rex Server configuration page (`C`).
+    pub fn init_server_config<H: PlatformHal>(
+        &mut self,
+        hal: &mut H,
+        status_msg: impl Into<String>,
+        mandatory: bool,
+    ) {
+        self.ime.clear();
+        self.ime_bar_dirty = false;
+        let cfg = hal.load_config();
+        self.mode = AppMode::ServerConfig(ServerConfigState::new(cfg, status_msg, mandatory));
+        self.need_full_redraw = true;
+    }
+
+    /// Refreshes the root Server node label (with alias) and saved server list in the tree.
+    fn sync_tree_servers<H: PlatformHal>(&mut self, hal: &mut H) {
+        let cfg = hal.load_config();
+        let active_label = hal.header_label().to_string();
+        let active_idx = cfg
+            .servers
+            .iter()
+            .position(|s| s.tree_label() == active_label || s.endpoint_label() == active_label)
+            .or_else(|| {
+                if cfg.active_server < cfg.servers.len()
+                    && active_label == cfg.servers[cfg.active_server].display_name()
+                {
+                    Some(cfg.active_server)
+                } else {
+                    None
+                }
+            });
+
+        let mut others = Vec::new();
+        for (i, srv) in cfg.servers.iter().enumerate() {
+            if Some(i) == active_idx || !srv.is_valid() {
+                continue;
+            }
+            others.push(ServerTreeItem {
+                id: format!("saved_srv:{i}"),
+                label: srv.tree_label(),
+                connected: false,
+                config_idx: Some(i),
+            });
+        }
+        self.tree.set_server_info(active_label, others);
     }
 
     /// Runs `session.bootstrap` once per control connection and loads the initial session tree.
@@ -430,6 +485,7 @@ impl<D: DictSource> PicoRexApp<D> {
             },
         )
         .await?;
+        self.sync_tree_servers(hal);
         let sessions = Self::fetch_sessions(hal).await?;
         self.tree.set_sessions(sessions, None);
         self.last_battery = hal.battery_pct().await;
@@ -553,7 +609,7 @@ impl<D: DictSource> PicoRexApp<D> {
     }
 
     fn draw_picker_screen<H: PlatformHal>(&mut self, hal: &mut H, status: &str) {
-        let header = format!("PICO-REX  {}", hal.header_label());
+        let header = format!("PICO-REX  {}", hal.net_status_label());
         let right = match self.last_battery {
             Some(bat) => format!(
                 "{}s {}p {}%",
@@ -572,7 +628,7 @@ impl<D: DictSource> PicoRexApp<D> {
         );
         self.renderer.draw_status_bar(
             hal.display_mut(),
-            "Ent:Open W:WiFi F2-10:Sw",
+            "Ent:Open W:WiFi C:Srv F2-10",
             &right,
         );
     }
@@ -662,11 +718,12 @@ impl<D: DictSource> PicoRexApp<D> {
 
     /// Executes one frame/tick of the application loop.
     /// Returns `true` to continue running, or `false` if the control connection dropped
-    /// or a reconnect was requested after saving new Wi-Fi/SSH settings.
+    /// or a reconnect was requested after saving new Wi-Fi or Rex server settings.
     pub async fn step<H: PlatformHal>(&mut self, hal: &mut H) -> bool {
         match &self.mode {
             AppMode::Picker { .. } => self.step_picker(hal).await,
             AppMode::WifiConfig(_) => self.step_wifi_config(hal).await,
+            AppMode::ServerConfig(_) => self.step_server_config(hal).await,
             AppMode::Terminal { .. } => self.step_terminal(hal).await,
         }
     }
@@ -713,23 +770,22 @@ impl<D: DictSource> PicoRexApp<D> {
                 let saved = hal.save_config(&cfg);
                 if let AppMode::WifiConfig(st) = &mut self.mode {
                     st.status_msg = if saved {
-                        String::from("Saved! Connecting...")
+                        String::from("Saved! Connecting Wi-Fi...")
                     } else {
                         String::from("Saved (RAM). Connecting...")
                     };
                 }
                 self.draw_wifi_config_screen(hal);
-                match hal.apply_network_config(&cfg).await {
+                match hal.apply_wifi_config(&cfg).await {
                     Ok(true) => {
-                        // Signal outer runner to reconnect with the newly saved config!
                         return false;
                     }
                     Ok(false) => {
                         if let AppMode::WifiConfig(st) = &mut self.mode {
                             st.status_msg = if saved {
-                                String::from("Saved to config!")
+                                String::from("Wi-Fi saved to config!")
                             } else {
-                                String::from("Updated in RAM")
+                                String::from("Wi-Fi updated in RAM")
                             };
                         }
                         self.need_full_redraw = true;
@@ -761,6 +817,162 @@ impl<D: DictSource> PicoRexApp<D> {
         }
     }
 
+    async fn step_server_config<H: PlatformHal>(&mut self, hal: &mut H) -> bool {
+        let mut pending_action = ServerConfigAction::None;
+        while let Some(key) = hal.poll_key().await {
+            if let AppMode::ServerConfig(st) = &mut self.mode {
+                match st.handle_key(key) {
+                    ServerConfigAction::None => {}
+                    ServerConfigAction::Redraw => self.need_full_redraw = true,
+                    other => {
+                        pending_action = other;
+                        break;
+                    }
+                }
+            }
+        }
+
+        match pending_action {
+            ServerConfigAction::Back => {
+                self.sync_tree_servers(hal);
+                self.tree.rebuild_rows(None);
+                self.mode = AppMode::Picker {
+                    status: String::from("Press Enter to create shell"),
+                };
+                self.need_full_redraw = true;
+                return true;
+            }
+            ServerConfigAction::OpenWifi => {
+                let mandatory = matches!(&self.mode, AppMode::ServerConfig(st) if st.mandatory);
+                let cfg = hal.load_config();
+                self.mode = AppMode::WifiConfig(WifiConfigState::new(
+                    cfg,
+                    "Edit Wi-Fi SSID & Pass",
+                    mandatory,
+                ));
+                self.need_full_redraw = true;
+                return true;
+            }
+            ServerConfigAction::DeleteSaved(idx) => {
+                let cfg_opt = if let AppMode::ServerConfig(st) = &mut self.mode {
+                    st.cfg.remove_server(idx);
+                    if st.editing_server_idx == Some(idx) {
+                        st.editing_server_idx = None;
+                    } else if let Some(ei) = st.editing_server_idx {
+                        if idx < ei {
+                            st.editing_server_idx = Some(ei - 1);
+                        }
+                    }
+                    if st.selected >= st.total_items() {
+                        st.selected = st.total_items().saturating_sub(1);
+                    }
+                    st.status_msg = String::from("Removed saved server");
+                    Some(st.cfg.clone())
+                } else {
+                    None
+                };
+                if let Some(cfg) = cfg_opt {
+                    let _ = hal.save_config(&cfg);
+                    self.sync_tree_servers(hal);
+                    self.tree.rebuild_rows(None);
+                }
+                self.need_full_redraw = true;
+            }
+            ServerConfigAction::ConnectSaved(idx) => {
+                let cfg_opt = if let AppMode::ServerConfig(st) = &mut self.mode {
+                    if idx < st.cfg.servers.len() {
+                        st.cfg.active_server = idx;
+                        st.editing_server_idx = Some(idx);
+                        st.draft = st.cfg.servers[idx].clone();
+                        st.status_msg = format!("Connecting {}...", st.draft.display_name());
+                        Some(st.cfg.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(cfg) = cfg_opt {
+                    let saved = hal.save_config(&cfg);
+                    self.draw_server_config_screen(hal);
+                    match hal.apply_server_config(&cfg).await {
+                        Ok(true) => return false,
+                        Ok(false) => {
+                            self.sync_tree_servers(hal);
+                            self.tree.rebuild_rows(None);
+                            if let AppMode::ServerConfig(st) = &mut self.mode {
+                                st.status_msg = if saved {
+                                    String::from("Server updated!")
+                                } else {
+                                    String::from("Server active (RAM)")
+                                };
+                            }
+                            self.need_full_redraw = true;
+                        }
+                        Err(msg) => {
+                            if let AppMode::ServerConfig(st) = &mut self.mode {
+                                st.status_msg = msg;
+                            }
+                            self.need_full_redraw = true;
+                        }
+                    }
+                }
+            }
+            ServerConfigAction::SaveAndConnect => {
+                let cfg_opt = if let AppMode::ServerConfig(st) = &mut self.mode {
+                    let idx = st.cfg.upsert_server(st.editing_server_idx, st.draft.clone());
+                    st.editing_server_idx = Some(idx);
+                    st.draft = st.cfg.servers[idx].clone();
+                    st.status_msg = format!("Connecting {}...", st.draft.display_name());
+                    Some(st.cfg.clone())
+                } else {
+                    None
+                };
+                if let Some(cfg) = cfg_opt {
+                    let saved = hal.save_config(&cfg);
+                    self.draw_server_config_screen(hal);
+                    match hal.apply_server_config(&cfg).await {
+                        Ok(true) => return false,
+                        Ok(false) => {
+                            self.sync_tree_servers(hal);
+                            self.tree.rebuild_rows(None);
+                            if let AppMode::ServerConfig(st) = &mut self.mode {
+                                st.status_msg = if saved {
+                                    String::from("Saved! Server alias updated")
+                                } else {
+                                    String::from("Updated in RAM")
+                                };
+                            }
+                            self.need_full_redraw = true;
+                        }
+                        Err(msg) => {
+                            if let AppMode::ServerConfig(st) = &mut self.mode {
+                                st.status_msg = msg;
+                            }
+                            self.need_full_redraw = true;
+                        }
+                    }
+                }
+            }
+            ServerConfigAction::None | ServerConfigAction::Redraw => {}
+        }
+
+        if self.need_full_redraw {
+            self.draw_server_config_screen(hal);
+            self.need_full_redraw = false;
+        }
+        true
+    }
+
+    fn draw_server_config_screen<H: PlatformHal>(&mut self, hal: &mut H) {
+        let current_srv = hal.header_label().to_string();
+        let storage_tag = hal.storage_tag().to_string();
+        if let AppMode::ServerConfig(st) = &self.mode {
+            self.renderer
+                .draw_server_config(hal.display_mut(), st, &current_srv, &storage_tag);
+        }
+    }
+
     async fn step_picker<H: PlatformHal>(&mut self, hal: &mut H) -> bool {
         // 1. Drain all currently queued keys
         while let Some(key) = hal.poll_key().await {
@@ -789,7 +1001,17 @@ impl<D: DictSource> PicoRexApp<D> {
                     let cfg = hal.load_config();
                     self.mode = AppMode::WifiConfig(WifiConfigState::new(
                         cfg,
-                        "Edit Wi-Fi / SSH & Save",
+                        "Select Scan or edit Wi-Fi",
+                        false,
+                    ));
+                    self.need_full_redraw = true;
+                    return true;
+                }
+                Key::Char('c') | Key::Char('C') => {
+                    let cfg = hal.load_config();
+                    self.mode = AppMode::ServerConfig(ServerConfigState::new(
+                        cfg,
+                        "Edit Alias/Host or pick server",
                         false,
                     ));
                     self.need_full_redraw = true;
@@ -855,8 +1077,34 @@ impl<D: DictSource> PicoRexApp<D> {
                         }
                         Err(()) => return false,
                     },
+                    Some(PickerRowKind::Server {
+                        connected: false,
+                        config_idx: Some(idx),
+                        ..
+                    }) => {
+                        let mut cfg = hal.load_config();
+                        if idx < cfg.servers.len() {
+                            cfg.active_server = idx;
+                            let _ = hal.save_config(&cfg);
+                            match hal.apply_server_config(&cfg).await {
+                                Ok(true) => return false,
+                                Ok(false) => {
+                                    self.sync_tree_servers(hal);
+                                    self.tree.rebuild_rows(None);
+                                    self.need_full_redraw = true;
+                                }
+                                Err(msg) => {
+                                    if let AppMode::Picker { status } = &mut self.mode {
+                                        *status = msg;
+                                    }
+                                    self.need_full_redraw = true;
+                                }
+                            }
+                        }
+                    }
                     Some(
-                        PickerRowKind::Session { .. }
+                        PickerRowKind::Server { connected: true, .. }
+                        | PickerRowKind::Session { .. }
                         | PickerRowKind::Tab { .. }
                         | PickerRowKind::Layer { .. }
                         | PickerRowKind::Split { .. },

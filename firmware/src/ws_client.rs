@@ -1,11 +1,12 @@
-//! Async RFC 6455 WebSocket connection over `embassy-net` TCP sockets,
-//! powered by `pico_rex_core::ws`.
+//! Async RFC 6455 WebSocket client over any `embedded_io_async::{Read, Write}`
+//! stream (either a raw `embassy-net` `TcpSocket` or an encrypted `sunset` SSH
+//! exec channel running `rex __internal dial-stdio`).
 
 use alloc::vec::Vec;
 use embassy_net::tcp::TcpSocket;
 use embassy_net::{IpAddress, IpEndpoint, Ipv4Address};
 use embassy_time::{Duration, with_timeout};
-use embedded_io_async::Write;
+use embedded_io_async::{Read, Write};
 use pico_rex_core::ws::{
     WsDecoder, WsMessage, build_upgrade_request, encode_binary, encode_pong, encode_text,
     parse_upgrade_response,
@@ -21,10 +22,15 @@ pub enum NetError {
     Timeout,
 }
 
-/// Parses `"192.168.1.50:7297"` into `(IpEndpoint, "192.168.1.50:7297")`.
-pub fn parse_ipv4_endpoint(s: &str) -> Result<IpEndpoint, NetError> {
-    let (host, port_str) = s.rsplit_once(':').ok_or(NetError::BadAddress)?;
-    let port: u16 = port_str.parse().map_err(|_| NetError::BadAddress)?;
+/// Parses `"192.168.1.50:7297"` or `"192.168.1.50"` (using `default_port`) into an `IpEndpoint`.
+pub fn parse_ipv4_endpoint_with_default_port(
+    s: &str,
+    default_port: u16,
+) -> Result<IpEndpoint, NetError> {
+    let (host, port) = match s.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().map_err(|_| NetError::BadAddress)?),
+        None => (s, default_port),
+    };
     let mut octets = [0u8; 4];
     let mut parts = host.split('.');
     for slot in &mut octets {
@@ -40,14 +46,14 @@ pub fn parse_ipv4_endpoint(s: &str) -> Result<IpEndpoint, NetError> {
     ))
 }
 
-pub struct WsClient<'a> {
-    sock: TcpSocket<'a>,
+pub struct WsClient<S> {
+    stream: S,
     decoder: WsDecoder,
     mask_state: u32,
 }
 
-impl<'a> WsClient<'a> {
-    pub async fn connect(
+impl<'a> WsClient<TcpSocket<'a>> {
+    pub async fn connect_tcp(
         mut sock: TcpSocket<'a>,
         endpoint: IpEndpoint,
         host_header: &str,
@@ -61,7 +67,19 @@ impl<'a> WsClient<'a> {
             .await
             .map_err(|_| NetError::Timeout)?
             .map_err(|_| NetError::Connect)?;
+        Self::connect_stream(sock, host_header, path, subprotocol, max_frame_bytes, seed).await
+    }
+}
 
+impl<S: Read + Write> WsClient<S> {
+    pub async fn connect_stream(
+        mut stream: S,
+        host_header: &str,
+        path: &str,
+        subprotocol: &str,
+        max_frame_bytes: usize,
+        seed: u32,
+    ) -> Result<Self, NetError> {
         let mut nonce = [0u8; 16];
         let mut st = seed ^ 0xA5A5_5A5A;
         for chunk in nonce.chunks_mut(4) {
@@ -72,13 +90,16 @@ impl<'a> WsClient<'a> {
         }
 
         let req = build_upgrade_request(host_header, path, subprotocol, &nonce);
-        sock.write_all(req.as_bytes()).await.map_err(|_| NetError::Io)?;
-        sock.flush().await.map_err(|_| NetError::Io)?;
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|_| NetError::Io)?;
+        stream.flush().await.map_err(|_| NetError::Io)?;
 
         let mut resp_buf = Vec::new();
         let mut tmp = [0u8; 256];
         let leftover = loop {
-            let n = with_timeout(Duration::from_secs(8), sock.read(&mut tmp))
+            let n = with_timeout(Duration::from_secs(10), stream.read(&mut tmp))
                 .await
                 .map_err(|_| NetError::Timeout)?
                 .map_err(|_| NetError::Io)?;
@@ -99,10 +120,14 @@ impl<'a> WsClient<'a> {
         }
 
         Ok(Self {
-            sock,
+            stream,
             decoder,
             mask_state: st,
         })
+    }
+
+    pub fn into_inner(self) -> S {
+        self.stream
     }
 
     fn next_mask(&mut self) -> [u8; 4] {
@@ -117,15 +142,15 @@ impl<'a> WsClient<'a> {
     pub async fn send_text(&mut self, text: &str) -> Result<(), NetError> {
         let mask = self.next_mask();
         let frame = encode_text(text, mask);
-        self.sock.write_all(&frame).await.map_err(|_| NetError::Io)?;
-        self.sock.flush().await.map_err(|_| NetError::Io)
+        self.stream.write_all(&frame).await.map_err(|_| NetError::Io)?;
+        self.stream.flush().await.map_err(|_| NetError::Io)
     }
 
     pub async fn send_binary(&mut self, data: &[u8]) -> Result<(), NetError> {
         let mask = self.next_mask();
         let frame = encode_binary(data, mask);
-        self.sock.write_all(&frame).await.map_err(|_| NetError::Io)?;
-        self.sock.flush().await.map_err(|_| NetError::Io)
+        self.stream.write_all(&frame).await.map_err(|_| NetError::Io)?;
+        self.stream.flush().await.map_err(|_| NetError::Io)
     }
 
     /// Reads the next WebSocket message (auto-replying to Ping frames).
@@ -136,15 +161,15 @@ impl<'a> WsClient<'a> {
                 Ok(Some(WsMessage::Ping(p))) => {
                     let mask = self.next_mask();
                     let pong = encode_pong(&p, mask);
-                    let _ = self.sock.write_all(&pong).await;
-                    let _ = self.sock.flush().await;
+                    let _ = self.stream.write_all(&pong).await;
+                    let _ = self.stream.flush().await;
                     continue;
                 }
                 Ok(Some(msg)) => return Ok(msg),
                 Ok(None) => {}
                 Err(_) => return Err(NetError::Protocol),
             }
-            let n = self.sock.read(&mut tmp).await.map_err(|_| NetError::Io)?;
+            let n = self.stream.read(&mut tmp).await.map_err(|_| NetError::Io)?;
             if n == 0 {
                 return Err(NetError::Io);
             }
@@ -158,8 +183,8 @@ impl<'a> WsClient<'a> {
             Ok(Some(WsMessage::Ping(p))) => {
                 let mask = self.next_mask();
                 let pong = encode_pong(&p, mask);
-                let _ = self.sock.write_all(&pong).await;
-                let _ = self.sock.flush().await;
+                let _ = self.stream.write_all(&pong).await;
+                let _ = self.stream.flush().await;
                 return Ok(None);
             }
             Ok(Some(msg)) => return Ok(Some(msg)),
@@ -168,7 +193,7 @@ impl<'a> WsClient<'a> {
         }
 
         let mut tmp = [0u8; 1024];
-        match with_timeout(dur, self.sock.read(&mut tmp)).await {
+        match with_timeout(dur, self.stream.read(&mut tmp)).await {
             Ok(Ok(0)) => Err(NetError::Io),
             Ok(Ok(n)) => {
                 self.decoder.push_bytes(&tmp[..n]);
@@ -176,8 +201,8 @@ impl<'a> WsClient<'a> {
                     Ok(Some(WsMessage::Ping(p))) => {
                         let mask = self.next_mask();
                         let pong = encode_pong(&p, mask);
-                        let _ = self.sock.write_all(&pong).await;
-                        let _ = self.sock.flush().await;
+                        let _ = self.stream.write_all(&pong).await;
+                        let _ = self.stream.flush().await;
                         Ok(None)
                     }
                     Ok(other) => Ok(other),

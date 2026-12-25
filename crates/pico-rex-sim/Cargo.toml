@@ -11,5 +11,3 @@ pico-rex-vt = { path = "../pico-rex-vt" }
 minifb = "0.28"
 serde = "1"
 serde_json = "1"
-tungstenite = "0.26"
-http = "1"

@@ -37,4 +37,19 @@ fn main() {
         .unwrap()
         .write_all(&nvram_bin)
         .unwrap();
+
+    // Optional build-time OpenSSH private key file for RP2350 SSH tunnel auth.
+    println!("cargo:rerun-if-env-changed=PICO_REX_SSH_KEY_FILE");
+    let key_contents = match env::var("PICO_REX_SSH_KEY_FILE") {
+        Ok(path) if !path.trim().is_empty() => {
+            println!("cargo:rerun-if-changed={path}");
+            std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("Failed to read PICO_REX_SSH_KEY_FILE ({path}): {e}"))
+        }
+        _ => String::new(),
+    };
+    File::create(out.join("ssh_key.txt"))
+        .unwrap()
+        .write_all(key_contents.as_bytes())
+        .unwrap();
 }

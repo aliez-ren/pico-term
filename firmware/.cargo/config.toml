@@ -6,4 +6,5 @@ linker = "flip-link"
 rustflags = [
     "-C", "link-arg=-Tlink.x",
     "-C", "link-arg=--gc-sections",
+    "--cfg", "getrandom_backend=\"custom\"",
 ]

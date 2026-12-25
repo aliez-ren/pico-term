@@ -1,15 +1,12 @@
 //! pico-rex RP2350 (Raspberry Pi Pico 2 W + ClockworkPi PicoCalc) firmware.
 //!
-//! Connects over Wi-Fi (CYW43439, no Tailscale) to a Rex server's `/api/control`
-//! and `/api/data` WebSockets, renders terminal sessions with `libghostty-vt`
-//! into a zero-framebuffer 320x320 RGB565 strip pipeline, and caches snapshots
-//! in PicoCalc's 8 MB PIO PSRAM.
-//!
-//! Configure Wi-Fi and Rex server at build time via environment variables:
-//!   PICO_REX_WIFI_SSID="MyWiFi" \
-//!   PICO_REX_WIFI_PASS="MyPassword" \
-//!   PICO_REX_SERVER="192.168.1.50:7297" \
-//!   cargo build --release
+//! Connects over Wi-Fi (CYW43439, no Tailscale) to a Rex host using either:
+//! 1. **Encrypted SSH tunnel (recommended, no `--allow-anonymous` needed)**:
+//!    Set `PICO_REX_SSH_HOST="192.168.1.50"` (or `host:port`), `PICO_REX_SSH_USER="you"`,
+//!    and `PICO_REX_SSH_KEY_FILE="$HOME/.ssh/id_ed25519"` (or `PICO_REX_SSH_PASS="..."`).
+//!    Each WebSocket channel runs `rex __internal dial-stdio` inside the SSH connection.
+//! 2. **Plain LAN WebSocket fallback**:
+//!    Set `PICO_REX_SERVER="192.168.1.50:7297"` (requires `rex server --allow-anonymous`).
 
 #![no_std]
 #![no_main]
@@ -19,6 +16,7 @@ extern crate alloc;
 mod display;
 mod keyboard;
 mod psram;
+mod ssh;
 mod ws_client;
 
 use alloc::format;
@@ -30,7 +28,7 @@ use cyw43::aligned_bytes;
 use cyw43_pio::{PioSpi, RM2_CLOCK_DIVIDER};
 use embassy_executor::Spawner;
 use embassy_net::tcp::TcpSocket;
-use embassy_net::{Config as NetConfig, StackResources};
+use embassy_net::{Config as NetConfig, IpEndpoint, Stack, StackResources};
 use embassy_rp::block::ImageDef;
 use embassy_rp::gpio::{Level, Output};
 use embassy_rp::i2c::I2c;
@@ -39,9 +37,11 @@ use embassy_rp::pio::{InterruptHandler as PioInterruptHandler, Pio};
 use embassy_rp::{bind_interrupts, dma};
 use embassy_time::{Duration, Instant, Timer};
 use embedded_alloc::LlffHeap as Heap;
+use embedded_io_async::{Read, Write};
 use panic_halt as _;
 use serde_json::Value;
 use static_cell::StaticCell;
+use sunset_async::ChanInOut;
 
 use pico_rex_core::key::Key;
 use pico_rex_core::protocol::{
@@ -61,7 +61,8 @@ use pico_rex_vt::{DirtyState, RenderState, Terminal, memory_stats};
 use crate::display::PicoCalcDisplay;
 use crate::keyboard::PicoCalcKeyboard;
 use crate::psram::PioPsram;
-use crate::ws_client::{WsClient, parse_ipv4_endpoint};
+use crate::ssh::{DEFAULT_DIAL_STDIO_CMD, SshConfig, SshTunnel, run_ssh_tunnel};
+use crate::ws_client::{NetError, WsClient, parse_ipv4_endpoint_with_default_port};
 
 const WIFI_SSID: &str = match option_env!("PICO_REX_WIFI_SSID") {
     Some(v) => v,
@@ -71,6 +72,31 @@ const WIFI_PASS: &str = match option_env!("PICO_REX_WIFI_PASS") {
     Some(v) => v,
     None => "",
 };
+
+// Recommended SSH dial-stdio configuration (no `--allow-anonymous` needed on Rex host)
+const SSH_HOST: &str = match option_env!("PICO_REX_SSH_HOST") {
+    Some(v) => v,
+    None => "",
+};
+const SSH_USER: &str = match option_env!("PICO_REX_SSH_USER") {
+    Some(v) => v,
+    None => "",
+};
+const SSH_PASS: &str = match option_env!("PICO_REX_SSH_PASS") {
+    Some(v) => v,
+    None => "",
+};
+const SSH_KEY_INLINE: &str = match option_env!("PICO_REX_SSH_KEY") {
+    Some(v) => v,
+    None => "",
+};
+const SSH_KEY_FROM_FILE: &str = include_str!(concat!(env!("OUT_DIR"), "/ssh_key.txt"));
+const SSH_CMD: &str = match option_env!("PICO_REX_SSH_CMD") {
+    Some(v) => v,
+    None => DEFAULT_DIAL_STDIO_CMD,
+};
+
+// Plain TCP WebSocket fallback (when PICO_REX_SSH_HOST is empty)
 const REX_SERVER: &str = match option_env!("PICO_REX_SERVER") {
     Some(v) => v,
     None => "192.168.1.50:7297",
@@ -85,7 +111,7 @@ pub static IMAGE_DEF: ImageDef = ImageDef::secure_exe();
 pub static PICOTOOL_ENTRIES: [embassy_rp::binary_info::EntryAddr; 4] = [
     embassy_rp::binary_info::rp_program_name!(c"pico-rex"),
     embassy_rp::binary_info::rp_program_description!(
-        c"Rex terminal client for PicoCalc (RP2350 + libghostty-vt)"
+        c"Rex terminal client for PicoCalc (RP2350 + libghostty-vt + SSH)"
     ),
     embassy_rp::binary_info::rp_cargo_version!(),
     embassy_rp::binary_info::rp_program_build_attribute!(),
@@ -94,8 +120,9 @@ pub static PICOTOOL_ENTRIES: [embassy_rp::binary_info::EntryAddr; 4] = [
 #[global_allocator]
 static HEAP: Heap = Heap::empty();
 
-/// 288 KiB heap in on-chip SRAM for 80x39 libghostty-vt (~217 KiB) + JSON/WS buffers.
-const HEAP_SIZE: usize = 288 * 1024;
+/// 272 KiB heap in on-chip SRAM for 80x39 libghostty-vt (~217 KiB) + JSON/WS buffers,
+/// leaving generous stack headroom for `sunset` SSH Curve25519 + Ed25519 crypto.
+const HEAP_SIZE: usize = 272 * 1024;
 static mut HEAP_MEM: [MaybeUninit<u8>; HEAP_SIZE] = [MaybeUninit::uninit(); HEAP_SIZE];
 
 bind_interrupts!(struct Irqs {
@@ -120,8 +147,8 @@ async fn net_task(mut runner: embassy_net::Runner<'static, cyw43::NetDriver<'sta
     runner.run().await
 }
 
-async fn control_rpc<P: serde::Serialize>(
-    ws: &mut WsClient<'_>,
+async fn control_rpc<S: Read + Write, P: serde::Serialize>(
+    ws: &mut WsClient<S>,
     next_id: &mut u64,
     method: &str,
     payload: &P,
@@ -153,8 +180,8 @@ async fn control_rpc<P: serde::Serialize>(
     }
 }
 
-async fn create_shell_pane(
-    ws: &mut WsClient<'_>,
+async fn create_shell_pane<S: Read + Write>(
+    ws: &mut WsClient<S>,
     next_id: &mut u64,
 ) -> Result<PaneEntry, &'static str> {
     let created = control_rpc(ws, next_id, "session.create", &session_create_shell_payload()).await?;
@@ -174,7 +201,10 @@ async fn create_shell_pane(
     new_panes.into_iter().next().ok_or("no pane in new session")
 }
 
-async fn fetch_panes(ws: &mut WsClient<'_>, next_id: &mut u64) -> Result<Vec<PaneEntry>, &'static str> {
+async fn fetch_panes<S: Read + Write>(
+    ws: &mut WsClient<S>,
+    next_id: &mut u64,
+) -> Result<Vec<PaneEntry>, &'static str> {
     let resp = control_rpc(ws, next_id, "session.list", &EmptyPayload {}).await?;
     let sessions = parse_session_list(&resp);
     let mut panes = Vec::new();
@@ -193,6 +223,354 @@ async fn fetch_panes(ws: &mut WsClient<'_>, next_id: &mut u64) -> Result<Vec<Pan
         }
     }
     Ok(panes)
+}
+
+#[allow(async_fn_in_trait)]
+trait DataOpener {
+    type Stream: Read + Write;
+    async fn open_data_ws(&mut self) -> Result<WsClient<Self::Stream>, NetError>;
+    async fn close_data_ws(&mut self, ws: WsClient<Self::Stream>);
+}
+
+struct SshDataOpener<'t, 'c, 'buf> {
+    tunnel: &'t SshTunnel<'c, 'buf>,
+}
+
+impl<'c, 'buf> DataOpener for SshDataOpener<'_, 'c, 'buf> {
+    type Stream = ChanInOut<'c>;
+
+    async fn open_data_ws(&mut self) -> Result<WsClient<Self::Stream>, NetError> {
+        let io = self.tunnel.open_dial_stdio().await?;
+        WsClient::connect_stream(
+            io,
+            "localhost",
+            DATA_PATH,
+            DATA_SUBPROTOCOL,
+            96 * 1024,
+            (Instant::now().as_ticks() as u32) ^ 0x1357_9BDF,
+        )
+        .await
+    }
+
+    async fn close_data_ws(&mut self, ws: WsClient<Self::Stream>) {
+        let _ = ws.into_inner().close_channel().await;
+    }
+}
+
+/// Hardware context passed into the shared Rex UI session loop.
+struct UiCtx<'a> {
+    display: &'a mut PicoCalcDisplay<'static>,
+    renderer: &'a mut StripRenderer,
+    kbd: &'a mut PicoCalcKeyboard<'static>,
+    psram: &'a mut PioPsram<'static>,
+    snap_cache: &'a mut PsramSnapshotCache,
+    rs: &'a mut RenderState,
+}
+
+/// Shared Picker + Terminal loop over any already-connected control `WsClient`
+/// and a `DataOpener` (either SSH exec channels or plain TCP sockets).
+async fn run_rex_session<C, D>(
+    ui: &mut UiCtx<'_>,
+    header_label: &str,
+    mut ctrl_ws: WsClient<C>,
+    opener: &mut D,
+) where
+    C: Read + Write,
+    D: DataOpener,
+{
+    let hello = encode_control_hello("other", Some("picocalc"), None);
+    if ctrl_ws.send_text(&hello).await.is_err() {
+        return;
+    }
+    let welcome_ok = matches!(
+        ctrl_ws.recv().await,
+        Ok(WsMessage::Text(t)) if matches!(decode_control_incoming(&t), Ok(ControlIncoming::Welcome(_)))
+    );
+    if !welcome_ok {
+        return;
+    }
+
+    let mut next_id = 1u64;
+    if control_rpc(
+        &mut ctrl_ws,
+        &mut next_id,
+        "session.bootstrap",
+        &BootstrapPayload {
+            event_scope: "session",
+            attach_session_ids: None,
+        },
+    )
+    .await
+    .is_err()
+    {
+        return;
+    }
+
+    let mut selected: usize = 0;
+
+    'session: loop {
+        let mut panes = match fetch_panes(&mut ctrl_ws, &mut next_id).await {
+            Ok(p) => p,
+            Err(_) => break 'session,
+        };
+        selected = selected.min(panes.len());
+
+        ui.renderer.draw_picker(
+            ui.display,
+            header_label,
+            "Press Enter to create shell",
+            &panes,
+            selected,
+        );
+        let bat = ui.kbd.battery_pct().await.unwrap_or(0);
+        ui.renderer.draw_status_bar(
+            ui.display,
+            "Ent:Open/New N:New R:Ref",
+            &format!("{}p {}%", panes.len(), bat),
+        );
+
+        let chosen_pane = loop {
+            if let Some(key) = ui.kbd.poll_key().await {
+                match key {
+                    Key::Up if selected > 0 => {
+                        selected -= 1;
+                        ui.renderer.draw_picker(
+                            ui.display,
+                            header_label,
+                            "Press Enter to create shell",
+                            &panes,
+                            selected,
+                        );
+                    }
+                    Key::Down if selected < panes.len() => {
+                        selected += 1;
+                        ui.renderer.draw_picker(
+                            ui.display,
+                            header_label,
+                            "Press Enter to create shell",
+                            &panes,
+                            selected,
+                        );
+                    }
+                    Key::Char('r') | Key::Char('R') => {
+                        match fetch_panes(&mut ctrl_ws, &mut next_id).await {
+                            Ok(p) => {
+                                panes = p;
+                                selected = selected.min(panes.len());
+                            }
+                            Err(_) => break 'session,
+                        }
+                        ui.renderer.draw_picker(
+                            ui.display,
+                            header_label,
+                            "Press Enter to create shell",
+                            &panes,
+                            selected,
+                        );
+                    }
+                    Key::Char('n') | Key::Char('N') => {
+                        match create_shell_pane(&mut ctrl_ws, &mut next_id).await {
+                            Ok(p) => {
+                                panes.push(p.clone());
+                                break p;
+                            }
+                            Err(_) => break 'session,
+                        }
+                    }
+                    Key::Enter => {
+                        if let Some(p) = panes.get(selected).cloned() {
+                            break p;
+                        }
+                        match create_shell_pane(&mut ctrl_ws, &mut next_id).await {
+                            Ok(p) => {
+                                panes.push(p.clone());
+                                break p;
+                            }
+                            Err(_) => break 'session,
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            match ctrl_ws.recv_timeout(Duration::from_millis(15)).await {
+                Ok(Some(WsMessage::Text(txt))) => {
+                    if matches!(decode_control_incoming(&txt), Ok(ControlIncoming::Event { .. })) {
+                        match fetch_panes(&mut ctrl_ws, &mut next_id).await {
+                            Ok(p) => {
+                                panes = p;
+                                selected = selected.min(panes.len());
+                                ui.renderer.draw_picker(
+                                    ui.display,
+                                    header_label,
+                                    "Press Enter to create shell",
+                                    &panes,
+                                    selected,
+                                );
+                                ui.renderer.draw_status_bar(
+                                    ui.display,
+                                    "Ent:Open/New N:New R:Ref",
+                                    &format!("{}p {}%", panes.len(), bat),
+                                );
+                            }
+                            Err(_) => break 'session,
+                        }
+                    }
+                }
+                Ok(Some(WsMessage::Close(_))) | Err(_) => break 'session,
+                Ok(_) => {}
+            }
+        };
+
+        let _ = control_rpc(
+            &mut ctrl_ws,
+            &mut next_id,
+            "com.superlogical.terminal.resize",
+            &TerminalResizePayload {
+                session_id: &chosen_pane.session_id,
+                block_id: &chosen_pane.block_id,
+                args: TerminalResizeArgs {
+                    columns: TERM_COLS,
+                    rows: TERM_ROWS,
+                    cell_width_px: CELL_W as u16,
+                    cell_height_px: CELL_H as u16,
+                },
+            },
+        )
+        .await;
+
+        let ticket_resp = match control_rpc(
+            &mut ctrl_ws,
+            &mut next_id,
+            "data.connect",
+            &DataConnectPayload {
+                session_id: &chosen_pane.session_id,
+                block_id: &chosen_pane.block_id,
+                data_ref_id: TERMINAL_DATA_REF,
+                subprotocol: DATA_SUBPROTOCOL,
+            },
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(_) => break 'session,
+        };
+
+        let Ok(ticket) = serde_json::from_value::<DataConnectResponse>(ticket_resp) else {
+            continue;
+        };
+
+        let Ok(mut data_ws) = opener.open_data_ws().await else {
+            continue;
+        };
+
+        let Ok(data_hello) = encode_data_hello(&ticket.ticket) else {
+            opener.close_data_ws(data_ws).await;
+            continue;
+        };
+        if data_ws.send_binary(&data_hello).await.is_err() {
+            opener.close_data_ws(data_ws).await;
+            continue;
+        }
+        let data_ok = matches!(
+            data_ws.recv().await,
+            Ok(WsMessage::Binary(b)) if decode_data_welcome(&b).is_ok()
+        );
+        if !data_ok {
+            opener.close_data_ws(data_ws).await;
+            continue;
+        }
+
+        // Cap snapshot assembly & decode viewport-only (Some(0)) for tight 520 KB SRAM
+        let mut assembler: Option<SnapshotAssembler> =
+            Some(SnapshotAssembler::new(96 * 1024, Some(0)));
+        let mut term: Option<Terminal> = None;
+        let mut need_full = true;
+
+        // Active terminal loop (F1 returns to pane picker)
+        loop {
+            if let Some(key) = ui.kbd.poll_key().await {
+                if key == Key::F(1) {
+                    break;
+                }
+                if let Some(seq) = key.to_vt_string() {
+                    if control_rpc(
+                        &mut ctrl_ws,
+                        &mut next_id,
+                        "com.superlogical.terminal.write",
+                        &TerminalWritePayload {
+                            session_id: &chosen_pane.session_id,
+                            block_id: &chosen_pane.block_id,
+                            args: TerminalWriteArgs { data: &seq },
+                        },
+                    )
+                    .await
+                    .is_err()
+                    {
+                        opener.close_data_ws(data_ws).await;
+                        break 'session;
+                    }
+                }
+            }
+
+            match data_ws.recv_timeout(Duration::from_millis(12)).await {
+                Ok(Some(WsMessage::Binary(bytes))) => {
+                    if let Some(asm) = assembler.as_mut() {
+                        match asm.push(&bytes) {
+                            Ok(Some(res)) => {
+                                if ui.psram.capacity() > 0 {
+                                    let _ = ui.snap_cache.put(
+                                        ui.psram,
+                                        &chosen_pane.block_id,
+                                        &res.snapshot_bytes,
+                                    );
+                                }
+                                let mut t = res.terminal;
+                                if !res.tail_vt.is_empty() {
+                                    t.vt_write(&res.tail_vt);
+                                }
+                                let _ = t.resize(
+                                    TERM_COLS,
+                                    TERM_ROWS,
+                                    CELL_W as u32,
+                                    CELL_H as u32,
+                                );
+                                term = Some(t);
+                                assembler = None;
+                                need_full = true;
+                            }
+                            Ok(None) => {}
+                            Err(_) => break,
+                        }
+                    } else if let Some(t) = term.as_mut() {
+                        t.vt_write(&bytes);
+                    }
+                }
+                Ok(Some(WsMessage::Close(_))) | Err(_) => break,
+                Ok(_) => {}
+            }
+
+            if let Some(t) = term.as_ref() {
+                if let Ok(dirty) = ui.rs.update(t) {
+                    if need_full || dirty != DirtyState::Clean {
+                        let full = need_full || dirty == DirtyState::Full;
+                        let _ = ui.renderer.draw_terminal(ui.display, ui.rs, full);
+                        let (live, _) = memory_stats();
+                        ui.renderer.draw_status_bar(
+                            ui.display,
+                            &format!(
+                                "F1:List {}/{}",
+                                chosen_pane.session_label, chosen_pane.title
+                            ),
+                            &format!("{}KB", live / 1024),
+                        );
+                        need_full = false;
+                    }
+                }
+            }
+        }
+
+        opener.close_data_ws(data_ws).await;
+    }
 }
 
 #[embassy_executor::main(executor = "embassy_rp::executor::Executor", entry = "cortex_m_rt::entry")]
@@ -278,11 +656,11 @@ async fn main(spawner: Spawner) {
         renderer.draw_picker(
             &mut display,
             "PICO-REX  NO WIFI CONFIG",
-            "Build with PICO_REX_WIFI_SSID & PICO_REX_WIFI_PASS",
+            "Set PICO_REX_WIFI_SSID & PICO_REX_WIFI_PASS",
             &[],
             0,
         );
-        renderer.draw_status_bar(&mut display, "Set env vars & reflash", REX_SERVER);
+        renderer.draw_status_bar(&mut display, "Set env vars & reflash", "SSH or WS");
         loop {
             Timer::after(Duration::from_secs(1)).await;
         }
@@ -308,352 +686,233 @@ async fn main(spawner: Spawner) {
         .map(|c| format!("{}", c.address.address()))
         .unwrap_or_else(|| String::from("0.0.0.0"));
 
-    let endpoint = match parse_ipv4_endpoint(REX_SERVER) {
-        Ok(ep) => ep,
-        Err(_) => {
-            renderer.draw_picker(&mut display, "BAD REX_SERVER", REX_SERVER, &[], 0);
-            loop {
-                Timer::after(Duration::from_secs(1)).await;
-            }
-        }
-    };
-
-    // Reusable TCP socket buffers for control + data connections (20 KB total)
-    let mut ctrl_rx = [0u8; 4096];
-    let mut ctrl_tx = [0u8; 2048];
-    let mut data_rx = [0u8; 8192];
-    let mut data_tx = [0u8; 1024];
-
     let mut rs = RenderState::new().unwrap();
 
-    // Outer reconnect loop
-    loop {
-        renderer.draw_picker(
-            &mut display,
-            &format!("PICO-REX  {ip_str}"),
-            &format!("Connecting {REX_SERVER}..."),
-            &[],
-            0,
-        );
-        renderer.draw_status_bar(&mut display, REX_SERVER, &format!("PSRAM {psram_mb}M"));
+    let use_ssh = !SSH_HOST.is_empty();
 
-        let ctrl_sock = TcpSocket::new(stack, &mut ctrl_rx, &mut ctrl_tx);
-        let Ok(mut ctrl_ws) = WsClient::connect(
-            ctrl_sock,
-            endpoint,
-            REX_SERVER,
-            CONTROL_PATH,
-            CONTROL_SUBPROTOCOL,
-            64 * 1024,
-            Instant::now().as_ticks() as u32,
-        )
-        .await
-        else {
-            Timer::after(Duration::from_secs(2)).await;
-            continue;
+    if use_ssh {
+        let endpoint = match parse_ipv4_endpoint_with_default_port(SSH_HOST, 22) {
+            Ok(ep) => ep,
+            Err(_) => {
+                renderer.draw_picker(&mut display, "BAD PICO_REX_SSH_HOST", SSH_HOST, &[], 0);
+                loop {
+                    Timer::after(Duration::from_secs(1)).await;
+                }
+            }
         };
 
-        // Control HELLO / WELCOME handshake
-        let hello = encode_control_hello("other", Some("picocalc"), None);
-        if ctrl_ws.send_text(&hello).await.is_err() {
-            Timer::after(Duration::from_secs(2)).await;
-            continue;
-        }
-        let welcome_ok = matches!(
-            ctrl_ws.recv().await,
-            Ok(WsMessage::Text(t)) if matches!(decode_control_incoming(&t), Ok(ControlIncoming::Welcome(_)))
-        );
-        if !welcome_ok {
-            Timer::after(Duration::from_secs(2)).await;
-            continue;
-        }
+        let ssh_key = if !SSH_KEY_INLINE.trim().is_empty() {
+            SSH_KEY_INLINE
+        } else {
+            SSH_KEY_FROM_FILE
+        };
 
-        let mut next_id = 1u64;
-        // Bootstrap once per connection to subscribe to session events.
-        if control_rpc(
-            &mut ctrl_ws,
-            &mut next_id,
-            "session.bootstrap",
-            &BootstrapPayload {
-                event_scope: "session",
-                attach_session_ids: None,
-            },
-        )
-        .await
-        .is_err()
-        {
-            Timer::after(Duration::from_secs(2)).await;
-            continue;
-        }
-        let mut selected: usize = 0;
+        let ssh_cfg = SshConfig {
+            user: SSH_USER,
+            pass: SSH_PASS,
+            key: ssh_key,
+            cmd: SSH_CMD,
+        };
 
-        // Picker + Terminal session loop
-        'session: loop {
-            let mut panes = match fetch_panes(&mut ctrl_ws, &mut next_id).await {
-                Ok(p) => p,
-                Err(_) => break 'session,
-            };
-            selected = selected.min(panes.len());
+        let mut tcp_rx = [0u8; 4096];
+        let mut tcp_tx = [0u8; 4096];
+        let mut ssh_in = [0u8; 4096];
+        let mut ssh_out = [0u8; 4096];
+        let header = format!("SSH {SSH_USER}@{SSH_HOST}");
 
+        loop {
             renderer.draw_picker(
                 &mut display,
-                &format!("REX {REX_SERVER}"),
-                "Press Enter to create shell",
-                &panes,
-                selected,
+                &format!("PICO-REX  {ip_str}"),
+                &format!("SSH {SSH_USER}@{SSH_HOST}..."),
+                &[],
+                0,
             );
-            let bat = kbd.battery_pct().await.unwrap_or(0);
-            renderer.draw_status_bar(
-                &mut display,
-                "Ent:Open/New N:New R:Ref",
-                &format!("{}p {}%", panes.len(), bat),
-            );
+            renderer.draw_status_bar(&mut display, SSH_HOST, &format!("PSRAM {psram_mb}M"));
 
-            // Picker input + live control event loop
-            let chosen_pane = loop {
-                if let Some(key) = kbd.poll_key().await {
-                    match key {
-                        Key::Up if selected > 0 => {
-                            selected -= 1;
-                            renderer.draw_picker(
-                                &mut display,
-                                &format!("REX {REX_SERVER}"),
-                                "Press Enter to create shell",
-                                &panes,
-                                selected,
-                            );
-                        }
-                        Key::Down if selected < panes.len() => {
-                            selected += 1;
-                            renderer.draw_picker(
-                                &mut display,
-                                &format!("REX {REX_SERVER}"),
-                                "Press Enter to create shell",
-                                &panes,
-                                selected,
-                            );
-                        }
-                        Key::Char('r') | Key::Char('R') => {
-                            match fetch_panes(&mut ctrl_ws, &mut next_id).await {
-                                Ok(p) => {
-                                    panes = p;
-                                    selected = selected.min(panes.len());
-                                }
-                                Err(_) => break 'session,
-                            }
-                            renderer.draw_picker(
-                                &mut display,
-                                &format!("REX {REX_SERVER}"),
-                                "Press Enter to create shell",
-                                &panes,
-                                selected,
-                            );
-                        }
-                        Key::Char('n') | Key::Char('N') => {
-                            match create_shell_pane(&mut ctrl_ws, &mut next_id).await {
-                                Ok(p) => {
-                                    panes.push(p.clone());
-                                    break p;
-                                }
-                                Err(_) => break 'session,
-                            }
-                        }
-                        Key::Enter => {
-                            if let Some(p) = panes.get(selected).cloned() {
-                                break p;
-                            }
-                            match create_shell_pane(&mut ctrl_ws, &mut next_id).await {
-                                Ok(p) => {
-                                    panes.push(p.clone());
-                                    break p;
-                                }
-                                Err(_) => break 'session,
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                match ctrl_ws.recv_timeout(Duration::from_millis(15)).await {
-                    Ok(Some(WsMessage::Text(txt))) => {
-                        if matches!(decode_control_incoming(&txt), Ok(ControlIncoming::Event { .. })) {
-                            match fetch_panes(&mut ctrl_ws, &mut next_id).await {
-                                Ok(p) => {
-                                    panes = p;
-                                    selected = selected.min(panes.len());
-                                    renderer.draw_picker(
-                                        &mut display,
-                                        &format!("REX {REX_SERVER}"),
-                                        "Press Enter to create shell",
-                                        &panes,
-                                        selected,
-                                    );
-                                    renderer.draw_status_bar(
-                                        &mut display,
-                                        "Ent:Open/New N:New R:Ref",
-                                        &format!("{}p {}%", panes.len(), bat),
-                                    );
-                                }
-                                Err(_) => break 'session,
-                            }
-                        }
-                    }
-                    Ok(Some(WsMessage::Close(_))) | Err(_) => break 'session,
-                    Ok(_) => {}
-                }
+            let mut ui = UiCtx {
+                display: &mut display,
+                renderer: &mut renderer,
+                kbd: &mut kbd,
+                psram: &mut psram,
+                snap_cache: &mut snap_cache,
+                rs: &mut rs,
             };
 
-            // Resize pane to PicoCalc 53x25 and obtain a data ticket
-            let _ = control_rpc(
-                &mut ctrl_ws,
-                &mut next_id,
-                "com.superlogical.terminal.resize",
-                &TerminalResizePayload {
-                    session_id: &chosen_pane.session_id,
-                    block_id: &chosen_pane.block_id,
-                    args: TerminalResizeArgs {
-                        columns: TERM_COLS,
-                        rows: TERM_ROWS,
-                        cell_width_px: CELL_W as u16,
-                        cell_height_px: CELL_H as u16,
-                    },
+            run_ssh_tunnel(
+                stack,
+                endpoint,
+                ssh_cfg,
+                &mut tcp_rx,
+                &mut tcp_tx,
+                &mut ssh_in,
+                &mut ssh_out,
+                async |tunnel| {
+                    let Ok(ctrl_io) = tunnel.open_dial_stdio().await else {
+                        return;
+                    };
+                    let Ok(ctrl_ws) = WsClient::connect_stream(
+                        ctrl_io,
+                        "localhost",
+                        CONTROL_PATH,
+                        CONTROL_SUBPROTOCOL,
+                        64 * 1024,
+                        Instant::now().as_ticks() as u32,
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    let mut opener = SshDataOpener { tunnel: &tunnel };
+                    run_rex_session(&mut ui, &header, ctrl_ws, &mut opener).await;
                 },
             )
             .await;
 
-            let ticket_resp = match control_rpc(
-                &mut ctrl_ws,
-                &mut next_id,
-                "data.connect",
-                &DataConnectPayload {
-                    session_id: &chosen_pane.session_id,
-                    block_id: &chosen_pane.block_id,
-                    data_ref_id: TERMINAL_DATA_REF,
-                    subprotocol: DATA_SUBPROTOCOL,
-                },
-            )
-            .await
-            {
-                Ok(v) => v,
-                Err(_) => break 'session,
-            };
+            Timer::after(Duration::from_secs(2)).await;
+        }
+    } else {
+        let endpoint = match parse_ipv4_endpoint_with_default_port(REX_SERVER, 7297) {
+            Ok(ep) => ep,
+            Err(_) => {
+                renderer.draw_picker(&mut display, "BAD REX_SERVER", REX_SERVER, &[], 0);
+                loop {
+                    Timer::after(Duration::from_secs(1)).await;
+                }
+            }
+        };
 
-            let Ok(ticket) = serde_json::from_value::<DataConnectResponse>(ticket_resp) else {
-                continue;
-            };
+        let mut ctrl_rx = [0u8; 4096];
+        let mut ctrl_tx = [0u8; 2048];
+        let header = format!("REX {REX_SERVER}");
 
-            let data_sock = TcpSocket::new(stack, &mut data_rx, &mut data_tx);
-            let Ok(mut data_ws) = WsClient::connect(
-                data_sock,
+        loop {
+            renderer.draw_picker(
+                &mut display,
+                &format!("PICO-REX  {ip_str}"),
+                &format!("Connecting {REX_SERVER}..."),
+                &[],
+                0,
+            );
+            renderer.draw_status_bar(&mut display, REX_SERVER, &format!("PSRAM {psram_mb}M"));
+
+            let ctrl_sock = TcpSocket::new(stack, &mut ctrl_rx, &mut ctrl_tx);
+            let Ok(ctrl_ws) = WsClient::connect_tcp(
+                ctrl_sock,
                 endpoint,
                 REX_SERVER,
-                DATA_PATH,
-                DATA_SUBPROTOCOL,
-                96 * 1024,
-                (Instant::now().as_ticks() as u32) ^ 0x1357_9BDF,
+                CONTROL_PATH,
+                CONTROL_SUBPROTOCOL,
+                64 * 1024,
+                Instant::now().as_ticks() as u32,
             )
             .await
             else {
+                Timer::after(Duration::from_secs(2)).await;
                 continue;
             };
 
-            let Ok(data_hello) = encode_data_hello(&ticket.ticket) else {
-                continue;
+            // Note: Heap-allocated temporary TCP buffers for the fallback WS mode
+            // so opening/closing multiple panes in plain TCP mode reuses buffers cleanly.
+            let mut ui = UiCtx {
+                display: &mut display,
+                renderer: &mut renderer,
+                kbd: &mut kbd,
+                psram: &mut psram,
+                snap_cache: &mut snap_cache,
+                rs: &mut rs,
             };
-            if data_ws.send_binary(&data_hello).await.is_err() {
-                continue;
-            }
-            let data_ok = matches!(
-                data_ws.recv().await,
-                Ok(WsMessage::Binary(b)) if decode_data_welcome(&b).is_ok()
-            );
-            if !data_ok {
-                continue;
-            }
-
-            // Cap snapshot assembly & decode viewport-only (Some(0)) for tight 520 KB SRAM
-            let mut assembler: Option<SnapshotAssembler> =
-                Some(SnapshotAssembler::new(96 * 1024, Some(0)));
-            let mut term: Option<Terminal> = None;
-            let mut need_full = true;
-
-            // Active terminal loop (F1 returns to pane picker)
-            loop {
-                if let Some(key) = kbd.poll_key().await {
-                    if key == Key::F(1) {
-                        break;
-                    }
-                    if let Some(seq) = key.to_vt_string() {
-                        if control_rpc(
-                            &mut ctrl_ws,
-                            &mut next_id,
-                            "com.superlogical.terminal.write",
-                            &TerminalWritePayload {
-                                session_id: &chosen_pane.session_id,
-                                block_id: &chosen_pane.block_id,
-                                args: TerminalWriteArgs { data: &seq },
-                            },
-                        )
-                        .await
-                        .is_err()
-                        {
-                            break 'session;
-                        }
-                    }
-                }
-
-                match data_ws.recv_timeout(Duration::from_millis(12)).await {
-                    Ok(Some(WsMessage::Binary(bytes))) => {
-                        if let Some(asm) = assembler.as_mut() {
-                            match asm.push(&bytes) {
-                                Ok(Some(res)) => {
-                                    if psram.capacity() > 0 {
-                                        let _ = snap_cache.put(
-                                            &mut psram,
-                                            &chosen_pane.block_id,
-                                            &res.snapshot_bytes,
-                                        );
-                                    }
-                                    let mut t = res.terminal;
-                                    if !res.tail_vt.is_empty() {
-                                        t.vt_write(&res.tail_vt);
-                                    }
-                                    let _ = t.resize(
-                                        TERM_COLS,
-                                        TERM_ROWS,
-                                        CELL_W as u32,
-                                        CELL_H as u32,
-                                    );
-                                    term = Some(t);
-                                    assembler = None;
-                                    need_full = true;
-                                }
-                                Ok(None) => {}
-                                Err(_) => break,
-                            }
-                        } else if let Some(t) = term.as_mut() {
-                            t.vt_write(&bytes);
-                        }
-                    }
-                    Ok(Some(WsMessage::Close(_))) | Err(_) => break,
-                    Ok(_) => {}
-                }
-
-                if let Some(t) = term.as_ref() {
-                    if let Ok(dirty) = rs.update(t) {
-                        if need_full || dirty != DirtyState::Clean {
-                            let full = need_full || dirty == DirtyState::Full;
-                            let _ = renderer.draw_terminal(&mut display, &mut rs, full);
-                            let (live, _) = memory_stats();
-                            renderer.draw_status_bar(
-                                &mut display,
-                                &format!("F1:List {}/{}", chosen_pane.session_label, chosen_pane.title),
-                                &format!("{}KB", live / 1024),
-                            );
-                            need_full = false;
-                        }
-                    }
-                }
-            }
+            let mut opener = HeapTcpDataOpener {
+                stack,
+                endpoint,
+                host_header: REX_SERVER,
+            };
+            run_rex_session(&mut ui, &header, ctrl_ws, &mut opener).await;
+            Timer::after(Duration::from_secs(2)).await;
         }
+    }
+}
+
+/// Plain TCP fallback data opener that allocates its 9 KiB socket buffers per data
+/// connection and returns them on drop (only used when `PICO_REX_SSH_HOST` is unset).
+struct HeapTcpDataOpener {
+    stack: Stack<'static>,
+    endpoint: IpEndpoint,
+    host_header: &'static str,
+}
+
+impl DataOpener for HeapTcpDataOpener {
+    type Stream = OwnedTcpSocket;
+
+    async fn open_data_ws(&mut self) -> Result<WsClient<Self::Stream>, NetError> {
+        let mut owned = OwnedTcpSocket::new(self.stack);
+        owned.connect(self.endpoint).await?;
+        WsClient::connect_stream(
+            owned,
+            self.host_header,
+            DATA_PATH,
+            DATA_SUBPROTOCOL,
+            96 * 1024,
+            (Instant::now().as_ticks() as u32) ^ 0x1357_9BDF,
+        )
+        .await
+    }
+
+    async fn close_data_ws(&mut self, ws: WsClient<Self::Stream>) {
+        drop(ws);
+    }
+}
+
+/// Self-contained TCP socket with heap-backed RX/TX buffers for plain TCP fallback.
+struct OwnedTcpSocket {
+    // Safety: `sock` borrows `rx` and `tx` which live at stable heap addresses
+    // in `Box`es dropped AFTER `sock` (struct fields drop in declaration order).
+    sock: TcpSocket<'static>,
+    _rx: alloc::boxed::Box<[u8; 8192]>,
+    _tx: alloc::boxed::Box<[u8; 1024]>,
+}
+
+impl OwnedTcpSocket {
+    fn new(stack: Stack<'static>) -> Self {
+        let mut rx = alloc::boxed::Box::new([0u8; 8192]);
+        let mut tx = alloc::boxed::Box::new([0u8; 1024]);
+        let rx_slice: &'static mut [u8] =
+            unsafe { core::slice::from_raw_parts_mut(rx.as_mut_ptr(), rx.len()) };
+        let tx_slice: &'static mut [u8] =
+            unsafe { core::slice::from_raw_parts_mut(tx.as_mut_ptr(), tx.len()) };
+        let sock = TcpSocket::new(stack, rx_slice, tx_slice);
+        Self {
+            sock,
+            _rx: rx,
+            _tx: tx,
+        }
+    }
+
+    async fn connect(&mut self, endpoint: IpEndpoint) -> Result<(), NetError> {
+        self.sock.set_timeout(Some(Duration::from_secs(15)));
+        embassy_time::with_timeout(Duration::from_secs(8), self.sock.connect(endpoint))
+            .await
+            .map_err(|_| NetError::Timeout)?
+            .map_err(|_| NetError::Connect)
+    }
+}
+
+impl embedded_io_async::ErrorType for OwnedTcpSocket {
+    type Error = embassy_net::tcp::Error;
+}
+
+impl Read for OwnedTcpSocket {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+        self.sock.read(buf).await
+    }
+}
+
+impl Write for OwnedTcpSocket {
+    async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+        self.sock.write(buf).await
+    }
+
+    async fn flush(&mut self) -> Result<(), Self::Error> {
+        self.sock.flush().await
     }
 }

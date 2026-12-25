@@ -14,8 +14,11 @@ panic-halt = "1.0"
 static_cell = "2.1"
 fixed = "1.29"
 embedded-io-async = "0.7"
+getrandom = { version = "0.4", features = ["sys_rng"] }
 
 embassy-executor = "0.10"
+embassy-futures = "0.1"
+embassy-sync = "0.8"
 embassy-time = "0.5"
 embassy-rp = { version = "0.10", features = [
     "rp235xa",
@@ -35,6 +38,9 @@ embassy-net = { version = "0.9", features = [
 ] }
 cyw43 = "0.7"
 cyw43-pio = "0.10"
+
+sunset = { git = "https://github.com/mkj/sunset", rev = "5f433a7ab7f44a17cef61fe96c06edee25513e59", default-features = false, features = ["embedded-io", "openssh-key"] }
+sunset-async = { git = "https://github.com/mkj/sunset", rev = "5f433a7ab7f44a17cef61fe96c06edee25513e59", default-features = false }
 
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }

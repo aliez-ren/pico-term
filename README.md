@@ -12,11 +12,12 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
   - 320×320 zero-framebuffer RGB565 strip renderer using **ChillBitmap 7x7** (13,507 ASCII/CJK glyphs + procedural 4×8 Box/Block/Braille + TUI symbols, native dynamic width for Latin, exact `8×8` for CJK, strict **8 px** row alignment across `80×39` terminal and all UI rows, 5 KB strip buffer)
   - 8 MB PIO PSRAM block store abstraction & LRU snapshot cache
 - **`crates/pico-rex-sim`**: Native macOS 320×320 desktop simulator (interactive GUI + `--smoke-test` + `--demo`).
-- **`firmware/`**: Standalone RP2350 Embassy firmware (`embassy-rp`, `cyw43`, `embassy-net`):
+- **`firmware/`**: Standalone RP2350 Embassy firmware (`embassy-rp`, `cyw43`, `embassy-net`, `sunset`):
   - SPI1 320×320 ILI9488/ST7365P LCD driver (`GP10–GP15`)
   - STM32F103 I2C1 keyboard & backlight driver (`GP6/GP7`, `0x1F`)
   - PIO1 8 MB APS6404L external PSRAM driver (`GP2/GP3/GP20/GP21`)
-  - CYW43439 Wi-Fi (`PIO0`, `GP23/GP24/GP25/GP29`) + DHCPv4 + TCP WebSocket client
+  - CYW43439 Wi-Fi (`PIO0`, `GP23/GP24/GP25/GP29`) + DHCPv4
+  - Embedded `#![no_std]` SSH client (`sunset` 0.6.0, Curve25519 + Ed25519 / password) multiplexing `rex __internal dial-stdio` channels (no `--allow-anonymous` or plain HTTP port required), with plain TCP WebSocket fallback
 
 ## Quick Start
 
@@ -34,16 +35,37 @@ nix develop
 # Offline VT demo
 cargo run -p pico-rex-sim -- --demo
 
-# Connect to a LAN/local Rex server (started without Tailscale):
-#   rex server run --listen http://0.0.0.0:7297 --allow-anonymous
+# Recommended: connect directly to local Rex Unix socket via `rex __internal dial-stdio`
+# (no `--allow-anonymous`, no open TCP port needed!)
+cargo run -p pico-rex-sim -- --url local
+
+# Connect to a remote Mac/Linux Rex host over SSH (`ssh ... rex __internal dial-stdio`)
+cargo run -p pico-rex-sim -- --url ssh://user@192.168.1.50
+
+# Fallback: plain LAN WebSocket (requires `rex server run --listen http://... --allow-anonymous`)
 cargo run -p pico-rex-sim -- --url ws://127.0.0.1:7297
 ```
 
 Controls in simulator & on PicoCalc:
-- **Picker screen**: `↑` / `↓` select pane, `Enter` open terminal, `R` refresh list
+- **Picker screen**: `↑` / `↓` select pane, `Enter` open pane or create new shell, `N` create new shell, `R` refresh list
 - **Terminal screen**: type normally, `F1` return to pane picker
 
 ### 3. Build RP2350 `.uf2` Firmware for PicoCalc (Pico 2 W)
+
+**Recommended: Encrypted SSH tunnel (`rex __internal dial-stdio`, no `--allow-anonymous` needed)**
+
+```sh
+PICO_REX_WIFI_SSID="YourWiFi" \
+PICO_REX_WIFI_PASS="YourPassword" \
+PICO_REX_SSH_HOST="192.168.1.50" \
+PICO_REX_SSH_USER="your_username" \
+PICO_REX_SSH_KEY_FILE="$HOME/.ssh/id_ed25519" \
+./scripts/build-uf2.sh
+```
+
+(You can also use `PICO_REX_SSH_PASS="..."` instead of an Ed25519 key, specify a custom port via `192.168.1.50:2222`, or override the remote command via `PICO_REX_SSH_CMD`.)
+
+**Fallback: Plain LAN WebSocket (requires `--allow-anonymous`)**
 
 ```sh
 PICO_REX_WIFI_SSID="YourWiFi" \

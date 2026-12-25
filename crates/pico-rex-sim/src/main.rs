@@ -1,17 +1,19 @@
 //! macOS 320x320 desktop simulator for PicoCalc `pico-rex`.
 //!
-//! Usage:
-//!   cargo run -p pico-rex-sim -- --url ws://127.0.0.1:7297
-//!   cargo run -p pico-rex-sim -- --url ws://127.0.0.1:7297 --smoke-test
-//!   cargo run -p pico-rex-sim -- --demo
+//! Supports three Rex transports (all sharing `pico_rex_core::ws`):
+//!   --url local                     connect directly via `rex __internal dial-stdio` (no --allow-anonymous!)
+//!   --url ssh://[user@]host[:port]  connect via SSH exec `rex __internal dial-stdio` (no --allow-anonymous!)
+//!   --url ws://127.0.0.1:7297       connect directly via plain TCP WebSocket
+//!   --demo                          offline 320x320 ChillBitmap 7x7 + libghostty-vt demo
 
 use std::collections::VecDeque;
 use std::env;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use minifb::{Key as FbKey, KeyRepeat, Scale, Window, WindowOptions};
 use pico_rex_core::key::Key;
@@ -28,10 +30,15 @@ use pico_rex_core::renderer::{
     CELL_H, CELL_W, DisplaySink, SCREEN_H, SCREEN_W, StripRenderer, TERM_COLS, TERM_ROWS,
 };
 use pico_rex_core::snapshot_stream::SnapshotAssembler;
+use pico_rex_core::ws::{
+    WsDecoder, WsMessage, build_upgrade_request, encode_binary, encode_pong, encode_text,
+    parse_upgrade_response,
+};
 use pico_rex_vt::{DirtyState, RenderState, Terminal, memory_stats, reset_peak_memory};
 use serde_json::Value;
-use tungstenite::stream::MaybeTlsStream;
-use tungstenite::{Message, WebSocket};
+
+/// Remote shell snippet that locates `rex` on macOS and Linux even under minimal SSH PATH.
+const REMOTE_DIAL_STDIO_CMD: &str = "sh -lc 'for d in \"$HOME/.local/bin\" /opt/homebrew/bin \"$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS\"; do PATH=\"$PATH:$d\"; done; exec rex __internal dial-stdio'";
 
 /// 320x320 ARGB8888 surface fed solely via `DisplaySink::push_strip` (matching SPI LCD DMA).
 struct SimDisplay {
@@ -86,50 +93,307 @@ impl DisplaySink for SimDisplay {
     }
 }
 
-fn ws_connect(base_url: &str, path: &str, subprotocol: &str) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, String> {
-    let url = format!("{}{}", base_url.trim_end_matches('/'), path);
-    let host_hdr = url
-        .strip_prefix("ws://")
-        .or_else(|| url.strip_prefix("wss://"))
-        .unwrap_or(&url)
-        .split('/')
-        .next()
-        .unwrap_or("127.0.0.1");
+#[derive(Clone, Debug)]
+enum EndpointSpec {
+    /// Local `rex __internal dial-stdio` (direct Unix socket, no --allow-anonymous)
+    Local,
+    /// `ssh://[user@]host[:port]` executing `rex __internal dial-stdio`
+    Ssh { target: String, port: Option<u16> },
+    /// Plain `ws://host:port`
+    Ws { addr: String },
+}
 
-    let req = http::Request::builder()
-        .uri(&url)
-        .header("Host", host_hdr)
-        .header("Connection", "Upgrade")
-        .header("Upgrade", "websocket")
-        .header("Sec-WebSocket-Version", "13")
-        .header(
-            "Sec-WebSocket-Key",
-            tungstenite::handshake::client::generate_key(),
-        )
-        .header("Sec-WebSocket-Protocol", subprotocol)
-        .body(())
-        .map_err(|e| format!("request build error: {e}"))?;
+impl EndpointSpec {
+    fn parse(raw: &str) -> Result<Self, String> {
+        if raw == "local" || raw == "unix" {
+            return Ok(Self::Local);
+        }
+        if let Some(rest) = raw.strip_prefix("ssh://") {
+            let rest = rest.trim_end_matches('/');
+            if rest.is_empty() {
+                return Err("empty ssh:// host".into());
+            }
+            let (target, port) = if let Some((h, p)) = rest.rsplit_once(':') {
+                if let Ok(port_num) = p.parse::<u16>() {
+                    (h.to_string(), Some(port_num))
+                } else {
+                    (rest.to_string(), None)
+                }
+            } else {
+                (rest.to_string(), None)
+            };
+            return Ok(Self::Ssh { target, port });
+        }
+        let addr = raw
+            .strip_prefix("ws://")
+            .or_else(|| raw.strip_prefix("http://"))
+            .unwrap_or(raw)
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        if addr.is_empty() {
+            return Err(format!("invalid endpoint: {raw}"));
+        }
+        Ok(Self::Ws { addr })
+    }
 
-    let (ws, _resp) = tungstenite::connect(req).map_err(|e| format!("ws connect {url}: {e}"))?;
-    Ok(ws)
+    fn display_label(&self) -> String {
+        match self {
+            Self::Local => "local (dial-stdio)".into(),
+            Self::Ssh { target, port } => match port {
+                Some(p) => format!("ssh://{target}:{p}"),
+                None => format!("ssh://{target}"),
+            },
+            Self::Ws { addr } => format!("ws://{addr}"),
+        }
+    }
+
+    fn host_header(&self) -> String {
+        match self {
+            Self::Local | Self::Ssh { .. } => "localhost".into(),
+            Self::Ws { addr } => addr.clone(),
+        }
+    }
+}
+
+struct ChildGuard(Option<Child>);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Opens a raw byte stream `(reader, writer, optional child)` to the Rex server.
+fn open_byte_stream(
+    ep: &EndpointSpec,
+) -> Result<(Box<dyn Read + Send>, Box<dyn Write + Send>, ChildGuard), String> {
+    match ep {
+        EndpointSpec::Local => {
+            let mut child = Command::new("rex")
+                .args(["__internal", "dial-stdio"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .map_err(|e| format!("spawn rex dial-stdio: {e}"))?;
+            let stdin = child.stdin.take().ok_or("missing stdin")?;
+            let stdout = child.stdout.take().ok_or("missing stdout")?;
+            Ok((Box::new(stdout), Box::new(stdin), ChildGuard(Some(child))))
+        }
+        EndpointSpec::Ssh { target, port } => {
+            let mut cmd = Command::new("ssh");
+            cmd.arg("-T").arg("-o").arg("BatchMode=no");
+            if let Some(p) = port {
+                cmd.arg("-p").arg(p.to_string());
+            }
+            cmd.arg(target).arg(REMOTE_DIAL_STDIO_CMD);
+            let mut child = cmd
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .map_err(|e| format!("spawn ssh {target}: {e}"))?;
+            let stdin = child.stdin.take().ok_or("missing ssh stdin")?;
+            let stdout = child.stdout.take().ok_or("missing ssh stdout")?;
+            Ok((Box::new(stdout), Box::new(stdin), ChildGuard(Some(child))))
+        }
+        EndpointSpec::Ws { addr } => {
+            let tcp = TcpStream::connect(addr).map_err(|e| format!("tcp connect {addr}: {e}"))?;
+            let tcp_read = tcp.try_clone().map_err(|e| format!("tcp clone: {e}"))?;
+            Ok((Box::new(tcp_read), Box::new(tcp), ChildGuard(None)))
+        }
+    }
+}
+
+fn next_seed() -> u32 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0x1234_5678);
+    nanos ^ 0xA5A5_5A5A
+}
+
+enum WsEvent {
+    Msg(WsMessage),
+    Closed(String),
+}
+
+/// WebSocket client over any byte stream (TCP, local `dial-stdio`, or SSH `dial-stdio`),
+/// powered by `pico_rex_core::ws` with a background reader thread for non-blocking polling.
+struct SimWs {
+    writer: Box<dyn Write + Send>,
+    rx: Receiver<WsEvent>,
+    mask_state: u32,
+    _child: ChildGuard,
+}
+
+impl SimWs {
+    fn connect(
+        ep: &EndpointSpec,
+        path: &str,
+        subprotocol: &str,
+        max_frame_bytes: usize,
+    ) -> Result<Self, String> {
+        let (mut reader, mut writer, child) = open_byte_stream(ep)?;
+
+        let mut st = next_seed();
+        let mut nonce = [0u8; 16];
+        for chunk in nonce.chunks_mut(4) {
+            st ^= st << 13;
+            st ^= st >> 17;
+            st ^= st << 5;
+            chunk.copy_from_slice(&st.to_le_bytes());
+        }
+
+        let req = build_upgrade_request(&ep.host_header(), path, subprotocol, &nonce);
+        writer
+            .write_all(req.as_bytes())
+            .and_then(|_| writer.flush())
+            .map_err(|e| format!("ws upgrade write: {e}"))?;
+
+        // Read HTTP 101 Switching Protocols response
+        let mut resp_buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        let leftover = loop {
+            let n = reader
+                .read(&mut tmp)
+                .map_err(|e| format!("ws upgrade read: {e}"))?;
+            if n == 0 {
+                return Err("EOF during WebSocket handshake".into());
+            }
+            resp_buf.extend_from_slice(&tmp[..n]);
+            match parse_upgrade_response(&resp_buf) {
+                Ok(Some(end)) => break resp_buf[end..].to_vec(),
+                Ok(None) => {}
+                Err(e) => {
+                    let preview = String::from_utf8_lossy(&resp_buf);
+                    return Err(format!("ws upgrade rejected ({e:?}): {preview}"));
+                }
+            }
+        };
+
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut decoder = WsDecoder::new(max_frame_bytes);
+            if !leftover.is_empty() {
+                decoder.push_bytes(&leftover);
+            }
+            let mut buf = [0u8; 4096];
+            loop {
+                loop {
+                    match decoder.next_message() {
+                        Ok(Some(msg)) => {
+                            let is_close = matches!(msg, WsMessage::Close(_));
+                            if tx.send(WsEvent::Msg(msg)).is_err() || is_close {
+                                return;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            let _ = tx.send(WsEvent::Closed(format!("ws decode: {e:?}")));
+                            return;
+                        }
+                    }
+                }
+                match reader.read(&mut buf) {
+                    Ok(0) => {
+                        let _ = tx.send(WsEvent::Closed("stream EOF".into()));
+                        return;
+                    }
+                    Ok(n) => decoder.push_bytes(&buf[..n]),
+                    Err(e) => {
+                        let _ = tx.send(WsEvent::Closed(format!("stream read: {e}")));
+                        return;
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            writer,
+            rx,
+            mask_state: st,
+            _child: child,
+        })
+    }
+
+    fn next_mask(&mut self) -> [u8; 4] {
+        let mut x = self.mask_state;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.mask_state = x;
+        x.to_le_bytes()
+    }
+
+    fn send_text(&mut self, text: &str) -> Result<(), String> {
+        let mask = self.next_mask();
+        let frame = encode_text(text, mask);
+        self.writer
+            .write_all(&frame)
+            .and_then(|_| self.writer.flush())
+            .map_err(|e| format!("send text: {e}"))
+    }
+
+    fn send_binary(&mut self, data: &[u8]) -> Result<(), String> {
+        let mask = self.next_mask();
+        let frame = encode_binary(data, mask);
+        self.writer
+            .write_all(&frame)
+            .and_then(|_| self.writer.flush())
+            .map_err(|e| format!("send binary: {e}"))
+    }
+
+    fn send_pong(&mut self, payload: &[u8]) {
+        let mask = self.next_mask();
+        let frame = encode_pong(payload, mask);
+        let _ = self.writer.write_all(&frame).and_then(|_| self.writer.flush());
+    }
+
+    fn recv(&mut self) -> Result<WsMessage, String> {
+        loop {
+            match self.rx.recv() {
+                Ok(WsEvent::Msg(WsMessage::Ping(p))) => self.send_pong(&p),
+                Ok(WsEvent::Msg(msg)) => return Ok(msg),
+                Ok(WsEvent::Closed(r)) => return Err(r),
+                Err(_) => return Err("ws reader terminated".into()),
+            }
+        }
+    }
+
+    fn try_recv(&mut self) -> Option<Result<WsMessage, String>> {
+        loop {
+            match self.rx.try_recv() {
+                Ok(WsEvent::Msg(WsMessage::Ping(p))) => self.send_pong(&p),
+                Ok(WsEvent::Msg(msg)) => return Some(Ok(msg)),
+                Ok(WsEvent::Closed(r)) => return Some(Err(r)),
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Some(Err("ws reader disconnected".into()));
+                }
+            }
+        }
+    }
 }
 
 struct ControlClient {
-    ws: WebSocket<MaybeTlsStream<TcpStream>>,
+    ws: SimWs,
     next_id: u64,
     pending_events: VecDeque<Value>,
 }
 
 impl ControlClient {
-    fn connect(base_url: &str) -> Result<Self, String> {
-        let mut ws = ws_connect(base_url, CONTROL_PATH, CONTROL_SUBPROTOCOL)?;
+    fn connect(ep: &EndpointSpec) -> Result<Self, String> {
+        let mut ws = SimWs::connect(ep, CONTROL_PATH, CONTROL_SUBPROTOCOL, 4 * 1024 * 1024)?;
         let hello = encode_control_hello("macos", Some("pico-rex-sim"), None);
-        ws.send(Message::Text(hello.into()))
-            .map_err(|e| format!("send hello: {e}"))?;
+        ws.send_text(&hello)?;
 
         loop {
-            let msg = ws.read().map_err(|e| format!("read welcome: {e}"))?;
-            if let Message::Text(txt) = msg {
+            if let WsMessage::Text(txt) = ws.recv()? {
                 match decode_control_incoming(&txt) {
                     Ok(ControlIncoming::Welcome(_w)) => {
                         let mut client = Self {
@@ -137,7 +401,6 @@ impl ControlClient {
                             next_id: 1,
                             pending_events: VecDeque::new(),
                         };
-                        // Send session.bootstrap once on a new connection to enable event streaming.
                         let _ = client.call(
                             "session.bootstrap",
                             &BootstrapPayload {
@@ -158,14 +421,11 @@ impl ControlClient {
         self.next_id += 1;
         let (id_str, text) =
             encode_control_request(id, method, payload).map_err(|e| format!("{e:?}"))?;
-        self.ws
-            .send(Message::Text(text.into()))
-            .map_err(|e| format!("send {method}: {e}"))?;
+        self.ws.send_text(&text)?;
 
         loop {
-            let msg = self.ws.read().map_err(|e| format!("read {method}: {e}"))?;
-            match msg {
-                Message::Text(txt) => match decode_control_incoming(&txt) {
+            match self.ws.recv()? {
+                WsMessage::Text(txt) => match decode_control_incoming(&txt) {
                     Ok(ControlIncoming::Response {
                         id: resp_id,
                         payload,
@@ -182,49 +442,23 @@ impl ControlClient {
                     }
                     _ => {}
                 },
-                Message::Ping(p) => {
-                    let _ = self.ws.send(Message::Pong(p));
-                }
-                Message::Close(_) => return Err("control socket closed".into()),
+                WsMessage::Close(_) => return Err("control socket closed".into()),
                 _ => {}
             }
         }
     }
 
-    /// Non-blocking check for any server-pushed control events (e.g. `block_closed`,
-    /// `session_created`, `session_destroyed`) while idling on the picker screen.
     fn poll_has_events(&mut self) -> bool {
-        if !self.pending_events.is_empty() {
-            self.pending_events.clear();
-            return true;
-        }
-        if let MaybeTlsStream::Plain(tcp) = self.ws.get_ref() {
-            let _ = tcp.set_nonblocking(true);
-        }
-        let mut saw_event = false;
-        loop {
-            match self.ws.read() {
-                Ok(Message::Text(txt)) => {
-                    if let Ok(ControlIncoming::Event { .. }) = decode_control_incoming(&txt) {
-                        saw_event = true;
-                    }
+        let mut saw = !self.pending_events.is_empty();
+        self.pending_events.clear();
+        while let Some(res) = self.ws.try_recv() {
+            if let Ok(WsMessage::Text(txt)) = res {
+                if let Ok(ControlIncoming::Event { .. }) = decode_control_incoming(&txt) {
+                    saw = true;
                 }
-                Ok(Message::Ping(p)) => {
-                    let _ = self.ws.send(Message::Pong(p));
-                }
-                Ok(_) => {}
-                Err(tungstenite::Error::Io(ref e))
-                    if e.kind() == std::io::ErrorKind::WouldBlock =>
-                {
-                    break;
-                }
-                Err(_) => break,
             }
         }
-        if let MaybeTlsStream::Plain(tcp) = self.ws.get_ref() {
-            let _ = tcp.set_nonblocking(false);
-        }
-        saw_event
+        saw
     }
 
     fn list_all_panes(&mut self) -> Result<Vec<PaneEntry>, String> {
@@ -310,12 +544,12 @@ enum DataEvent {
 }
 
 fn spawn_data_stream(
-    base_url: String,
+    ep: EndpointSpec,
     ticket: String,
     tx: Sender<DataEvent>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
-        let mut ws = match ws_connect(&base_url, DATA_PATH, DATA_SUBPROTOCOL) {
+        let mut ws = match SimWs::connect(&ep, DATA_PATH, DATA_SUBPROTOCOL, 8 * 1024 * 1024) {
             Ok(w) => w,
             Err(e) => {
                 let _ = tx.send(DataEvent::Closed(e));
@@ -329,25 +563,21 @@ fn spawn_data_stream(
                 return;
             }
         };
-        if let Err(e) = ws.send(Message::Binary(hello.to_vec().into())) {
+        if let Err(e) = ws.send_binary(&hello) {
             let _ = tx.send(DataEvent::Closed(format!("send data hello: {e}")));
             return;
         }
-        // Wait for binary WELCOME
         loop {
-            match ws.read() {
-                Ok(Message::Binary(b)) => match decode_data_welcome(&b) {
+            match ws.recv() {
+                Ok(WsMessage::Binary(b)) => match decode_data_welcome(&b) {
                     Ok(_welcome) => break,
                     Err(e) => {
                         let _ = tx.send(DataEvent::Closed(format!("data welcome: {e:?}")));
                         return;
                     }
                 },
-                Ok(Message::Ping(p)) => {
-                    let _ = ws.send(Message::Pong(p));
-                }
-                Ok(Message::Close(_)) => {
-                    let _ = tx.send(DataEvent::Closed("closed before welcome".into()));
+                Ok(WsMessage::Close(c)) => {
+                    let _ = tx.send(DataEvent::Closed(format!("closed ({c}) before welcome")));
                     return;
                 }
                 Err(e) => {
@@ -358,19 +588,15 @@ fn spawn_data_stream(
             }
         }
 
-        // Stream snapshot + live VT bytes
         loop {
-            match ws.read() {
-                Ok(Message::Binary(b)) => {
-                    if tx.send(DataEvent::Chunk(b.to_vec())).is_err() {
+            match ws.recv() {
+                Ok(WsMessage::Binary(b)) => {
+                    if tx.send(DataEvent::Chunk(b)).is_err() {
                         return;
                     }
                 }
-                Ok(Message::Ping(p)) => {
-                    let _ = ws.send(Message::Pong(p));
-                }
-                Ok(Message::Close(f)) => {
-                    let _ = tx.send(DataEvent::Closed(format!("closed: {f:?}")));
+                Ok(WsMessage::Close(c)) => {
+                    let _ = tx.send(DataEvent::Closed(format!("closed ({c})")));
                     return;
                 }
                 Err(e) => {
@@ -383,10 +609,10 @@ fn spawn_data_stream(
     })
 }
 
-fn run_smoke_test(base_url: &str, ppm_out: Option<&str>) -> Result<(), String> {
+fn run_smoke_test(ep: &EndpointSpec, ppm_out: Option<&str>) -> Result<(), String> {
     reset_peak_memory();
-    println!("[smoke] connecting to {base_url} ...");
-    let mut ctrl = ControlClient::connect(base_url)?;
+    println!("[smoke] connecting to {} ...", ep.display_label());
+    let mut ctrl = ControlClient::connect(ep)?;
     let panes = ctrl.list_all_panes()?;
     println!("[smoke] discovered {} terminal pane(s):", panes.len());
     for (i, p) in panes.iter().enumerate() {
@@ -410,9 +636,8 @@ fn run_smoke_test(base_url: &str, ppm_out: Option<&str>) -> Result<(), String> {
 
     let ticket = ctrl.request_terminal_ticket(&pane)?;
     let (tx, rx) = mpsc::channel();
-    let _handle = spawn_data_stream(base_url.to_string(), ticket, tx);
+    let _handle = spawn_data_stream(ep.clone(), ticket, tx);
 
-    // Use RP2350-style history cap (0 extra history pages -> viewport only!)
     let mut assembler = SnapshotAssembler::new(4 * 1024 * 1024, Some(0));
     let mut psram = MockPsram::new(PICOCALC_PSRAM_BYTES);
     let mut cache = PsramSnapshotCache::new(0, 256 * 1024, 16);
@@ -612,7 +837,7 @@ fn translate_key(k: FbKey, ctrl: bool, shift: bool) -> Option<Key> {
     }
 }
 
-fn run_gui(base_url: Option<String>) -> Result<(), String> {
+fn run_gui(endpoint: Option<EndpointSpec>) -> Result<(), String> {
     let mut window = Window::new(
         "pico-rex simulator (320x320 PicoCalc)",
         SCREEN_W,
@@ -631,18 +856,21 @@ fn run_gui(base_url: Option<String>) -> Result<(), String> {
     let mut psram = MockPsram::new(PICOCALC_PSRAM_BYTES);
     let mut snap_cache = PsramSnapshotCache::new(0, 256 * 1024, 16);
 
-    if let Some(url) = base_url {
-        let mut ctrl = ControlClient::connect(&url)?;
+    if let Some(ep) = endpoint {
+        let ep_label = ep.display_label();
+        let mut ctrl = ControlClient::connect(&ep)?;
         let mut panes = ctrl.list_all_panes()?;
         let mut mode = AppMode::Picker {
             selected: 0,
-            status: "No terminal panes found".into(),
+            status: "Press Enter to create shell".into(),
         };
         let mut need_full = true;
 
         while window.is_open() {
-            let ctrl_down = window.is_key_down(FbKey::LeftCtrl) || window.is_key_down(FbKey::RightCtrl);
-            let shift_down = window.is_key_down(FbKey::LeftShift) || window.is_key_down(FbKey::RightShift);
+            let ctrl_down =
+                window.is_key_down(FbKey::LeftCtrl) || window.is_key_down(FbKey::RightCtrl);
+            let shift_down =
+                window.is_key_down(FbKey::LeftShift) || window.is_key_down(FbKey::RightShift);
             let pressed = window.get_keys_pressed(KeyRepeat::Yes);
 
             match &mut mode {
@@ -681,7 +909,7 @@ fn run_gui(base_url: Option<String>) -> Result<(), String> {
                                     match ctrl.request_terminal_ticket(&pane) {
                                         Ok(ticket) => {
                                             let (tx, rx) = mpsc::channel();
-                                            spawn_data_stream(url.clone(), ticket, tx);
+                                            spawn_data_stream(ep.clone(), ticket, tx);
                                             mode = AppMode::Terminal {
                                                 pane,
                                                 assembler: Some(SnapshotAssembler::new(
@@ -720,7 +948,7 @@ fn run_gui(base_url: Option<String>) -> Result<(), String> {
                                         match ctrl.request_terminal_ticket(&pane) {
                                             Ok(ticket) => {
                                                 let (tx, rx) = mpsc::channel();
-                                                spawn_data_stream(url.clone(), ticket, tx);
+                                                spawn_data_stream(ep.clone(), ticket, tx);
                                                 mode = AppMode::Terminal {
                                                     pane,
                                                     assembler: Some(SnapshotAssembler::new(
@@ -753,7 +981,7 @@ fn run_gui(base_url: Option<String>) -> Result<(), String> {
                         if need_full {
                             renderer.draw_picker(
                                 &mut display,
-                                &format!("PICO-REX  {url}"),
+                                &format!("PICO-REX  {ep_label}"),
                                 status,
                                 &panes,
                                 *selected,
@@ -773,7 +1001,6 @@ fn run_gui(base_url: Option<String>) -> Result<(), String> {
                     term,
                     rx,
                 } => {
-                    // F1 returns to pane picker (just like PicoCalc Fn/F1 menu key)
                     let mut back_to_picker = false;
                     for k in pressed {
                         if k == FbKey::F1 {
@@ -876,7 +1103,6 @@ fn run_gui(base_url: Option<String>) -> Result<(), String> {
                 .map_err(|e| format!("window update: {e}"))?;
         }
     } else {
-        // Offline local VT demo mode
         let mut term = Terminal::new(TERM_COLS, TERM_ROWS).map_err(|e| format!("{e:?}"))?;
         term.vt_write(
             "=== \x1b[1;36mpico-rex 320x320 Demo (ChillBitmap 7x7)\x1b[0m ===\r\n\
@@ -891,8 +1117,10 @@ fn run_gui(base_url: Option<String>) -> Result<(), String> {
         );
         let mut need_full = true;
         while window.is_open() {
-            let ctrl_down = window.is_key_down(FbKey::LeftCtrl) || window.is_key_down(FbKey::RightCtrl);
-            let shift_down = window.is_key_down(FbKey::LeftShift) || window.is_key_down(FbKey::RightShift);
+            let ctrl_down =
+                window.is_key_down(FbKey::LeftCtrl) || window.is_key_down(FbKey::RightCtrl);
+            let shift_down =
+                window.is_key_down(FbKey::LeftShift) || window.is_key_down(FbKey::RightShift);
             for k in window.get_keys_pressed(KeyRepeat::Yes) {
                 if let Some(key) = translate_key(k, ctrl_down, shift_down) {
                     if let Some(seq) = key.to_vt_bytes() {
@@ -942,6 +1170,7 @@ fn main() {
                 i += 1;
                 url = args.get(i).cloned();
             }
+            "--local" => url = Some("local".into()),
             "--smoke-test" => smoke_test = true,
             "--ppm" => {
                 i += 1;
@@ -954,10 +1183,13 @@ fn main() {
     }
 
     let res = if smoke_test {
-        let u = url.unwrap_or_else(|| "ws://127.0.0.1:7297".into());
-        run_smoke_test(&u, ppm_out.as_deref())
+        let raw = url.unwrap_or_else(|| "local".into());
+        EndpointSpec::parse(&raw).and_then(|ep| run_smoke_test(&ep, ppm_out.as_deref()))
     } else {
-        run_gui(url)
+        match url {
+            Some(raw) => EndpointSpec::parse(&raw).and_then(|ep| run_gui(Some(ep))),
+            None => run_gui(None),
+        }
     };
 
     if let Err(e) = res {

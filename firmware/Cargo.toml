@@ -1,0 +1,21 @@
+[package]
+name = "pico-rex-fw"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "RP2350 (Pico 2 W / PicoCalc) firmware for pico-rex"
+
+[dependencies]
+cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
+cortex-m-rt = "0.7"
+embedded-alloc = "0.6"
+panic-halt = "1.0"
+pico-rex-vt = { path = "../crates/pico-rex-vt" }
+pico-rex-core = { path = "../crates/pico-rex-core" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+debug = false
+strip = false

@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pico-rex-vt",
+    "crates/pico-rex-core",
+    "crates/pico-rex-sim",
+]
+exclude = [
+    "firmware",
+]

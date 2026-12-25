@@ -67,6 +67,8 @@
               pkgs.websocat
             ];
 
+            CFLAGS = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin "-Wno-error=unguarded-availability -mmacosx-version-min=14.0";
+
             shellHook = ''
               echo "pico-rex devShell ready:"
               echo "  rustc: $(rustc --version)"

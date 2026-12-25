@@ -1,0 +1,15 @@
+[package]
+name = "pico-rex-sim"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "macOS 320x320 desktop simulator for pico-rex"
+
+[dependencies]
+pico-rex-core = { path = "../pico-rex-core" }
+pico-rex-vt = { path = "../pico-rex-vt" }
+minifb = "0.28"
+serde = "1"
+serde_json = "1"
+tungstenite = "0.26"
+http = "1"

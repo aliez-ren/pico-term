@@ -1,0 +1,8 @@
+[package]
+name = "pico-rex-vt"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "no_std Rust bindings to libghostty-vt for pico-rex"
+
+[dependencies]

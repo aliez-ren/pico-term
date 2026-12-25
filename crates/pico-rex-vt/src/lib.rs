@@ -1,0 +1,599 @@
+//! Safe `#![no_std]` Rust wrapper around `libghostty-vt` 1.1.0.
+
+#![no_std]
+
+extern crate alloc;
+
+pub mod allocator;
+pub mod ffi;
+mod shims;
+
+use core::ptr;
+
+pub use allocator::{memory_stats, reset_peak_memory};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VtError {
+    OutOfMemory,
+    InvalidValue,
+    OutOfSpace,
+    NoValue,
+    Unsupported,
+    Other(i32),
+}
+
+impl VtError {
+    #[inline]
+    pub fn check(code: ffi::GhosttyResult) -> Result<(), Self> {
+        match code {
+            ffi::GHOSTTY_SUCCESS => Ok(()),
+            ffi::GHOSTTY_OUT_OF_MEMORY => Err(Self::OutOfMemory),
+            ffi::GHOSTTY_INVALID_VALUE => Err(Self::InvalidValue),
+            ffi::GHOSTTY_OUT_OF_SPACE => Err(Self::OutOfSpace),
+            ffi::GHOSTTY_NO_VALUE => Err(Self::NoValue),
+            ffi::GHOSTTY_UNSUPPORTED => Err(Self::Unsupported),
+            other => Err(Self::Other(other)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl Rgb {
+    pub const BLACK: Self = Self { r: 0, g: 0, b: 0 };
+    pub const WHITE: Self = Self {
+        r: 230,
+        g: 235,
+        b: 245,
+    };
+
+    #[inline]
+    pub const fn to_rgb565(self) -> u16 {
+        let r = ((self.r as u16) & 0xF8) << 8;
+        let g = ((self.g as u16) & 0xFC) << 3;
+        let b = (self.b as u16) >> 3;
+        r | g | b
+    }
+
+    #[inline]
+    pub const fn to_argb8888(self) -> u32 {
+        0xFF00_0000 | ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)
+    }
+}
+
+impl From<ffi::GhosttyColorRgb> for Rgb {
+    #[inline]
+    fn from(c: ffi::GhosttyColorRgb) -> Self {
+        Self {
+            r: c.r,
+            g: c.g,
+            b: c.b,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirtyState {
+    Clean,
+    Partial,
+    Full,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorShape {
+    Bar,
+    Block,
+    Underline,
+    HollowBlock,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CursorInfo {
+    pub visible: bool,
+    pub x: u16,
+    pub y: u16,
+    pub shape: CursorShape,
+    pub color: Option<Rgb>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CellInfo {
+    pub ch: char,
+    pub fg: Rgb,
+    pub bg: Rgb,
+    pub bold: bool,
+    pub inverse: bool,
+    pub underline: bool,
+    pub faint: bool,
+    pub invisible: bool,
+}
+
+/// Owned `GhosttyTerminal` backed by Rust's global allocator.
+pub struct Terminal {
+    raw: ffi::GhosttyTerminal,
+}
+
+impl Terminal {
+    pub fn new(cols: u16, rows: u16) -> Result<Self, VtError> {
+        let mut raw: ffi::GhosttyTerminal = ptr::null_mut();
+        VtError::check(unsafe {
+            ffi::ghostty_terminal_new(&allocator::RUST_ALLOCATOR, &mut raw, cols, rows)
+        })?;
+        Ok(Self { raw })
+    }
+
+    /// Restores a terminal from a `GHOSTSNP` binary snapshot.
+    ///
+    /// `max_history_pages`:
+    /// - `0`: decode ONLY the active viewport via `ready()` (minimum SRAM usage for RP2350!).
+    /// - `Some(n)`: decode up to `n` scrollback history pages after `ready()`.
+    /// - `None`: decode all history pages through FINISH.
+    pub fn from_snapshot(
+        bytes: &[u8],
+        max_history_pages: Option<usize>,
+    ) -> Result<(Self, usize), VtError> {
+        let mut decoder: ffi::GhosttySnapshotDecoder = ptr::null_mut();
+        VtError::check(unsafe {
+            ffi::ghostty_snapshot_decoder_new_buf(
+                &allocator::RUST_ALLOCATOR,
+                &mut decoder,
+                bytes.as_ptr(),
+                bytes.len(),
+            )
+        })?;
+
+        let _guard = DecoderGuard(decoder);
+
+        // Disable Kitty image storage on embedded targets.
+        let zero_u64: u64 = 0;
+        let _ = unsafe {
+            ffi::ghostty_snapshot_decoder_set(
+                decoder,
+                ffi::GHOSTTY_SNAPSHOT_DECODER_OPT_KITTY_IMAGE_STORAGE_LIMIT,
+                (&zero_u64 as *const u64).cast(),
+            )
+        };
+
+        let mut term_raw: ffi::GhosttyTerminal = ptr::null_mut();
+        VtError::check(unsafe { ffi::ghostty_snapshot_decoder_ready(decoder, &mut term_raw) })?;
+        let terminal = Self { raw: term_raw };
+
+        let mut pages_decoded = 0usize;
+        loop {
+            if let Some(limit) = max_history_pages {
+                if pages_decoded >= limit {
+                    break;
+                }
+            }
+            let res = unsafe { ffi::ghostty_snapshot_decoder_next(decoder) };
+            if res == ffi::GHOSTTY_NO_VALUE {
+                break;
+            }
+            VtError::check(res)?;
+            pages_decoded += 1;
+        }
+
+        let mut consumed: usize = 0;
+        let _ = unsafe {
+            ffi::ghostty_snapshot_decoder_get(
+                decoder,
+                ffi::GHOSTTY_SNAPSHOT_DECODER_DATA_SOURCE_OFFSET,
+                (&mut consumed as *mut usize).cast(),
+            )
+        };
+
+        Ok((terminal, consumed))
+    }
+
+    pub fn vt_write(&mut self, data: &[u8]) {
+        if !data.is_empty() {
+            unsafe { ffi::ghostty_terminal_vt_write(self.raw, data.as_ptr(), data.len()) };
+        }
+    }
+
+    pub fn resize(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) -> Result<(), VtError> {
+        VtError::check(unsafe {
+            ffi::ghostty_terminal_resize(self.raw, cols, rows, cell_width_px, cell_height_px)
+        })
+    }
+
+    pub fn scroll_delta(&mut self, delta: isize) -> Result<(), VtError> {
+        let behavior = ffi::GhosttyTerminalScrollViewport {
+            tag: ffi::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA,
+            value: ffi::GhosttyTerminalScrollViewportValue { delta },
+        };
+        VtError::check(unsafe { ffi::ghostty_terminal_scroll_viewport(self.raw, behavior) })
+    }
+
+    pub fn scroll_bottom(&mut self) -> Result<(), VtError> {
+        let behavior = ffi::GhosttyTerminalScrollViewport {
+            tag: ffi::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM,
+            value: ffi::GhosttyTerminalScrollViewportValue { delta: 0 },
+        };
+        VtError::check(unsafe { ffi::ghostty_terminal_scroll_viewport(self.raw, behavior) })
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { ffi::ghostty_terminal_free(self.raw) };
+            self.raw = ptr::null_mut();
+        }
+    }
+}
+
+struct DecoderGuard(ffi::GhosttySnapshotDecoder);
+impl Drop for DecoderGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { ffi::ghostty_snapshot_decoder_free(self.0) };
+        }
+    }
+}
+
+/// Reusable render state + row/cell iterators to avoid per-frame allocations.
+pub struct RenderState {
+    state: ffi::GhosttyRenderState,
+    row_iter: ffi::GhosttyRenderStateRowIterator,
+    row_cells: ffi::GhosttyRenderStateRowCells,
+}
+
+impl RenderState {
+    pub fn new() -> Result<Self, VtError> {
+        let mut state: ffi::GhosttyRenderState = ptr::null_mut();
+        VtError::check(unsafe {
+            ffi::ghostty_render_state_new(&allocator::RUST_ALLOCATOR, &mut state)
+        })?;
+
+        let mut row_iter: ffi::GhosttyRenderStateRowIterator = ptr::null_mut();
+        if let Err(e) = VtError::check(unsafe {
+            ffi::ghostty_render_state_row_iterator_new(&allocator::RUST_ALLOCATOR, &mut row_iter)
+        }) {
+            unsafe { ffi::ghostty_render_state_free(state) };
+            return Err(e);
+        }
+
+        let mut row_cells: ffi::GhosttyRenderStateRowCells = ptr::null_mut();
+        if let Err(e) = VtError::check(unsafe {
+            ffi::ghostty_render_state_row_cells_new(&allocator::RUST_ALLOCATOR, &mut row_cells)
+        }) {
+            unsafe {
+                ffi::ghostty_render_state_row_iterator_free(row_iter);
+                ffi::ghostty_render_state_free(state);
+            }
+            return Err(e);
+        }
+
+        Ok(Self {
+            state,
+            row_iter,
+            row_cells,
+        })
+    }
+
+    pub fn update(&mut self, terminal: &Terminal) -> Result<DirtyState, VtError> {
+        VtError::check(unsafe { ffi::ghostty_render_state_update(self.state, terminal.raw) })?;
+        let mut dirty: ffi::GhosttyRenderStateDirty = ffi::GHOSTTY_RENDER_STATE_DIRTY_FALSE;
+        VtError::check(unsafe {
+            ffi::ghostty_render_state_get(
+                self.state,
+                ffi::GHOSTTY_RENDER_STATE_DATA_DIRTY,
+                (&mut dirty as *mut ffi::GhosttyRenderStateDirty).cast(),
+            )
+        })?;
+        Ok(match dirty {
+            ffi::GHOSTTY_RENDER_STATE_DIRTY_FALSE => DirtyState::Clean,
+            ffi::GHOSTTY_RENDER_STATE_DIRTY_PARTIAL => DirtyState::Partial,
+            _ => DirtyState::Full,
+        })
+    }
+
+    pub fn clean(&mut self) -> Result<(), VtError> {
+        VtError::check(unsafe { ffi::ghostty_render_state_clean(self.state) })
+    }
+
+    pub fn dims(&self) -> (u16, u16) {
+        let mut cols: u16 = 0;
+        let mut rows: u16 = 0;
+        unsafe {
+            let _ = ffi::ghostty_render_state_get(
+                self.state,
+                ffi::GHOSTTY_RENDER_STATE_DATA_COLS,
+                (&mut cols as *mut u16).cast(),
+            );
+            let _ = ffi::ghostty_render_state_get(
+                self.state,
+                ffi::GHOSTTY_RENDER_STATE_DATA_ROWS,
+                (&mut rows as *mut u16).cast(),
+            );
+        }
+        (cols, rows)
+    }
+
+    pub fn default_colors(&self) -> (Rgb, Rgb) {
+        let mut fg = ffi::GhosttyColorRgb::default();
+        let mut bg = ffi::GhosttyColorRgb::default();
+        let fg_ok = unsafe {
+            ffi::ghostty_render_state_get(
+                self.state,
+                ffi::GHOSTTY_RENDER_STATE_DATA_COLOR_FOREGROUND,
+                (&mut fg as *mut ffi::GhosttyColorRgb).cast(),
+            ) == ffi::GHOSTTY_SUCCESS
+        };
+        let bg_ok = unsafe {
+            ffi::ghostty_render_state_get(
+                self.state,
+                ffi::GHOSTTY_RENDER_STATE_DATA_COLOR_BACKGROUND,
+                (&mut bg as *mut ffi::GhosttyColorRgb).cast(),
+            ) == ffi::GHOSTTY_SUCCESS
+        };
+        (
+            if fg_ok { fg.into() } else { Rgb::WHITE },
+            if bg_ok { bg.into() } else { Rgb::BLACK },
+        )
+    }
+
+    pub fn cursor(&self) -> CursorInfo {
+        let mut visible = false;
+        let mut has_vp = false;
+        let mut x: u16 = 0;
+        let mut y: u16 = 0;
+        let mut style: ffi::GhosttyCursorStyle = ffi::GHOSTTY_CURSOR_STYLE_BLOCK;
+        let mut color = ffi::GhosttyColorRgb::default();
+
+        unsafe {
+            let _ = ffi::ghostty_render_state_get(
+                self.state,
+                ffi::GHOSTTY_RENDER_STATE_DATA_CURSOR_VISIBLE,
+                (&mut visible as *mut bool).cast(),
+            );
+            let _ = ffi::ghostty_render_state_get(
+                self.state,
+                ffi::GHOSTTY_RENDER_STATE_DATA_CURSOR_VIEWPORT_HAS_VALUE,
+                (&mut has_vp as *mut bool).cast(),
+            );
+            if has_vp {
+                let _ = ffi::ghostty_render_state_get(
+                    self.state,
+                    ffi::GHOSTTY_RENDER_STATE_DATA_CURSOR_VIEWPORT_X,
+                    (&mut x as *mut u16).cast(),
+                );
+                let _ = ffi::ghostty_render_state_get(
+                    self.state,
+                    ffi::GHOSTTY_RENDER_STATE_DATA_CURSOR_VIEWPORT_Y,
+                    (&mut y as *mut u16).cast(),
+                );
+            }
+            let _ = ffi::ghostty_render_state_get(
+                self.state,
+                ffi::GHOSTTY_RENDER_STATE_DATA_CURSOR_VISUAL_STYLE,
+                (&mut style as *mut ffi::GhosttyCursorStyle).cast(),
+            );
+        }
+        let has_color = unsafe {
+            ffi::ghostty_render_state_get(
+                self.state,
+                ffi::GHOSTTY_RENDER_STATE_DATA_COLOR_CURSOR,
+                (&mut color as *mut ffi::GhosttyColorRgb).cast(),
+            ) == ffi::GHOSTTY_SUCCESS
+        };
+
+        CursorInfo {
+            visible: visible && has_vp,
+            x,
+            y,
+            shape: match style {
+                ffi::GHOSTTY_CURSOR_STYLE_BAR => CursorShape::Bar,
+                ffi::GHOSTTY_CURSOR_STYLE_UNDERLINE => CursorShape::Underline,
+                ffi::GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW => CursorShape::HollowBlock,
+                _ => CursorShape::Block,
+            },
+            color: if has_color { Some(color.into()) } else { None },
+        }
+    }
+
+    /// Visits every row (or only dirty rows if `dirty_only` is true), invoking
+    /// `on_row(y, &mut row_cells_walker)` for each row.
+    pub fn visit_rows<F>(&mut self, dirty_only: bool, mut on_row: F) -> Result<(), VtError>
+    where
+        F: FnMut(u16, &mut RowCells<'_>),
+    {
+        let (default_fg, default_bg) = self.default_colors();
+
+        VtError::check(unsafe {
+            ffi::ghostty_render_state_get(
+                self.state,
+                ffi::GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
+                (&mut self.row_iter as *mut ffi::GhosttyRenderStateRowIterator).cast(),
+            )
+        })?;
+
+        let mut row_idx: u16 = 0;
+        loop {
+            let y = if dirty_only {
+                let mut out_y: u16 = 0;
+                if !unsafe {
+                    ffi::ghostty_render_state_row_iterator_next_dirty(self.row_iter, &mut out_y)
+                } {
+                    break;
+                }
+                out_y
+            } else {
+                if !unsafe { ffi::ghostty_render_state_row_iterator_next(self.row_iter) } {
+                    break;
+                }
+                let y = row_idx;
+                row_idx += 1;
+                y
+            };
+
+            VtError::check(unsafe {
+                ffi::ghostty_render_state_row_get(
+                    self.row_iter,
+                    ffi::GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
+                    (&mut self.row_cells as *mut ffi::GhosttyRenderStateRowCells).cast(),
+                )
+            })?;
+
+            let mut walker = RowCells {
+                cells: self.row_cells,
+                default_fg,
+                default_bg,
+                _marker: core::marker::PhantomData,
+            };
+            on_row(y, &mut walker);
+        }
+
+        Ok(())
+    }
+}
+
+impl Drop for RenderState {
+    fn drop(&mut self) {
+        unsafe {
+            ffi::ghostty_render_state_row_cells_free(self.row_cells);
+            ffi::ghostty_render_state_row_iterator_free(self.row_iter);
+            ffi::ghostty_render_state_free(self.state);
+        }
+    }
+}
+
+pub struct RowCells<'a> {
+    cells: ffi::GhosttyRenderStateRowCells,
+    default_fg: Rgb,
+    default_bg: Rgb,
+    _marker: core::marker::PhantomData<&'a ()>,
+}
+
+impl RowCells<'_> {
+    pub fn next_cell(&mut self) -> Option<CellInfo> {
+        if !unsafe { ffi::ghostty_render_state_row_cells_next(self.cells) } {
+            return None;
+        }
+
+        let mut codepoints = [0u32; 4];
+        let mut cp_buf = ffi::GhosttyCodepointBuffer {
+            ptr: codepoints.as_mut_ptr(),
+            cap: codepoints.len(),
+            len: 0,
+        };
+        let _ = unsafe {
+            ffi::ghostty_render_state_row_cells_get(
+                self.cells,
+                ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF,
+                (&mut cp_buf as *mut ffi::GhosttyCodepointBuffer).cast(),
+            )
+        };
+        let ch = if cp_buf.len > 0 {
+            char::from_u32(codepoints[0]).unwrap_or(' ')
+        } else {
+            ' '
+        };
+
+        let mut fg_raw = ffi::GhosttyColorRgb::default();
+        let fg = if unsafe {
+            ffi::ghostty_render_state_row_cells_get(
+                self.cells,
+                ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR,
+                (&mut fg_raw as *mut ffi::GhosttyColorRgb).cast(),
+            ) == ffi::GHOSTTY_SUCCESS
+        } {
+            fg_raw.into()
+        } else {
+            self.default_fg
+        };
+
+        let mut bg_raw = ffi::GhosttyColorRgb::default();
+        let bg = if unsafe {
+            ffi::ghostty_render_state_row_cells_get(
+                self.cells,
+                ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR,
+                (&mut bg_raw as *mut ffi::GhosttyColorRgb).cast(),
+            ) == ffi::GHOSTTY_SUCCESS
+        } {
+            bg_raw.into()
+        } else {
+            self.default_bg
+        };
+
+        let mut style = ffi::GhosttyStyle {
+            fg_color: ffi::GhosttyStyleColor {
+                tag: 0,
+                value: [0; 3],
+            },
+            bg_color: ffi::GhosttyStyleColor {
+                tag: 0,
+                value: [0; 3],
+            },
+            underline_color: ffi::GhosttyStyleColor {
+                tag: 0,
+                value: [0; 3],
+            },
+            flags: 0,
+            reserved: 0,
+        };
+        let _ = unsafe {
+            ffi::ghostty_render_state_row_cells_get(
+                self.cells,
+                ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE,
+                (&mut style as *mut ffi::GhosttyStyle).cast(),
+            )
+        };
+
+        let inverse = (style.flags & ffi::GHOSTTY_STYLE_FLAG_INVERSE) != 0;
+        let (fg, bg) = if inverse { (bg, fg) } else { (fg, bg) };
+
+        Some(CellInfo {
+            ch,
+            fg,
+            bg,
+            bold: (style.flags & ffi::GHOSTTY_STYLE_FLAG_BOLD) != 0,
+            inverse,
+            underline: (style.flags & ffi::GHOSTTY_STYLE_UNDERLINE_MASK) != 0,
+            faint: (style.flags & ffi::GHOSTTY_STYLE_FLAG_FAINT) != 0,
+            invisible: (style.flags & ffi::GHOSTTY_STYLE_FLAG_INVISIBLE) != 0,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_write_and_render() {
+        reset_peak_memory();
+        let mut term = Terminal::new(53, 25).expect("create terminal");
+        term.vt_write(b"Hello \x1b[1;32mPicoCalc\x1b[0m!");
+        let mut rs = RenderState::new().expect("create render state");
+        let dirty = rs.update(&term).expect("update render state");
+        assert_ne!(dirty, DirtyState::Clean);
+        assert_eq!(rs.dims(), (53, 25));
+
+        let mut first_line = alloc::string::String::new();
+        rs.visit_rows(false, |y, cells| {
+            if y == 0 {
+                while let Some(cell) = cells.next_cell() {
+                    first_line.push(cell.ch);
+                }
+            }
+        })
+        .expect("visit rows");
+
+        assert!(first_line.starts_with("Hello PicoCalc!"), "got: {first_line:?}");
+        let (live, peak) = memory_stats();
+        assert!(live > 0 && peak >= live);
+    }
+}

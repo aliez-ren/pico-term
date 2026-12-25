@@ -22,6 +22,7 @@ pub enum Key {
     PageDown,
     Delete,
     CapsLock,
+    ShiftSpace,
     F(u8),
 }
 
@@ -64,6 +65,7 @@ impl Key {
             Key::PageDown => s.push_str("\x1b[6~"),
             Key::Delete => s.push_str("\x1b[3~"),
             Key::CapsLock => return None,
+            Key::ShiftSpace => s.push(' '),
             Key::F(n) => {
                 let seq = match n {
                     1 => "\x1bOP",

@@ -149,6 +149,9 @@ impl<'a> PicoCalcKeyboard<'a> {
                 if self.alt {
                     return Some(Key::Alt(ch));
                 }
+                if self.shift && ch == ' ' {
+                    return Some(Key::ShiftSpace);
+                }
                 if self.shift && ch.is_ascii_lowercase() {
                     ch = ch.to_ascii_uppercase();
                 } else if !self.shift && ch.is_ascii_uppercase() {

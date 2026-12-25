@@ -1194,7 +1194,7 @@ fn translate_key(k: FbKey, ctrl: bool, shift: bool, alt: bool) -> Option<Key> {
         FbKey::F8 => Some(Key::F(8)),
         FbKey::F9 => Some(Key::F(9)),
         FbKey::F10 => Some(Key::F(10)),
-        FbKey::Space => Some(Key::Char(' ')),
+        FbKey::Space => Some(if shift { Key::ShiftSpace } else { Key::Char(' ') }),
         _ => {
             let pair = match k {
                 FbKey::A => ('a', 'A'),

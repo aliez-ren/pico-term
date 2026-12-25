@@ -295,6 +295,8 @@ impl PicoCalcChassis {
                     Some(Key::Ctrl(normal))
                 } else if alt {
                     Some(Key::Alt(normal))
+                } else if normal == ' ' && shift {
+                    Some(Key::ShiftSpace)
                 } else {
                     Some(Key::Char(if shift { shifted } else { normal }))
                 }

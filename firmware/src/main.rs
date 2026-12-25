@@ -5,7 +5,7 @@
 //! automatically on first boot) and persisted to `/PICO-REX/CONFIG.JSN` on the SPI0
 //! TF card (with optional OpenSSH Ed25519 key at `/PICO-REX/SSH.KEY`).
 //!
-//! Keeps up to 3 Rex servers simultaneously connected via independent Embassy SSH/WS
+//! Keeps up to 5 Rex servers simultaneously connected via independent Embassy SSH/WS
 //! worker tasks so their trees expand together and `F2..F10` switches panes across
 //! servers without re-handshaking SSH.
 
@@ -82,8 +82,7 @@ pub static PICOTOOL_ENTRIES: [embassy_rp::binary_info::EntryAddr; 4] = [
 static HEAP: Heap = Heap::empty();
 
 /// 384 KiB heap in on-chip SRAM for libghostty-vt (viewport-trimmed primary + alt screen),
-/// up to 3 concurrent SSH/WS server tunnels (16 KiB buffers each on demand), and IME/JSON,
-/// leaving ~76 KiB free SRAM for stack + Embassy tasks.
+/// up to 5 concurrent SSH/WS server tunnels (14.5 KiB buffers each on demand), and IME/JSON.
 const HEAP_SIZE: usize = 384 * 1024;
 static mut HEAP_MEM: [MaybeUninit<u8>; HEAP_SIZE] = [MaybeUninit::uninit(); HEAP_SIZE];
 
@@ -596,15 +595,18 @@ async fn main(spawner: Spawner) {
 
     let p = embassy_rp::init(Default::default());
 
-    // 1. Initialize 320x320 SPI1 LCD + zero-framebuffer StripRenderer
+    // 1. Initialize 320x320 SPI1 LCD
     let mut display = PicoCalcDisplay::new(
         p.SPI1, p.PIN_10, p.PIN_11, p.PIN_13, p.PIN_14, p.PIN_15,
     );
     display.init().await;
 
-    let mut renderer = StripRenderer::new();
-    renderer.draw_status_screen(&mut display, "PICO-REX (RP2350)", "Booting hardware...");
-    renderer.draw_status_bar(&mut display, "Init I2C + PSRAM + SD...", "libghostty-vt");
+    // Draw initial boot splash with a scoped StripRenderer (0 bytes kept across `.await`!).
+    {
+        let mut boot_renderer = StripRenderer::new();
+        boot_renderer.draw_status_screen(&mut display, "PICO-REX (RP2350)", "Booting hardware...");
+        boot_renderer.draw_status_bar(&mut display, "Init I2C + PSRAM + SD...", "libghostty-vt");
+    }
 
     // 2. Initialize STM32 I2C1 keyboard & backlight
     let i2c = I2c::new_async(p.I2C1, p.PIN_7, p.PIN_6, Irqs, PicoCalcKeyboard::i2c_config());
@@ -637,11 +639,11 @@ async fn main(spawner: Spawner) {
         })
         .unwrap_or_else(|| UserDb::new(256));
 
-    // Upper 4 MB of PSRAM (4 MB..8 MB): 4 KiB page cache (1024 slots) for TF card RIME.BIN
+    // Upper PSRAM (4 MB..6 MB): 4 KiB page cache (512 slots -> 2 MB cache, -2 KiB SRAM tags)
     let ime = if let Some(sd_src) =
         sd_storage.as_ref().and_then(|sd| SdRimeSource::new(Rc::clone(sd)))
     {
-        let cached = PsramCachedDict::new(sd_src, psram.clone(), 4 * 1024 * 1024, 1024);
+        let cached = PsramCachedDict::new(sd_src, psram.clone(), 4 * 1024 * 1024, 512);
         if let Some(dict) = PrdbDict::open(FirmwareDictSource::SdCached(cached)) {
             PinyinIme::new(dict, userdb, "SD")
         } else {
@@ -656,12 +658,15 @@ async fn main(spawner: Spawner) {
         PinyinIme::new(dict, userdb, "ROM")
     };
 
-    renderer.draw_status_screen(
+    let dict_tag = ime.dict_tag();
+    let mut app = PicoRexApp::new(ime, AppConfig::rp2350()).unwrap();
+
+    app.draw_status_screen(
         &mut display,
-        &format!("PICO-REX  PSRAM {}MB  IME:{}", psram_mb, ime.dict_tag()),
+        &format!("PICO-REX  PSRAM {}MB  IME:{}", psram_mb, dict_tag),
         "Starting CYW43439 Wi-Fi...",
     );
-    renderer.draw_status_bar(&mut display, "Initializing Wi-Fi...", "CYW43439");
+    app.draw_status_bar(&mut display, "Initializing Wi-Fi...", "CYW43439");
 
     // 4. Initialize CYW43439 Wi-Fi on PIO0
     let fw = aligned_bytes!("../../poc/cyw43-firmware/43439A0.bin");
@@ -695,7 +700,7 @@ async fn main(spawner: Spawner) {
     // very first cold-boot `control.join()` succeeds on attempt 1/2 instead of failing.
     Timer::after(Duration::from_millis(500)).await;
 
-    static NET_RES: StaticCell<StackResources<6>> = StaticCell::new();
+    static NET_RES: StaticCell<StackResources<8>> = StaticCell::new();
     let seed = Instant::now().as_ticks() ^ 0x51A7_9023_u64;
     let (stack, net_runner) = embassy_net::new(
         net_device,
@@ -705,14 +710,13 @@ async fn main(spawner: Spawner) {
     );
     spawner.spawn(net_task(net_runner).unwrap());
 
-    // Spawn the 3 persistent multi-server worker tasks once.
+    // Spawn the 5 persistent multi-server worker tasks once.
     static SERVER_POOL: StaticCell<ServerPool> = StaticCell::new();
     let pool: &'static ServerPool = SERVER_POOL.init(ServerPool::new());
     for slot_idx in 0..MAX_CONCURRENT_SERVERS {
         spawner.spawn(server_worker_task(pool, slot_idx, stack).unwrap());
     }
 
-    let mut app = PicoRexApp::new(ime, AppConfig::rp2350()).unwrap();
     let mut joined_ssid = String::new();
     let mut net_status = String::from("Not connected");
 
@@ -743,12 +747,12 @@ async fn main(spawner: Spawner) {
                 let _ = with_timeout(Duration::from_secs(3), control.leave()).await;
                 joined_ssid.clear();
             }
-            renderer.draw_status_screen(
+            app.draw_status_screen(
                 &mut display,
                 "PICO-REX  WIFI",
                 &format!("Joining {}...", cfg.wifi_ssid),
             );
-            renderer.draw_status_bar(&mut display, &cfg.wifi_ssid, "Joining 1/2...");
+            app.draw_status_bar(&mut display, &cfg.wifi_ssid, "Joining 1/2...");
 
             let mut join_opts = if cfg.wifi_pass.is_empty() {
                 cyw43::JoinOptions::new_open()
@@ -766,7 +770,7 @@ async fn main(spawner: Spawner) {
                     } else {
                         format!("Joining 2/2 ({retry_tag})...")
                     };
-                    renderer.draw_status_bar(&mut display, &cfg.wifi_ssid, &msg);
+                    app.draw_status_bar(&mut display, &cfg.wifi_ssid, &msg);
                 }
                 match with_timeout(
                     Duration::from_secs(12),
@@ -822,7 +826,7 @@ async fn main(spawner: Spawner) {
             }
             joined_ssid = cfg.wifi_ssid.clone();
 
-            renderer.draw_status_bar(&mut display, "Waiting DHCP IPv4...", &cfg.wifi_ssid);
+            app.draw_status_bar(&mut display, "Waiting DHCP IPv4...", &cfg.wifi_ssid);
             if with_timeout(Duration::from_secs(12), stack.wait_config_up())
                 .await
                 .is_err()
@@ -888,12 +892,12 @@ async fn main(spawner: Spawner) {
             .unwrap_or_default();
         let sd_mounted = sd_storage.is_some();
 
-        renderer.draw_status_screen(
+        app.draw_status_screen(
             &mut display,
             &format!("PICO-REX  {ip_str}"),
             &format!("Connecting {primary_label}..."),
         );
-        renderer.draw_status_bar(&mut display, &primary_label, "SSH/WS Handshake...");
+        app.draw_status_bar(&mut display, &primary_label, "SSH/WS Handshake...");
 
         let primary_slot = pool.start_connect(primary_profile, ssh_key.clone(), sd_mounted);
         let wait_deadline = Instant::now() + Duration::from_secs(25);

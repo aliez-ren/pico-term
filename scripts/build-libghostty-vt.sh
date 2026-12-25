@@ -73,6 +73,17 @@ old_pg = """pub const std_capacity: Capacity = .{
 };"""
 new_pg = """pub const std_capacity: Capacity = if (builtin.target.os.tag == .freestanding and !builtin.target.cpu.arch.isWasm()) .{
     .cols = 80,
+    .rows = 40,
+    .styles = 48,
+    .grapheme_bytes = 512,
+} else .{
+    .cols = 215,
+    .rows = 215,
+    .styles = 128,
+    .grapheme_bytes = if (builtin.is_test) 512 else 8192,
+};"""
+prev_pg = """pub const std_capacity: Capacity = if (builtin.target.os.tag == .freestanding and !builtin.target.cpu.arch.isWasm()) .{
+    .cols = 80,
     .rows = 48,
     .styles = 64,
     .grapheme_bytes = 1024,
@@ -84,6 +95,10 @@ new_pg = """pub const std_capacity: Capacity = if (builtin.target.os.tag == .fre
 };"""
 if old_pg in pg:
     pg = pg.replace(old_pg, new_pg, 1)
+    with open(pg_path, "w", encoding="utf-8") as f:
+        f.write(pg)
+elif prev_pg in pg:
+    pg = pg.replace(prev_pg, new_pg, 1)
     with open(pg_path, "w", encoding="utf-8") as f:
         f.write(pg)
 elif new_pg not in pg:

@@ -1,8 +1,8 @@
-//! Multi-server RP2350 Embassy connection pool (`MAX_CONCURRENT_SERVERS = 3`).
+//! Multi-server RP2350 Embassy connection pool (`MAX_CONCURRENT_SERVERS = 5`).
 //!
 //! Each worker task independently maintains one encrypted SSH (`sunset`) or plain TCP
 //! WebSocket tunnel + `/api/control` heartbeat & event stream, while sharing a single
-//! active `/api/data` terminal stream across the device. I/O buffers (~16 KiB per SSH
+//! active `/api/data` terminal stream across the device. I/O buffers (~14.5 KiB per SSH
 //! server) are allocated fallibly on the heap only while a slot is active.
 
 use alloc::boxed::Box;
@@ -36,7 +36,7 @@ use crate::ssh::{DEFAULT_DIAL_STDIO_CMD, SshConfig, SshFailReason, SshTunnel, ru
 use crate::ws_client::{NetError, WsClient, parse_ipv4_endpoint_with_default_port};
 
 /// Maximum simultaneous Rex server connections kept alive in RP2350 SRAM.
-pub const MAX_CONCURRENT_SERVERS: usize = 3;
+pub const MAX_CONCURRENT_SERVERS: usize = 5;
 
 /// Stable key identifying a server endpoint (preserved across alias edits & list reorders).
 pub fn profile_server_id(prof: &RexServerProfile) -> String {
@@ -96,7 +96,7 @@ pub struct ServerSlot {
     pub rpc_resp: Signal<NoopRawMutex, Result<Value, ()>>,
     pub open_data_resp: Signal<NoopRawMutex, Result<(), ()>>,
     pub close_data_done: Signal<NoopRawMutex, ()>,
-    pub data_ch: Channel<NoopRawMutex, DataPoll, 8>,
+    pub data_ch: Channel<NoopRawMutex, DataPoll, 6>,
     pub status: RefCell<SlotStatus>,
 }
 
@@ -136,7 +136,7 @@ pub struct ServerPool {
 impl ServerPool {
     pub const fn new() -> Self {
         Self {
-            slots: [ServerSlot::new(), ServerSlot::new(), ServerSlot::new()],
+            slots: [const { ServerSlot::new() }; MAX_CONCURRENT_SERVERS],
             use_counter: RefCell::new(0),
         }
     }
@@ -833,7 +833,7 @@ pub async fn server_worker_task(
                     "Bad WS Host (use ws://IP:port)",
                 ))),
                 Ok(endpoint) => {
-                    let bufs = (alloc_zeroed_box(4096), alloc_zeroed_box(2048));
+                    let bufs = (alloc_zeroed_box(4096), alloc_zeroed_box(1024));
                     match bufs {
                         (Ok(mut tcp_rx), Ok(mut tcp_tx)) => {
                             let ctrl_sock = TcpSocket::new(stack, &mut tcp_rx, &mut tcp_tx);
@@ -882,9 +882,9 @@ pub async fn server_worker_task(
                 Ok(endpoint) => {
                     let bufs = (
                         alloc_zeroed_box(4096),
-                        alloc_zeroed_box(2048),
+                        alloc_zeroed_box(1024),
                         alloc_zeroed_box(8192),
-                        alloc_zeroed_box(2048),
+                        alloc_zeroed_box(1536),
                     );
                     match bufs {
                         (Ok(mut tcp_rx), Ok(mut tcp_tx), Ok(mut ssh_in), Ok(mut ssh_out)) => {

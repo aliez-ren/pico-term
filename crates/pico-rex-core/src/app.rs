@@ -374,6 +374,22 @@ impl<D: DictSource> PicoRexApp<D> {
         self.ime.is_enabled()
     }
 
+    /// Reuses the app's single `StripRenderer` for boot / Wi-Fi / SSH splash screens
+    /// (avoiding a duplicate 6.25 KiB strip buffer in firmware `main`).
+    pub fn draw_status_screen<S: DisplaySink>(
+        &mut self,
+        display: &mut S,
+        header: &str,
+        message: &str,
+    ) {
+        self.renderer.draw_status_screen(display, header, message);
+    }
+
+    /// Reuses the app's single `StripRenderer` to draw the bottom status bar.
+    pub fn draw_status_bar<S: DisplaySink>(&mut self, display: &mut S, left: &str, right: &str) {
+        self.renderer.draw_status_bar(display, left, right);
+    }
+
     async fn rpc<H: PlatformHal, P: serde::Serialize>(
         hal: &mut H,
         server_id: &str,

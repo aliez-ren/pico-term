@@ -169,7 +169,7 @@ impl<S: Read + Write> WsClient<S> {
     }
 
     pub async fn read_raw_into_decoder(&mut self) -> Result<usize, NetError> {
-        let mut tmp = [0u8; 1024];
+        let mut tmp = [0u8; 512];
         let n = self.stream.read(&mut tmp).await.map_err(|_| NetError::Io)?;
         if n == 0 {
             return Err(NetError::Io);
@@ -231,7 +231,7 @@ impl<S: Read + Write> WsClient<S> {
 
     /// Reads the next WebSocket message (auto-replying to Ping frames) with a 12s deadline.
     pub async fn recv(&mut self) -> Result<WsMessage, NetError> {
-        let mut tmp = [0u8; 1024];
+        let mut tmp = [0u8; 512];
         let deadline = Instant::now() + Duration::from_secs(12);
         loop {
             match self.decoder.next_message() {
@@ -280,7 +280,7 @@ impl<S: Read + Write> WsClient<S> {
             Err(_) => return Err(NetError::Protocol),
         }
 
-        let mut tmp = [0u8; 1024];
+        let mut tmp = [0u8; 512];
         match with_timeout(dur, self.stream.read(&mut tmp)).await {
             Ok(Ok(0)) => Err(NetError::Io),
             Ok(Ok(n)) => {

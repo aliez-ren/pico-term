@@ -8,36 +8,42 @@
 
 mod chassis;
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::env;
 use std::fs::{self, File};
+use std::future::Future;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::PathBuf;
+use std::pin::pin;
 use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc::{self, Receiver, Sender}};
+use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use minifb::{Key as FbKey, KeyRepeat, Scale, Window, WindowOptions};
 use crate::chassis::{PicoCalcChassis, WIN_H, WIN_W};
+use pico_rex_core::app::{AppConfig, DataPoll, PicoRexApp, PlatformHal};
 use pico_rex_core::ime::{
-    BUILTIN_DICT_BYTES, DictSource, ImeAction, PinyinIme, PrdbDict, SliceDictSource, UserDb,
+    BUILTIN_DICT_BYTES, DictSource, ImeAction, PinyinIme, PrdbDict, PsramCachedDict,
+    SliceDictSource, UserDb,
 };
 use pico_rex_core::key::Key;
 use pico_rex_core::protocol::{
     BootstrapPayload, CONTROL_PATH, CONTROL_SUBPROTOCOL, ControlIncoming, DATA_PATH,
     DATA_SUBPROTOCOL, DataConnectPayload, DataConnectResponse, EmptyPayload, PaneEntry,
-    PickerRowKind, SessionAttachPayload, SessionDisownBlockPayload, SessionNode,
-    SessionOwnBlockPayload, TERMINAL_DATA_REF, TerminalResizeArgs, TerminalResizePayload,
-    TerminalWriteArgs, TerminalWritePayload, TreePickerState, decode_control_incoming,
-    decode_data_welcome, encode_control_hello, encode_control_request, encode_data_hello,
-    extract_panes_from_view, parse_session_list, parse_session_view, session_create_shell_payload,
+    SessionAttachPayload, SessionNode, TERMINAL_DATA_REF, TerminalWriteArgs, TerminalWritePayload,
+    TreePickerState, decode_control_incoming, decode_data_welcome, encode_control_hello,
+    encode_control_request, encode_data_hello, extract_panes_from_view, parse_session_list,
+    parse_session_view, session_create_shell_payload,
 };
-use pico_rex_core::psram::{MockPsram, PICOCALC_PSRAM_BYTES, PsramSnapshotCache};
+use pico_rex_core::psram::{MockPsram, PICOCALC_PSRAM_BYTES, PsramSnapshotCache, PsramStore};
 use pico_rex_core::renderer::{
-    CELL_H, CELL_W, DisplaySink, SCREEN_H, SCREEN_W, StripRenderer, TERM_COLS, TERM_ROWS,
+    DisplaySink, SCREEN_H, SCREEN_W, StripRenderer, TERM_COLS, TERM_ROWS,
 };
 use pico_rex_core::snapshot_stream::SnapshotAssembler;
 use pico_rex_core::ws::{
@@ -442,7 +448,9 @@ struct ControlClient {
 }
 
 impl ControlClient {
-    fn connect(ep: &EndpointSpec) -> Result<Self, String> {
+    /// Connects `/api/control` and completes HELLO/WELCOME without sending `session.bootstrap`
+    /// (used by `SimHal`, since `PicoRexApp::init` sends `session.bootstrap`).
+    fn connect_raw(ep: &EndpointSpec) -> Result<Self, String> {
         let mut ws = SimWs::connect(ep, CONTROL_PATH, CONTROL_SUBPROTOCOL, 4 * 1024 * 1024)?;
         let hello = encode_control_hello("macos", Some("pico-rex-sim"), None);
         ws.send_text(&hello)?;
@@ -451,24 +459,28 @@ impl ControlClient {
             if let WsMessage::Text(txt) = ws.recv()? {
                 match decode_control_incoming(&txt) {
                     Ok(ControlIncoming::Welcome(_w)) => {
-                        let mut client = Self {
+                        return Ok(Self {
                             ws,
                             next_id: 1,
                             pending_events: VecDeque::new(),
-                        };
-                        let _ = client.call(
-                            "session.bootstrap",
-                            &BootstrapPayload {
-                                event_scope: "session",
-                                attach_session_ids: None,
-                            },
-                        )?;
-                        return Ok(client);
+                        });
                     }
                     other => return Err(format!("expected welcome, got {other:?}")),
                 }
             }
         }
+    }
+
+    fn connect(ep: &EndpointSpec) -> Result<Self, String> {
+        let mut client = Self::connect_raw(ep)?;
+        let _ = client.call(
+            "session.bootstrap",
+            &BootstrapPayload {
+                event_scope: "session",
+                attach_session_ids: None,
+            },
+        )?;
+        Ok(client)
     }
 
     fn call<P: serde::Serialize>(&mut self, method: &str, payload: &P) -> Result<Value, String> {
@@ -589,46 +601,6 @@ impl ControlClient {
                 session_id: &pane.session_id,
                 block_id: &pane.block_id,
                 args: TerminalWriteArgs { data },
-            },
-        )?;
-        Ok(())
-    }
-
-    fn own_block(&mut self, pane: &PaneEntry) -> Result<(), String> {
-        let _ = self.call(
-            "session.own_block",
-            &SessionOwnBlockPayload {
-                session_id: &pane.session_id,
-                block_ids: [&pane.block_id],
-                mode: "take",
-            },
-        )?;
-        Ok(())
-    }
-
-    fn disown_block(&mut self, pane: &PaneEntry) -> Result<(), String> {
-        let _ = self.call(
-            "session.disown_block",
-            &SessionDisownBlockPayload {
-                session_id: &pane.session_id,
-                block_ids: [&pane.block_id],
-            },
-        )?;
-        Ok(())
-    }
-
-    fn terminal_resize(&mut self, pane: &PaneEntry, cols: u16, rows: u16) -> Result<(), String> {
-        let _ = self.call(
-            "com.superlogical.terminal.resize",
-            &TerminalResizePayload {
-                session_id: &pane.session_id,
-                block_id: &pane.block_id,
-                args: TerminalResizeArgs {
-                    columns: cols,
-                    rows,
-                    cell_width_px: CELL_W as u16,
-                    cell_height_px: CELL_H as u16,
-                },
             },
         )?;
         Ok(())
@@ -901,66 +873,62 @@ fn run_smoke_test(ep: &EndpointSpec, ppm_out: Option<&str>) -> Result<(), String
     Ok(())
 }
 
-enum AppMode {
-    Picker {
-        status: String,
-    },
-    Terminal {
-        pane: PaneEntry,
-        assembler: Option<SnapshotAssembler>,
-        term: Option<Terminal>,
-        rx: Receiver<DataEvent>,
-        _stream: DataStreamHandle,
-    },
+/// Shared handle to simulated 8 MiB PicoCalc PSRAM (matching RP2350 `SharedPsram`:
+/// lower 4 MiB snapshots/scrollback, upper 4 MiB Rime dictionary page cache).
+#[derive(Clone)]
+struct SharedMockPsram(Rc<RefCell<MockPsram>>);
+
+impl PsramStore for SharedMockPsram {
+    fn capacity(&self) -> usize {
+        self.0.borrow().capacity()
+    }
+
+    fn read(&mut self, addr: usize, dst: &mut [u8]) -> bool {
+        self.0.borrow_mut().read(addr, dst)
+    }
+
+    fn write(&mut self, addr: usize, src: &[u8]) -> bool {
+        self.0.borrow_mut().write(addr, src)
+    }
 }
 
-fn open_pane_mode(
-    ctrl: &mut ControlClient,
-    ep: &EndpointSpec,
-    pane: PaneEntry,
-) -> Result<AppMode, String> {
-    // Take ownership first so Rex applies our 80x39 resize immediately on the PTY
-    // BEFORE `data.connect` captures the initial GHOSTSNP snapshot.
-    let _ = ctrl.own_block(&pane);
-    let _ = ctrl.terminal_resize(&pane, TERM_COLS, TERM_ROWS);
-    let ticket = ctrl.request_terminal_ticket(&pane)?;
-    let (tx, rx) = mpsc::channel();
-    let stream = spawn_data_stream(ep.clone(), ticket, tx);
-    Ok(AppMode::Terminal {
-        pane,
-        assembler: Some(SnapshotAssembler::new(4 * 1024 * 1024, Some(0))),
-        term: None,
-        rx,
-        _stream: stream,
-    })
+/// Host file backing for full `rime.bin` (simulating TF card `/PICO-REX/RIME.BIN`).
+struct HostFileDict(File, usize);
+
+impl DictSource for HostFileDict {
+    fn len(&self) -> usize {
+        self.1
+    }
+
+    fn read_at(&mut self, offset: usize, out: &mut [u8]) -> bool {
+        let Some(end) = offset.checked_add(out.len()) else {
+            return false;
+        };
+        if end > self.1 {
+            return false;
+        }
+        self.0.seek(SeekFrom::Start(offset as u64)).is_ok() && self.0.read_exact(out).is_ok()
+    }
 }
 
-/// Simulator dictionary source: prefers full `rime.bin` on disk (matching Tier B TF card),
-/// falling back to the built-in RP2350 Flash dictionary (Tier A).
+/// Simulator dictionary source mirroring RP2350 `FirmwareDictSource`:
+/// full `rime.bin` cached in upper 4 MiB PSRAM (Tier B), falling back to built-in Flash (Tier A).
 enum SimDictSource {
-    File(File, usize),
+    SdCached(PsramCachedDict<HostFileDict, SharedMockPsram>),
     Builtin(SliceDictSource),
 }
 
 impl DictSource for SimDictSource {
     fn len(&self) -> usize {
         match self {
-            Self::File(_, len) => *len,
+            Self::SdCached(c) => c.len(),
             Self::Builtin(s) => s.len(),
         }
     }
 
     fn read_at(&mut self, offset: usize, out: &mut [u8]) -> bool {
         match self {
-            Self::File(f, len) => {
-                let Some(end) = offset.checked_add(out.len()) else {
-                    return false;
-                };
-                if end > *len {
-                    return false;
-                }
-                f.seek(SeekFrom::Start(offset as u64)).is_ok() && f.read_exact(out).is_ok()
-            }
+            Self::SdCached(c) => c.read_at(offset, out),
             Self::Builtin(s) => s.read_at(offset, out),
         }
     }
@@ -970,11 +938,16 @@ fn default_userdb_path() -> Option<PathBuf> {
     env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/pico-rex/userdb.bin"))
 }
 
-fn load_sim_ime(dict_override: Option<&str>, userdb_path: Option<&PathBuf>) -> PinyinIme<SimDictSource> {
+fn load_sim_ime(
+    psram: SharedMockPsram,
+    dict_override: Option<&str>,
+    userdb_path: Option<&PathBuf>,
+) -> PinyinIme<SimDictSource> {
+    // Match RP2350 hardware `UserDb` capacity (256 entries) for 1:1 behavior.
     let userdb = userdb_path
         .and_then(|p| fs::read(p).ok())
-        .map(|b| UserDb::from_bytes(&b, 1024))
-        .unwrap_or_else(|| UserDb::new(1024));
+        .map(|b| UserDb::from_bytes(&b, 256))
+        .unwrap_or_else(|| UserDb::new(256));
 
     let candidates: Vec<PathBuf> = if let Some(p) = dict_override {
         vec![PathBuf::from(p)]
@@ -990,9 +963,11 @@ fn load_sim_ime(dict_override: Option<&str>, userdb_path: Option<&PathBuf>) -> P
         if let Ok(file) = File::open(&path) {
             if let Ok(meta) = file.metadata() {
                 let len = meta.len() as usize;
-                if let Some(dict) = PrdbDict::open(SimDictSource::File(file, len)) {
+                let cached =
+                    PsramCachedDict::new(HostFileDict(file, len), psram.clone(), 4 * 1024 * 1024, 1024);
+                if let Some(dict) = PrdbDict::open(SimDictSource::SdCached(cached)) {
                     eprintln!(
-                        "[ime] loaded full dictionary {} ({} words)",
+                        "[ime] loaded full dictionary {} via 4MB PSRAM cache ({} words)",
                         path.display(),
                         dict.total_words()
                     );
@@ -1006,6 +981,132 @@ fn load_sim_ime(dict_override: Option<&str>, userdb_path: Option<&PathBuf>) -> P
         .expect("built-in PRDB must be valid");
     eprintln!("[ime] loaded built-in dictionary ({} words)", dict.total_words());
     PinyinIme::new(dict, userdb, "ROM")
+}
+
+/// Polls an immediately-ready `SimHal` future synchronously without needing an async runtime.
+fn block_on_ready<F: Future>(fut: F) -> F::Output {
+    fn noop_clone(_: *const ()) -> RawWaker {
+        RawWaker::new(core::ptr::null(), &VTABLE)
+    }
+    fn noop(_: *const ()) {}
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(noop_clone, noop, noop, noop);
+    let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) };
+    let mut cx = Context::from_waker(&waker);
+    let fut = pin!(fut);
+    match fut.poll(&mut cx) {
+        Poll::Ready(out) => out,
+        Poll::Pending => panic!("SimHal futures must never return Poll::Pending"),
+    }
+}
+
+/// Thin macOS HAL adapter implementing [`PlatformHal`] so the simulator runs the
+/// exact same [`PicoRexApp`] core as the RP2350 PicoCalc firmware.
+struct SimHal {
+    ep: EndpointSpec,
+    label: String,
+    ctrl: ControlClient,
+    display: SimDisplay,
+    psram: SharedMockPsram,
+    key_queue: VecDeque<Key>,
+    data_rx: Option<Receiver<DataEvent>>,
+    data_handle: Option<DataStreamHandle>,
+    userdb_path: Option<PathBuf>,
+}
+
+impl SimHal {
+    fn connect(
+        ep: EndpointSpec,
+        psram: SharedMockPsram,
+        userdb_path: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let label = ep.display_label();
+        let ctrl = ControlClient::connect_raw(&ep)?;
+        Ok(Self {
+            ep,
+            label,
+            ctrl,
+            display: SimDisplay::new(),
+            psram,
+            key_queue: VecDeque::new(),
+            data_rx: None,
+            data_handle: None,
+            userdb_path,
+        })
+    }
+
+    fn push_keys(&mut self, keys: Vec<Key>) {
+        self.key_queue.extend(keys);
+    }
+}
+
+impl PlatformHal for SimHal {
+    type Display = SimDisplay;
+    type Psram = SharedMockPsram;
+
+    fn display_mut(&mut self) -> &mut Self::Display {
+        &mut self.display
+    }
+
+    fn psram_mut(&mut self) -> &mut Self::Psram {
+        &mut self.psram
+    }
+
+    fn header_label(&self) -> &str {
+        &self.label
+    }
+
+    async fn poll_key(&mut self) -> Option<Key> {
+        self.key_queue.pop_front()
+    }
+
+    async fn control_rpc_raw(&mut self, method: &str, payload: &Value) -> Result<Value, ()> {
+        self.ctrl.call(method, payload).map_err(|e| {
+            eprintln!("[rpc {method}] {e}");
+        })
+    }
+
+    async fn poll_control_event(&mut self) -> Result<bool, ()> {
+        Ok(self.ctrl.poll_has_events())
+    }
+
+    async fn open_data_stream(&mut self, ticket: &str) -> Result<(), ()> {
+        self.close_data_stream().await;
+        let (tx, rx) = mpsc::channel();
+        let handle = spawn_data_stream(self.ep.clone(), ticket.to_string(), tx);
+        self.data_rx = Some(rx);
+        self.data_handle = Some(handle);
+        Ok(())
+    }
+
+    async fn close_data_stream(&mut self) {
+        self.data_rx = None;
+        self.data_handle = None; // Drop immediately shuts down stream & joins reader thread
+    }
+
+    async fn poll_data_chunk(&mut self) -> Result<DataPoll, ()> {
+        let Some(rx) = self.data_rx.as_ref() else {
+            return Ok(DataPoll::None);
+        };
+        match rx.try_recv() {
+            Ok(DataEvent::Chunk(bytes)) => Ok(DataPoll::Chunk(bytes)),
+            Ok(DataEvent::Closed(reason)) => {
+                eprintln!("[data] closed: {reason}");
+                Ok(DataPoll::Closed)
+            }
+            Err(mpsc::TryRecvError::Empty) => Ok(DataPoll::None),
+            Err(mpsc::TryRecvError::Disconnected) => Ok(DataPoll::Closed),
+        }
+    }
+
+    fn save_userdb(&mut self, bytes: &[u8]) -> bool {
+        let Some(p) = self.userdb_path.as_ref() else {
+            return false;
+        };
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(p, bytes).is_ok()
+    }
 }
 
 fn flush_userdb_if_dirty<S: DictSource>(ime: &mut PinyinIme<S>, path: Option<&PathBuf>) {
@@ -1249,313 +1350,46 @@ fn run_gui(
     window.set_target_fps(30);
 
     let mut chassis = if bare { None } else { Some(PicoCalcChassis::new()) };
-    let mut display = SimDisplay::new();
-    let mut renderer = StripRenderer::new();
-    let mut rs = RenderState::new().map_err(|e| format!("render state: {e:?}"))?;
-    let mut psram = MockPsram::new(PICOCALC_PSRAM_BYTES);
-    let mut snap_cache = PsramSnapshotCache::new(0, 256 * 1024, 16);
-    let mut ime = load_sim_ime(ime_dict, ime_userdb.as_ref());
-    let mut ime_bar_dirty = false;
+    let psram = SharedMockPsram(Rc::new(RefCell::new(MockPsram::new(PICOCALC_PSRAM_BYTES))));
+    let ime = load_sim_ime(psram.clone(), ime_dict, ime_userdb.as_ref());
     let mut last_os_caps = macos_capslock_flag();
 
     if let Some(ep) = endpoint {
-        let ep_label = ep.display_label();
-        let mut ctrl = ControlClient::connect(&ep)?;
-        let mut tree = TreePickerState::new();
-        tree.set_sessions(ctrl.list_all_sessions()?, None);
-        let mut mode = AppMode::Picker {
-            status: "Press Enter to create shell".into(),
-        };
-        let mut need_full = true;
+        let mut hal = SimHal::connect(ep, psram, ime_userdb)?;
+        let mut app = PicoRexApp::new(ime, AppConfig::default())
+            .map_err(|_| String::from("init PicoRexApp"))?;
+        block_on_ready(app.init(&mut hal)).map_err(|_| String::from("bootstrap Rex session"))?;
 
         while window.is_open() {
             let now = Instant::now();
             let input_keys =
                 collect_input_keys(&mut window, chassis.as_mut(), &mut last_os_caps, now);
+            hal.push_keys(input_keys);
 
-            match &mut mode {
-                AppMode::Picker { status } => {
-                    if ctrl.poll_has_events() {
-                        if let Ok(sessions) = ctrl.list_all_sessions() {
-                            tree.set_sessions(sessions, None);
-                            need_full = true;
-                        }
-                    }
-                    for key in input_keys {
-                        match key {
-                            Key::Up => {
-                                if tree.move_up() {
-                                    need_full = true;
-                                }
-                            }
-                            Key::Down => {
-                                if tree.move_down() {
-                                    need_full = true;
-                                }
-                            }
-                            Key::Left => {
-                                if tree.handle_left() {
-                                    need_full = true;
-                                }
-                            }
-                            Key::Right => {
-                                if tree.handle_right() {
-                                    need_full = true;
-                                }
-                            }
-                            Key::Char('r') | Key::Char('R') => {
-                                match ctrl.list_all_sessions() {
-                                    Ok(sessions) => tree.set_sessions(sessions, None),
-                                    Err(e) => *status = e,
-                                }
-                                need_full = true;
-                            }
-                            Key::Char('n') | Key::Char('N') => match ctrl.create_shell_pane() {
-                                Ok(pane) => {
-                                    if let Ok(sessions) = ctrl.list_all_sessions() {
-                                        tree.set_sessions(sessions, Some(&pane.block_id));
-                                    }
-                                    match open_pane_mode(&mut ctrl, &ep, pane) {
-                                        Ok(next_mode) => {
-                                            mode = next_mode;
-                                            need_full = true;
-                                            break;
-                                        }
-                                        Err(e) => {
-                                            *status = e;
-                                            need_full = true;
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    *status = e;
-                                    need_full = true;
-                                }
-                            },
-                            Key::Enter => match tree.selected_row().map(|r| r.kind.clone()) {
-                                Some(PickerRowKind::Pane(pane)) => {
-                                    match open_pane_mode(&mut ctrl, &ep, pane) {
-                                        Ok(next_mode) => {
-                                            mode = next_mode;
-                                            need_full = true;
-                                            break;
-                                        }
-                                        Err(e) => {
-                                            *status = e;
-                                            need_full = true;
-                                        }
-                                    }
-                                }
-                                Some(PickerRowKind::NewShell) => match ctrl.create_shell_pane() {
-                                    Ok(pane) => {
-                                        if let Ok(sessions) = ctrl.list_all_sessions() {
-                                            tree.set_sessions(sessions, Some(&pane.block_id));
-                                        }
-                                        match open_pane_mode(&mut ctrl, &ep, pane) {
-                                            Ok(next_mode) => {
-                                                mode = next_mode;
-                                                need_full = true;
-                                                break;
-                                            }
-                                            Err(e) => {
-                                                *status = e;
-                                                need_full = true;
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        *status = e;
-                                        need_full = true;
-                                    }
-                                },
-                                Some(
-                                    PickerRowKind::Session { .. }
-                                    | PickerRowKind::Tab { .. }
-                                    | PickerRowKind::Layer { .. }
-                                    | PickerRowKind::Split { .. },
-                                ) => {
-                                    if tree.toggle_selected_fold() {
-                                        need_full = true;
-                                    }
-                                }
-                                _ => {}
-                            },
-                            _ => {}
-                        }
-                    }
-
-                    if let AppMode::Picker { status } = &mode {
-                        if need_full {
-                            renderer.draw_tree_picker(
-                                &mut display,
-                                &format!("PICO-REX  {ep_label}"),
-                                status,
-                                &tree.rows,
-                                tree.selected,
-                            );
-                            renderer.draw_status_bar(
-                                &mut display,
-                                "Ent:Open/Fold ←→:Tree N:New R:Ref",
-                                &format!("{}s {}p", tree.sessions.len(), tree.total_panes()),
-                            );
-                            need_full = false;
-                        }
-                    }
-                }
-                AppMode::Terminal {
-                    pane,
-                    assembler,
-                    term,
-                    rx,
-                    ..
-                } => {
-                    let mut back_to_picker = false;
-                    for key in input_keys {
-                        if key == Key::F(1) {
-                            back_to_picker = true;
-                            break;
-                        }
-                        match ime.handle_key(key) {
-                            ImeAction::PassThrough => {
-                                if let Some(seq) = key.to_vt_string() {
-                                    let _ = ctrl.terminal_write(pane, &seq);
-                                }
-                            }
-                            ImeAction::Consumed => {
-                                ime_bar_dirty = true;
-                            }
-                            ImeAction::Commit(text) => {
-                                let _ = ctrl.terminal_write(pane, &text);
-                                flush_userdb_if_dirty(&mut ime, ime_userdb.as_ref());
-                                ime_bar_dirty = true;
-                            }
-                        }
-                    }
-                    if back_to_picker {
-                        ime.clear();
-                        ime_bar_dirty = false;
-                        let leaving_pane = pane.clone();
-                        // Switch mode first so `DataStreamHandle::drop` closes `/api/data`
-                        // immediately before we release ownership or re-open the same pane.
-                        mode = AppMode::Picker {
-                            status: "Returned to picker".into(),
-                        };
-                        let _ = ctrl.disown_block(&leaving_pane);
-                        if let Ok(sessions) = ctrl.list_all_sessions() {
-                            tree.set_sessions(sessions, Some(&leaving_pane.block_id));
-                        }
-                        need_full = true;
-                        continue;
-                    }
-
-                    let mut closed_reason: Option<String> = None;
-                    while let Ok(ev) = rx.try_recv() {
-                        match ev {
-                            DataEvent::Chunk(bytes) => {
-                                if let Some(asm) = assembler.as_mut() {
-                                    match asm.push(&bytes) {
-                                        Ok(Some(res)) => {
-                                            let _ = snap_cache.put(
-                                                &mut psram,
-                                                &pane.block_id,
-                                                &res.snapshot_bytes,
-                                            );
-                                            let mut t = res.terminal;
-                                            if !res.tail_vt.is_empty() {
-                                                t.vt_write(&res.tail_vt);
-                                            }
-                                            *term = Some(t);
-                                            *assembler = None;
-                                            need_full = true;
-                                        }
-                                        Ok(None) => {}
-                                        Err(e) => {
-                                            eprintln!("snapshot err: {e:?}");
-                                            *assembler = None;
-                                        }
-                                    }
-                                } else if let Some(t) = term.as_mut() {
-                                    t.vt_write(&bytes);
-                                }
-                            }
-                            DataEvent::Closed(reason) => {
-                                eprintln!("data closed: {reason}");
-                                closed_reason = Some(reason);
-                                break;
-                            }
-                        }
-                    }
-
-                    if let Some(reason) = closed_reason {
-                        let leaving_pane = pane.clone();
-                        mode = AppMode::Picker {
-                            status: format!("Closed: {reason}"),
-                        };
-                        let _ = ctrl.disown_block(&leaving_pane);
-                        if let Ok(sessions) = ctrl.list_all_sessions() {
-                            tree.set_sessions(sessions, None);
-                        }
-                        need_full = true;
-                        continue;
-                    }
-
-                    if let AppMode::Terminal {
-                        pane,
-                        term: Some(t),
-                        ..
-                    } = &mut mode
-                    {
-                        let mut redrew_bar = false;
-                        if let Ok(dirty) = rs.update(t) {
-                            if need_full || dirty != DirtyState::Clean {
-                                let full = need_full || dirty == DirtyState::Full;
-                                let _ = renderer.draw_terminal(&mut display, &mut rs, full);
-                                let (live, _) = memory_stats();
-                                draw_term_status_bar(
-                                    &mut renderer,
-                                    &mut display,
-                                    &ime,
-                                    &format!("F1:List | {}/{}", pane.session_label, pane.title),
-                                    live,
-                                );
-                                need_full = false;
-                                ime_bar_dirty = false;
-                                redrew_bar = true;
-                            }
-                        }
-                        if ime_bar_dirty && !redrew_bar {
-                            let (live, _) = memory_stats();
-                            draw_term_status_bar(
-                                &mut renderer,
-                                &mut display,
-                                &ime,
-                                &format!("F1:List | {}/{}", pane.session_label, pane.title),
-                                live,
-                            );
-                            ime_bar_dirty = false;
-                        }
-                    }
-                }
+            if !block_on_ready(app.step(&mut hal)) {
+                break;
             }
 
             if let Some(ch) = chassis.as_mut() {
-                ch.ime_active = ime.is_enabled();
-                let frame = ch.compose(&display.argb, now);
+                ch.ime_active = app.is_ime_enabled();
+                let frame = ch.compose(&hal.display.argb, now);
                 window
                     .update_with_buffer(frame, WIN_W, WIN_H)
                     .map_err(|e| format!("window update: {e}"))?;
             } else {
                 window
-                    .update_with_buffer(&display.argb, SCREEN_W, SCREEN_H)
+                    .update_with_buffer(&hal.display.argb, SCREEN_W, SCREEN_H)
                     .map_err(|e| format!("window update: {e}"))?;
             }
         }
 
-        // Release block ownership when simulator window closes so desktop Rex restores its size.
-        if let AppMode::Terminal { pane, .. } = mode {
-            let _ = ctrl.disown_block(&pane);
-        }
+        block_on_ready(app.shutdown(&mut hal));
     } else {
+        let mut display = SimDisplay::new();
+        let mut renderer = StripRenderer::new();
+        let mut rs = RenderState::new().map_err(|e| format!("render state: {e:?}"))?;
+        let mut ime = ime;
+        let mut ime_bar_dirty = false;
         let mut term = Terminal::new(TERM_COLS, TERM_ROWS).map_err(|e| format!("{e:?}"))?;
         term.vt_write(
             "=== \x1b[1;36mpico-rex 320x320 Demo (ChillBitmap 7x7)\x1b[0m ===\r\n\
@@ -1662,7 +1496,8 @@ fn render_demo_chassis_ppm(path: &str, ime_dict: Option<&str>) -> Result<(), Str
         .draw_terminal(&mut display, &mut rs, true)
         .map_err(|e| format!("{e:?}"))?;
 
-    let mut ime = load_sim_ime(ime_dict, None);
+    let psram = SharedMockPsram(Rc::new(RefCell::new(MockPsram::new(PICOCALC_PSRAM_BYTES))));
+    let mut ime = load_sim_ime(psram, ime_dict, None);
     ime.handle_key(Key::CapsLock);
     for c in "zhongwen".chars() {
         ime.handle_key(Key::Char(c));

@@ -254,6 +254,70 @@ pub struct TerminalResizeArgs {
     pub cell_height_px: u16,
 }
 
+#[derive(Serialize)]
+pub struct TerminalModesPayload<'a> {
+    pub session_id: &'a str,
+    pub block_id: &'a str,
+    pub args: EmptyPayload,
+}
+
+/// Returns true if `com.superlogical.terminal.modes` reports the alternate screen
+/// (e.g. `vim`, `less`, `htop`, full-screen TUI apps).
+pub fn is_alternate_screen(modes_resp: &Value) -> bool {
+    modes_resp
+        .get("screen")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s == "alternate")
+}
+
+#[derive(Serialize)]
+pub struct TerminalFormatPayload<'a> {
+    pub session_id: &'a str,
+    pub block_id: &'a str,
+    pub args: TerminalFormatArgs<'a>,
+}
+
+#[derive(Serialize)]
+pub struct TerminalFormatArgs<'a> {
+    pub format: &'a str,
+    pub max_bytes: u32,
+    pub trim: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TerminalFormatResponse {
+    pub content: String,
+    #[serde(default)]
+    pub eof: Option<bool>,
+    #[serde(default)]
+    pub id: Option<u64>,
+    #[serde(default)]
+    pub total: Option<usize>,
+}
+
+#[derive(Serialize)]
+pub struct TerminalBlobReadPayload<'a> {
+    pub session_id: &'a str,
+    pub block_id: &'a str,
+    pub args: TerminalBlobReadArgs,
+}
+
+#[derive(Serialize)]
+pub struct TerminalBlobReadArgs {
+    pub id: u64,
+    pub offset: usize,
+    pub max_bytes: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TerminalBlobReadResponse {
+    pub data: String,
+    #[serde(default)]
+    pub eof: bool,
+    #[serde(default)]
+    pub total: usize,
+}
+
 /// Flattened pane item shown in the PicoCalc session/pane picker UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaneEntry {

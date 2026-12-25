@@ -680,6 +680,49 @@ impl StripRenderer {
         rs.clean()?;
         Ok(())
     }
+
+    /// Renders a 39-row (312px) read-only scrollback viewport read from PSRAM,
+    /// with a 2px right-edge scrollbar thumb and strict 8px row alignment.
+    pub fn draw_scrollback<D: DisplaySink>(
+        &mut self,
+        sink: &mut D,
+        visible_lines: &[alloc::string::String],
+        top_line: usize,
+        total_lines: usize,
+    ) {
+        let bg = Rgb { r: 10, g: 13, b: 20 }.to_rgb565();
+        let fg = Rgb { r: 215, g: 224, b: 238 }.to_rgb565();
+        let track_col = Rgb { r: 28, g: 36, b: 52 }.to_rgb565();
+        let thumb_col = Rgb { r: 100, g: 185, b: 255 }.to_rgb565();
+
+        let rows = TERM_ROWS as usize;
+        let max_text_x = SCREEN_W - 4;
+
+        // Compute scrollbar thumb span in rows (0..rows)
+        let (thumb_start, thumb_end) = if total_lines <= rows {
+            (0, rows)
+        } else {
+            let thumb_rows = ((rows * rows) / total_lines).clamp(2, rows);
+            let max_top = total_lines - rows;
+            let start = ((top_line.min(max_top)) * (rows - thumb_rows)) / max_top.max(1);
+            (start, start + thumb_rows)
+        };
+
+        for r in 0..rows {
+            self.fill_strip(bg);
+            if let Some(line) = visible_lines.get(r) {
+                self.draw_ui_str(line, 2, max_text_x, fg, bg);
+            }
+            let bar_col = if r >= thumb_start && r < thumb_end {
+                thumb_col
+            } else {
+                track_col
+            };
+            self.fill_rect_x(SCREEN_W - 2, SCREEN_W, bar_col);
+            let screen_y = (TERM_ORIGIN_Y + r * CELL_H) as u16;
+            sink.push_strip(screen_y, LINE_H as u16, &self.buf);
+        }
+    }
 }
 
 #[cfg(test)]

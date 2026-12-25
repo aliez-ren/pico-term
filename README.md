@@ -50,7 +50,7 @@ cargo run -p pico-rex-sim -- --url ws://127.0.0.1:7297
 
 Controls in simulator & on PicoCalc:
 - **Picker screen**: `↑` / `↓` select pane, `Enter` open pane or create new shell, `N` create new shell, `R` refresh list
-- **Terminal screen**: type normally, `F1` return to pane picker, **`CapsLock` (`CapsLK`)** toggle Chinese Pinyin IME (全拼)
+- **Terminal screen**: type normally, `F1` return to pane picker, **`CapsLock` (`CapsLK`)** toggle Chinese Pinyin IME (全拼), **`PageUp` (`Shift+↑`)** enter PSRAM scrollback history (`↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End`/`Esc`, automatically passes through to `vim`/`less` in alternate screen)
 - **Chinese IME (reuses bottom 8 px status bar)**: `a–z` / `'` type pinyin, `Space` / `1–5` commit candidate, `-`/`=` or `,`/`.` or `↑`/`↓` flip pages, `←`/`→` move highlight, `Enter` commit raw pinyin, `Esc` cancel
 
 ### 2b. Full Rime `rime-ice` Dictionary on 32 GB TF Card (Optional)

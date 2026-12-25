@@ -130,6 +130,7 @@ impl<'a> PicoCalcKeyboard<'a> {
             0xD5 => Some(Key::End),
             0xD6 => Some(Key::PageUp),
             0xD7 => Some(Key::PageDown),
+            0xC1 => Some(Key::CapsLock),
             0x81 => Some(Key::F(1)),
             0x82 => Some(Key::F(2)),
             0x83 => Some(Key::F(3)),
@@ -150,6 +151,9 @@ impl<'a> PicoCalcKeyboard<'a> {
                 }
                 if self.shift && ch.is_ascii_lowercase() {
                     ch = ch.to_ascii_uppercase();
+                } else if !self.shift && ch.is_ascii_uppercase() {
+                    // CapsLock is dedicated to IME toggling; only Shift produces uppercase.
+                    ch = ch.to_ascii_lowercase();
                 }
                 Some(Key::Char(ch))
             }

@@ -1043,7 +1043,7 @@ fn draw_term_status_bar<S: DictSource>(
     }
 }
 
-fn translate_key(k: FbKey, ctrl: bool, shift: bool, alt: bool, caps: bool) -> Option<Key> {
+fn translate_key(k: FbKey, ctrl: bool, shift: bool, alt: bool) -> Option<Key> {
     if ctrl {
         let ch = match k {
             FbKey::Space => ' ',
@@ -1082,6 +1082,7 @@ fn translate_key(k: FbKey, ctrl: bool, shift: bool, alt: bool, caps: bool) -> Op
         FbKey::PageUp => Some(Key::PageUp),
         FbKey::PageDown => Some(Key::PageDown),
         FbKey::Delete => Some(Key::Delete),
+        FbKey::CapsLock => Some(Key::CapsLock),
         FbKey::F1 => Some(Key::F(1)),
         FbKey::F2 => Some(Key::F(2)),
         FbKey::F3 => Some(Key::F(3)),
@@ -1147,16 +1148,33 @@ fn translate_key(k: FbKey, ctrl: bool, shift: bool, alt: bool, caps: bool) -> Op
             if alt {
                 return Some(Key::Alt(pair.0));
             }
-            let is_alpha = pair.0.is_ascii_lowercase();
-            let upper = if is_alpha { shift ^ caps } else { shift };
-            Some(Key::Char(if upper { pair.1 } else { pair.0 }))
+            Some(Key::Char(if shift { pair.1 } else { pair.0 }))
         }
     }
 }
 
+#[cfg(target_os = "macos")]
+fn macos_capslock_flag() -> bool {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceFlagsState(state_id: i32) -> u64;
+    }
+    const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
+    const K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT: u64 = 0x0001_0000;
+    (unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE) }
+        & K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT)
+        != 0
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_capslock_flag() -> bool {
+    false
+}
+
 fn collect_input_keys(
-    window: &Window,
+    window: &mut Window,
     chassis: Option<&mut PicoCalcChassis>,
+    last_os_caps: &mut bool,
     now: Instant,
 ) -> Vec<Key> {
     let phys_ctrl = window.is_key_down(FbKey::LeftCtrl) || window.is_key_down(FbKey::RightCtrl);
@@ -1164,14 +1182,29 @@ fn collect_input_keys(
     let phys_alt = window.is_key_down(FbKey::LeftAlt) || window.is_key_down(FbKey::RightAlt);
     let pressed = window.get_keys_pressed(KeyRepeat::Yes);
 
+    // minifb 0.28 on macOS omits NX_ALPHASHIFTMASK in flagsChanged:, so detect
+    // every CapsLock toggle edge (OFF->ON and ON->OFF) via CoreGraphics HID flags.
+    let cur_os_caps = macos_capslock_flag();
+    let caps_toggled = if cur_os_caps != *last_os_caps {
+        *last_os_caps = cur_os_caps;
+        window.is_active()
+    } else {
+        false
+    };
+
     if let Some(ch) = chassis {
         ch.sync_physical_keys(window, &pressed, now);
+        if caps_toggled {
+            ch.flash_key(FbKey::CapsLock, now);
+        }
         let mut keys = ch.handle_mouse(window, phys_ctrl, phys_shift, phys_alt, now);
+        if caps_toggled && !pressed.contains(&FbKey::CapsLock) {
+            keys.push(Key::CapsLock);
+        }
         let (eff_ctrl, eff_shift, eff_alt) = ch.effective_modifiers(phys_ctrl, phys_shift, phys_alt);
-        let caps = ch.caps_lock;
         let mut used_phys = false;
         for fk in pressed {
-            if let Some(k) = translate_key(fk, eff_ctrl, eff_shift, eff_alt, caps) {
+            if let Some(k) = translate_key(fk, eff_ctrl, eff_shift, eff_alt) {
                 keys.push(k);
                 used_phys = true;
             }
@@ -1181,10 +1214,14 @@ fn collect_input_keys(
         }
         keys
     } else {
-        pressed
+        let mut keys: Vec<Key> = pressed
             .into_iter()
-            .filter_map(|fk| translate_key(fk, phys_ctrl, phys_shift, phys_alt, false))
-            .collect()
+            .filter_map(|fk| translate_key(fk, phys_ctrl, phys_shift, phys_alt))
+            .collect();
+        if caps_toggled && !keys.contains(&Key::CapsLock) {
+            keys.push(Key::CapsLock);
+        }
+        keys
     }
 }
 
@@ -1219,6 +1256,7 @@ fn run_gui(
     let mut snap_cache = PsramSnapshotCache::new(0, 256 * 1024, 16);
     let mut ime = load_sim_ime(ime_dict, ime_userdb.as_ref());
     let mut ime_bar_dirty = false;
+    let mut last_os_caps = macos_capslock_flag();
 
     if let Some(ep) = endpoint {
         let ep_label = ep.display_label();
@@ -1232,7 +1270,8 @@ fn run_gui(
 
         while window.is_open() {
             let now = Instant::now();
-            let input_keys = collect_input_keys(&window, chassis.as_mut(), now);
+            let input_keys =
+                collect_input_keys(&mut window, chassis.as_mut(), &mut last_os_caps, now);
 
             match &mut mode {
                 AppMode::Picker { status } => {
@@ -1500,6 +1539,7 @@ fn run_gui(
             }
 
             if let Some(ch) = chassis.as_mut() {
+                ch.ime_active = ime.is_enabled();
                 let frame = ch.compose(&display.argb, now);
                 window
                     .update_with_buffer(frame, WIN_W, WIN_H)
@@ -1531,7 +1571,8 @@ fn run_gui(
         let mut need_full = true;
         while window.is_open() {
             let now = Instant::now();
-            let input_keys = collect_input_keys(&window, chassis.as_mut(), now);
+            let input_keys =
+                collect_input_keys(&mut window, chassis.as_mut(), &mut last_os_caps, now);
             for key in input_keys {
                 match ime.handle_key(key) {
                     ImeAction::PassThrough => {
@@ -1566,7 +1607,7 @@ fn run_gui(
                         &mut renderer,
                         &mut display,
                         &ime,
-                        "F2/Ctrl+Spc:中 | DEMO",
+                        "CapsLK:中 | DEMO",
                         live,
                     );
                     need_full = false;
@@ -1586,6 +1627,7 @@ fn run_gui(
                 ime_bar_dirty = false;
             }
             if let Some(ch) = chassis.as_mut() {
+                ch.ime_active = ime.is_enabled();
                 let frame = ch.compose(&display.argb, now);
                 window
                     .update_with_buffer(frame, WIN_W, WIN_H)
@@ -1621,7 +1663,7 @@ fn render_demo_chassis_ppm(path: &str, ime_dict: Option<&str>) -> Result<(), Str
         .map_err(|e| format!("{e:?}"))?;
 
     let mut ime = load_sim_ime(ime_dict, None);
-    ime.handle_key(Key::F(2));
+    ime.handle_key(Key::CapsLock);
     for c in "zhongwen".chars() {
         ime.handle_key(Key::Char(c));
     }

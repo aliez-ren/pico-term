@@ -576,7 +576,7 @@ async fn run_rex_session<C, D>(
         let mut need_full = true;
         let mut ime_bar_dirty = false;
 
-        // Active terminal loop (F1 returns to pane picker, Ctrl+Space / F2 toggles Chinese IME)
+        // Active terminal loop (F1 returns to pane picker, CapsLock toggles Chinese IME)
         loop {
             if let Some(key) = ui.kbd.poll_key().await {
                 if key == Key::F(1) {

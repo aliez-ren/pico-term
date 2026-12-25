@@ -71,7 +71,6 @@ enum ModKind {
     Shift,
     Ctrl,
     Alt,
-    CapsLock,
 }
 
 #[derive(Clone, Copy)]
@@ -105,7 +104,7 @@ pub struct PicoCalcChassis {
     pub latched_shift: bool,
     pub latched_ctrl: bool,
     pub latched_alt: bool,
-    pub caps_lock: bool,
+    pub ime_active: bool,
 }
 
 const COL_BG_OUTSIDE: u32 = 0xFF1A1D21;
@@ -157,7 +156,7 @@ impl PicoCalcChassis {
             latched_shift: false,
             latched_ctrl: false,
             latched_alt: false,
-            caps_lock: false,
+            ime_active: false,
         }
     }
 
@@ -188,9 +187,6 @@ impl PicoCalcChassis {
             self.phys_down[i] = down;
             if down || tapped {
                 self.flash_until[i] = Some(flash_end);
-            }
-            if tapped && matches!(kdef.behavior, KeyBehavior::Modifier(ModKind::CapsLock)) {
-                self.caps_lock = !self.caps_lock;
             }
         }
     }
@@ -289,10 +285,6 @@ impl PicoCalcChassis {
                 self.latched_alt = !self.latched_alt;
                 None
             }
-            KeyBehavior::Modifier(ModKind::CapsLock) => {
-                self.caps_lock = !self.caps_lock;
-                None
-            }
             KeyBehavior::Char { normal, shifted } => {
                 let ctrl = phys_ctrl || self.latched_ctrl;
                 let shift = phys_shift || self.latched_shift;
@@ -304,9 +296,7 @@ impl PicoCalcChassis {
                 } else if alt {
                     Some(Key::Alt(normal))
                 } else {
-                    let is_alpha = normal.is_ascii_lowercase();
-                    let upper = if is_alpha { shift ^ self.caps_lock } else { shift };
-                    Some(Key::Char(if upper { shifted } else { normal }))
+                    Some(Key::Char(if shift { shifted } else { normal }))
                 }
             }
             KeyBehavior::Special { normal, shifted } => {
@@ -353,7 +343,7 @@ impl PicoCalcChassis {
                 KeyBehavior::Modifier(ModKind::Shift) => self.latched_shift,
                 KeyBehavior::Modifier(ModKind::Ctrl) => self.latched_ctrl,
                 KeyBehavior::Modifier(ModKind::Alt) => self.latched_alt,
-                KeyBehavior::Modifier(ModKind::CapsLock) => self.caps_lock,
+                KeyBehavior::Special { normal: Key::CapsLock, .. } => self.ime_active,
                 _ => false,
             };
             draw_key(&mut self.frame_buf, &kdef, pressed, latched, hovered);
@@ -456,7 +446,7 @@ fn build_picocalc_keys() -> Vec<KeyDef> {
     let r1_specs: [(&str, &str, &'static [FbKey], KeyBehavior); 5] = [
         ("Esc", "Brk", &[FbKey::Escape], KeyBehavior::Special { normal: Key::Esc, shifted: None }),
         ("Tab", "Home", &[FbKey::Tab, FbKey::Home], KeyBehavior::Special { normal: Key::Tab, shifted: Some(Key::Home) }),
-        ("CapsLK", "", &[FbKey::CapsLock], KeyBehavior::Modifier(ModKind::CapsLock)),
+        ("CapsLK", "", &[FbKey::CapsLock], KeyBehavior::Special { normal: Key::CapsLock, shifted: None }),
         ("Del", "End", &[FbKey::Delete, FbKey::End], KeyBehavior::Special { normal: Key::Delete, shifted: Some(Key::End) }),
         ("←Back", "", &[FbKey::Backspace], KeyBehavior::Special { normal: Key::Backspace, shifted: None }),
     ];

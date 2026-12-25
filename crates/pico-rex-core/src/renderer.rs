@@ -17,7 +17,7 @@ use crate::font::{
     is_grid_graphic, is_wide_char, lookup_glyph, lookup_terminal_glyph, measure_str_px,
 };
 use crate::ime::ImeBarView;
-use crate::protocol::PaneEntry;
+use crate::protocol::{PaneEntry, PickerRow, PickerRowKind};
 
 pub const SCREEN_W: usize = 320;
 pub const SCREEN_H: usize = 320;
@@ -313,6 +313,156 @@ impl StripRenderer {
             } else {
                 self.fill_strip(bg);
                 if row == 2 && !status_msg.is_empty() && panes.is_empty() {
+                    self.draw_ui_str(status_msg, 6, SCREEN_W - 2, dim_fg, bg);
+                }
+            }
+            sink.push_strip(y, LINE_H as u16, &self.buf);
+        }
+    }
+
+    /// Renders the hierarchical tree picker (`Session -> Tab/Window -> Layer/Split -> Block/Pane`)
+    /// strictly aligned to 8-pixel rows (`320x312 = 1 header row + 38 tree rows`).
+    pub fn draw_tree_picker<D: DisplaySink>(
+        &mut self,
+        sink: &mut D,
+        header: &str,
+        status_msg: &str,
+        rows: &[PickerRow],
+        selected: usize,
+    ) {
+        let bg = Rgb { r: 14, g: 17, b: 24 }.to_rgb565();
+        let hdr_bg = Rgb { r: 28, g: 38, b: 60 }.to_rgb565();
+        let hdr_fg = Rgb { r: 140, g: 205, b: 255 }.to_rgb565();
+        let sel_bg = Rgb { r: 44, g: 92, b: 168 }.to_rgb565();
+        let sel_fg = Rgb { r: 255, g: 255, b: 255 }.to_rgb565();
+        let tree_fg = Rgb { r: 84, g: 100, b: 126 }.to_rgb565();
+        let sess_fg = Rgb { r: 120, g: 210, b: 255 }.to_rgb565();
+        let tab_fg = Rgb { r: 245, g: 196, b: 105 }.to_rgb565();
+        let split_fg = Rgb { r: 180, g: 155, b: 255 }.to_rgb565();
+        let pane_fg = Rgb { r: 232, g: 238, b: 248 }.to_rgb565();
+        let focus_fg = Rgb { r: 95, g: 230, b: 155 }.to_rgb565();
+        let dim_fg = Rgb { r: 132, g: 146, b: 172 }.to_rgb565();
+        let new_fg = Rgb { r: 120, g: 225, b: 165 }.to_rgb565();
+
+        // Row 0: 8px Header strip (y = 0..8)
+        self.fill_strip(hdr_bg);
+        self.draw_ui_str(header, 3, SCREEN_W - 2, hdr_fg, hdr_bg);
+        sink.push_strip(0, LINE_H as u16, &self.buf);
+
+        // Rows 1..39: 38 visible tree rows (y = 8..312, 8px each).
+        let visible_rows = (SCREEN_H - STATUS_BAR_H - LINE_H) / LINE_H; // 38
+        let selected = if rows.is_empty() {
+            0
+        } else {
+            selected.min(rows.len() - 1)
+        };
+        let scroll = if selected >= visible_rows {
+            selected - visible_rows + 1
+        } else {
+            0
+        };
+
+        for vis_r in 0..visible_rows {
+            let y = (LINE_H + vis_r * LINE_H) as u16;
+            let idx = scroll + vis_r;
+            if let Some(row) = rows.get(idx) {
+                let is_sel = idx == selected;
+                let rbg = if is_sel { sel_bg } else { bg };
+                let branch_col = if is_sel { sel_fg } else { tree_fg };
+                let badge_col = if is_sel { sel_fg } else { dim_fg };
+                self.fill_strip(rbg);
+
+                // Right-aligned badge (counts / active star / flavor + short block id)
+                let badge_w = if row.badge.is_empty() {
+                    0
+                } else {
+                    measure_str_px(&row.badge) + 4
+                };
+                let right_limit = SCREEN_W.saturating_sub(badge_w + 2);
+                if !row.badge.is_empty() && badge_w + 16 < SCREEN_W {
+                    let bx = SCREEN_W - measure_str_px(&row.badge) - 3;
+                    self.draw_ui_str(&row.badge, bx, SCREEN_W - 2, badge_col, rbg);
+                }
+
+                // Fixed 8px-per-depth tree lines so vertical `│` connectors align across rows.
+                let mut x = 2usize;
+                for &cont in &row.ancestor_cont {
+                    if cont && x + 8 <= right_limit {
+                        let g = lookup_glyph('│');
+                        self.draw_bitmap(g.rows, x, CELL_W, branch_col, rbg, false);
+                    }
+                    x += 8;
+                }
+                if row.depth > 0 && x + 8 <= right_limit {
+                    let corner = if row.is_last { '└' } else { '├' };
+                    let g0 = lookup_glyph(corner);
+                    let g1 = lookup_glyph('─');
+                    self.draw_bitmap(g0.rows, x, CELL_W, branch_col, rbg, false);
+                    self.draw_bitmap(g1.rows, x + 4, CELL_W, branch_col, rbg, false);
+                    x += 8;
+                }
+
+                // Fold chevron for expandable nodes (`▾` expanded / `▸` collapsed)
+                if row.has_children && x + 7 <= right_limit {
+                    let chev = if row.collapsed { "▸" } else { "▾" };
+                    let ccol = if is_sel { sel_fg } else { dim_fg };
+                    self.draw_ui_str(chev, x, right_limit, ccol, rbg);
+                    x += 7;
+                }
+
+                // Type badge + label styled by Rex hierarchy level
+                match &row.kind {
+                    PickerRowKind::Session { .. } => {
+                        let fg = if is_sel { sel_fg } else { sess_fg };
+                        let nx = self.draw_ui_str("S", x, right_limit, fg, rbg);
+                        self.draw_ui_str(&row.label, nx + 3, right_limit, fg, rbg);
+                    }
+                    PickerRowKind::Tab { active, .. } => {
+                        let fg = if is_sel { sel_fg } else { tab_fg };
+                        let tag = if *active { "T*" } else { "T" };
+                        let nx = self.draw_ui_str(tag, x, right_limit, fg, rbg);
+                        self.draw_ui_str(&row.label, nx + 3, right_limit, fg, rbg);
+                    }
+                    PickerRowKind::Layer { kind, .. } => {
+                        let fg = if is_sel { sel_fg } else { split_fg };
+                        let tag = if kind == "tiled" { "L" } else { "F" };
+                        let nx = self.draw_ui_str(tag, x, right_limit, fg, rbg);
+                        self.draw_ui_str(&row.label, nx + 3, right_limit, fg, rbg);
+                    }
+                    PickerRowKind::Split { horizontal, .. } => {
+                        let fg = if is_sel { sel_fg } else { split_fg };
+                        let tag = if *horizontal { "H" } else { "V" };
+                        let nx = self.draw_ui_str(tag, x, right_limit, fg, rbg);
+                        self.draw_ui_str(&row.label, nx + 3, right_limit, fg, rbg);
+                    }
+                    PickerRowKind::Pane(pane) => {
+                        let dot_col = if is_sel {
+                            sel_fg
+                        } else if pane.focused {
+                            focus_fg
+                        } else {
+                            dim_fg
+                        };
+                        let text_col = if is_sel { sel_fg } else { pane_fg };
+                        let dot = if pane.focused { "●" } else { "○" };
+                        let nx = self.draw_ui_str(dot, x, right_limit, dot_col, rbg);
+                        self.draw_ui_str(&row.label, nx + 2, right_limit, text_col, rbg);
+                    }
+                    PickerRowKind::Block { .. } => {
+                        let fg = if is_sel { sel_fg } else { dim_fg };
+                        let nx = self.draw_ui_str("·", x, right_limit, fg, rbg);
+                        self.draw_ui_str(&row.label, nx + 2, right_limit, fg, rbg);
+                    }
+                    PickerRowKind::NewShell => {
+                        let fg = if is_sel { sel_fg } else { new_fg };
+                        let prefix = if is_sel { ">" } else { " " };
+                        let nx = self.draw_ui_str(prefix, 2, right_limit, fg, rbg);
+                        self.draw_ui_str(&row.label, nx + 2, right_limit, fg, rbg);
+                    }
+                }
+            } else {
+                self.fill_strip(bg);
+                if vis_r == 2 && !status_msg.is_empty() && rows.len() <= 1 {
                     self.draw_ui_str(status_msg, 6, SCREEN_W - 2, dim_fg, bg);
                 }
             }

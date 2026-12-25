@@ -29,10 +29,11 @@ use pico_rex_core::key::Key;
 use pico_rex_core::protocol::{
     BootstrapPayload, CONTROL_PATH, CONTROL_SUBPROTOCOL, ControlIncoming, DATA_PATH,
     DATA_SUBPROTOCOL, DataConnectPayload, DataConnectResponse, EmptyPayload, PaneEntry,
-    SessionAttachPayload, SessionDisownBlockPayload, SessionOwnBlockPayload, TERMINAL_DATA_REF,
-    TerminalResizeArgs, TerminalResizePayload, TerminalWriteArgs, TerminalWritePayload,
-    decode_control_incoming, decode_data_welcome, encode_control_hello, encode_control_request,
-    encode_data_hello, extract_panes_from_view, parse_session_list, session_create_shell_payload,
+    PickerRowKind, SessionAttachPayload, SessionDisownBlockPayload, SessionNode,
+    SessionOwnBlockPayload, TERMINAL_DATA_REF, TerminalResizeArgs, TerminalResizePayload,
+    TerminalWriteArgs, TerminalWritePayload, TreePickerState, decode_control_incoming,
+    decode_data_welcome, encode_control_hello, encode_control_request, encode_data_hello,
+    extract_panes_from_view, parse_session_list, parse_session_view, session_create_shell_payload,
 };
 use pico_rex_core::psram::{MockPsram, PICOCALC_PSRAM_BYTES, PsramSnapshotCache};
 use pico_rex_core::renderer::{
@@ -515,6 +516,25 @@ impl ControlClient {
         saw
     }
 
+    fn list_all_sessions(&mut self) -> Result<Vec<SessionNode>, String> {
+        let resp = self.call("session.list", &EmptyPayload {})?;
+        let summaries = parse_session_list(&resp);
+        let mut nodes = Vec::new();
+        for s in summaries {
+            if let Ok(view) = self.call(
+                "session.attach",
+                &SessionAttachPayload {
+                    session_id: &s.session_id,
+                },
+            ) {
+                if let Some(node) = parse_session_view(&view) {
+                    nodes.push(node);
+                }
+            }
+        }
+        Ok(nodes)
+    }
+
     fn list_all_panes(&mut self) -> Result<Vec<PaneEntry>, String> {
         let resp = self.call("session.list", &EmptyPayload {})?;
         let sessions = parse_session_list(&resp);
@@ -883,7 +903,6 @@ fn run_smoke_test(ep: &EndpointSpec, ppm_out: Option<&str>) -> Result<(), String
 
 enum AppMode {
     Picker {
-        selected: usize,
         status: String,
     },
     Terminal {
@@ -1204,9 +1223,9 @@ fn run_gui(
     if let Some(ep) = endpoint {
         let ep_label = ep.display_label();
         let mut ctrl = ControlClient::connect(&ep)?;
-        let mut panes = ctrl.list_all_panes()?;
+        let mut tree = TreePickerState::new();
+        tree.set_sessions(ctrl.list_all_sessions()?, None);
         let mut mode = AppMode::Picker {
-            selected: 0,
             status: "Press Enter to create shell".into(),
         };
         let mut need_full = true;
@@ -1216,37 +1235,47 @@ fn run_gui(
             let input_keys = collect_input_keys(&window, chassis.as_mut(), now);
 
             match &mut mode {
-                AppMode::Picker { selected, status } => {
+                AppMode::Picker { status } => {
                     if ctrl.poll_has_events() {
-                        if let Ok(p) = ctrl.list_all_panes() {
-                            panes = p;
-                            *selected = (*selected).min(panes.len());
+                        if let Ok(sessions) = ctrl.list_all_sessions() {
+                            tree.set_sessions(sessions, None);
                             need_full = true;
                         }
                     }
                     for key in input_keys {
                         match key {
-                            Key::Up if *selected > 0 => {
-                                *selected -= 1;
-                                need_full = true;
+                            Key::Up => {
+                                if tree.move_up() {
+                                    need_full = true;
+                                }
                             }
-                            Key::Down if *selected < panes.len() => {
-                                *selected += 1;
-                                need_full = true;
+                            Key::Down => {
+                                if tree.move_down() {
+                                    need_full = true;
+                                }
+                            }
+                            Key::Left => {
+                                if tree.handle_left() {
+                                    need_full = true;
+                                }
+                            }
+                            Key::Right => {
+                                if tree.handle_right() {
+                                    need_full = true;
+                                }
                             }
                             Key::Char('r') | Key::Char('R') => {
-                                match ctrl.list_all_panes() {
-                                    Ok(p) => {
-                                        panes = p;
-                                        *selected = (*selected).min(panes.len());
-                                    }
+                                match ctrl.list_all_sessions() {
+                                    Ok(sessions) => tree.set_sessions(sessions, None),
                                     Err(e) => *status = e,
                                 }
                                 need_full = true;
                             }
                             Key::Char('n') | Key::Char('N') => match ctrl.create_shell_pane() {
                                 Ok(pane) => {
-                                    panes.push(pane.clone());
+                                    if let Ok(sessions) = ctrl.list_all_sessions() {
+                                        tree.set_sessions(sessions, Some(&pane.block_id));
+                                    }
                                     match open_pane_mode(&mut ctrl, &ep, pane) {
                                         Ok(next_mode) => {
                                             mode = next_mode;
@@ -1264,17 +1293,9 @@ fn run_gui(
                                     need_full = true;
                                 }
                             },
-                            Key::Enter => {
-                                let target_pane = if *selected < panes.len() {
-                                    Ok(panes[*selected].clone())
-                                } else {
-                                    ctrl.create_shell_pane().map(|p| {
-                                        panes.push(p.clone());
-                                        p
-                                    })
-                                };
-                                match target_pane {
-                                    Ok(pane) => match open_pane_mode(&mut ctrl, &ep, pane) {
+                            Key::Enter => match tree.selected_row().map(|r| r.kind.clone()) {
+                                Some(PickerRowKind::Pane(pane)) => {
+                                    match open_pane_mode(&mut ctrl, &ep, pane) {
                                         Ok(next_mode) => {
                                             mode = next_mode;
                                             need_full = true;
@@ -1284,30 +1305,59 @@ fn run_gui(
                                             *status = e;
                                             need_full = true;
                                         }
-                                    },
+                                    }
+                                }
+                                Some(PickerRowKind::NewShell) => match ctrl.create_shell_pane() {
+                                    Ok(pane) => {
+                                        if let Ok(sessions) = ctrl.list_all_sessions() {
+                                            tree.set_sessions(sessions, Some(&pane.block_id));
+                                        }
+                                        match open_pane_mode(&mut ctrl, &ep, pane) {
+                                            Ok(next_mode) => {
+                                                mode = next_mode;
+                                                need_full = true;
+                                                break;
+                                            }
+                                            Err(e) => {
+                                                *status = e;
+                                                need_full = true;
+                                            }
+                                        }
+                                    }
                                     Err(e) => {
                                         *status = e;
                                         need_full = true;
                                     }
+                                },
+                                Some(
+                                    PickerRowKind::Session { .. }
+                                    | PickerRowKind::Tab { .. }
+                                    | PickerRowKind::Layer { .. }
+                                    | PickerRowKind::Split { .. },
+                                ) => {
+                                    if tree.toggle_selected_fold() {
+                                        need_full = true;
+                                    }
                                 }
-                            }
+                                _ => {}
+                            },
                             _ => {}
                         }
                     }
 
-                    if let AppMode::Picker { selected, status } = &mode {
+                    if let AppMode::Picker { status } = &mode {
                         if need_full {
-                            renderer.draw_picker(
+                            renderer.draw_tree_picker(
                                 &mut display,
                                 &format!("PICO-REX  {ep_label}"),
                                 status,
-                                &panes,
-                                *selected,
+                                &tree.rows,
+                                tree.selected,
                             );
                             renderer.draw_status_bar(
                                 &mut display,
-                                "Ent:Open/New N:New R:Ref",
-                                &format!("{} panes", panes.len()),
+                                "Ent:Open/Fold ←→:Tree N:New R:Ref",
+                                &format!("{}s {}p", tree.sessions.len(), tree.total_panes()),
                             );
                             need_full = false;
                         }
@@ -1349,19 +1399,11 @@ fn run_gui(
                         // Switch mode first so `DataStreamHandle::drop` closes `/api/data`
                         // immediately before we release ownership or re-open the same pane.
                         mode = AppMode::Picker {
-                            selected: 0,
                             status: "Returned to picker".into(),
                         };
                         let _ = ctrl.disown_block(&leaving_pane);
-                        if let Ok(p) = ctrl.list_all_panes() {
-                            panes = p;
-                        }
-                        let restore_idx = panes
-                            .iter()
-                            .position(|p| p.block_id == leaving_pane.block_id)
-                            .unwrap_or(0);
-                        if let AppMode::Picker { selected, .. } = &mut mode {
-                            *selected = restore_idx;
+                        if let Ok(sessions) = ctrl.list_all_sessions() {
+                            tree.set_sessions(sessions, Some(&leaving_pane.block_id));
                         }
                         need_full = true;
                         continue;
@@ -1408,12 +1450,11 @@ fn run_gui(
                     if let Some(reason) = closed_reason {
                         let leaving_pane = pane.clone();
                         mode = AppMode::Picker {
-                            selected: 0,
                             status: format!("Closed: {reason}"),
                         };
                         let _ = ctrl.disown_block(&leaving_pane);
-                        if let Ok(p) = ctrl.list_all_panes() {
-                            panes = p;
+                        if let Ok(sessions) = ctrl.list_all_sessions() {
+                            tree.set_sessions(sessions, None);
                         }
                         need_full = true;
                         continue;
@@ -1597,12 +1638,41 @@ fn render_demo_chassis_ppm(path: &str, ime_dict: Option<&str>) -> Result<(), Str
     Ok(())
 }
 
+fn render_tree_chassis_ppm(ep: &EndpointSpec, path: &str) -> Result<(), String> {
+    let mut ctrl = ControlClient::connect(ep)?;
+    let mut tree = TreePickerState::new();
+    tree.set_sessions(ctrl.list_all_sessions()?, None);
+
+    let mut display = SimDisplay::new();
+    let mut renderer = StripRenderer::new();
+    renderer.draw_tree_picker(
+        &mut display,
+        &format!("PICO-REX  {}", ep.display_label()),
+        "Press Enter to create shell",
+        &tree.rows,
+        tree.selected,
+    );
+    renderer.draw_status_bar(
+        &mut display,
+        "Ent:Open/Fold ←→:Tree N:New R:Ref",
+        &format!("{}s {}p", tree.sessions.len(), tree.total_panes()),
+    );
+
+    let mut ch = PicoCalcChassis::new();
+    let now = Instant::now();
+    ch.compose(&display.argb, now);
+    ch.save_ppm(path).map_err(|e| format!("save {path}: {e}"))?;
+    println!("[tree-ppm] saved {WIN_W}x{WIN_H} tree picker preview ({} rows) to {path}", tree.rows.len());
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mut url: Option<String> = None;
     let mut smoke_test = false;
     let mut ppm_out: Option<String> = None;
     let mut demo_ppm: Option<String> = None;
+    let mut tree_ppm: Option<String> = None;
     let mut ime_dict: Option<String> = None;
     let mut ime_userdb: Option<PathBuf> = default_userdb_path();
     let mut bare = false;
@@ -1625,6 +1695,10 @@ fn main() {
                 i += 1;
                 demo_ppm = args.get(i).cloned();
             }
+            "--tree-ppm" => {
+                i += 1;
+                tree_ppm = args.get(i).cloned();
+            }
             "--ime-dict" => {
                 i += 1;
                 ime_dict = args.get(i).cloned();
@@ -1639,7 +1713,10 @@ fn main() {
         i += 1;
     }
 
-    let res = if let Some(path) = demo_ppm {
+    let res = if let Some(path) = tree_ppm {
+        let raw = url.unwrap_or_else(|| "local".into());
+        EndpointSpec::parse(&raw).and_then(|ep| render_tree_chassis_ppm(&ep, &path))
+    } else if let Some(path) = demo_ppm {
         render_demo_chassis_ppm(&path, ime_dict.as_deref())
     } else if smoke_test {
         let raw = url.unwrap_or_else(|| "local".into());

@@ -54,10 +54,11 @@ use pico_rex_core::key::Key;
 use pico_rex_core::protocol::{
     BootstrapPayload, CONTROL_PATH, CONTROL_SUBPROTOCOL, ControlIncoming, DATA_PATH,
     DATA_SUBPROTOCOL, DataConnectPayload, DataConnectResponse, EmptyPayload, PaneEntry,
-    SessionAttachPayload, SessionDisownBlockPayload, SessionOwnBlockPayload, TERMINAL_DATA_REF,
-    TerminalResizeArgs, TerminalResizePayload, TerminalWriteArgs, TerminalWritePayload,
-    decode_control_incoming, decode_data_welcome, encode_control_hello, encode_control_request,
-    encode_data_hello, extract_panes_from_view, parse_session_list, session_create_shell_payload,
+    PickerRowKind, SessionAttachPayload, SessionDisownBlockPayload, SessionNode,
+    SessionOwnBlockPayload, TERMINAL_DATA_REF, TerminalResizeArgs, TerminalResizePayload,
+    TerminalWriteArgs, TerminalWritePayload, TreePickerState, decode_control_incoming,
+    decode_data_welcome, encode_control_hello, encode_control_request, encode_data_hello,
+    extract_panes_from_view, parse_session_list, parse_session_view, session_create_shell_payload,
 };
 use pico_rex_core::psram::{PsramSnapshotCache, PsramStore};
 use pico_rex_core::renderer::{CELL_H, CELL_W, StripRenderer, TERM_COLS, TERM_ROWS};
@@ -271,14 +272,14 @@ async fn create_shell_pane<S: Read + Write>(
     new_panes.into_iter().next().ok_or("no pane in new session")
 }
 
-async fn fetch_panes<S: Read + Write>(
+async fn fetch_sessions<S: Read + Write>(
     ws: &mut WsClient<S>,
     next_id: &mut u64,
-) -> Result<Vec<PaneEntry>, &'static str> {
+) -> Result<Vec<SessionNode>, &'static str> {
     let resp = control_rpc(ws, next_id, "session.list", &EmptyPayload {}).await?;
-    let sessions = parse_session_list(&resp);
-    let mut panes = Vec::new();
-    for s in sessions {
+    let summaries = parse_session_list(&resp);
+    let mut nodes = Vec::new();
+    for s in summaries {
         if let Ok(view) = control_rpc(
             ws,
             next_id,
@@ -289,10 +290,12 @@ async fn fetch_panes<S: Read + Write>(
         )
         .await
         {
-            extract_panes_from_view(&view, &mut panes);
+            if let Some(node) = parse_session_view(&view) {
+                nodes.push(node);
+            }
         }
     }
-    Ok(panes)
+    Ok(nodes)
 }
 
 #[allow(async_fn_in_trait)]
@@ -378,110 +381,110 @@ async fn run_rex_session<C, D>(
         return;
     }
 
-    let mut selected: usize = 0;
+    let mut tree = TreePickerState::new();
+    let mut last_block_id: Option<String> = None;
 
     'session: loop {
-        let mut panes = match fetch_panes(&mut ctrl_ws, &mut next_id).await {
-            Ok(p) => p,
+        let sessions = match fetch_sessions(&mut ctrl_ws, &mut next_id).await {
+            Ok(s) => s,
             Err(_) => break 'session,
         };
-        selected = selected.min(panes.len());
+        tree.set_sessions(sessions, last_block_id.as_deref());
 
-        ui.renderer.draw_picker(
+        let bat = ui.kbd.battery_pct().await.unwrap_or(0);
+        ui.renderer.draw_tree_picker(
             ui.display,
             header_label,
             "Press Enter to create shell",
-            &panes,
-            selected,
+            &tree.rows,
+            tree.selected,
         );
-        let bat = ui.kbd.battery_pct().await.unwrap_or(0);
         ui.renderer.draw_status_bar(
             ui.display,
-            "Ent:Open/New N:New R:Ref",
-            &format!("{}p {}%", panes.len(), bat),
+            "Ent:Open/Fold ←→:Tree N:New",
+            &format!("{}s {}p {}%", tree.sessions.len(), tree.total_panes(), bat),
         );
 
         let chosen_pane = loop {
             if let Some(key) = ui.kbd.poll_key().await {
+                let mut redraw = false;
                 match key {
-                    Key::Up if selected > 0 => {
-                        selected -= 1;
-                        ui.renderer.draw_picker(
-                            ui.display,
-                            header_label,
-                            "Press Enter to create shell",
-                            &panes,
-                            selected,
-                        );
-                    }
-                    Key::Down if selected < panes.len() => {
-                        selected += 1;
-                        ui.renderer.draw_picker(
-                            ui.display,
-                            header_label,
-                            "Press Enter to create shell",
-                            &panes,
-                            selected,
-                        );
-                    }
+                    Key::Up => redraw = tree.move_up(),
+                    Key::Down => redraw = tree.move_down(),
+                    Key::Left => redraw = tree.handle_left(),
+                    Key::Right => redraw = tree.handle_right(),
                     Key::Char('r') | Key::Char('R') => {
-                        match fetch_panes(&mut ctrl_ws, &mut next_id).await {
-                            Ok(p) => {
-                                panes = p;
-                                selected = selected.min(panes.len());
+                        match fetch_sessions(&mut ctrl_ws, &mut next_id).await {
+                            Ok(s) => {
+                                tree.set_sessions(s, None);
+                                redraw = true;
                             }
                             Err(_) => break 'session,
                         }
-                        ui.renderer.draw_picker(
-                            ui.display,
-                            header_label,
-                            "Press Enter to create shell",
-                            &panes,
-                            selected,
-                        );
                     }
                     Key::Char('n') | Key::Char('N') => {
                         match create_shell_pane(&mut ctrl_ws, &mut next_id).await {
-                            Ok(p) => {
-                                panes.push(p.clone());
-                                break p;
-                            }
+                            Ok(p) => break p,
                             Err(_) => break 'session,
                         }
                     }
-                    Key::Enter => {
-                        if let Some(p) = panes.get(selected).cloned() {
-                            break p;
-                        }
-                        match create_shell_pane(&mut ctrl_ws, &mut next_id).await {
-                            Ok(p) => {
-                                panes.push(p.clone());
-                                break p;
+                    Key::Enter => match tree.selected_row().map(|r| r.kind.clone()) {
+                        Some(PickerRowKind::Pane(p)) => break p,
+                        Some(PickerRowKind::NewShell) => {
+                            match create_shell_pane(&mut ctrl_ws, &mut next_id).await {
+                                Ok(p) => break p,
+                                Err(_) => break 'session,
                             }
-                            Err(_) => break 'session,
                         }
-                    }
+                        Some(
+                            PickerRowKind::Session { .. }
+                            | PickerRowKind::Tab { .. }
+                            | PickerRowKind::Layer { .. }
+                            | PickerRowKind::Split { .. },
+                        ) => {
+                            redraw = tree.toggle_selected_fold();
+                        }
+                        _ => {}
+                    },
                     _ => {}
+                }
+                if redraw {
+                    ui.renderer.draw_tree_picker(
+                        ui.display,
+                        header_label,
+                        "Press Enter to create shell",
+                        &tree.rows,
+                        tree.selected,
+                    );
+                    ui.renderer.draw_status_bar(
+                        ui.display,
+                        "Ent:Open/Fold ←→:Tree N:New",
+                        &format!("{}s {}p {}%", tree.sessions.len(), tree.total_panes(), bat),
+                    );
                 }
             }
             match ctrl_ws.recv_timeout(Duration::from_millis(15)).await {
                 Ok(Some(WsMessage::Text(txt))) => {
                     if matches!(decode_control_incoming(&txt), Ok(ControlIncoming::Event { .. })) {
-                        match fetch_panes(&mut ctrl_ws, &mut next_id).await {
-                            Ok(p) => {
-                                panes = p;
-                                selected = selected.min(panes.len());
-                                ui.renderer.draw_picker(
+                        match fetch_sessions(&mut ctrl_ws, &mut next_id).await {
+                            Ok(s) => {
+                                tree.set_sessions(s, None);
+                                ui.renderer.draw_tree_picker(
                                     ui.display,
                                     header_label,
                                     "Press Enter to create shell",
-                                    &panes,
-                                    selected,
+                                    &tree.rows,
+                                    tree.selected,
                                 );
                                 ui.renderer.draw_status_bar(
                                     ui.display,
-                                    "Ent:Open/New N:New R:Ref",
-                                    &format!("{}p {}%", panes.len(), bat),
+                                    "Ent:Open/Fold ←→:Tree N:New",
+                                    &format!(
+                                        "{}s {}p {}%",
+                                        tree.sessions.len(),
+                                        tree.total_panes(),
+                                        bat
+                                    ),
                                 );
                             }
                             Err(_) => break 'session,
@@ -492,6 +495,7 @@ async fn run_rex_session<C, D>(
                 Ok(_) => {}
             }
         };
+        last_block_id = Some(chosen_pane.block_id.clone());
 
         // Take block ownership first so Rex applies our 80x39 resize immediately on the PTY.
         let _ = control_rpc(

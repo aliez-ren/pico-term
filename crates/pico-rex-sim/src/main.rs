@@ -1615,7 +1615,7 @@ fn render_demo_chassis_ppm(path: &str, ime_dict: Option<&str>) -> Result<(), Str
     let demo_text = format!(
         "=== \x1b[1;36mpico-rex ({FONT_NAME} {TERM_COLS}x{TERM_ROWS})\x1b[0m ===\r\n\
          Engine: \x1b[1;32mlibghostty-vt 1.1.0\x1b[0m + \x1b[1;33mRime\x1b[0m\r\n\
-         CJK:    \x1b[33m精品点阵9x9/寒蝉7px 顶栏复用{FONT_LINE_H}px\x1b[0m\r\n\
+         CJK:    \x1b[33m精品点阵9x9/寒蝉7px 底栏复用{FONT_LINE_H}px\x1b[0m\r\n\
          Box:    ╭──────────┬──────────╮\r\n\
                  │ PicoCalc │ RP2350 W │\r\n\
                  ╰──────────┴──────────╯\r\n\r\n$ 你好 "

@@ -131,6 +131,7 @@ impl<S: Read + Write> WsClient<S> {
             if n == 0 {
                 return Err(NetError::Handshake);
             }
+            resp_buf.try_reserve(n).map_err(|_| NetError::Handshake)?;
             resp_buf.extend_from_slice(&tmp[..n]);
             match parse_upgrade_response(&resp_buf) {
                 Ok(Some(end)) => break resp_buf[end..].to_vec(),
@@ -141,7 +142,9 @@ impl<S: Read + Write> WsClient<S> {
 
         let mut decoder = WsDecoder::new(max_frame_bytes);
         if !leftover.is_empty() {
-            decoder.push_bytes(&leftover);
+            decoder
+                .try_push_bytes(&leftover)
+                .map_err(|_| NetError::Protocol)?;
         }
 
         Ok(Self {
@@ -171,7 +174,9 @@ impl<S: Read + Write> WsClient<S> {
         if n == 0 {
             return Err(NetError::Io);
         }
-        self.decoder.push_bytes(&tmp[..n]);
+        self.decoder
+            .try_push_bytes(&tmp[..n])
+            .map_err(|_| NetError::Protocol)?;
         Ok(n)
     }
 
@@ -253,7 +258,9 @@ impl<S: Read + Write> WsClient<S> {
             if n == 0 {
                 return Err(NetError::Io);
             }
-            self.decoder.push_bytes(&tmp[..n]);
+            self.decoder
+                .try_push_bytes(&tmp[..n])
+                .map_err(|_| NetError::Protocol)?;
         }
     }
 
@@ -276,7 +283,9 @@ impl<S: Read + Write> WsClient<S> {
         match with_timeout(dur, self.stream.read(&mut tmp)).await {
             Ok(Ok(0)) => Err(NetError::Io),
             Ok(Ok(n)) => {
-                self.decoder.push_bytes(&tmp[..n]);
+                self.decoder
+                    .try_push_bytes(&tmp[..n])
+                    .map_err(|_| NetError::Protocol)?;
                 match self.decoder.next_message() {
                     Ok(Some(WsMessage::Ping(p))) => {
                         let mask = self.next_mask();

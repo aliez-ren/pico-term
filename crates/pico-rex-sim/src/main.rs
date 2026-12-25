@@ -46,7 +46,7 @@ use pico_rex_core::psram::{MockPsram, PICOCALC_PSRAM_BYTES, PsramSnapshotCache, 
 use pico_rex_core::renderer::{
     DisplaySink, SCREEN_H, SCREEN_W, StripRenderer, TERM_COLS, TERM_ROWS,
 };
-use pico_rex_core::snapshot_stream::SnapshotAssembler;
+use pico_rex_core::snapshot_stream::{SnapshotAssembler, SnapshotEvent};
 use pico_rex_core::ws::{
     WsDecoder, WsMessage, build_upgrade_request, encode_binary, encode_close, encode_pong,
     encode_text, parse_upgrade_response,
@@ -755,6 +755,8 @@ fn run_smoke_test(ep: &EndpointSpec, ppm_out: Option<&str>) -> Result<(), String
 
         let mut assembler = SnapshotAssembler::new(4 * 1024 * 1024, Some(0));
         let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ready_term: Option<Terminal> = None;
+        let mut ready_tail = Vec::new();
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -762,11 +764,34 @@ fn run_smoke_test(ep: &EndpointSpec, ppm_out: Option<&str>) -> Result<(), String
             }
             match rx.recv_timeout(remaining) {
                 Ok(DataEvent::Chunk(chunk)) => {
-                    if let Some(res) = assembler
+                    match assembler
                         .push(&chunk)
                         .map_err(|e| format!("snapshot decode: {e:?}"))?
                     {
-                        break (res.terminal, res.tail_vt, res.total_bytes);
+                        Some(SnapshotEvent::Ready {
+                            terminal,
+                            tail_vt,
+                            total_bytes,
+                            history_pending,
+                            ..
+                        }) => {
+                            if !history_pending {
+                                break (terminal, tail_vt, total_bytes);
+                            }
+                            ready_term = Some(terminal);
+                            ready_tail = tail_vt;
+                        }
+                        Some(SnapshotEvent::Finished {
+                            tail_vt,
+                            total_bytes,
+                        }) => {
+                            let term = ready_term
+                                .take()
+                                .ok_or("Finished arrived before Ready")?;
+                            ready_tail.extend_from_slice(&tail_vt);
+                            break (term, ready_tail, total_bytes);
+                        }
+                        None => {}
                     }
                 }
                 Ok(DataEvent::Closed(reason)) => {
@@ -791,10 +816,9 @@ fn run_smoke_test(ep: &EndpointSpec, ppm_out: Option<&str>) -> Result<(), String
             }
             match rx2.recv_timeout(remaining) {
                 Ok(DataEvent::Chunk(chunk)) => {
-                    if assembler2
+                    if let Some(SnapshotEvent::Ready { .. }) = assembler2
                         .push(&chunk)
                         .map_err(|e| format!("reopen snapshot decode: {e:?}"))?
-                        .is_some()
                     {
                         break;
                     }

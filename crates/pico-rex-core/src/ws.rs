@@ -138,6 +138,16 @@ impl WsDecoder {
         self.buf.extend_from_slice(data);
     }
 
+    /// Fallible variant of [`push_bytes`] that returns `Err(WsError::FrameTooLarge)`
+    /// on allocator OOM instead of panicking on memory-constrained microcontrollers.
+    pub fn try_push_bytes(&mut self, data: &[u8]) -> Result<(), WsError> {
+        self.buf
+            .try_reserve(data.len())
+            .map_err(|_| WsError::FrameTooLarge)?;
+        self.buf.extend_from_slice(data);
+        Ok(())
+    }
+
     fn maybe_shrink_buf(&mut self) {
         if self.buf.is_empty() && self.buf.capacity() > 4096 {
             self.buf = Vec::new();
@@ -154,7 +164,11 @@ impl WsDecoder {
                     return Ok(None);
                 }
                 let n = self.buf.len().min(self.stream_bin_remaining);
-                let chunk = self.buf[..n].to_vec();
+                let mut chunk = Vec::new();
+                chunk
+                    .try_reserve_exact(n)
+                    .map_err(|_| WsError::FrameTooLarge)?;
+                chunk.extend_from_slice(&self.buf[..n]);
                 self.buf.drain(..n);
                 self.maybe_shrink_buf();
                 self.stream_bin_remaining -= n;
@@ -258,7 +272,11 @@ impl WsDecoder {
                 return Ok(None);
             }
 
-            let mut payload = self.buf[offset + mask_len..total_len].to_vec();
+            let mut payload = Vec::new();
+            payload
+                .try_reserve_exact(payload_len)
+                .map_err(|_| WsError::FrameTooLarge)?;
+            payload.extend_from_slice(&self.buf[offset + mask_len..total_len]);
             if masked {
                 let mask = [
                     self.buf[offset],
@@ -302,6 +320,9 @@ impl WsDecoder {
                     if self.frag_buf.len().saturating_add(payload.len()) > self.max_frame_bytes {
                         return Err(WsError::FrameTooLarge);
                     }
+                    self.frag_buf
+                        .try_reserve(payload.len())
+                        .map_err(|_| WsError::FrameTooLarge)?;
                     self.frag_buf.extend_from_slice(&payload);
                     if fin {
                         self.frag_opcode = None;

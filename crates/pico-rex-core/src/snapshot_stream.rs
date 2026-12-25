@@ -21,23 +21,50 @@ pub enum SnapshotError {
     Vt(VtError),
 }
 
-pub struct SnapshotResult {
-    pub terminal: Terminal,
-    pub tail_vt: Vec<u8>,
-    /// Raw snapshot bytes (populated only when full-history buffering is enabled).
-    pub snapshot_bytes: Vec<u8>,
-    /// Total snapshot byte count from `GHOSTSNP\x01\x00` through `FINISH`.
-    pub total_bytes: usize,
+/// Incremental events produced by [`SnapshotAssembler::push`].
+pub enum SnapshotEvent {
+    /// Active viewport is decoded and ready to render immediately (`TAG_READY` arrived).
+    ///
+    /// When `history_pending` is `true`, trailing scrollback history records are still
+    /// being streamed and discarded in-place with zero heap allocation; keep feeding
+    /// `/api/data` chunks to [`SnapshotAssembler::push`] until [`SnapshotEvent::Finished`]
+    /// arrives before forwarding live VT bytes to `terminal.vt_write`.
+    Ready {
+        terminal: Terminal,
+        tail_vt: Vec<u8>,
+        /// Raw snapshot bytes (populated only when full-history buffering is enabled).
+        snapshot_bytes: Vec<u8>,
+        /// Bytes processed from `GHOSTSNP\x01\x00` up to this point.
+        total_bytes: usize,
+        /// `true` if `TAG_FINISH` has not arrived yet (still skipping scrollback history).
+        history_pending: bool,
+    },
+    /// `TAG_FINISH` has now arrived; `tail_vt` holds any live VT bytes that followed
+    /// immediately after `TAG_FINISH`.
+    Finished {
+        tail_vt: Vec<u8>,
+        total_bytes: usize,
+    },
+}
+
+fn try_clone_slice(src: &[u8]) -> Result<Vec<u8>, SnapshotError> {
+    if src.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(src.len())
+        .map_err(|_| SnapshotError::TooLarge)?;
+    out.extend_from_slice(src);
+    Ok(out)
 }
 
 enum Phase {
     /// Accumulating records up to `TAG_READY` (if `max_history_pages == Some(0)`)
     /// or `TAG_FINISH` (otherwise).
     Buffering { buf: Vec<u8>, scan: usize },
-    /// Viewport already decoded at `TAG_READY`; skipping history records in-place
-    /// with zero heap allocation until `TAG_FINISH` completes.
+    /// Viewport already decoded and handed to the caller at `TAG_READY`; skipping
+    /// history records in-place with zero heap allocation until `TAG_FINISH` completes.
     SkippingToFinish {
-        terminal: Option<Terminal>,
         hdr: [u8; RECORD_HEADER_LEN],
         hdr_len: usize,
         skip_body: usize,
@@ -64,9 +91,20 @@ impl SnapshotAssembler {
         }
     }
 
+    /// Total snapshot bytes seen so far (useful for progress indication while skipping history).
+    pub fn total_bytes(&self) -> usize {
+        match &self.phase {
+            Phase::Buffering { buf, .. } => buf.len(),
+            Phase::SkippingToFinish { total_bytes, .. } => *total_bytes,
+        }
+    }
+
     /// Feeds the next binary chunk from `/api/data`.
-    /// Returns `Ok(Some(SnapshotResult))` once the FINISH record has arrived and decoded.
-    pub fn push(&mut self, chunk: &[u8]) -> Result<Option<SnapshotResult>, SnapshotError> {
+    ///
+    /// In viewport-only mode (`max_history_pages == Some(0)`), emits [`SnapshotEvent::Ready`]
+    /// as soon as `TAG_READY` arrives (so the terminal renders in ~200ms even for multi-MB
+    /// scrollback panes), followed by [`SnapshotEvent::Finished`] once `TAG_FINISH` passes.
+    pub fn push(&mut self, chunk: &[u8]) -> Result<Option<SnapshotEvent>, SnapshotError> {
         let viewport_only = self.max_history_pages == Some(0);
 
         match &mut self.phase {
@@ -81,6 +119,13 @@ impl SnapshotAssembler {
                 };
                 if buf.len().saturating_add(chunk.len()) > limit {
                     return Err(SnapshotError::TooLarge);
+                }
+                if buf.capacity().saturating_sub(buf.len()) < chunk.len() {
+                    let extra = chunk.len().max(4096).min(limit.saturating_sub(buf.len()));
+                    if buf.try_reserve_exact(extra).is_err() {
+                        buf.try_reserve_exact(chunk.len())
+                            .map_err(|_| SnapshotError::TooLarge)?;
+                    }
                 }
                 buf.extend_from_slice(chunk);
 
@@ -111,32 +156,50 @@ impl SnapshotAssembler {
                         let (terminal, _consumed) =
                             Terminal::from_snapshot(&buf[..end], Some(0))
                                 .map_err(SnapshotError::Vt)?;
-                        let leftover = buf[end..].to_vec();
-                        // Immediately release the ready prefix buffer before skipping history!
+                        let leftover = try_clone_slice(&buf[end..])?;
+                        // Immediately drop `buf` before skipping history records!
                         self.phase = Phase::SkippingToFinish {
-                            terminal: Some(terminal),
                             hdr: [0u8; RECORD_HEADER_LEN],
                             hdr_len: 0,
                             skip_body: 0,
                             finish_seen: false,
                             total_bytes: end,
                         };
-                        return self.skip_to_finish(&leftover);
+                        return match self.skip_to_finish(&leftover)? {
+                            Some(SnapshotEvent::Finished {
+                                tail_vt,
+                                total_bytes,
+                            }) => Ok(Some(SnapshotEvent::Ready {
+                                terminal,
+                                tail_vt,
+                                snapshot_bytes: Vec::new(),
+                                total_bytes,
+                                history_pending: false,
+                            })),
+                            _ => Ok(Some(SnapshotEvent::Ready {
+                                terminal,
+                                tail_vt: Vec::new(),
+                                snapshot_bytes: Vec::new(),
+                                total_bytes: self.total_bytes(),
+                                history_pending: true,
+                            })),
+                        };
                     }
 
                     if tag == TAG_FINISH {
                         let (terminal, _consumed) =
                             Terminal::from_snapshot(&buf[..end], self.max_history_pages)
                                 .map_err(SnapshotError::Vt)?;
-                        let tail_vt = buf[end..].to_vec();
+                        let tail_vt = try_clone_slice(&buf[end..])?;
                         let mut snapshot_bytes = core::mem::take(buf);
                         snapshot_bytes.truncate(end);
                         *scan = 0;
-                        return Ok(Some(SnapshotResult {
+                        return Ok(Some(SnapshotEvent::Ready {
                             terminal,
                             tail_vt,
                             snapshot_bytes,
                             total_bytes: end,
+                            history_pending: false,
                         }));
                     }
                 }
@@ -149,9 +212,8 @@ impl SnapshotAssembler {
         }
     }
 
-    fn skip_to_finish(&mut self, mut slice: &[u8]) -> Result<Option<SnapshotResult>, SnapshotError> {
+    fn skip_to_finish(&mut self, mut slice: &[u8]) -> Result<Option<SnapshotEvent>, SnapshotError> {
         let Phase::SkippingToFinish {
-            terminal,
             hdr,
             hdr_len,
             skip_body,
@@ -172,11 +234,8 @@ impl SnapshotAssembler {
                     return Ok(None);
                 }
                 if *finish_seen {
-                    let term = terminal.take().ok_or(SnapshotError::InvalidEnvelope)?;
-                    return Ok(Some(SnapshotResult {
-                        terminal: term,
-                        tail_vt: slice.to_vec(),
-                        snapshot_bytes: Vec::new(),
+                    return Ok(Some(SnapshotEvent::Finished {
+                        tail_vt: try_clone_slice(slice)?,
                         total_bytes: *total_bytes,
                     }));
                 }
@@ -200,11 +259,8 @@ impl SnapshotAssembler {
                 *skip_body = len;
                 *finish_seen = tag == TAG_FINISH;
                 if *finish_seen && *skip_body == 0 {
-                    let term = terminal.take().ok_or(SnapshotError::InvalidEnvelope)?;
-                    return Ok(Some(SnapshotResult {
-                        terminal: term,
-                        tail_vt: slice.to_vec(),
-                        snapshot_bytes: Vec::new(),
+                    return Ok(Some(SnapshotEvent::Finished {
+                        tail_vt: try_clone_slice(slice)?,
                         total_bytes: *total_bytes,
                     }));
                 }
@@ -219,10 +275,8 @@ mod tests {
 
     #[test]
     fn skip_to_finish_handles_huge_history_with_zero_buffering() {
-        let term = Terminal::new(64, 31).unwrap();
         let mut asm = SnapshotAssembler {
             phase: Phase::SkippingToFinish {
-                terminal: Some(term),
                 hdr: [0u8; RECORD_HEADER_LEN],
                 hdr_len: 0,
                 skip_body: 0,
@@ -244,16 +298,22 @@ mod tests {
         stream.extend_from_slice(&0u32.to_le_bytes());
         stream.extend_from_slice(b"LIVE_VT_TAIL");
 
-        let mut res = None;
+        let mut finished = None;
         for chunk in stream.chunks(137) {
-            if let Some(r) = asm.push(chunk).unwrap() {
-                res = Some(r);
+            if let Some(ev) = asm.push(chunk).unwrap() {
+                finished = Some(ev);
                 break;
             }
         }
-        let res = res.expect("must finish after 256 KiB history");
-        assert_eq!(res.tail_vt, b"LIVE_VT_TAIL");
-        assert!(res.snapshot_bytes.is_empty());
-        assert_eq!(res.total_bytes, 1000 + 10 + 256 * 1024 + 10);
+        match finished.expect("must finish after 256 KiB history") {
+            SnapshotEvent::Finished {
+                tail_vt,
+                total_bytes,
+            } => {
+                assert_eq!(tail_vt, b"LIVE_VT_TAIL");
+                assert_eq!(total_bytes, 1000 + 10 + 256 * 1024 + 10);
+            }
+            SnapshotEvent::Ready { .. } => panic!("expected Finished event"),
+        }
     }
 }

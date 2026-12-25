@@ -1243,7 +1243,7 @@ impl DataOpener for HeapTcpDataOpener {
     type Stream = OwnedTcpSocket;
 
     async fn open_data_ws(&mut self) -> Result<WsClient<Self::Stream>, NetError> {
-        let mut owned = OwnedTcpSocket::new(self.stack);
+        let mut owned = OwnedTcpSocket::try_new(self.stack)?;
         owned.connect(self.endpoint).await?;
         WsClient::connect_stream(
             owned,
@@ -1264,24 +1264,30 @@ impl DataOpener for HeapTcpDataOpener {
 /// Self-contained TCP socket with heap-backed RX/TX buffers for plain TCP fallback.
 struct OwnedTcpSocket {
     sock: TcpSocket<'static>,
-    _rx: alloc::boxed::Box<[u8; 8192]>,
-    _tx: alloc::boxed::Box<[u8; 1024]>,
+    _rx: alloc::boxed::Box<[u8]>,
+    _tx: alloc::boxed::Box<[u8]>,
 }
 
 impl OwnedTcpSocket {
-    fn new(stack: Stack<'static>) -> Self {
-        let mut rx = alloc::boxed::Box::new([0u8; 8192]);
-        let mut tx = alloc::boxed::Box::new([0u8; 1024]);
+    fn try_new(stack: Stack<'static>) -> Result<Self, NetError> {
+        let mut rx_vec = Vec::new();
+        rx_vec.try_reserve_exact(8192).map_err(|_| NetError::Io)?;
+        rx_vec.resize(8192, 0);
+        let mut tx_vec = Vec::new();
+        tx_vec.try_reserve_exact(1024).map_err(|_| NetError::Io)?;
+        tx_vec.resize(1024, 0);
+        let mut rx = rx_vec.into_boxed_slice();
+        let mut tx = tx_vec.into_boxed_slice();
         let rx_slice: &'static mut [u8] =
             unsafe { core::slice::from_raw_parts_mut(rx.as_mut_ptr(), rx.len()) };
         let tx_slice: &'static mut [u8] =
             unsafe { core::slice::from_raw_parts_mut(tx.as_mut_ptr(), tx.len()) };
         let sock = TcpSocket::new(stack, rx_slice, tx_slice);
-        Self {
+        Ok(Self {
             sock,
             _rx: rx,
             _tx: tx,
-        }
+        })
     }
 
     async fn connect(&mut self, endpoint: IpEndpoint) -> Result<(), NetError> {

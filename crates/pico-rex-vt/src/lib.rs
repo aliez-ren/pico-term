@@ -595,5 +595,19 @@ mod tests {
         assert!(first_line.starts_with("Hello PicoCalc!"), "got: {first_line:?}");
         let (live, peak) = memory_stats();
         assert!(live > 0 && peak >= live);
+        drop(rs);
+        drop(term);
+        assert_eq!(memory_stats().0, 0, "Terminal+RenderState drop must free all bytes");
+
+        // Verify repeated open/close cycles never accumulate leaked libghostty-vt memory.
+        for _ in 0..5 {
+            let mut t = Terminal::new(80, 39).expect("create terminal");
+            t.vt_write(b"Cycle test \x1b[38;2;120;200;255mcolor\x1b[0m\r\n");
+            let mut r = RenderState::new().expect("create render state");
+            let _ = r.update(&t).expect("update render state");
+            drop(r);
+            drop(t);
+            assert_eq!(memory_stats().0, 0, "cycle leaked libghostty-vt memory");
+        }
     }
 }

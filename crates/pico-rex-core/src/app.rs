@@ -9,7 +9,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use pico_rex_vt::{DirtyState, RenderState, Terminal, VtError, memory_stats};
+use pico_rex_vt::{DirtyState, RenderState, Rgb, Terminal, VtError, memory_stats};
 use serde_json::Value;
 
 use crate::config::{
@@ -30,7 +30,7 @@ use crate::protocol::{
 };
 use crate::psram::{PsramSnapshotCache, PsramStore};
 use crate::renderer::{CELL_H, CELL_W, DisplaySink, StripRenderer, TERM_COLS, TERM_ROWS};
-use crate::snapshot_stream::{SnapshotAssembler, SnapshotError};
+use crate::snapshot_stream::{SnapshotAssembler, SnapshotError, SnapshotEvent};
 
 /// Result of a non-blocking (or short-timeout) poll on `/api/data`.
 pub enum DataPoll {
@@ -283,13 +283,15 @@ enum AppMode {
         assembler: Option<SnapshotAssembler>,
         term: Option<Terminal>,
         scrollback: Option<PsramScrollback>,
+        loading_idle_ticks: u16,
+        sync_skipped_bytes: usize,
     },
 }
 
 /// Single shared `#![no_std]` application core for PicoCalc `pico-rex`.
 pub struct PicoRexApp<D: DictSource> {
     renderer: StripRenderer,
-    rs: RenderState,
+    rs: Option<RenderState>,
     snap_cache: PsramSnapshotCache,
     ime: PinyinIme<D>,
     tree: TreePickerState,
@@ -302,10 +304,9 @@ pub struct PicoRexApp<D: DictSource> {
 
 impl<D: DictSource> PicoRexApp<D> {
     pub fn new(ime: PinyinIme<D>, cfg: AppConfig) -> Result<Self, ()> {
-        let rs = RenderState::new().map_err(|_| ())?;
         Ok(Self {
             renderer: StripRenderer::new(),
-            rs,
+            rs: None,
             // Lower 3 MiB of PSRAM (`0..3 MiB`): terminal snapshot LRU cache (12 x 256 KiB);
             // `3 MiB..4 MiB`: on-demand Rex server scrollback text buffer;
             // `4 MiB..8 MiB`: TF-card Rime dictionary 4 KiB page cache.
@@ -427,6 +428,18 @@ impl<D: DictSource> PicoRexApp<D> {
         new_panes.into_iter().next().ok_or(())
     }
 
+    /// Immediately drops any active `RenderState`, `Terminal`, `SnapshotAssembler`,
+    /// and `PsramScrollback` so `libghostty-vt` live RAM drops back to 0 bytes before
+    /// opening another pane or switching servers.
+    fn release_terminal_resources(&mut self) {
+        self.rs = None;
+        if matches!(self.mode, AppMode::Terminal { .. }) {
+            self.mode = AppMode::Picker {
+                status: String::new(),
+            };
+        }
+    }
+
     /// Initializes the app directly on the Wi-Fi configuration page (`W`).
     pub fn init_wifi_config<H: PlatformHal>(
         &mut self,
@@ -434,6 +447,7 @@ impl<D: DictSource> PicoRexApp<D> {
         status_msg: impl Into<String>,
         mandatory: bool,
     ) {
+        self.release_terminal_resources();
         self.ime.clear();
         self.ime_bar_dirty = false;
         let cfg = hal.load_config();
@@ -448,6 +462,7 @@ impl<D: DictSource> PicoRexApp<D> {
         status_msg: impl Into<String>,
         mandatory: bool,
     ) {
+        self.release_terminal_resources();
         self.ime.clear();
         self.ime_bar_dirty = false;
         let cfg = hal.load_config();
@@ -490,6 +505,7 @@ impl<D: DictSource> PicoRexApp<D> {
 
     /// Runs `session.bootstrap` once per control connection and loads the initial session tree.
     pub async fn init<H: PlatformHal>(&mut self, hal: &mut H) -> Result<(), ()> {
+        self.release_terminal_resources();
         self.ime.clear();
         self.ime_bar_dirty = false;
         self.mode = AppMode::Picker {
@@ -514,8 +530,13 @@ impl<D: DictSource> PicoRexApp<D> {
 
     /// Cleanly closes any open data stream and returns block ownership to Rex before exit.
     pub async fn shutdown<H: PlatformHal>(&mut self, hal: &mut H) {
-        if let AppMode::Terminal { pane, .. } = &self.mode {
-            let leaving = pane.clone();
+        let leaving = match &self.mode {
+            AppMode::Terminal { pane, .. } => Some(pane.clone()),
+            _ => None,
+        };
+        self.release_terminal_resources();
+        self.tree = TreePickerState::new();
+        if let Some(leaving) = leaving {
             hal.close_data_stream().await;
             let _ = Self::rpc(
                 hal,
@@ -530,6 +551,9 @@ impl<D: DictSource> PicoRexApp<D> {
     }
 
     async fn open_pane<H: PlatformHal>(&mut self, hal: &mut H, pane: PaneEntry) -> Result<(), ()> {
+        // Free any previous RenderState / Terminal BEFORE allocating RPC JSON or snapshots.
+        self.release_terminal_resources();
+
         let open_msg = format!("Opening {}/{}...", pane.session_label, pane.title);
         self.renderer
             .draw_status_bar(hal.display_mut(), &open_msg, "Resize + Ticket");
@@ -590,6 +614,8 @@ impl<D: DictSource> PicoRexApp<D> {
             )),
             term: None,
             scrollback: None,
+            loading_idle_ticks: 0,
+            sync_skipped_bytes: 0,
         };
         self.need_full_redraw = true;
         Ok(())
@@ -602,6 +628,8 @@ impl<D: DictSource> PicoRexApp<D> {
         status: &str,
         restore_selection: bool,
     ) -> bool {
+        // Release Terminal + RenderState FIRST so SRAM is clean before RPCs & fetch_sessions.
+        self.release_terminal_resources();
         self.ime.clear();
         self.ime_bar_dirty = false;
         hal.close_data_stream().await;
@@ -667,8 +695,20 @@ impl<D: DictSource> PicoRexApp<D> {
             Some(f) => format!("F1:List F{f} {}", pane.title),
             None => format!("F1:List | {}", pane.title),
         };
+        let sync_kb = match &self.mode {
+            AppMode::Terminal {
+                assembler: Some(_),
+                term: Some(_),
+                sync_skipped_bytes,
+                ..
+            } => Some(*sync_skipped_bytes / 1024),
+            _ => None,
+        };
         if let Some(view) = self.ime.bar_view() {
             self.renderer.draw_ime_status_bar(hal.display_mut(), &view);
+        } else if let Some(kb) = sync_kb {
+            self.renderer
+                .draw_status_bar(hal.display_mut(), &left, &format!("Sync {kb}K"));
         } else if self.ime.is_enabled() {
             self.renderer.draw_status_bar(
                 hal.display_mut(),
@@ -712,7 +752,8 @@ impl<D: DictSource> PicoRexApp<D> {
             return true;
         }
 
-        // Cleanly close current pane's data stream & disown it before opening target pane.
+        // Release current pane's Terminal + RenderState FIRST, then close stream & disown.
+        self.release_terminal_resources();
         self.ime.clear();
         self.ime_bar_dirty = false;
         hal.close_data_stream().await;
@@ -1312,7 +1353,11 @@ impl<D: DictSource> PicoRexApp<D> {
             ),
             _ => return,
         };
-        let (default_fg, default_bg) = self.rs.default_colors();
+        let (default_fg, default_bg) = self
+            .rs
+            .as_ref()
+            .map(|r| r.default_colors())
+            .unwrap_or((Rgb::WHITE, Rgb::BLACK));
         self.renderer.draw_scrollback(
             hal.display_mut(),
             &ctx_lines,
@@ -1454,6 +1499,7 @@ impl<D: DictSource> PicoRexApp<D> {
 
         // 2. Drain available `/api/data` binary chunks (even while viewing scrollback!)
         let mut close_reason: Option<String> = None;
+        let mut got_chunk = false;
         let max_chunks = if matches!(self.mode, AppMode::Terminal { assembler: Some(_), .. }) {
             64
         } else {
@@ -1473,36 +1519,79 @@ impl<D: DictSource> PicoRexApp<D> {
                     break;
                 }
                 Ok(DataPoll::Chunk(bytes)) => {
+                    got_chunk = true;
                     if let AppMode::Terminal {
                         assembler,
                         term,
                         scrollback,
+                        loading_idle_ticks,
+                        sync_skipped_bytes,
                         ..
                     } = &mut self.mode
                     {
+                        *loading_idle_ticks = 0;
                         if let Some(asm) = assembler.as_mut() {
                             match asm.push(&bytes) {
-                                Ok(Some(res)) => {
-                                    if !res.snapshot_bytes.is_empty()
+                                Ok(Some(SnapshotEvent::Ready {
+                                    mut terminal,
+                                    tail_vt,
+                                    snapshot_bytes,
+                                    total_bytes,
+                                    history_pending,
+                                })) => {
+                                    if !snapshot_bytes.is_empty()
                                         && hal.psram_mut().capacity() > 0
                                     {
                                         let _ = self.snap_cache.put(
                                             hal.psram_mut(),
                                             &pane_clone.block_id,
-                                            &res.snapshot_bytes,
+                                            &snapshot_bytes,
                                         );
                                     }
-                                    let mut t = res.terminal;
-                                    if !res.tail_vt.is_empty() {
-                                        t.vt_write(&res.tail_vt);
+                                    // Normalize terminal to our actual screen dims BEFORE RenderState
+                                    // allocates its row/cell buffers (prevents desktop 134x73 OOM!).
+                                    let _ = terminal.resize(
+                                        TERM_COLS,
+                                        TERM_ROWS,
+                                        CELL_W as u32,
+                                        CELL_H as u32,
+                                    );
+                                    if !tail_vt.is_empty() {
+                                        terminal.vt_write(&tail_vt);
                                     }
-                                    *term = Some(t);
-                                    *assembler = None;
+                                    *term = Some(terminal);
+                                    *sync_skipped_bytes = total_bytes;
+                                    if !history_pending {
+                                        *assembler = None;
+                                    }
                                     if scrollback.is_none() {
                                         self.need_full_redraw = true;
                                     }
                                 }
-                                Ok(None) => {}
+                                Ok(Some(SnapshotEvent::Finished {
+                                    tail_vt,
+                                    total_bytes,
+                                })) => {
+                                    if let Some(t) = term.as_mut() {
+                                        if !tail_vt.is_empty() {
+                                            t.vt_write(&tail_vt);
+                                        }
+                                    }
+                                    *sync_skipped_bytes = total_bytes;
+                                    *assembler = None;
+                                    self.ime_bar_dirty = true;
+                                }
+                                Ok(None) => {
+                                    if term.is_some() {
+                                        let now_bytes = asm.total_bytes();
+                                        if now_bytes / (32 * 1024)
+                                            != *sync_skipped_bytes / (32 * 1024)
+                                        {
+                                            *sync_skipped_bytes = now_bytes;
+                                            self.ime_bar_dirty = true;
+                                        }
+                                    }
+                                }
                                 Err(err) => {
                                     let (live, peak) = memory_stats();
                                     let msg = match err {
@@ -1540,6 +1629,23 @@ impl<D: DictSource> PicoRexApp<D> {
             }
         }
 
+        // Watchdog: if `/api/data` stays completely silent while waiting for `TAG_READY`,
+        // abort back to the picker instead of hanging on "Loading snap..." forever.
+        if close_reason.is_none() && !got_chunk {
+            if let AppMode::Terminal {
+                assembler: Some(_),
+                term: None,
+                loading_idle_ticks,
+                ..
+            } = &mut self.mode
+            {
+                *loading_idle_ticks = loading_idle_ticks.saturating_add(1);
+                if *loading_idle_ticks >= 900 {
+                    close_reason = Some(String::from("Snap: timeout"));
+                }
+            }
+        }
+
         if let Some(reason) = close_reason {
             return self.leave_pane(hal, pane_clone, &reason, false).await;
         }
@@ -1560,21 +1666,41 @@ impl<D: DictSource> PicoRexApp<D> {
         }
 
         let mut redrew_bar = false;
-        let dirty_opt = if let AppMode::Terminal { term: Some(t), .. } = &self.mode {
-            self.rs.update(t).ok()
-        } else {
-            None
-        };
-        if let Some(dirty) = dirty_opt {
-            if self.need_full_redraw || dirty != DirtyState::Clean {
-                let full = self.need_full_redraw || dirty == DirtyState::Full;
-                let _ = self
-                    .renderer
-                    .draw_terminal(hal.display_mut(), &mut self.rs, full);
-                self.draw_term_status_bar(hal, &pane_clone);
-                self.need_full_redraw = false;
-                self.ime_bar_dirty = false;
-                redrew_bar = true;
+        let has_term = matches!(self.mode, AppMode::Terminal { term: Some(_), .. });
+        if has_term {
+            if self.rs.is_none() {
+                match RenderState::new() {
+                    Ok(rs) => self.rs = Some(rs),
+                    Err(e) => {
+                        let (live, peak) = memory_stats();
+                        let msg = format!("RS init: {e:?} ({}K/{}K)", live / 1024, peak / 1024);
+                        return self.leave_pane(hal, pane_clone, &msg, false).await;
+                    }
+                }
+            }
+            let update_res = match (&self.mode, self.rs.as_mut()) {
+                (AppMode::Terminal { term: Some(t), .. }, Some(rs)) => Some(rs.update(t)),
+                _ => None,
+            };
+            match update_res {
+                Some(Ok(dirty)) => {
+                    if self.need_full_redraw || dirty != DirtyState::Clean {
+                        let full = self.need_full_redraw || dirty == DirtyState::Full;
+                        if let Some(rs) = self.rs.as_mut() {
+                            let _ = self.renderer.draw_terminal(hal.display_mut(), rs, full);
+                        }
+                        self.draw_term_status_bar(hal, &pane_clone);
+                        self.need_full_redraw = false;
+                        self.ime_bar_dirty = false;
+                        redrew_bar = true;
+                    }
+                }
+                Some(Err(e)) => {
+                    let (live, peak) = memory_stats();
+                    let msg = format!("RS upd: {e:?} ({}K/{}K)", live / 1024, peak / 1024);
+                    return self.leave_pane(hal, pane_clone, &msg, false).await;
+                }
+                None => {}
             }
         }
         if self.ime_bar_dirty && !redrew_bar {

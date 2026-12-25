@@ -7,3 +7,4 @@ pub mod protocol;
 pub mod psram;
 pub mod renderer;
 pub mod snapshot_stream;
+pub mod ws;

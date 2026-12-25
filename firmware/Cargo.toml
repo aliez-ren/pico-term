@@ -3,13 +3,42 @@ name = "pico-rex-fw"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "RP2350 (Pico 2 W / PicoCalc) firmware for pico-rex"
+description = "RP2350 (Pico 2 W / PicoCalc) Embassy firmware for pico-rex"
 
 [dependencies]
-cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
+cortex-m = "0.7"
 cortex-m-rt = "0.7"
+critical-section = "1.2"
 embedded-alloc = "0.6"
 panic-halt = "1.0"
+static_cell = "2.1"
+fixed = "1.29"
+embedded-io-async = "0.7"
+
+embassy-executor = "0.10"
+embassy-time = "0.5"
+embassy-rp = { version = "0.10", features = [
+    "rp235xa",
+    "time-driver",
+    "critical-section-impl",
+    "binary-info",
+    "executor-thread",
+    "executor-interrupt",
+] }
+embassy-net = { version = "0.9", features = [
+    "proto-ipv4",
+    "tcp",
+    "udp",
+    "dhcpv4",
+    "dns",
+    "medium-ethernet",
+] }
+cyw43 = "0.7"
+cyw43-pio = "0.10"
+
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+
 pico-rex-vt = { path = "../crates/pico-rex-vt" }
 pico-rex-core = { path = "../crates/pico-rex-core" }
 

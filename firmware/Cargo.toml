@@ -46,8 +46,12 @@ embassy-net = { version = "0.9", features = [
 cyw43 = "0.7"
 cyw43-pio = "0.10"
 
-sunset = { git = "https://github.com/mkj/sunset", rev = "5f433a7ab7f44a17cef61fe96c06edee25513e59", default-features = false, features = ["embedded-io", "openssh-key"] }
-sunset-async = { git = "https://github.com/mkj/sunset", rev = "5f433a7ab7f44a17cef61fe96c06edee25513e59", default-features = false }
+# Pinned to `a1e07b5` (just before upstream commit `1c16551`, which introduced a typo
+# `pending_adjust.max(u32::MAX)` instead of `.min(u32::MAX)` in `channel.rs`, causing
+# OpenSSH to drop any channel as soon as >500 bytes are received).
+sunset = { git = "https://github.com/mkj/sunset", rev = "a1e07b5f17852c67c3682232be151611677021df", default-features = false, features = ["embedded-io", "openssh-key"] }
+sunset-async = { git = "https://github.com/mkj/sunset", rev = "a1e07b5f17852c67c3682232be151611677021df", default-features = false }
+ssh-key = { version = "0.7", default-features = false, features = ["sha2"] }
 
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }

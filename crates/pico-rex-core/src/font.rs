@@ -1,28 +1,62 @@
-//! Zero-copy `#![no_std]` font engine built on Warren2060 ChillBitmap 7px
-//! (`13,507` BMP glyphs, strict 8-pixel line height, ~145 KiB in Flash).
+//! Zero-copy `#![no_std]` compile-time selectable bitmap font engine:
+//! - Default (`font-chill7`): Warren2060 **ChillBitmap 7px** (`13,507` BMP glyphs, `4x8` grid,
+//!   strict **8 px** line height -> `80x39` terminal on 320x320, ~145 KiB Flash).
+//! - Optional (`font-boutique9`): scott0107000 **BoutiqueBitmap 9x9** (`13,037` BMP glyphs, `5x10`
+//!   grid, strict **10 px** line height -> `64x31` terminal on 320x320, ~293 KiB Flash).
 //!
-//! Uses ChillBitmap 7px's **native proportional advance widths** for Latin/ASCII
-//! (`2..=6 px`) and exact **`8x8` width for CJK**, paired with pixel-exact **`4x8`**
-//! procedural Box Drawing (`U+2500..=U+257F`), Block Elements (`U+2580..=U+259F`),
-//! Braille Patterns (`U+2800..=U+28FF`), Miscellaneous Technical box/line/dentistry/
-//! scan-line/bracket pieces (`U+2308..=U+230F`, `U+231C..=U+2321`, `U+239B..=U+23CC`,
-//! including `⎿`), vertical bars (`U+2758..=U+275A`, `U+FFE8`), Legacy Computing
-//! sextants/box/block lines (`U+1FB00..=U+1FB3B`, `U+1FB70..=U+1FBAF`), and
-//! handcrafted CLI/TUI/Agent symbols.
+//! Both fonts use their **native proportional advance widths** for Latin/ASCII, exact **`2 * CELL_W`**
+//! width for CJK, and pixel-exact **`CELL_W x LINE_H`** procedural Box Drawing, Block Elements,
+//! Braille, Miscellaneous Technical (`⎿` etc.), Legacy Computing sextants/borders, and TUI icons.
 
+#[cfg(feature = "font-boutique9")]
+pub const FONT_NAME: &str = "BoutiqueBitmap 9x9";
+#[cfg(not(feature = "font-boutique9"))]
+pub const FONT_NAME: &str = "ChillBitmap 7px";
+
+#[cfg(feature = "font-boutique9")]
+pub const FONT_LINE_H: usize = 10;
+#[cfg(not(feature = "font-boutique9"))]
+pub const FONT_LINE_H: usize = 8;
+
+#[cfg(feature = "font-boutique9")]
+pub const FONT_CELL_W: usize = 5;
+#[cfg(not(feature = "font-boutique9"))]
+pub const FONT_CELL_W: usize = 4;
+
+#[cfg(feature = "font-boutique9")]
+pub const FONT_SPACE_ADV: u8 = 4;
+#[cfg(not(feature = "font-boutique9"))]
+pub const FONT_SPACE_ADV: u8 = 3;
+
+pub const FONT_WIDE_W: u8 = (FONT_CELL_W * 2) as u8;
+
+#[cfg(feature = "font-boutique9")]
+const ATLAS: &[u8] = include_bytes!("../assets/boutique_9x9.bin");
+#[cfg(not(feature = "font-boutique9"))]
 const ATLAS: &[u8] = include_bytes!("../assets/chillbitmap_7px.bin");
 
 #[derive(Debug, Clone, Copy)]
 pub struct Glyph {
-    /// Pixel advance width (`2..=8`).
+    /// Pixel advance width (`1..=FONT_WIDE_W`).
     pub advance: u8,
-    /// 8 monochrome scanlines (MSB = leftmost pixel, rows 0..7).
-    pub rows: [u8; 8],
+    /// `FONT_LINE_H` monochrome scanlines (MSB bit 15 = leftmost col 0).
+    pub rows: [u16; FONT_LINE_H],
 }
 
+#[cfg(not(feature = "font-boutique9"))]
 const FALLBACK_GLYPH: Glyph = Glyph {
     advance: 4,
-    rows: [0x00, 0xE0, 0xA0, 0xA0, 0xA0, 0xE0, 0x00, 0x00],
+    rows: [
+        0x0000, 0xE000, 0xA000, 0xA000, 0xA000, 0xE000, 0x0000, 0x0000,
+    ],
+};
+
+#[cfg(feature = "font-boutique9")]
+const FALLBACK_GLYPH: Glyph = Glyph {
+    advance: 5,
+    rows: [
+        0x0000, 0xF000, 0x9000, 0x9000, 0x9000, 0x9000, 0x9000, 0xF000, 0x0000, 0x0000,
+    ],
 };
 
 #[inline]
@@ -30,12 +64,12 @@ fn glyph_count() -> usize {
     u32::from_le_bytes([ATLAS[8], ATLAS[9], ATLAS[10], ATLAS[11]]) as usize
 }
 
-/// Binary-searches the ChillBitmap 7px Flash atlas. Returns `None` if absent.
+/// Binary-searches the compiled Flash bitmap font atlas. Returns `None` if absent.
 fn lookup_atlas(ch: char) -> Option<Glyph> {
     if ch == ' ' {
         return Some(Glyph {
-            advance: 3,
-            rows: [0; 8],
+            advance: FONT_SPACE_ADV,
+            rows: [0; FONT_LINE_H],
         });
     }
     let cp = ch as u32;
@@ -60,21 +94,128 @@ fn lookup_atlas(ch: char) -> Option<Glyph> {
             hi = mid;
         } else {
             let adv = ATLAS[adv_off + mid];
-            let b = bmp_off + mid * 8;
-            let rows = [
-                ATLAS[b],
-                ATLAS[b + 1],
-                ATLAS[b + 2],
-                ATLAS[b + 3],
-                ATLAS[b + 4],
-                ATLAS[b + 5],
-                ATLAS[b + 6],
-                ATLAS[b + 7],
-            ];
-            return Some(Glyph { advance: adv, rows });
+            #[cfg(not(feature = "font-boutique9"))]
+            {
+                let b = bmp_off + mid * 8;
+                let rows = [
+                    (ATLAS[b] as u16) << 8,
+                    (ATLAS[b + 1] as u16) << 8,
+                    (ATLAS[b + 2] as u16) << 8,
+                    (ATLAS[b + 3] as u16) << 8,
+                    (ATLAS[b + 4] as u16) << 8,
+                    (ATLAS[b + 5] as u16) << 8,
+                    (ATLAS[b + 6] as u16) << 8,
+                    (ATLAS[b + 7] as u16) << 8,
+                ];
+                return Some(Glyph { advance: adv, rows });
+            }
+            #[cfg(feature = "font-boutique9")]
+            {
+                let b = bmp_off + mid * 20;
+                let mut rows = [0u16; 10];
+                for r in 0..10 {
+                    let o = b + r * 2;
+                    rows[r] = u16::from_le_bytes([ATLAS[o], ATLAS[o + 1]]);
+                }
+                return Some(Glyph { advance: adv, rows });
+            }
         }
     }
     None
+}
+
+/// Maps a 4x8 procedural graphic bitmap cleanly onto the active `FONT_CELL_W x FONT_LINE_H` grid.
+#[cfg(not(feature = "font-boutique9"))]
+#[inline]
+fn lift_4x8_to_grid(rows: [u8; 8]) -> [u16; FONT_LINE_H] {
+    [
+        (rows[0] as u16) << 8,
+        (rows[1] as u16) << 8,
+        (rows[2] as u16) << 8,
+        (rows[3] as u16) << 8,
+        (rows[4] as u16) << 8,
+        (rows[5] as u16) << 8,
+        (rows[6] as u16) << 8,
+        (rows[7] as u16) << 8,
+    ]
+}
+
+/// Morphologically scales a 4x8 grid graphic to 5x10:
+/// - Horizontal `(b3, b3&b2, b2, b1, b0)` centers the 1px vertical stem at col 2 of 5
+///   while preserving 1px thickness, left/right edges, and continuous box junctions.
+/// - Vertical `[r0, r0&r1, r1, r2, r3, r4, r4&r5, r5, r6, r7]` centers horizontal bars
+///   at row 4, keeps `━` 2px thick (rows 4..=5), `▀`/`▄` exact 5/10 halves, and `⎿` at baseline row 7.
+#[cfg(feature = "font-boutique9")]
+#[inline]
+fn lift_4x8_to_grid(rows: [u8; 8]) -> [u16; FONT_LINE_H] {
+    #[inline]
+    fn h5(b: u8) -> u16 {
+        let b3 = ((b >> 7) & 1) as u16;
+        let b2 = ((b >> 6) & 1) as u16;
+        let b1 = ((b >> 5) & 1) as u16;
+        let b0 = ((b >> 4) & 1) as u16;
+        (b3 << 15) | ((b3 & b2) << 14) | (b2 << 13) | (b1 << 12) | (b0 << 11)
+    }
+    let r = [
+        h5(rows[0]),
+        h5(rows[1]),
+        h5(rows[2]),
+        h5(rows[3]),
+        h5(rows[4]),
+        h5(rows[5]),
+        h5(rows[6]),
+        h5(rows[7]),
+    ];
+    [
+        r[0],
+        r[0] & r[1],
+        r[1],
+        r[2],
+        r[3],
+        r[4],
+        r[4] & r[5],
+        r[5],
+        r[6],
+        r[7],
+    ]
+}
+
+#[cfg(not(feature = "font-boutique9"))]
+#[inline]
+fn lift_symbol_8px(advance: u8, rows: [u8; 8]) -> Glyph {
+    Glyph {
+        advance,
+        rows: [
+            (rows[0] as u16) << 8,
+            (rows[1] as u16) << 8,
+            (rows[2] as u16) << 8,
+            (rows[3] as u16) << 8,
+            (rows[4] as u16) << 8,
+            (rows[5] as u16) << 8,
+            (rows[6] as u16) << 8,
+            (rows[7] as u16) << 8,
+        ],
+    }
+}
+
+#[cfg(feature = "font-boutique9")]
+#[inline]
+fn lift_symbol_8px(advance: u8, rows: [u8; 8]) -> Glyph {
+    Glyph {
+        advance: advance.min(FONT_WIDE_W),
+        rows: [
+            0,
+            (rows[0] as u16) << 8,
+            (rows[1] as u16) << 8,
+            (rows[2] as u16) << 8,
+            (rows[3] as u16) << 8,
+            (rows[4] as u16) << 8,
+            (rows[5] as u16) << 8,
+            (rows[6] as u16) << 8,
+            (rows[7] as u16) << 8,
+            0,
+        ],
+    }
 }
 
 /// Returns true for grid-aligned graphic glyphs (Box Drawing, Block Elements, Braille,
@@ -109,9 +250,27 @@ pub fn is_grid_graphic(ch: char) -> bool {
 /// - Extended Box/Line/Technical Drawing (`U+2308..=U+2310`, `U+2319`, `U+231C..=U+2321`,
 ///   `U+239B..=U+23CC` incl. `⎿`, `U+23D0`, `U+23E4`, `U+2758..=U+275A`, `U+FFE8`)
 /// - Symbols for Legacy Computing (`U+1FB00..=U+1FB3B`, `U+1FB70..=U+1FB92`, `U+1FB94..=U+1FBAF`)
-fn procedural_4x8(ch: char) -> Option<Glyph> {
+fn procedural_grid(ch: char) -> Option<Glyph> {
     let cp = ch as u32;
-    let rows = match cp {
+    #[cfg(feature = "font-boutique9")]
+    if matches!(cp, 0x256D..=0x2573) {
+        // Exact 5x10 rounded corners & diagonals (center cx=2, cy=4)
+        let rows: [u16; 10] = match cp {
+            0x256D => [0, 0, 0, 0, 0x1800, 0x2000, 0x2000, 0x2000, 0x2000, 0x2000], // ╭
+            0x256E => [0, 0, 0, 0, 0xC000, 0x2000, 0x2000, 0x2000, 0x2000, 0x2000], // ╮
+            0x256F => [0x2000, 0x2000, 0x2000, 0x2000, 0xC000, 0, 0, 0, 0, 0],     // ╯
+            0x2570 => [0x2000, 0x2000, 0x2000, 0x2000, 0x1800, 0, 0, 0, 0, 0],     // ╰
+            0x2571 => [0x0800, 0x0800, 0x1000, 0x1000, 0x2000, 0x2000, 0x4000, 0x4000, 0x8000, 0x8000], // ╱
+            0x2572 => [0x8000, 0x8000, 0x4000, 0x4000, 0x2000, 0x2000, 0x1000, 0x1000, 0x0800, 0x0800], // ╲
+            0x2573 => [0x8800, 0x8800, 0x5000, 0x5000, 0x2000, 0x2000, 0x5000, 0x5000, 0x8800, 0x8800], // ╳
+            _ => [0; 10],
+        };
+        return Some(Glyph {
+            advance: FONT_CELL_W as u8,
+            rows,
+        });
+    }
+    let rows_4x8 = match cp {
         0x2580..=0x259F => render_block_element_4x8(cp),
         0x2800..=0x28FF => render_braille_4x8((cp - 0x2800) as u8),
         0x2500..=0x257F => render_box_drawing_4x8(cp),
@@ -127,7 +286,10 @@ fn procedural_4x8(ch: char) -> Option<Glyph> {
         0x1FB70..=0x1FB92 | 0x1FB94..=0x1FBAF => render_legacy_computing_4x8(cp),
         _ => return None,
     };
-    Some(Glyph { advance: 4, rows })
+    Some(Glyph {
+        advance: FONT_CELL_W as u8,
+        rows: lift_4x8_to_grid(rows_4x8),
+    })
 }
 
 /// Renders all 32 Unicode Block Elements (`U+2580..=U+259F`) pixel-exact for a 4x8 cell.
@@ -671,7 +833,7 @@ fn lookup_extra_symbol(ch: char) -> Option<Glyph> {
         '⚠' => (6, [0x00, 0x20, 0x70, 0x50, 0xF8, 0xD8, 0x00, 0x00]),
         'ℹ' => (4, [0x00, 0x40, 0x00, 0xC0, 0x40, 0xE0, 0x00, 0x00]),
 
-        // Powerline essentials (exact 4x8)
+        // Powerline essentials (exact grid-aligned)
         '\u{E0A0}' => (5, [0x00, 0x88, 0x88, 0xF0, 0x80, 0x80, 0x00, 0x00]),
         '\u{E0B0}' => (4, [0x80, 0xC0, 0xE0, 0xF0, 0xF0, 0xE0, 0xC0, 0x80]),
         '\u{E0B1}' => (4, [0x80, 0x40, 0x20, 0x10, 0x10, 0x20, 0x40, 0x80]),
@@ -679,13 +841,19 @@ fn lookup_extra_symbol(ch: char) -> Option<Glyph> {
         '\u{E0B3}' => (4, [0x10, 0x20, 0x40, 0x80, 0x80, 0x40, 0x20, 0x10]),
         _ => return None,
     };
-    Some(Glyph { advance, rows })
+    if matches!(ch, '\u{E0B0}'..='\u{E0B3}') {
+        return Some(Glyph {
+            advance: FONT_CELL_W as u8,
+            rows: lift_4x8_to_grid(rows),
+        });
+    }
+    Some(lift_symbol_8px(advance, rows))
 }
 
-/// Looks up a glyph with its natural ChillBitmap 7px dynamic advance width.
+/// Looks up a glyph with its natural dynamic advance width for the compiled font.
 /// Used identically for both UI text and dynamic-width terminal text runs.
 pub fn lookup_glyph(ch: char) -> Glyph {
-    if let Some(g) = procedural_4x8(ch) {
+    if let Some(g) = procedural_grid(ch) {
         return g;
     }
     if let Some(g) = lookup_atlas(ch) {
@@ -698,25 +866,25 @@ pub fn lookup_glyph(ch: char) -> Glyph {
 }
 
 /// Looks up a glyph for terminal rendering:
-/// - Box Drawing / Block Elements / Braille: exact 4x8 (`advance = 4`)
-/// - Wide (CJK/fullwidth): exact 8x8 (`advance = 8`)
-/// - Latin/ASCII/Symbols: native ChillBitmap 7px dynamic advance width (`2..=8`)
+/// - Box Drawing / Block Elements / Braille: exact `FONT_CELL_W x FONT_LINE_H`
+/// - Wide (CJK/fullwidth): exact `FONT_WIDE_W x FONT_LINE_H` (8x8 or 10x10)
+/// - Latin/ASCII/Symbols: native dynamic proportional advance width
 #[inline]
 pub fn lookup_terminal_glyph(ch: char, is_wide: bool) -> Glyph {
     if ch == ' ' {
         return Glyph {
-            advance: 3,
-            rows: [0; 8],
+            advance: FONT_SPACE_ADV,
+            rows: [0; FONT_LINE_H],
         };
     }
-    if let Some(g) = procedural_4x8(ch) {
+    if let Some(g) = procedural_grid(ch) {
         return g;
     }
     if is_wide {
         let mut g = lookup_atlas(ch)
             .or_else(|| lookup_extra_symbol(ch))
             .unwrap_or(FALLBACK_GLYPH);
-        g.advance = 8;
+        g.advance = FONT_WIDE_W;
         return g;
     }
     if let Some(g) = lookup_atlas(ch) {
@@ -794,14 +962,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn proportional_ascii_8px_cjk_and_tui_symbols() {
-        assert_eq!(lookup_terminal_glyph('i', false).advance, 2);
-        assert_eq!(lookup_terminal_glyph('l', false).advance, 2);
-        assert_eq!(lookup_terminal_glyph('a', false).advance, 4);
-        assert_eq!(lookup_terminal_glyph('A', false).advance, 5);
-        assert_eq!(lookup_terminal_glyph('W', false).advance, 6);
-        assert_eq!(lookup_terminal_glyph('中', true).advance, 8);
-        assert_eq!(lookup_terminal_glyph('▛', false).advance, 4);
+    fn proportional_ascii_wide_cjk_and_tui_symbols() {
+        #[cfg(not(feature = "font-boutique9"))]
+        {
+            assert_eq!(lookup_terminal_glyph('i', false).advance, 2);
+            assert_eq!(lookup_terminal_glyph('l', false).advance, 2);
+            assert_eq!(lookup_terminal_glyph('a', false).advance, 4);
+            assert_eq!(lookup_terminal_glyph('A', false).advance, 5);
+            assert_eq!(lookup_terminal_glyph('W', false).advance, 6);
+            assert_eq!(lookup_terminal_glyph('中', true).advance, 8);
+            assert_eq!(lookup_terminal_glyph('▛', false).advance, 4);
+        }
+        #[cfg(feature = "font-boutique9")]
+        {
+            assert_eq!(lookup_terminal_glyph('i', false).advance, 4);
+            assert_eq!(lookup_terminal_glyph('l', false).advance, 4);
+            assert_eq!(lookup_terminal_glyph('A', false).advance, 6);
+            assert_eq!(lookup_terminal_glyph('W', false).advance, 8);
+            assert_eq!(lookup_terminal_glyph('中', true).advance, 10);
+            assert_eq!(lookup_terminal_glyph('▛', false).advance, 5);
+        }
 
         for ch in [
             '❯', '▛', '▜', '▘', '▝', '▎', '╭', '╯', '⠋', '✓', '✦', '◐', '⏵', '⇡',
@@ -815,20 +995,23 @@ mod tests {
         ] {
             let g = lookup_terminal_glyph(ch, false);
             assert_ne!(g.rows, FALLBACK_GLYPH.rows, "missing glyph for {ch:?}");
-            assert_ne!(g.rows, [0; 8], "blank glyph for {ch:?}");
+            assert_ne!(g.rows, [0; FONT_LINE_H], "blank glyph for {ch:?}");
         }
 
-        // Grid graphics must stay strictly in sync with procedural_4x8 and advance=4
+        // Grid graphics must stay strictly in sync with procedural_grid and advance=FONT_CELL_W
         for cp in (0x2300u32..=0x28FF).chain(0xFFE0..=0xFFEF).chain(0x1FB00..=0x1FBBF) {
             if let Some(ch) = char::from_u32(cp) {
-                let proc = procedural_4x8(ch);
+                let proc = procedural_grid(ch);
                 assert_eq!(
                     is_grid_graphic(ch),
                     proc.is_some(),
-                    "is_grid_graphic/procedural_4x8 mismatch at U+{cp:04X}"
+                    "is_grid_graphic/procedural_grid mismatch at U+{cp:04X}"
                 );
                 if let Some(g) = proc {
-                    assert_eq!(g.advance, 4, "expected 4px grid advance at U+{cp:04X}");
+                    assert_eq!(
+                        g.advance, FONT_CELL_W as u8,
+                        "expected {FONT_CELL_W}px grid advance at U+{cp:04X}"
+                    );
                 }
             }
         }

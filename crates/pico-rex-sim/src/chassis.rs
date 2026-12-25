@@ -14,7 +14,7 @@
 use std::time::{Duration, Instant};
 
 use minifb::{Key as FbKey, MouseButton, MouseMode, Window};
-use pico_rex_core::font::{lookup_glyph, measure_str_px};
+use pico_rex_core::font::{FONT_LINE_H, lookup_glyph, measure_str_px};
 use pico_rex_core::key::Key;
 use pico_rex_core::renderer::{SCREEN_H, SCREEN_W};
 
@@ -757,10 +757,10 @@ fn draw_text_scaled(buf: &mut [u32], text: &str, mut x: i32, y: i32, scale: i32,
     for ch in text.chars() {
         let g = lookup_glyph(ch);
         let adv = g.advance as i32;
-        for row in 0..8 {
+        for row in 0..FONT_LINE_H {
             let bits = g.rows[row];
-            for c in 0..8 {
-                if (bits & (0x80 >> c)) != 0 {
+            for c in 0..16 {
+                if (bits & (0x8000 >> c)) != 0 {
                     for sy in 0..scale {
                         for sx in 0..scale {
                             set_px(buf, x + (c as i32) * scale + sx, y + (row as i32) * scale + sy, col);
@@ -775,14 +775,15 @@ fn draw_text_scaled(buf: &mut [u32], text: &str, mut x: i32, y: i32, scale: i32,
 
 /// Draws vertical text rotated 90° clockwise (like the iconic `PicoCalc` right-bezel logo!).
 fn draw_text_vertical_cw(buf: &mut [u32], text: &str, x: i32, mut y: i32, scale: i32, col: u32) {
+    let max_row = (FONT_LINE_H as i32) - 1;
     for ch in text.chars() {
         let g = lookup_glyph(ch);
         let adv = g.advance as i32;
-        for row in 0..8 {
+        for row in 0..FONT_LINE_H {
             let bits = g.rows[row];
-            for c in 0..8 {
-                if (bits & (0x80 >> c)) != 0 {
-                    let rx = (7 - row as i32) * scale;
+            for c in 0..16 {
+                if (bits & (0x8000 >> c)) != 0 {
+                    let rx = (max_row - row as i32) * scale;
                     let ry = (c as i32) * scale;
                     for sy in 0..scale {
                         for sx in 0..scale {
@@ -808,8 +809,9 @@ fn render_static_shell(buf: &mut [u32]) {
     // 3. Top bezel branding: `clockwork` pill badge on left, `ON/OFF` on right
     fill_round_rect(buf, 26, 7, 118, 17, 8, 0xFFB5BCC2, 0xFF9EA5AC);
     let cw_w = measure_str_px("clockwork") as i32 * 2;
-    draw_text_scaled(buf, "clockwork", 26 + (118 - cw_w) / 2, 9, 2, 0xFF23272B);
-    draw_text_scaled(buf, "ON/OFF", 574, 11, 2, 0xFFC5CCD2);
+    let bezel_y_adj = if FONT_LINE_H >= 10 { -2 } else { 0 };
+    draw_text_scaled(buf, "clockwork", 26 + (118 - cw_w) / 2, 9 + bezel_y_adj, 2, 0xFF23272B);
+    draw_text_scaled(buf, "ON/OFF", 574, 11 + bezel_y_adj, 2, 0xFFC5CCD2);
 
     // 4. Recessed black glass display window (around 640x640 LCD + right branding strip)
     let gx = 18;
@@ -825,7 +827,8 @@ fn render_static_shell(buf: &mut [u32]) {
     fill_circle(buf, strip_cx, 60, 6, 0xFF174A2B); // subtle LED halo
     fill_circle(buf, strip_cx, 60, 4, 0xFF39E078); // bright green LED
     fill_circle(buf, strip_cx - 1, 59, 1, 0xFFA8FFD0); // specular highlight
-    draw_text_vertical_cw(buf, "PicoCalc", strip_cx - 7, 76, 2, 0xFFD4DBE0);
+    let logo_x = strip_cx - (FONT_LINE_H as i32 - 1);
+    draw_text_vertical_cw(buf, "PicoCalc", logo_x, 76, 2, 0xFFD4DBE0);
 
     // 5. Recessed keyboard deck (upper nav/fn + lower QWERTY separated by horizontal groove)
     let dx = 18;
@@ -892,11 +895,13 @@ fn draw_key(buf: &mut [u32], k: &KeyDef, pressed: bool, latched: bool, hovered: 
                 fill_circle(buf, x + w - 10, ky + 6, 2, COL_LEGEND_AMBER);
             } else if k.secondary.is_empty() {
                 // Bold 2x centered legend (falls back to 1x only if text is wider than key)
+                let th1 = FONT_LINE_H as i32 - 1;
+                let th2 = th1 * 2;
                 let tw2 = measure_str_px(k.primary) as i32 * 2;
                 let (sc, tw, th) = if tw2 + 8 <= w {
-                    (2, tw2, 14)
+                    (2, tw2, th2)
                 } else {
-                    (1, measure_str_px(k.primary) as i32, 7)
+                    (1, measure_str_px(k.primary) as i32, th1)
                 };
                 let tx = x + (w - tw) / 2;
                 let ty = ky + (h - th) / 2;
@@ -905,12 +910,14 @@ fn draw_key(buf: &mut [u32], k: &KeyDef, pressed: bool, latched: bool, hovered: 
             } else if h >= 36 {
                 // Tall Enter key: `↵` center + green `Ins` top-right
                 let sw = measure_str_px(k.secondary) as i32;
-                draw_text_scaled(buf, k.secondary, x + w - sw - 6, ky + 5, 1, COL_LEGEND_GREEN);
+                draw_text_scaled(buf, k.secondary, x + w - sw - 6, ky + 4, 1, COL_LEGEND_GREEN);
                 let pw = measure_str_px(k.primary) as i32 * 2;
                 let col = if pressed { 0xFFFFFFFF } else { k.primary_color };
-                draw_text_scaled(buf, k.primary, x + (w - pw) / 2, ky + 19, 2, col);
+                draw_text_scaled(buf, k.primary, x + (w - pw) / 2, ky + 18, 2, col);
             } else {
                 // Dual legend side-by-side: bold 2x when it fits cleanly, else 2x primary + 1x secondary
+                let th1 = FONT_LINE_H as i32 - 1;
+                let th2 = th1 * 2;
                 let pw2 = measure_str_px(k.primary) as i32 * 2;
                 let sw2 = measure_str_px(k.secondary) as i32 * 2;
                 let sw1 = measure_str_px(k.secondary) as i32;
@@ -918,14 +925,14 @@ fn draw_key(buf: &mut [u32], k: &KeyDef, pressed: bool, latched: bool, hovered: 
                 if pw2 + 6 + sw2 + 8 <= w {
                     let total = pw2 + 6 + sw2;
                     let tx = x + (w - total) / 2;
-                    let ty = ky + (h - 14) / 2;
+                    let ty = ky + (h - th2) / 2;
                     draw_text_scaled(buf, k.primary, tx, ty, 2, pcol);
                     draw_text_scaled(buf, k.secondary, tx + pw2 + 6, ty, 2, COL_LEGEND_GREEN);
                 } else {
                     let total = pw2 + 5 + sw1;
                     let tx = x + (w - total) / 2;
-                    draw_text_scaled(buf, k.primary, tx, ky + (h - 14) / 2, 2, pcol);
-                    draw_text_scaled(buf, k.secondary, tx + pw2 + 5, ky + (h - 7) / 2 + 1, 1, COL_LEGEND_GREEN);
+                    draw_text_scaled(buf, k.primary, tx, ky + (h - th2) / 2, 2, pcol);
+                    draw_text_scaled(buf, k.secondary, tx + pw2 + 5, ky + (h - th1) / 2 + 1, 1, COL_LEGEND_GREEN);
                 }
             }
         }

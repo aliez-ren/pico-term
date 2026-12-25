@@ -29,6 +29,7 @@ use minifb::{Key as FbKey, KeyRepeat, Scale, Window, WindowOptions};
 use crate::chassis::{PicoCalcChassis, WIN_H, WIN_W};
 use pico_rex_core::app::{AppConfig, DataPoll, PicoRexApp, PlatformHal};
 use pico_rex_core::config::{PicoConfig, RexServerProfile, WifiAp};
+use pico_rex_core::font::{FONT_LINE_H, FONT_NAME, FONT_WIDE_W};
 use pico_rex_core::ime::{
     BUILTIN_DICT_BYTES, DictSource, ImeAction, PinyinIme, PrdbDict, PsramCachedDict,
     SliceDictSource, UserDb,
@@ -1520,17 +1521,17 @@ fn run_gui(
         let mut ime = ime;
         let mut ime_bar_dirty = false;
         let mut term = Terminal::new(TERM_COLS, TERM_ROWS).map_err(|e| format!("{e:?}"))?;
-        term.vt_write(
-            "=== \x1b[1;36mpico-rex 320x320 Demo (ChillBitmap 7x7)\x1b[0m ===\r\n\
+        let demo_text = format!(
+            "=== \x1b[1;36mpico-rex 320x320 ({FONT_NAME}) \x1b[0m===\r\n\
              Engine: \x1b[1;32mlibghostty-vt 1.1.0\x1b[0m (no_std)\r\n\
-             Layout: 80 cols x 39 rows (dynamic width + 8px CJK @ 8px row)\r\n\
-             Specimen: the quick brown fox jumps over the lazy dog\r\n\
-             CJK:    \x1b[33m寒蝉点阵体_7px 中文8px宽 + 日本語テスト\x1b[0m\r\n\
+             Grid:   {TERM_COLS}x{TERM_ROWS} ({FONT_WIDE_W}px CJK @ {FONT_LINE_H}px row)\r\n\
+             Latin:  the quick brown fox jumps over the lazy dog\r\n\
+             CJK:    \x1b[33m{FONT_NAME} 中文字体 + 日本語テスト\x1b[0m\r\n\
              Box:    ╭──────────┬──────────╮\r\n\
                      │ PicoCalc │ RP2350 W │\r\n\
                      ╰──────────┴──────────╯\r\n\r\n$ "
-                .as_bytes(),
         );
+        term.vt_write(demo_text.as_bytes());
         let mut need_full = true;
         while window.is_open() {
             let now = Instant::now();
@@ -1611,15 +1612,15 @@ fn render_demo_chassis_ppm(path: &str, ime_dict: Option<&str>) -> Result<(), Str
     let mut renderer = StripRenderer::new();
     let mut rs = RenderState::new().map_err(|e| format!("render state: {e:?}"))?;
     let mut term = Terminal::new(TERM_COLS, TERM_ROWS).map_err(|e| format!("{e:?}"))?;
-    term.vt_write(
-        "=== \x1b[1;36mpico-rex 320x320 PicoCalc Simulator\x1b[0m ===\r\n\
-         Engine: \x1b[1;32mlibghostty-vt 1.1.0\x1b[0m + \x1b[1;33mRime rime-ice\x1b[0m\r\n\
-         CJK:    \x1b[33m寒蝉点阵体_7px 中文输入法复用8px顶栏\x1b[0m\r\n\
+    let demo_text = format!(
+        "=== \x1b[1;36mpico-rex ({FONT_NAME} {TERM_COLS}x{TERM_ROWS})\x1b[0m ===\r\n\
+         Engine: \x1b[1;32mlibghostty-vt 1.1.0\x1b[0m + \x1b[1;33mRime\x1b[0m\r\n\
+         CJK:    \x1b[33m精品点阵9x9/寒蝉7px 顶栏复用{FONT_LINE_H}px\x1b[0m\r\n\
          Box:    ╭──────────┬──────────╮\r\n\
                  │ PicoCalc │ RP2350 W │\r\n\
                  ╰──────────┴──────────╯\r\n\r\n$ 你好 "
-            .as_bytes(),
     );
+    term.vt_write(demo_text.as_bytes());
     let _ = rs.update(&term).map_err(|e| format!("{e:?}"))?;
     renderer
         .draw_terminal(&mut display, &mut rs, true)

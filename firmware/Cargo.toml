@@ -5,6 +5,11 @@ edition = "2024"
 license = "MIT"
 description = "RP2350 (Pico 2 W / PicoCalc) Embassy firmware for pico-rex"
 
+[features]
+default = ["font-chill7"]
+font-chill7 = ["pico-rex-core/font-chill7"]
+font-boutique9 = ["pico-rex-core/font-boutique9"]
+
 [dependencies]
 cortex-m = "0.7"
 cortex-m-rt = "0.7"

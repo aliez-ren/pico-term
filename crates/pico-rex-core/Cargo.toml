@@ -5,6 +5,11 @@ edition = "2024"
 license = "MIT"
 description = "no_std Rex client core, protocol codec, PSRAM cache, and 320x320 strip renderer"
 
+[features]
+default = ["font-chill7"]
+font-chill7 = []
+font-boutique9 = []
+
 [dependencies]
 pico-rex-vt = { path = "../pico-rex-vt" }
 base64 = { version = "0.22", default-features = false, features = ["alloc"] }

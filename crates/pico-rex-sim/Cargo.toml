@@ -5,6 +5,11 @@ edition = "2024"
 license = "MIT"
 description = "macOS 320x320 desktop simulator for pico-rex"
 
+[features]
+default = ["font-chill7"]
+font-chill7 = ["pico-rex-core/font-chill7"]
+font-boutique9 = ["pico-rex-core/font-boutique9"]
+
 [dependencies]
 pico-rex-core = { path = "../pico-rex-core" }
 pico-rex-vt = { path = "../pico-rex-vt" }

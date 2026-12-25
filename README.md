@@ -9,7 +9,9 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
   - `rex.control.v1` JSON RPC & `rex.data.terminal.v1` binary handshake codecs
   - Streaming `GHOSTSNP\x01\x00` snapshot assembler
   - Minimal RFC 6455 WebSocket client framing (`ws.rs`)
-  - 320×320 zero-framebuffer RGB565 strip renderer using **ChillBitmap 7x7** (13,507 ASCII/CJK glyphs + procedural 4×8 Box/Block/Braille + TUI symbols, native dynamic width for Latin, exact `8×8` for CJK, strict **8 px** row alignment across `80×39` terminal and all UI rows, 5 KB strip buffer)
+  - 320×320 zero-framebuffer RGB565 strip renderer with compile-time selectable bitmap fonts (adaptive grid & row alignment):
+    - **Default (`font-chill7`)**: **ChillBitmap 7x7** (13,507 glyphs, `4×8` grid, `8×8` CJK, **`80×39`** terminal, 5.0 KiB strip buffer)
+    - **Optional (`font-boutique9`)**: **BoutiqueBitmap 9x9** (13,037 glyphs, `5×10` grid, `10×10` CJK, **`64×31`** terminal, 6.25 KiB strip buffer)
   - Full-Pinyin (全拼) Chinese IME (`ime.rs`) powered by Rime `rime-ice` (`PRDB` v1): built-in ~967 KiB Flash dictionary (7,706 chars + 24,000 top words) + optional TF-card full `rime.bin` (888,253 words) cached in upper 4 MB PSRAM + persistent user frequency DB (`userdb.bin`), reusing the single 8 px top status bar
   - 8 MB PIO PSRAM block store abstraction (lower 4 MB snapshot LRU cache, upper 4 MB IME dictionary page cache)
 - **`crates/pico-rex-sim`**: Native macOS ClockworkPi PicoCalc simulator with matte gunmetal chassis, clickable 67-key keyboard (with sticky modifiers & real-time physical keyboard press highlight), `--bare` raw screen mode, `--smoke-test`, and `--demo`.
@@ -34,8 +36,9 @@ nix develop
 ### 2. Run the macOS 320×320 Simulator
 
 ```sh
-# Offline VT demo
+# Offline VT demo (default ChillBitmap 7x7 -> 80x39; or add `--features font-boutique9` -> 64x31)
 cargo run -p pico-rex-sim -- --demo
+cargo run -p pico-rex-sim --features font-boutique9 -- --url local
 
 # Recommended: connect directly to local Rex Unix socket via `rex __internal dial-stdio`
 # (no `--allow-anonymous`, no open TCP port needed!)
@@ -69,10 +72,14 @@ User phrase frequency is automatically saved to `/PICO-REX/USERDB.BIN` on the TF
 
 ### 3. Build RP2350 `.uf2` Firmware for PicoCalc (Pico 2 W)
 
-No compile-time environment variables are required—Wi-Fi and Rex SSH settings are configured directly on the device and saved to the TF card.
+No compile-time credential environment variables are required—Wi-Fi and Rex server settings are configured directly on the device and saved to the TF card. Choose the bitmap font at compile time:
 
 ```sh
+# Default: ChillBitmap 7x7 (8 px row height -> 80x39 terminal)
 ./scripts/build-uf2.sh
+
+# Optional: BoutiqueBitmap 9x9 (10 px row height -> 64x31 terminal)
+./scripts/build-uf2.sh --font boutique9
 ```
 
 Hold **BOOTSEL** on the Pico 2 W, plug in USB, and copy `pico-rex.uf2` to the `RP2350` mass-storage drive (or flash with `picotool load -f pico-rex.uf2`).

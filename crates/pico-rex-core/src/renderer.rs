@@ -1,15 +1,10 @@
 //! Zero-framebuffer 320x320 RGB565 strip renderer for ClockworkPi PicoCalc.
 //!
-//! Uses Warren2060/ChillBitmap 7px with **every layout row strictly aligned to 8 pixels**:
-//! - Total screen: 320 x 320 = 40 rows x 8 px
-//! - Status bar: 1 row x 8 px at the top (`y = 0..8`)
-//! - Terminal view: **80 cols x 39 rows** at `y = 8..320` (`4 px` base grid; `80 * 4 = 320 px`, `39 * 8 = 312 px`)
-//!   - Latin/ASCII text runs use **ChillBitmap 7px's native dynamic proportional advance widths** (`2..=6 px`)
-//!   - Chinese/Japanese/Fullwidth characters render at exact **`8 x 8` px** (`2 cols * 4 px = 8 px`)
-//!   - Box Drawing, Block Elements, Braille, colored space blocks, and multi-space gaps snap to the
-//!     `4 x 8` column grid so borders, mascots, tables, and right-aligned UI stay aligned
-//! - Picker view: Status bar (8 px) + Header (8 px) + 38 list rows (8 px each)
-//! - Strip buffer: `320 * 8 * 2` bytes = **5 KiB** (zero full framebuffer)
+//! Strictly aligns every layout row to the compiled font's line height:
+//! - Default (`font-chill7`): ChillBitmap 7px, **8 px** line height (`4x8` cell, **40 rows** =
+//!   8 px top status bar + **80x39** terminal, 5.0 KiB strip buffer)
+//! - Optional (`font-boutique9`): BoutiqueBitmap 9x9, **10 px** line height (`5x10` cell, **32 rows** =
+//!   10 px top status bar + **64x31** terminal, 6.25 KiB strip buffer)
 
 use pico_rex_vt::{CursorInfo, CursorShape, RenderState, Rgb, VtError};
 
@@ -19,7 +14,8 @@ use crate::config::{
     WIFI_FIELD_PASS, WifiConfigState,
 };
 use crate::font::{
-    is_grid_graphic, is_wide_char, lookup_glyph, lookup_terminal_glyph, measure_str_px,
+    FONT_CELL_W, FONT_LINE_H, FONT_SPACE_ADV, is_grid_graphic, is_wide_char, lookup_glyph,
+    lookup_terminal_glyph, measure_str_px,
 };
 use crate::ime::ImeBarView;
 use crate::protocol::{PaneEntry, PickerRow, PickerRowKind};
@@ -27,19 +23,24 @@ use crate::protocol::{PaneEntry, PickerRow, PickerRowKind};
 pub const SCREEN_W: usize = 320;
 pub const SCREEN_H: usize = 320;
 
-/// Strict uniform line height across terminal and all UI layouts (40 rows = 320 px).
-pub const LINE_H: usize = 8;
+/// Strict uniform line height across terminal and all UI layouts:
+/// - `font-chill7`: 8 px (40 rows = 320 px)
+/// - `font-boutique9`: 10 px (32 rows = 320 px)
+pub const LINE_H: usize = FONT_LINE_H;
+pub const SCREEN_ROWS: usize = SCREEN_H / LINE_H;
 
-/// Base terminal grid cell size: 80 * 4 = 320 px, 39 * 8 = 312 px, wide CJK = 2 * 4 = 8 px exact.
-pub const CELL_W: usize = 4;
+/// Base terminal grid cell size:
+/// - `font-chill7`: 4x8 -> 80x39 (wide CJK = 8x8)
+/// - `font-boutique9`: 5x10 -> 64x31 (wide CJK = 10x10)
+pub const CELL_W: usize = FONT_CELL_W;
 pub const CELL_H: usize = LINE_H;
 
-/// Single 8-pixel status bar at the very top (`y = 0..8`).
+/// Single status bar at the very top (`y = 0..LINE_H`).
 pub const STATUS_BAR_H: usize = LINE_H;
 pub const STATUS_BAR_Y: usize = 0;
 
-pub const TERM_COLS: u16 = (SCREEN_W / CELL_W) as u16; // 80
-pub const TERM_ROWS: u16 = ((SCREEN_H - STATUS_BAR_H) / CELL_H) as u16; // 39
+pub const TERM_COLS: u16 = (SCREEN_W / CELL_W) as u16;
+pub const TERM_ROWS: u16 = ((SCREEN_H - STATUS_BAR_H) / CELL_H) as u16;
 pub const TERM_ORIGIN_X: usize = 0;
 pub const TERM_ORIGIN_Y: usize = STATUS_BAR_H;
 
@@ -109,10 +110,10 @@ impl StripRenderer {
         }
     }
 
-    /// Blits a glyph of `width` pixels (`1..=8`) at `(px, 0..8)`.
+    /// Blits a glyph of `width` pixels (`1..=16`) at `(px, 0..LINE_H)`.
     fn draw_bitmap(
         &mut self,
-        rows: [u8; 8],
+        rows: [u16; LINE_H],
         px: usize,
         width: usize,
         fg: u16,
@@ -124,7 +125,7 @@ impl StripRenderer {
             let bits = rows[row];
             let base = row * SCREEN_W + px;
             for col in 0..max_w {
-                let on = col < 8 && (bits & (0x80 >> col)) != 0;
+                let on = col < 16 && (bits & (0x8000 >> col)) != 0;
                 let lit = on || (underline && row == LINE_H - 1);
                 self.buf[base + col] = if lit { fg } else { bg };
             }
@@ -211,8 +212,9 @@ impl StripRenderer {
         self.fill_strip(bg);
 
         // Right page arrows (`<` / `>`) reserve
+        let arrow_w = measure_str_px("<").max(measure_str_px(">")).max(5);
         let nav_reserve = if view.has_prev_page || view.has_next_page {
-            13
+            arrow_w * 2 + 3
         } else {
             2
         };
@@ -244,10 +246,16 @@ impl StripRenderer {
         }
 
         if view.has_prev_page {
-            self.draw_ui_str("<", SCREEN_W - 12, SCREEN_W, nav_fg, bg);
+            self.draw_ui_str(
+                "<",
+                SCREEN_W.saturating_sub(arrow_w * 2 + 2),
+                SCREEN_W,
+                nav_fg,
+                bg,
+            );
         }
         if view.has_next_page {
-            self.draw_ui_str(">", SCREEN_W - 6, SCREEN_W, nav_fg, bg);
+            self.draw_ui_str(">", SCREEN_W.saturating_sub(arrow_w + 1), SCREEN_W, nav_fg, bg);
         }
 
         sink.push_strip(STATUS_BAR_Y as u16, STATUS_BAR_H as u16, &self.buf);
@@ -389,30 +397,32 @@ impl StripRenderer {
                     self.draw_ui_str(&row.badge, bx, SCREEN_W - 2, badge_col, rbg);
                 }
 
-                // Fixed 8px-per-depth tree lines so vertical `│` connectors align across rows.
+                // Fixed `2 * CELL_W`-per-depth tree lines so vertical `│` connectors align across rows.
+                let indent_px = CELL_W * 2;
                 let mut x = 2usize;
                 for &cont in &row.ancestor_cont {
-                    if cont && x + 8 <= right_limit {
+                    if cont && x + indent_px <= right_limit {
                         let g = lookup_glyph('│');
                         self.draw_bitmap(g.rows, x, CELL_W, branch_col, rbg, false);
                     }
-                    x += 8;
+                    x += indent_px;
                 }
-                if row.depth > 0 && x + 8 <= right_limit {
+                if row.depth > 0 && x + indent_px <= right_limit {
                     let corner = if row.is_last { '└' } else { '├' };
                     let g0 = lookup_glyph(corner);
                     let g1 = lookup_glyph('─');
                     self.draw_bitmap(g0.rows, x, CELL_W, branch_col, rbg, false);
-                    self.draw_bitmap(g1.rows, x + 4, CELL_W, branch_col, rbg, false);
-                    x += 8;
+                    self.draw_bitmap(g1.rows, x + CELL_W, CELL_W, branch_col, rbg, false);
+                    x += indent_px;
                 }
 
                 // Fold chevron for expandable nodes (`▾` expanded / `▸` collapsed)
-                if row.has_children && x + 7 <= right_limit {
+                let chev_step = measure_str_px("▾").max(6) + 1;
+                if row.has_children && x + chev_step <= right_limit {
                     let chev = if row.collapsed { "▸" } else { "▾" };
                     let ccol = if is_sel { sel_fg } else { dim_fg };
                     self.draw_ui_str(chev, x, right_limit, ccol, rbg);
-                    x += 7;
+                    x += chev_step;
                 }
 
                 // Type badge + label styled by Rex hierarchy level
@@ -616,10 +626,11 @@ impl StripRenderer {
                         span_w = CELL_W;
                         pen_x = CELL_W;
                     } else if space_run == 1 {
-                        // Single space inside a sentence uses ChillBitmap's natural 3px word gap.
+                        // Single space inside a sentence uses the compiled font's natural word gap.
+                        let sp = FONT_SPACE_ADV as usize;
                         draw_x = pen_x;
-                        span_w = 3;
-                        pen_x = (pen_x + 3).min(SCREEN_W);
+                        span_w = sp;
+                        pen_x = (pen_x + sp).min(SCREEN_W);
                     } else {
                         // Multi-space gap (indentation, table columns, right-aligned text):
                         // snap back onto the 4px column grid so columns never drift!
@@ -795,11 +806,13 @@ impl StripRenderer {
         // Row 3: Thin horizontal divider
         self.fill_strip(bg);
         for px in 4..(SCREEN_W - 4) {
-            self.set_px(px, 3, Rgb { r: 42, g: 52, b: 72 }.to_rgb565());
+            self.set_px(px, LINE_H / 2, Rgb { r: 42, g: 52, b: 72 }.to_rgb565());
         }
         sink.push_strip((3 * LINE_H) as u16, LINE_H as u16, &self.buf);
 
         // Rows 4..5: Wi-Fi SSID & Password
+        let colon_x = if LINE_H >= 10 { 80 } else { 74 };
+        let val_x = colon_x + 8;
         for idx in 0..=WIFI_FIELD_PASS {
             let y = ((4 + idx) * LINE_H) as u16;
             let is_sel = state.selected == idx;
@@ -817,8 +830,8 @@ impl StripRenderer {
 
             let marker = if is_edit { "*" } else if is_sel { ">" } else { " " };
             self.draw_ui_str(marker, 2, 12, lfg, rbg);
-            self.draw_ui_str(WIFI_FIELD_LABELS[idx], 10, 74, lfg, rbg);
-            self.draw_ui_str(":", 74, 80, lfg, rbg);
+            self.draw_ui_str(WIFI_FIELD_LABELS[idx], 10, colon_x, lfg, rbg);
+            self.draw_ui_str(":", colon_x, val_x - 2, lfg, rbg);
 
             let raw = state.field_value(idx);
             let display_val: alloc::string::String = if raw.is_empty() && !is_edit {
@@ -835,7 +848,7 @@ impl StripRenderer {
             } else {
                 vfg
             };
-            self.draw_ui_str(&display_val, 82, SCREEN_W - 3, val_col, rbg);
+            self.draw_ui_str(&display_val, val_x, SCREEN_W - 3, val_col, rbg);
             sink.push_strip(y, LINE_H as u16, &self.buf);
         }
 
@@ -880,8 +893,8 @@ impl StripRenderer {
         self.draw_ui_str(ap_hdr, 4, SCREEN_W - 2, dim_fg, bg);
         sink.push_strip((9 * LINE_H) as u16, LINE_H as u16, &self.buf);
 
-        // Rows 10..40: up to 30 visible scanned AP rows
-        let ap_visible = 30usize;
+        // Rows 10..SCREEN_ROWS: scrollable scanned AP rows (30 on 8px, 22 on 10px)
+        let ap_visible = SCREEN_ROWS.saturating_sub(10);
         let ap_sel = state.selected.checked_sub(WIFI_AP_LIST_START);
         let ap_scroll = match ap_sel {
             Some(i) if i >= ap_visible => i - ap_visible + 1,
@@ -978,11 +991,13 @@ impl StripRenderer {
         // Row 3: Thin horizontal divider
         self.fill_strip(bg);
         for px in 4..(SCREEN_W - 4) {
-            self.set_px(px, 3, Rgb { r: 42, g: 52, b: 72 }.to_rgb565());
+            self.set_px(px, LINE_H / 2, Rgb { r: 42, g: 52, b: 72 }.to_rgb565());
         }
         sink.push_strip((3 * LINE_H) as u16, LINE_H as u16, &self.buf);
 
         // Rows 4..7: Alias, Host, SSH User, SSH Pass
+        let colon_x = if LINE_H >= 10 { 80 } else { 74 };
+        let val_x = colon_x + 8;
         for idx in 0..=SRV_FIELD_PASS {
             let y = ((4 + idx) * LINE_H) as u16;
             let is_sel = state.selected == idx;
@@ -1000,8 +1015,8 @@ impl StripRenderer {
 
             let marker = if is_edit { "*" } else if is_sel { ">" } else { " " };
             self.draw_ui_str(marker, 2, 12, lfg, rbg);
-            self.draw_ui_str(SRV_FIELD_LABELS[idx], 10, 74, lfg, rbg);
-            self.draw_ui_str(":", 74, 80, lfg, rbg);
+            self.draw_ui_str(SRV_FIELD_LABELS[idx], 10, colon_x, lfg, rbg);
+            self.draw_ui_str(":", colon_x, val_x - 2, lfg, rbg);
 
             let raw = state.field_value(idx);
             let display_val: alloc::string::String = if raw.is_empty() && !is_edit {
@@ -1023,7 +1038,7 @@ impl StripRenderer {
             } else {
                 vfg
             };
-            self.draw_ui_str(&display_val, 82, SCREEN_W - 3, val_col, rbg);
+            self.draw_ui_str(&display_val, val_x, SCREEN_W - 3, val_col, rbg);
             sink.push_strip(y, LINE_H as u16, &self.buf);
         }
 
@@ -1068,8 +1083,8 @@ impl StripRenderer {
         self.draw_ui_str(list_hdr, 4, SCREEN_W - 2, dim_fg, bg);
         sink.push_strip((11 * LINE_H) as u16, LINE_H as u16, &self.buf);
 
-        // Rows 12..40: up to 28 visible saved server rows
-        let srv_visible = 28usize;
+        // Rows 12..SCREEN_ROWS: scrollable saved server rows (28 on 8px, 20 on 10px)
+        let srv_visible = SCREEN_ROWS.saturating_sub(12);
         let srv_sel = state.selected.checked_sub(SRV_LIST_START);
         let srv_scroll = match srv_sel {
             Some(i) if i >= srv_visible => i - srv_visible + 1,
@@ -1143,19 +1158,19 @@ mod tests {
         renderer.draw_terminal(&mut sink, &mut rs, true).unwrap();
 
         let bar_bg = Rgb { r: 30, g: 50, b: 70 }.to_rgb565();
-        // Bottom scanline (row 7) has no glyph ink for 'h'/'i'; every pixel in 0..32 must be bar_bg!
+        // Bottom scanline has no glyph ink for 'h'/'i'; every pixel in 0..32 must be bar_bg!
         for x in 0..32 {
             assert_eq!(
-                sink.row0[7 * SCREEN_W + x],
+                sink.row0[(LINE_H - 1) * SCREEN_W + x],
                 bar_bg,
                 "unexpected gap pixel at x={x}: got {:#06x}, expected {bar_bg:#06x}",
-                sink.row0[7 * SCREEN_W + x]
+                sink.row0[(LINE_H - 1) * SCREEN_W + x]
             );
         }
     }
 
     #[test]
-    fn ime_status_bar_reuses_top_8px_strip_only() {
+    fn ime_status_bar_reuses_top_strip_only() {
         use crate::ime::{ImeAction, PinyinIme, UserDb};
         use crate::key::Key;
 
@@ -1181,6 +1196,9 @@ mod tests {
             strips: alloc::vec::Vec::new(),
         };
         renderer.draw_ime_status_bar(&mut sink, &view);
-        assert_eq!(sink.strips, alloc::vec![(0, 8, SCREEN_W * 8)]);
+        assert_eq!(
+            sink.strips,
+            alloc::vec![(0, LINE_H as u16, SCREEN_W * LINE_H)]
+        );
     }
 }

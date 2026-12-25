@@ -769,6 +769,12 @@ async fn main(spawner: Spawner) {
                 run_offline_wifi_config(&mut app, &mut hw, "DHCP timeout! Try another Wi-Fi").await;
                 continue;
             }
+
+            // Persist verified Wi-Fi credentials to TF card immediately after DHCP succeeds
+            // (so Wi-Fi is remembered even before any Rex server / SSH connection is configured).
+            if let Some(sd) = sd_storage.as_ref() {
+                let _ = sd.borrow_mut().save_config(&cfg);
+            }
         }
 
         let ip_str = stack

@@ -19,7 +19,7 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
   - SPI1 320×320 ILI9488/ST7365P LCD driver (`GP10–GP15`)
   - STM32F103 I2C1 keyboard & backlight driver (`GP6/GP7`, `0x1F`)
   - PIO1 8 MB APS6404L external PSRAM driver (`GP2/GP3/GP20/GP21`)
-  - SPI0 FAT32 TF-card driver (`GP16–GP19`, `GP22`) for `/PICO-REX/CONFIG.JSON`, optional `/PICO-REX/ID_ED25519`, `/PICO-REX/RIME.BIN`, and `/PICO-REX/USERDB.BIN`
+  - SPI0 FAT32 TF-card driver (`GP16–GP19`, `GP22`) for `/PICO-REX/CONFIG.JSN`, optional `/PICO-REX/SSH.KEY`, `/PICO-REX/RIME.BIN`, and `/PICO-REX/USERDB.BIN`
   - CYW43439 Wi-Fi (`PIO0`, `GP23/GP24/GP25/GP29`) with live AP scanning + DHCPv4 + on-device runtime setup UI (no compile-time credentials)
   - Embedded `#![no_std]` SSH client (`sunset` 0.6.0, Curve25519 + Ed25519 / password) multiplexing `rex __internal dial-stdio` channels (no `--allow-anonymous` or plain HTTP port required), with plain TCP WebSocket fallback
 
@@ -88,5 +88,5 @@ Hold **BOOTSEL** on the Pico 2 W, plug in USB, and copy `pico-rex.uf2` to the `R
 
 - **Wi-Fi (`W`)**: On first boot (or if Wi-Fi fails), PicoCalc opens the **Wi-Fi Configuration** screen. Press **`W`** on the homepage tree at any time to scan nearby APs (`[ Scan Wi-Fi Networks ]`) and join another network.
 - **Rex Server (`C`)**: Press **`C`** on the homepage tree (or automatically when no server is configured yet) to add/edit Rex servers with a custom **Alias**, `Host` (`192.168.1.50` / `192.168.1.50:2222` for SSH, `ws://192.168.1.50:7297` for plain LAN WebSocket, or `local` in simulator), `SSH User`, and `SSH Pass`. Saved servers appear as top-level nodes (`◆` / `◇`) in the homepage tree.
-- Settings are persisted on the FAT32 TF card at `/PICO-REX/CONFIG.JSON` (and `~/.config/pico-rex/config.json` in the macOS simulator).
-- For key-based SSH authentication (instead of SSH password), copy your OpenSSH Ed25519 private key to `/PICO-REX/ID_ED25519` on the TF card.
+- Settings are persisted on the FAT32 TF card at `/PICO-REX/CONFIG.JSN` (strict FAT 8.3 short filename; `~/.config/pico-rex/config.json` in the macOS simulator), immediately after Wi-Fi connects and whenever a server profile is saved.
+- For key-based SSH authentication (instead of SSH password), copy your OpenSSH Ed25519 private key to `/PICO-REX/SSH.KEY` on the TF card.

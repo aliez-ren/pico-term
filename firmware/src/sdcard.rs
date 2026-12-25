@@ -7,7 +7,9 @@
 //! - MOSI (CMD) : GP19 (SPI0 TX)
 //! - CD (Detect): GP22 (active low with pull-up)
 //!
-//! Stores:
+//! Stores (strict FAT32 8.3 short filenames required by `embedded-sdmmc`):
+//! - `/PICO-REX/CONFIG.JSN` (Wi-Fi & Rex server profiles JSON)
+//! - `/PICO-REX/SSH.KEY`    (optional OpenSSH Ed25519 private key)
 //! - `/PICO-REX/RIME.BIN`   (optional full Rime `rime-ice` PRDB v1 dictionary, cached in upper 4 MB PSRAM)
 //! - `/PICO-REX/USERDB.BIN` (persistent user frequency & learned phrases, PRUD v1)
 
@@ -180,21 +182,28 @@ impl SdCardStorage {
         self.write_small_file("USERDB.BIN", data)
     }
 
-    /// Loads `/PICO-REX/CONFIG.JSON` (Wi-Fi & Rex SSH configuration).
+    /// Loads `/PICO-REX/CONFIG.JSN` (strict FAT 8.3 short name; falls back to macOS LFN alias `CONFIG~1.JSO`).
     pub fn load_config(&mut self) -> PicoConfig {
-        let bytes = self.read_small_file("CONFIG.JSON", 8 * 1024);
+        let mut bytes = self.read_small_file("CONFIG.JSN", 8 * 1024);
+        if bytes.is_empty() {
+            bytes = self.read_small_file("CONFIG~1.JSO", 8 * 1024);
+        }
         PicoConfig::from_json_bytes(&bytes)
     }
 
-    /// Saves `/PICO-REX/CONFIG.JSON` (Wi-Fi & Rex SSH configuration).
+    /// Saves `/PICO-REX/CONFIG.JSN` (strict FAT 8.3 short filename).
     pub fn save_config(&mut self, cfg: &PicoConfig) -> bool {
         let bytes = cfg.to_json_bytes();
-        self.write_small_file("CONFIG.JSON", &bytes)
+        self.write_small_file("CONFIG.JSN", &bytes)
     }
 
-    /// Loads optional OpenSSH Ed25519 private key from `/PICO-REX/ID_ED25519`.
+    /// Loads optional OpenSSH Ed25519 private key from `/PICO-REX/SSH.KEY`
+    /// (also checks macOS FAT32 8.3 alias `ID_ED2~1` if user copied `ID_ED25519`).
     pub fn load_ssh_key(&mut self) -> String {
-        let bytes = self.read_small_file("ID_ED25519", 4 * 1024);
+        let mut bytes = self.read_small_file("SSH.KEY", 4 * 1024);
+        if bytes.is_empty() {
+            bytes = self.read_small_file("ID_ED2~1", 4 * 1024);
+        }
         String::from_utf8(bytes).unwrap_or_default()
     }
 

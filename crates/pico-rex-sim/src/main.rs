@@ -6,6 +6,8 @@
 //!   --url ws://127.0.0.1:7297       connect directly via plain TCP WebSocket
 //!   --demo                          offline 320x320 ChillBitmap 7x7 + libghostty-vt demo
 
+mod chassis;
+
 use std::collections::VecDeque;
 use std::env;
 use std::fs::{self, File};
@@ -19,6 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use minifb::{Key as FbKey, KeyRepeat, Scale, Window, WindowOptions};
+use crate::chassis::{PicoCalcChassis, WIN_H, WIN_W};
 use pico_rex_core::ime::{
     BUILTIN_DICT_BYTES, DictSource, ImeAction, PinyinIme, PrdbDict, SliceDictSource, UserDb,
 };
@@ -1021,7 +1024,7 @@ fn draw_term_status_bar<S: DictSource>(
     }
 }
 
-fn translate_key(k: FbKey, ctrl: bool, shift: bool) -> Option<Key> {
+fn translate_key(k: FbKey, ctrl: bool, shift: bool, alt: bool, caps: bool) -> Option<Key> {
     if ctrl {
         let ch = match k {
             FbKey::Space => ' ',
@@ -1065,6 +1068,11 @@ fn translate_key(k: FbKey, ctrl: bool, shift: bool) -> Option<Key> {
         FbKey::F3 => Some(Key::F(3)),
         FbKey::F4 => Some(Key::F(4)),
         FbKey::F5 => Some(Key::F(5)),
+        FbKey::F6 => Some(Key::F(6)),
+        FbKey::F7 => Some(Key::F(7)),
+        FbKey::F8 => Some(Key::F(8)),
+        FbKey::F9 => Some(Key::F(9)),
+        FbKey::F10 => Some(Key::F(10)),
         FbKey::Space => Some(Key::Char(' ')),
         _ => {
             let pair = match k {
@@ -1117,8 +1125,47 @@ fn translate_key(k: FbKey, ctrl: bool, shift: bool) -> Option<Key> {
                 FbKey::Backquote => ('`', '~'),
                 _ => return None,
             };
-            Some(Key::Char(if shift { pair.1 } else { pair.0 }))
+            if alt {
+                return Some(Key::Alt(pair.0));
+            }
+            let is_alpha = pair.0.is_ascii_lowercase();
+            let upper = if is_alpha { shift ^ caps } else { shift };
+            Some(Key::Char(if upper { pair.1 } else { pair.0 }))
         }
+    }
+}
+
+fn collect_input_keys(
+    window: &Window,
+    chassis: Option<&mut PicoCalcChassis>,
+    now: Instant,
+) -> Vec<Key> {
+    let phys_ctrl = window.is_key_down(FbKey::LeftCtrl) || window.is_key_down(FbKey::RightCtrl);
+    let phys_shift = window.is_key_down(FbKey::LeftShift) || window.is_key_down(FbKey::RightShift);
+    let phys_alt = window.is_key_down(FbKey::LeftAlt) || window.is_key_down(FbKey::RightAlt);
+    let pressed = window.get_keys_pressed(KeyRepeat::Yes);
+
+    if let Some(ch) = chassis {
+        ch.sync_physical_keys(window, &pressed, now);
+        let mut keys = ch.handle_mouse(window, phys_ctrl, phys_shift, phys_alt, now);
+        let (eff_ctrl, eff_shift, eff_alt) = ch.effective_modifiers(phys_ctrl, phys_shift, phys_alt);
+        let caps = ch.caps_lock;
+        let mut used_phys = false;
+        for fk in pressed {
+            if let Some(k) = translate_key(fk, eff_ctrl, eff_shift, eff_alt, caps) {
+                keys.push(k);
+                used_phys = true;
+            }
+        }
+        if used_phys {
+            ch.clear_oneshot_modifiers();
+        }
+        keys
+    } else {
+        pressed
+            .into_iter()
+            .filter_map(|fk| translate_key(fk, phys_ctrl, phys_shift, phys_alt, false))
+            .collect()
     }
 }
 
@@ -1126,19 +1173,26 @@ fn run_gui(
     endpoint: Option<EndpointSpec>,
     ime_dict: Option<&str>,
     ime_userdb: Option<PathBuf>,
+    bare: bool,
 ) -> Result<(), String> {
+    let (win_w, win_h, scale) = if bare {
+        (SCREEN_W, SCREEN_H, Scale::X2)
+    } else {
+        (WIN_W, WIN_H, Scale::X1)
+    };
     let mut window = Window::new(
-        "pico-rex simulator (320x320 PicoCalc)",
-        SCREEN_W,
-        SCREEN_H,
+        "pico-rex simulator (ClockworkPi PicoCalc)",
+        win_w,
+        win_h,
         WindowOptions {
-            scale: Scale::X2,
+            scale,
             ..WindowOptions::default()
         },
     )
     .map_err(|e| format!("create window: {e}"))?;
     window.set_target_fps(30);
 
+    let mut chassis = if bare { None } else { Some(PicoCalcChassis::new()) };
     let mut display = SimDisplay::new();
     let mut renderer = StripRenderer::new();
     let mut rs = RenderState::new().map_err(|e| format!("render state: {e:?}"))?;
@@ -1158,11 +1212,8 @@ fn run_gui(
         let mut need_full = true;
 
         while window.is_open() {
-            let ctrl_down =
-                window.is_key_down(FbKey::LeftCtrl) || window.is_key_down(FbKey::RightCtrl);
-            let shift_down =
-                window.is_key_down(FbKey::LeftShift) || window.is_key_down(FbKey::RightShift);
-            let pressed = window.get_keys_pressed(KeyRepeat::Yes);
+            let now = Instant::now();
+            let input_keys = collect_input_keys(&window, chassis.as_mut(), now);
 
             match &mut mode {
                 AppMode::Picker { selected, status } => {
@@ -1173,17 +1224,17 @@ fn run_gui(
                             need_full = true;
                         }
                     }
-                    for k in pressed {
-                        match k {
-                            FbKey::Up if *selected > 0 => {
+                    for key in input_keys {
+                        match key {
+                            Key::Up if *selected > 0 => {
                                 *selected -= 1;
                                 need_full = true;
                             }
-                            FbKey::Down if *selected < panes.len() => {
+                            Key::Down if *selected < panes.len() => {
                                 *selected += 1;
                                 need_full = true;
                             }
-                            FbKey::R => {
+                            Key::Char('r') | Key::Char('R') => {
                                 match ctrl.list_all_panes() {
                                     Ok(p) => {
                                         panes = p;
@@ -1193,7 +1244,7 @@ fn run_gui(
                                 }
                                 need_full = true;
                             }
-                            FbKey::N => match ctrl.create_shell_pane() {
+                            Key::Char('n') | Key::Char('N') => match ctrl.create_shell_pane() {
                                 Ok(pane) => {
                                     panes.push(pane.clone());
                                     match open_pane_mode(&mut ctrl, &ep, pane) {
@@ -1213,7 +1264,7 @@ fn run_gui(
                                     need_full = true;
                                 }
                             },
-                            FbKey::Enter | FbKey::NumPadEnter => {
+                            Key::Enter => {
                                 let target_pane = if *selected < panes.len() {
                                     Ok(panes[*selected].clone())
                                 } else {
@@ -1270,26 +1321,24 @@ fn run_gui(
                     ..
                 } => {
                     let mut back_to_picker = false;
-                    for k in pressed {
-                        if k == FbKey::F1 {
+                    for key in input_keys {
+                        if key == Key::F(1) {
                             back_to_picker = true;
                             break;
                         }
-                        if let Some(key) = translate_key(k, ctrl_down, shift_down) {
-                            match ime.handle_key(key) {
-                                ImeAction::PassThrough => {
-                                    if let Some(seq) = key.to_vt_string() {
-                                        let _ = ctrl.terminal_write(pane, &seq);
-                                    }
+                        match ime.handle_key(key) {
+                            ImeAction::PassThrough => {
+                                if let Some(seq) = key.to_vt_string() {
+                                    let _ = ctrl.terminal_write(pane, &seq);
                                 }
-                                ImeAction::Consumed => {
-                                    ime_bar_dirty = true;
-                                }
-                                ImeAction::Commit(text) => {
-                                    let _ = ctrl.terminal_write(pane, &text);
-                                    flush_userdb_if_dirty(&mut ime, ime_userdb.as_ref());
-                                    ime_bar_dirty = true;
-                                }
+                            }
+                            ImeAction::Consumed => {
+                                ime_bar_dirty = true;
+                            }
+                            ImeAction::Commit(text) => {
+                                let _ = ctrl.terminal_write(pane, &text);
+                                flush_userdb_if_dirty(&mut ime, ime_userdb.as_ref());
+                                ime_bar_dirty = true;
                             }
                         }
                     }
@@ -1409,9 +1458,16 @@ fn run_gui(
                 }
             }
 
-            window
-                .update_with_buffer(&display.argb, SCREEN_W, SCREEN_H)
-                .map_err(|e| format!("window update: {e}"))?;
+            if let Some(ch) = chassis.as_mut() {
+                let frame = ch.compose(&display.argb, now);
+                window
+                    .update_with_buffer(frame, WIN_W, WIN_H)
+                    .map_err(|e| format!("window update: {e}"))?;
+            } else {
+                window
+                    .update_with_buffer(&display.argb, SCREEN_W, SCREEN_H)
+                    .map_err(|e| format!("window update: {e}"))?;
+            }
         }
 
         // Release block ownership when simulator window closes so desktop Rex restores its size.
@@ -1433,30 +1489,26 @@ fn run_gui(
         );
         let mut need_full = true;
         while window.is_open() {
-            let ctrl_down =
-                window.is_key_down(FbKey::LeftCtrl) || window.is_key_down(FbKey::RightCtrl);
-            let shift_down =
-                window.is_key_down(FbKey::LeftShift) || window.is_key_down(FbKey::RightShift);
-            for k in window.get_keys_pressed(KeyRepeat::Yes) {
-                if let Some(key) = translate_key(k, ctrl_down, shift_down) {
-                    match ime.handle_key(key) {
-                        ImeAction::PassThrough => {
-                            if let Some(seq) = key.to_vt_bytes() {
-                                if seq == b"\r" {
-                                    term.vt_write(b"\r\n$ ");
-                                } else {
-                                    term.vt_write(&seq);
-                                }
+            let now = Instant::now();
+            let input_keys = collect_input_keys(&window, chassis.as_mut(), now);
+            for key in input_keys {
+                match ime.handle_key(key) {
+                    ImeAction::PassThrough => {
+                        if let Some(seq) = key.to_vt_bytes() {
+                            if seq == b"\r" {
+                                term.vt_write(b"\r\n$ ");
+                            } else {
+                                term.vt_write(&seq);
                             }
                         }
-                        ImeAction::Consumed => {
-                            ime_bar_dirty = true;
-                        }
-                        ImeAction::Commit(text) => {
-                            term.vt_write(text.as_bytes());
-                            flush_userdb_if_dirty(&mut ime, ime_userdb.as_ref());
-                            ime_bar_dirty = true;
-                        }
+                    }
+                    ImeAction::Consumed => {
+                        ime_bar_dirty = true;
+                    }
+                    ImeAction::Commit(text) => {
+                        term.vt_write(text.as_bytes());
+                        flush_userdb_if_dirty(&mut ime, ime_userdb.as_ref());
+                        ime_bar_dirty = true;
                     }
                 }
             }
@@ -1492,12 +1544,56 @@ fn run_gui(
                 );
                 ime_bar_dirty = false;
             }
-            window
-                .update_with_buffer(&display.argb, SCREEN_W, SCREEN_H)
-                .map_err(|e| format!("window update: {e}"))?;
+            if let Some(ch) = chassis.as_mut() {
+                let frame = ch.compose(&display.argb, now);
+                window
+                    .update_with_buffer(frame, WIN_W, WIN_H)
+                    .map_err(|e| format!("window update: {e}"))?;
+            } else {
+                window
+                    .update_with_buffer(&display.argb, SCREEN_W, SCREEN_H)
+                    .map_err(|e| format!("window update: {e}"))?;
+            }
         }
     }
 
+    Ok(())
+}
+
+fn render_demo_chassis_ppm(path: &str, ime_dict: Option<&str>) -> Result<(), String> {
+    let mut display = SimDisplay::new();
+    let mut renderer = StripRenderer::new();
+    let mut rs = RenderState::new().map_err(|e| format!("render state: {e:?}"))?;
+    let mut term = Terminal::new(TERM_COLS, TERM_ROWS).map_err(|e| format!("{e:?}"))?;
+    term.vt_write(
+        "=== \x1b[1;36mpico-rex 320x320 PicoCalc Simulator\x1b[0m ===\r\n\
+         Engine: \x1b[1;32mlibghostty-vt 1.1.0\x1b[0m + \x1b[1;33mRime rime-ice\x1b[0m\r\n\
+         CJK:    \x1b[33m寒蝉点阵体_7px 中文输入法复用8px底栏\x1b[0m\r\n\
+         Box:    ╭──────────┬──────────╮\r\n\
+                 │ PicoCalc │ RP2350 W │\r\n\
+                 ╰──────────┴──────────╯\r\n\r\n$ 你好 "
+            .as_bytes(),
+    );
+    let _ = rs.update(&term).map_err(|e| format!("{e:?}"))?;
+    renderer
+        .draw_terminal(&mut display, &mut rs, true)
+        .map_err(|e| format!("{e:?}"))?;
+
+    let mut ime = load_sim_ime(ime_dict, None);
+    ime.handle_key(Key::F(2));
+    for c in "zhongwen".chars() {
+        ime.handle_key(Key::Char(c));
+    }
+    let (live, _) = memory_stats();
+    draw_term_status_bar(&mut renderer, &mut display, &ime, "F1:List | demo", live);
+
+    let mut ch = PicoCalcChassis::new();
+    let now = Instant::now();
+    ch.latched_shift = true;
+    ch.flash_key(FbKey::N, now);
+    ch.compose(&display.argb, now);
+    ch.save_ppm(path).map_err(|e| format!("save {path}: {e}"))?;
+    println!("[demo-ppm] saved {WIN_W}x{WIN_H} PicoCalc chassis preview to {path}");
     Ok(())
 }
 
@@ -1506,8 +1602,10 @@ fn main() {
     let mut url: Option<String> = None;
     let mut smoke_test = false;
     let mut ppm_out: Option<String> = None;
+    let mut demo_ppm: Option<String> = None;
     let mut ime_dict: Option<String> = None;
     let mut ime_userdb: Option<PathBuf> = default_userdb_path();
+    let mut bare = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -1518,9 +1616,14 @@ fn main() {
             }
             "--local" => url = Some("local".into()),
             "--smoke-test" => smoke_test = true,
+            "--bare" => bare = true,
             "--ppm" => {
                 i += 1;
                 ppm_out = args.get(i).cloned();
+            }
+            "--demo-ppm" => {
+                i += 1;
+                demo_ppm = args.get(i).cloned();
             }
             "--ime-dict" => {
                 i += 1;
@@ -1536,14 +1639,16 @@ fn main() {
         i += 1;
     }
 
-    let res = if smoke_test {
+    let res = if let Some(path) = demo_ppm {
+        render_demo_chassis_ppm(&path, ime_dict.as_deref())
+    } else if smoke_test {
         let raw = url.unwrap_or_else(|| "local".into());
         EndpointSpec::parse(&raw).and_then(|ep| run_smoke_test(&ep, ppm_out.as_deref()))
     } else {
         match url {
             Some(raw) => EndpointSpec::parse(&raw)
-                .and_then(|ep| run_gui(Some(ep), ime_dict.as_deref(), ime_userdb)),
-            None => run_gui(None, ime_dict.as_deref(), ime_userdb),
+                .and_then(|ep| run_gui(Some(ep), ime_dict.as_deref(), ime_userdb, bare)),
+            None => run_gui(None, ime_dict.as_deref(), ime_userdb, bare),
         }
     };
 

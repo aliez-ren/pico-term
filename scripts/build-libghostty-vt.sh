@@ -32,16 +32,25 @@ patch_freestanding() {
   # On freestanding microcontrollers (RP2350, 520 KiB SRAM, no virtual memory):
   # 1. PageList.zig: preheat=4 x ~400 KiB = 1.6 MiB/screen in physical SRAM -> OOM.
   # 2. page.zig: std_capacity=215x215 (~400 KiB/page) -> compact 80x48 (~36 KiB/page).
-  # 3. snapshot/grid.zig: Remap(u16) allocates 2 x 136 KiB = 272 KiB flat [65536]u16
-  #    arrays per page decode -> replace with AutoHashMapUnmanaged (~1 KiB) on freestanding.
+  # 3. snapshot/grid.zig:
+  #    - Remap(u16) allocates 2 x 136 KiB = 272 KiB flat [65536]u16 arrays per page
+  #      decode -> replace with AutoHashMapUnmanaged (~1 KiB) on freestanding.
+  #    - Add decodeWithSkip(..., skip_rows) so incidental history rows above the active
+  #      viewport inside a desktop server's 200-500 row active page are discarded on the
+  #      wire with 0 bytes of SRAM instead of allocating 200-300 KiB per screen.
+  # 4. snapshot/page.zig & snapshot/screen.zig:
+  #    - Call decoder.setMaxRows(options.rows) on freestanding so each screen's page only
+  #      allocates the tail rows needed to cover the active viewport, and clamp over-
+  #      provisioned desktop capacity hints (styles/hyperlinks/graphemes/strings).
   python3 - \
     "$SRC_DIR/src/terminal/PageList.zig" \
     "$SRC_DIR/src/terminal/page.zig" \
     "$SRC_DIR/src/terminal/snapshot/grid.zig" \
-    "$SRC_DIR/src/terminal/snapshot/page.zig" <<'PY'
+    "$SRC_DIR/src/terminal/snapshot/page.zig" \
+    "$SRC_DIR/src/terminal/snapshot/screen.zig" <<'PY'
 import sys
 
-pl_path, pg_path, grid_path, spg_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+pl_path, pg_path, grid_path, spg_path, scr_path = sys.argv[1:6]
 
 with open(pl_path, "r", encoding="utf-8") as f:
     pl = f.read()
@@ -82,6 +91,8 @@ elif new_pg not in pg:
 
 with open(grid_path, "r", encoding="utf-8") as f:
     gr = f.read()
+gr_changed = False
+
 marker = "fn Remap(comptime Id: type) type {\n    if (@import(\"builtin\").target.os.tag == .freestanding"
 old_gr = "fn Remap(comptime Id: type) type {\n    return struct {"
 new_gr = """fn Remap(comptime Id: type) type {
@@ -123,11 +134,99 @@ if marker not in gr:
     if old_gr not in gr:
         raise SystemExit(f"Expected Remap(Id) not found in {grid_path}")
     gr = gr.replace(old_gr, new_gr, 1)
+    gr_changed = True
+
+old_gdec = """pub fn decode(
+    page: *TerminalPage,
+    reader: *std.Io.Reader,
+    style_remap: *const StyleRemap,
+    hyperlink_remap: *const HyperlinkRemap,
+) DecodeError!void {
+    for (0..page.size.rows) |y| {"""
+new_gdec = """pub fn decode(
+    page: *TerminalPage,
+    reader: *std.Io.Reader,
+    style_remap: *const StyleRemap,
+    hyperlink_remap: *const HyperlinkRemap,
+) DecodeError!void {
+    return decodeWithSkip(page, reader, style_remap, hyperlink_remap, 0);
+}
+
+pub fn decodeWithSkip(
+    page: *TerminalPage,
+    reader: *std.Io.Reader,
+    style_remap: *const StyleRemap,
+    hyperlink_remap: *const HyperlinkRemap,
+    skip_rows: u16,
+) DecodeError!void {
+    for (0..skip_rows) |_| {
+        var row_header_bytes: [3]u8 = undefined;
+        if (reader.bufferedLen() >= 3) {
+            row_header_bytes = reader.buffered()[0..3].*;
+            reader.toss(3);
+        } else {
+            try reader.readSliceAll(&row_header_bytes);
+        }
+        const row_header: Row = @bitCast(row_header_bytes[0]);
+        const count = std.mem.readInt(u16, row_header_bytes[1..3], .little);
+        if (count > page.size.cols) return error.InvalidRowCellCount;
+        if (count > 0) {
+            try reader.discardAll(@as(usize, count) * row_header.cell_width.size());
+        }
+    }
+
+    for (0..page.size.rows) |y| {"""
+if "pub fn decodeWithSkip(" not in gr:
+    if old_gdec not in gr:
+        raise SystemExit(f"Expected grid.decode signature not found in {grid_path}")
+    gr = gr.replace(old_gdec, new_gdec, 1)
+    gr_changed = True
+
+old_gcall = "    try decodeGraphemes(page, reader);"
+new_gcall = "    try decodeGraphemes(page, reader, skip_rows);"
+if new_gcall not in gr:
+    if old_gcall not in gr:
+        raise SystemExit(f"Expected decodeGraphemes call not found in {grid_path}")
+    gr = gr.replace(old_gcall, new_gcall, 1)
+    gr_changed = True
+
+old_gfn = """fn decodeGraphemes(
+    page: *TerminalPage,
+    reader: *std.Io.Reader,
+) DecodeError!void {"""
+new_gfn = """fn decodeGraphemes(
+    page: *TerminalPage,
+    reader: *std.Io.Reader,
+    skip_rows: u16,
+) DecodeError!void {"""
+if new_gfn not in gr:
+    if old_gfn not in gr:
+        raise SystemExit(f"Expected decodeGraphemes fn not found in {grid_path}")
+    gr = gr.replace(old_gfn, new_gfn, 1)
+    gr_changed = True
+
+old_gy = """            if (y >= page.size.rows or x >= page.size.cols) {
+                break :target null;
+            }
+            const row = page.getRow(y);"""
+new_gy = """            if (y < skip_rows or y - skip_rows >= page.size.rows or x >= page.size.cols) {
+                break :target null;
+            }
+            const row = page.getRow(y - skip_rows);"""
+if new_gy not in gr:
+    if old_gy not in gr:
+        raise SystemExit(f"Expected decodeGraphemes y bounds check not found in {grid_path}")
+    gr = gr.replace(old_gy, new_gy, 1)
+    gr_changed = True
+
+if gr_changed:
     with open(grid_path, "w", encoding="utf-8") as f:
         f.write(gr)
 
 with open(spg_path, "r", encoding="utf-8") as f:
     spg = f.read()
+spg_changed = False
+
 old_rel = """    var style_it = style_remap.seen.iterator(.{});
     while (style_it.next()) |encoded_id| {
         const id = style_remap.entries[encoded_id];
@@ -166,10 +265,262 @@ new_rel = """    if (@hasField(@TypeOf(style_remap), "map")) {
     }"""
 if old_rel in spg:
     spg = spg.replace(old_rel, new_rel, 1)
-    with open(spg_path, "w", encoding="utf-8") as f:
-        f.write(spg)
+    spg_changed = True
 elif new_rel not in spg:
     raise SystemExit(f"Expected remap release loop not found in {spg_path}")
+
+old_dec_struct = """pub const Decoder = struct {
+    record_reader: record.Reader,
+    header: Header,"""
+new_dec_struct = """pub const Decoder = struct {
+    record_reader: record.Reader,
+    header: Header,
+    skip_rows: u16 = 0,"""
+if "skip_rows: u16 = 0," not in spg:
+    if old_dec_struct not in spg:
+        raise SystemExit(f"Expected page.Decoder struct not found in {spg_path}")
+    spg = spg.replace(old_dec_struct, new_dec_struct, 1)
+    spg_changed = True
+
+old_dec_init = """        self.header = try Header.decode(self.record_reader.payloadReader());
+        _ = try self.header.pageCapacity();
+    }
+
+    /// Return the exact native capacity advertised by the PAGE header.
+    /// This is the smallest capacity `decode` accepts.
+    pub fn capacity(self: *const Decoder) TerminalPageCapacity {
+        return self.header.pageCapacity() catch unreachable;
+    }"""
+new_dec_init = """        self.skip_rows = 0;
+        self.header = try Header.decode(self.record_reader.payloadReader());
+        _ = try self.header.pageCapacity();
+    }
+
+    /// Keep only the final `max_rows` rows of this page, discarding any older
+    /// incidental history prefix directly on the wire to save SRAM.
+    pub fn setMaxRows(self: *Decoder, max_rows: u16) void {
+        if (max_rows > 0 and self.header.rows > max_rows) {
+            self.skip_rows = self.header.rows - max_rows;
+        } else {
+            self.skip_rows = 0;
+        }
+    }
+
+    /// Return the exact native capacity advertised by the PAGE header.
+    /// This is the smallest capacity `decode` accepts.
+    pub fn capacity(self: *const Decoder) TerminalPageCapacity {
+        return self.header.pageCapacityWithRows(self.header.rows - self.skip_rows) catch unreachable;
+    }"""
+if "pub fn setMaxRows(" not in spg:
+    if old_dec_init not in spg:
+        raise SystemExit(f"Expected page.Decoder.init/capacity not found in {spg_path}")
+    spg = spg.replace(old_dec_init, new_dec_init, 1)
+    spg_changed = True
+
+old_dec_size = """        destination.size = .{
+            .cols = self.header.columns,
+            .rows = self.header.rows,
+        };"""
+new_dec_size = """        destination.size = .{
+            .cols = self.header.columns,
+            .rows = self.header.rows - self.skip_rows,
+        };"""
+if new_dec_size not in spg:
+    if old_dec_size not in spg:
+        raise SystemExit(f"Expected destination.size assignment not found in {spg_path}")
+    spg = spg.replace(old_dec_size, new_dec_size, 1)
+    spg_changed = True
+
+old_body_calls = [
+    (
+        """            try decodePayloadBody(
+                self.record_reader.payloadReader(),
+                alloc,
+                destination,
+                self.header,
+            );""",
+        """            try decodePayloadBody(
+                self.record_reader.payloadReader(),
+                alloc,
+                destination,
+                self.header,
+                self.skip_rows,
+            );""",
+    ),
+    (
+        """            try decodePayloadBody(
+                &staged_reader,
+                alloc,
+                destination,
+                self.header,
+            );""",
+        """            try decodePayloadBody(
+                &staged_reader,
+                alloc,
+                destination,
+                self.header,
+                self.skip_rows,
+            );""",
+    ),
+    (
+        "    try decodePayloadBody(reader, alloc, &page, header);",
+        "    try decodePayloadBody(reader, alloc, &page, header, 0);",
+    ),
+]
+for old_c, new_c in old_body_calls:
+    if new_c not in spg:
+        if old_c not in spg:
+            raise SystemExit(f"Expected decodePayloadBody call not found in {spg_path}:\n{old_c}")
+        spg = spg.replace(old_c, new_c)
+        spg_changed = True
+
+old_body_sig = """fn decodePayloadBody(
+    reader: *std.Io.Reader,
+    alloc: Allocator,
+    page: *TerminalPage,
+    header: Header,
+) PayloadDecodeError!void {"""
+new_body_sig = """fn decodePayloadBody(
+    reader: *std.Io.Reader,
+    alloc: Allocator,
+    page: *TerminalPage,
+    header: Header,
+    skip_rows: u16,
+) PayloadDecodeError!void {"""
+if new_body_sig not in spg:
+    if old_body_sig not in spg:
+        raise SystemExit(f"Expected decodePayloadBody signature not found in {spg_path}")
+    spg = spg.replace(old_body_sig, new_body_sig, 1)
+    spg_changed = True
+
+old_gdec_call = """    try grid.decode(
+        page,
+        reader,
+        &style_remap,
+        &hyperlink_remap,
+    );"""
+new_gdec_call = """    try grid.decodeWithSkip(
+        page,
+        reader,
+        &style_remap,
+        &hyperlink_remap,
+        skip_rows,
+    );"""
+if new_gdec_call not in spg:
+    if old_gdec_call not in spg:
+        raise SystemExit(f"Expected grid.decode call not found in {spg_path}")
+    spg = spg.replace(old_gdec_call, new_gdec_call, 1)
+    spg_changed = True
+
+old_cap = """    fn pageCapacity(self: Header) CapacityError!TerminalPageCapacity {
+        if (self.columns == 0 or self.rows == 0) {
+            return error.InvalidDimensions;
+        }
+
+        // See `hyperlinkCapacityBytes` for how one hint sizes both
+        // hyperlink tables. A saturated hint means the encoded page's
+        // map was larger than the hint can say, so size the map for
+        // every cell of the page: a page can't have more linked cells
+        // than cells, so the payload always fits.
+        const hyperlink_items = @divFloor(
+            @as(usize, self.hyperlink_capacity_bytes),
+            hyperlink_item_size,
+        );
+        const hyperlink_cells: usize = if (hyperlink_items >= max_hinted_hyperlink_items)
+            @as(usize, self.columns) * @as(usize, self.rows)
+        else
+            hyperlink_items * terminal_page.hyperlink_cell_multiplier;
+        const cap: TerminalPageCapacity = .{
+            .cols = self.columns,
+            .rows = self.rows,
+            .styles = self.style_capacity,
+            .hyperlink_bytes = self.hyperlink_capacity_bytes,
+            .hyperlink_cells = @intCast(@min(hyperlink_cells, std.math.maxInt(u16))),
+            .grapheme_bytes = self.grapheme_capacity_bytes,
+            .string_bytes = self.string_capacity_bytes,
+        };
+
+        const page_layout = TerminalPage.layout(cap);
+        if (page_layout.total_size > max_page_size) {
+            return error.PageTooLarge;
+        }
+
+        return cap;
+    }"""
+new_cap = """    fn pageCapacity(self: Header) CapacityError!TerminalPageCapacity {
+        return self.pageCapacityWithRows(self.rows);
+    }
+
+    fn pageCapacityWithRows(self: Header, kept_rows: u16) CapacityError!TerminalPageCapacity {
+        if (self.columns == 0 or kept_rows == 0) {
+            return error.InvalidDimensions;
+        }
+
+        const is_embedded = @import("builtin").target.os.tag == .freestanding and
+            !@import("builtin").target.cpu.arch.isWasm();
+
+        const cap: TerminalPageCapacity = if (is_embedded) .{
+            .cols = self.columns,
+            .rows = kept_rows,
+            .styles = @min(self.style_capacity, @max(self.style_count +| 8, 16)),
+            .hyperlink_bytes = 0,
+            .hyperlink_cells = 0,
+            .grapheme_bytes = @min(self.grapheme_capacity_bytes, 1024),
+            .string_bytes = 0,
+        } else cap: {
+            const hyperlink_items = @divFloor(
+                @as(usize, self.hyperlink_capacity_bytes),
+                hyperlink_item_size,
+            );
+            const hyperlink_cells: usize = if (hyperlink_items >= max_hinted_hyperlink_items)
+                @as(usize, self.columns) * @as(usize, kept_rows)
+            else
+                hyperlink_items * terminal_page.hyperlink_cell_multiplier;
+            break :cap .{
+                .cols = self.columns,
+                .rows = kept_rows,
+                .styles = self.style_capacity,
+                .hyperlink_bytes = self.hyperlink_capacity_bytes,
+                .hyperlink_cells = @intCast(@min(hyperlink_cells, std.math.maxInt(u16))),
+                .grapheme_bytes = self.grapheme_capacity_bytes,
+                .string_bytes = self.string_capacity_bytes,
+            };
+        };
+
+        const page_layout = TerminalPage.layout(cap);
+        if (page_layout.total_size > max_page_size) {
+            return error.PageTooLarge;
+        }
+
+        return cap;
+    }"""
+if "fn pageCapacityWithRows(" not in spg:
+    if old_cap not in spg:
+        raise SystemExit(f"Expected Header.pageCapacity not found in {spg_path}")
+    spg = spg.replace(old_cap, new_cap, 1)
+    spg_changed = True
+
+if spg_changed:
+    with open(spg_path, "w", encoding="utf-8") as f:
+        f.write(spg)
+
+with open(scr_path, "r", encoding="utf-8") as f:
+    scr = f.read()
+old_scr = """        for (0..header.page_count) |i| {
+            var decoder: page.Decoder = undefined;
+            try decoder.init(source, try record.nextHeader(source));"""
+new_scr = """        for (0..header.page_count) |i| {
+            var decoder: page.Decoder = undefined;
+            try decoder.init(source, try record.nextHeader(source));
+            if (comptime @import("builtin").target.os.tag == .freestanding and !@import("builtin").target.cpu.arch.isWasm()) {
+                decoder.setMaxRows(options.rows);
+            }"""
+if "decoder.setMaxRows(options.rows);" not in scr:
+    if old_scr not in scr:
+        raise SystemExit(f"Expected screen.decode page loop not found in {scr_path}")
+    scr = scr.replace(old_scr, new_scr, 1)
+    with open(scr_path, "w", encoding="utf-8") as f:
+        f.write(scr)
 PY
 }
 

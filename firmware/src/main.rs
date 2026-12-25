@@ -576,7 +576,7 @@ async fn main(spawner: Spawner) {
     display.init().await;
 
     let mut renderer = StripRenderer::new();
-    renderer.draw_picker(&mut display, "PICO-REX (RP2350)", "Booting hardware...", &[], 0);
+    renderer.draw_status_screen(&mut display, "PICO-REX (RP2350)", "Booting hardware...");
     renderer.draw_status_bar(&mut display, "Init I2C + PSRAM + SD...", "libghostty-vt");
 
     // 2. Initialize STM32 I2C1 keyboard & backlight
@@ -629,12 +629,10 @@ async fn main(spawner: Spawner) {
         PinyinIme::new(dict, userdb, "ROM")
     };
 
-    renderer.draw_picker(
+    renderer.draw_status_screen(
         &mut display,
         &format!("PICO-REX  PSRAM {}MB  IME:{}", psram_mb, ime.dict_tag()),
         "Starting CYW43439 Wi-Fi...",
-        &[],
-        0,
     );
     renderer.draw_status_bar(&mut display, "Initializing Wi-Fi...", "CYW43439");
 
@@ -711,12 +709,10 @@ async fn main(spawner: Spawner) {
                 control.leave().await;
                 joined_ssid.clear();
             }
-            renderer.draw_picker(
+            renderer.draw_status_screen(
                 &mut display,
                 "PICO-REX  WIFI",
                 &format!("Joining {}...", cfg.wifi_ssid),
-                &[],
-                0,
             );
             renderer.draw_status_bar(&mut display, &cfg.wifi_ssid, "Joining...");
 
@@ -828,12 +824,10 @@ async fn main(spawner: Spawner) {
                 continue;
             };
 
-            renderer.draw_picker(
+            renderer.draw_status_screen(
                 &mut display,
                 &format!("PICO-REX  {ip_str}"),
                 &format!("Connecting {server_label}..."),
-                &[],
-                0,
             );
             renderer.draw_status_bar(&mut display, &server_label, &format!("PSRAM {psram_mb}M"));
 
@@ -918,12 +912,10 @@ async fn main(spawner: Spawner) {
                 .map(|sd| sd.borrow_mut().load_ssh_key())
                 .unwrap_or_default();
 
-            renderer.draw_picker(
+            renderer.draw_status_screen(
                 &mut display,
                 &format!("PICO-REX  {ip_str}"),
                 &format!("SSH {server_label}..."),
-                &[],
-                0,
             );
             renderer.draw_status_bar(&mut display, &server_label, &format!("PSRAM {psram_mb}M"));
 

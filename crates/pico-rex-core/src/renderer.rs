@@ -19,7 +19,7 @@ use crate::font::{
     measure_str_px,
 };
 use crate::ime::ImeBarView;
-use crate::protocol::{PaneEntry, PickerRow, PickerRowKind};
+use crate::protocol::{PickerRow, PickerRowKind};
 
 pub const SCREEN_W: usize = 320;
 pub const SCREEN_H: usize = 320;
@@ -262,67 +262,26 @@ impl StripRenderer {
         sink.push_strip(STATUS_BAR_Y as u16, STATUS_BAR_H as u16, &self.buf);
     }
 
-    /// Renders the interactive Session/Window/Pane picker screen below the top status bar
-    /// (`y = 8..320`: 1 header row + 38 list rows, 8 px each).
-    pub fn draw_picker<D: DisplaySink>(
-        &mut self,
-        sink: &mut D,
-        header: &str,
-        status_msg: &str,
-        panes: &[PaneEntry],
-        selected: usize,
-    ) {
+    /// Renders a clean full-screen status / progress splash (used during RP2350 hardware boot,
+    /// Wi-Fi joining, DHCP, and SSH/WS handshakes) without any spurious picker rows.
+    pub fn draw_status_screen<D: DisplaySink>(&mut self, sink: &mut D, header: &str, message: &str) {
         let bg = Rgb { r: 14, g: 17, b: 24 }.to_rgb565();
         let hdr_bg = Rgb { r: 28, g: 38, b: 60 }.to_rgb565();
         let hdr_fg = Rgb { r: 140, g: 205, b: 255 }.to_rgb565();
-        let sel_bg = Rgb { r: 44, g: 92, b: 168 }.to_rgb565();
-        let sel_fg = Rgb { r: 255, g: 255, b: 255 }.to_rgb565();
-        let item_fg = Rgb { r: 215, g: 222, b: 235 }.to_rgb565();
-        let dim_fg = Rgb { r: 135, g: 150, b: 175 }.to_rgb565();
-        let new_fg = Rgb { r: 120, g: 225, b: 165 }.to_rgb565();
+        let msg_fg = Rgb { r: 225, g: 235, b: 248 }.to_rgb565();
 
-        // Row 1: 8px Header strip (y = 8..16, directly below top status bar)
+        // Row 0: Header strip
         self.fill_strip(hdr_bg);
         self.draw_ui_str(header, 3, SCREEN_W - 2, hdr_fg, hdr_bg);
         sink.push_strip(TERM_ORIGIN_Y as u16, LINE_H as u16, &self.buf);
 
-        // Rows 2..40: 38 visible list rows (y = 16..320, 8px each).
-        let visible_rows = (SCREEN_H - STATUS_BAR_H - LINE_H) / LINE_H; // 38
-        let total_items = panes.len() + 1;
-        let selected = selected.min(total_items - 1);
-        let scroll = if selected >= visible_rows {
-            selected - visible_rows + 1
-        } else {
-            0
-        };
-
+        // Rows 1..(SCREEN_ROWS - 1): clean background with centered-top status message at row 2
+        let visible_rows = (SCREEN_H - STATUS_BAR_H - LINE_H) / LINE_H;
         for row in 0..visible_rows {
             let y = (TERM_ORIGIN_Y + LINE_H + row * LINE_H) as u16;
-            let idx = scroll + row;
-            if let Some(pane) = panes.get(idx) {
-                let is_sel = idx == selected;
-                let rbg = if is_sel { sel_bg } else { bg };
-                let rfg = if is_sel { sel_fg } else { item_fg };
-                let sfg = if is_sel { sel_fg } else { dim_fg };
-                self.fill_strip(rbg);
-                let marker = if is_sel { ">" } else { " " };
-                let x = self.draw_ui_str(marker, 2, SCREEN_W, rfg, rbg);
-                let x = self.draw_ui_str(&pane.session_label, x + 2, 160, sfg, rbg);
-                let x = self.draw_ui_str("/", x + 2, SCREEN_W - 2, sfg, rbg);
-                self.draw_ui_str(&pane.title, x + 2, SCREEN_W - 2, rfg, rbg);
-            } else if idx == panes.len() {
-                let is_sel = idx == selected;
-                let rbg = if is_sel { sel_bg } else { bg };
-                let rfg = if is_sel { sel_fg } else { new_fg };
-                self.fill_strip(rbg);
-                let marker = if is_sel { ">" } else { " " };
-                let x = self.draw_ui_str(marker, 2, SCREEN_W, rfg, rbg);
-                self.draw_ui_str("+ New Shell Pane", x + 2, SCREEN_W - 2, rfg, rbg);
-            } else {
-                self.fill_strip(bg);
-                if row == 2 && !status_msg.is_empty() && panes.is_empty() {
-                    self.draw_ui_str(status_msg, 6, SCREEN_W - 2, dim_fg, bg);
-                }
+            self.fill_strip(bg);
+            if row == 1 && !message.is_empty() {
+                self.draw_ui_str(message, 6, SCREEN_W - 4, msg_fg, bg);
             }
             sink.push_strip(y, LINE_H as u16, &self.buf);
         }

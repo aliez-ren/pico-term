@@ -9,7 +9,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use pico_rex_vt::{DirtyState, RenderState, Terminal, memory_stats};
+use pico_rex_vt::{DirtyState, RenderState, Terminal, VtError, memory_stats};
 use serde_json::Value;
 
 use crate::config::{
@@ -1453,7 +1453,7 @@ impl<D: DictSource> PicoRexApp<D> {
         }
 
         // 2. Drain available `/api/data` binary chunks (even while viewing scrollback!)
-        let mut close_reason: Option<&'static str> = None;
+        let mut close_reason: Option<String> = None;
         let max_chunks = if matches!(self.mode, AppMode::Terminal { assembler: Some(_), .. }) {
             64
         } else {
@@ -1463,13 +1463,13 @@ impl<D: DictSource> PicoRexApp<D> {
             match hal.poll_data_chunk().await {
                 Ok(DataPoll::None) => break,
                 Ok(DataPoll::Closed) | Err(()) => {
-                    close_reason = Some(
+                    close_reason = Some(String::from(
                         if matches!(self.mode, AppMode::Terminal { term: None, .. }) {
                             "Data stream closed"
                         } else {
                             "Pane closed"
                         },
-                    );
+                    ));
                     break;
                 }
                 Ok(DataPoll::Chunk(bytes)) => {
@@ -1504,11 +1504,31 @@ impl<D: DictSource> PicoRexApp<D> {
                                 }
                                 Ok(None) => {}
                                 Err(err) => {
-                                    close_reason = Some(match err {
-                                        SnapshotError::TooLarge => "Snap: too large",
-                                        SnapshotError::InvalidEnvelope => "Snap: bad header",
-                                        SnapshotError::Vt(_) => "Snap: OOM/VT err",
-                                    });
+                                    let (live, peak) = memory_stats();
+                                    let msg = match err {
+                                        SnapshotError::TooLarge => String::from("Snap: too large"),
+                                        SnapshotError::InvalidEnvelope => {
+                                            String::from("Snap: bad header")
+                                        }
+                                        SnapshotError::Vt(VtError::OutOfMemory) => format!(
+                                            "Snap: OOM ({}K/{}K)",
+                                            live / 1024,
+                                            peak / 1024
+                                        ),
+                                        SnapshotError::Vt(VtError::InvalidValue) => {
+                                            String::from("Snap: VT InvalidVal")
+                                        }
+                                        SnapshotError::Vt(VtError::OutOfSpace) => {
+                                            String::from("Snap: VT OutOfSpace")
+                                        }
+                                        SnapshotError::Vt(VtError::Unsupported) => {
+                                            String::from("Snap: VT Unsupported")
+                                        }
+                                        SnapshotError::Vt(other) => {
+                                            format!("Snap: VT {other:?}")
+                                        }
+                                    };
+                                    close_reason = Some(msg);
                                     break;
                                 }
                             }
@@ -1521,7 +1541,7 @@ impl<D: DictSource> PicoRexApp<D> {
         }
 
         if let Some(reason) = close_reason {
-            return self.leave_pane(hal, pane_clone, reason, false).await;
+            return self.leave_pane(hal, pane_clone, &reason, false).await;
         }
 
         // 3. Render either the PSRAM scrollback viewer or the live terminal + status bar

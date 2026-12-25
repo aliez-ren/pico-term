@@ -1640,7 +1640,7 @@ impl<D: DictSource> PicoRexApp<D> {
             } = &mut self.mode
             {
                 *loading_idle_ticks = loading_idle_ticks.saturating_add(1);
-                if *loading_idle_ticks >= 900 {
+                if *loading_idle_ticks >= 2500 {
                     close_reason = Some(String::from("Snap: timeout"));
                 }
             }

@@ -112,6 +112,7 @@ impl StripRenderer {
     }
 
     /// Blits a glyph of `width` pixels (`1..=16`) at `(px, 0..LINE_H)`.
+    #[inline]
     fn draw_bitmap(
         &mut self,
         rows: [u16; LINE_H],
@@ -122,13 +123,29 @@ impl StripRenderer {
         underline: bool,
     ) {
         let max_w = width.min(SCREEN_W.saturating_sub(px));
+        if max_w == 0 {
+            return;
+        }
+        let bit_w = max_w.min(16);
         for row in 0..LINE_H {
-            let bits = rows[row];
             let base = row * SCREEN_W + px;
-            for col in 0..max_w {
-                let on = col < 16 && (bits & (0x8000 >> col)) != 0;
-                let lit = on || (underline && row == LINE_H - 1);
-                self.buf[base + col] = if lit { fg } else { bg };
+            if underline && row == LINE_H - 1 {
+                self.buf[base..base + max_w].fill(fg);
+                continue;
+            }
+            let bits = rows[row];
+            if bits == 0 {
+                self.buf[base..base + max_w].fill(bg);
+                continue;
+            }
+            let dst = &mut self.buf[base..base + max_w];
+            let mut mask = 0x8000u16;
+            for px_out in &mut dst[..bit_w] {
+                *px_out = if (bits & mask) != 0 { fg } else { bg };
+                mask >>= 1;
+            }
+            if max_w > bit_w {
+                dst[bit_w..].fill(bg);
             }
         }
     }

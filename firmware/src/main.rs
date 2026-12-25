@@ -453,7 +453,7 @@ impl<'a, 'b, C: Read + Write, D: DataOpener> PlatformHal for FirmwareHal<'a, 'b,
     }
 
     async fn poll_control_event(&mut self) -> Result<bool, ()> {
-        match self.ctrl_ws.recv_timeout(Duration::from_millis(15)).await {
+        match self.ctrl_ws.recv_timeout(Duration::from_millis(4)).await {
             Ok(Some(WsMessage::Text(txt))) => Ok(matches!(
                 decode_control_incoming(&txt),
                 Ok(ControlIncoming::Event { .. })
@@ -553,7 +553,7 @@ impl<'a, 'b, C: Read + Write, D: DataOpener> PlatformHal for FirmwareHal<'a, 'b,
 
         // Poll Channel 1 (`/api/data`) and Channel 0 (`/api/control`) concurrently so
         // unread control events never head-of-line block `sunset`'s shared `traf_in` buffer!
-        let deadline = Instant::now() + Duration::from_millis(12);
+        let deadline = Instant::now() + Duration::from_millis(4);
         loop {
             let now = Instant::now();
             if now >= deadline {
@@ -824,6 +824,9 @@ async fn main(spawner: Spawner) {
     control
         .set_power_management(cyw43::PowerManagementMode::Performance)
         .await;
+    // Let CYW43439 radio & background runner settle after `up()` + `SetPm` so the
+    // very first cold-boot `control.join()` succeeds on attempt 1/2 instead of failing.
+    Timer::after(Duration::from_millis(500)).await;
 
     static NET_RES: StaticCell<StackResources<4>> = StaticCell::new();
     let seed = Instant::now().as_ticks() ^ 0x51A7_9023_u64;
@@ -876,7 +879,7 @@ async fn main(spawner: Spawner) {
             );
             renderer.draw_status_bar(&mut display, &cfg.wifi_ssid, "Joining 1/2...");
 
-            let join_opts = if cfg.wifi_pass.is_empty() {
+            let mut join_opts = if cfg.wifi_pass.is_empty() {
                 cyw43::JoinOptions::new_open()
             } else {
                 cyw43::JoinOptions::new(cfg.wifi_pass.as_bytes())
@@ -884,9 +887,15 @@ async fn main(spawner: Spawner) {
 
             let mut joined = false;
             let mut join_timed_out = false;
+            let mut retry_tag: &str = "";
             for attempt in 0..2 {
                 if attempt > 0 {
-                    renderer.draw_status_bar(&mut display, &cfg.wifi_ssid, "Joining 2/2...");
+                    let msg = if retry_tag.is_empty() {
+                        String::from("Joining 2/2...")
+                    } else {
+                        format!("Joining 2/2 ({retry_tag})...")
+                    };
+                    renderer.draw_status_bar(&mut display, &cfg.wifi_ssid, &msg);
                 }
                 match with_timeout(
                     Duration::from_secs(12),
@@ -898,15 +907,27 @@ async fn main(spawner: Spawner) {
                         joined = true;
                         break;
                     }
-                    Ok(Err(_)) => {
+                    Ok(Err(err)) => {
                         join_timed_out = false;
+                        retry_tag = match err {
+                            cyw43::JoinError::NetworkNotFound => "NF",
+                            cyw43::JoinError::AuthenticationFailure => "Auth",
+                            cyw43::JoinError::JoinFailure(_) => "Fail",
+                        };
+                        // Some WPA2-only APs reject initial WPA3 SAE (`Wpa2Wpa3`); fall back to WPA2.
+                        if matches!(err, cyw43::JoinError::AuthenticationFailure)
+                            && join_opts.auth == cyw43::JoinAuth::Wpa2Wpa3
+                        {
+                            join_opts.auth = cyw43::JoinAuth::Wpa2;
+                        }
                     }
                     Err(_) => {
                         join_timed_out = true;
+                        retry_tag = "Tmo";
                         let _ = with_timeout(Duration::from_secs(2), control.leave()).await;
                     }
                 }
-                Timer::after(Duration::from_secs(1)).await;
+                Timer::after(Duration::from_millis(300)).await;
             }
             if !joined {
                 let (status, err_msg) = if join_timed_out {

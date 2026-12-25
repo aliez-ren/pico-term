@@ -293,6 +293,7 @@ impl StripRenderer {
             let mut pen_x: usize = TERM_ORIGIN_X;
             let mut space_run: usize = 0;
             let mut skip_spacer = false;
+            let mut prev_bg: Rgb = default_bg;
 
             while let Some(cell) = cells.next_cell() {
                 if x >= max_cols {
@@ -311,7 +312,6 @@ impl StripRenderer {
 
                 if is_graphic || is_colored_space {
                     space_run = 0;
-                    pen_x = grid_x;
                     let is_cursor = cursor.visible && cursor.y == y && cursor.x == x;
 
                     let mut fg_rgb = cell.fg;
@@ -333,15 +333,39 @@ impl StripRenderer {
                     };
 
                     if is_colored_space {
-                        self.fill_rect_x(pen_x, pen_x + CELL_W, bg);
+                        if prev_bg == cell.bg {
+                            // Continue the same colored bar seamlessly from current `pen_x`
+                            // (no black gap after narrow glyphs like `i`, and never overwrite wide glyphs like `M`).
+                            let target = (grid_x + CELL_W).max(pen_x).min(SCREEN_W);
+                            if target > pen_x {
+                                self.fill_rect_x(pen_x, target, bg);
+                            }
+                            if is_cursor {
+                                let cw = target.saturating_sub(pen_x).max(CELL_W);
+                                self.draw_cursor_overlay(pen_x, cw, cursor.shape, cursor_color);
+                            }
+                            pen_x = target;
+                        } else {
+                            pen_x = grid_x;
+                            self.fill_rect_x(pen_x, pen_x + CELL_W, bg);
+                            if is_cursor {
+                                self.draw_cursor_overlay(pen_x, CELL_W, cursor.shape, cursor_color);
+                            }
+                            pen_x += CELL_W;
+                        }
                     } else {
+                        if prev_bg == cell.bg && cell.bg != default_bg && grid_x > pen_x {
+                            self.fill_rect_x(pen_x, grid_x, bg_565);
+                        }
+                        pen_x = grid_x;
                         let g = lookup_terminal_glyph(cell.ch, false);
                         self.draw_bitmap(g.rows, pen_x, CELL_W, fg, bg, cell.underline);
+                        if is_cursor {
+                            self.draw_cursor_overlay(pen_x, CELL_W, cursor.shape, cursor_color);
+                        }
+                        pen_x += CELL_W;
                     }
-                    if is_cursor {
-                        self.draw_cursor_overlay(pen_x, CELL_W, cursor.shape, cursor_color);
-                    }
-                    pen_x += CELL_W;
+                    prev_bg = cell.bg;
                     x += 1;
                     continue;
                 }
@@ -381,6 +405,7 @@ impl StripRenderer {
                             self.draw_cursor_overlay(draw_x, span_w, cursor.shape, cursor_color);
                         }
                     }
+                    prev_bg = cell.bg;
                     x += 1;
                     continue;
                 }
@@ -421,6 +446,7 @@ impl StripRenderer {
                     pen_x = (pen_x + adv).min(SCREEN_W);
                 }
 
+                prev_bg = cell.bg;
                 if wide {
                     skip_spacer = true;
                 }
@@ -441,5 +467,48 @@ impl StripRenderer {
 
         rs.clean()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pico_rex_vt::Terminal;
+
+    struct CaptureSink {
+        row0: [u16; SCREEN_W * LINE_H],
+    }
+
+    impl DisplaySink for CaptureSink {
+        fn push_strip(&mut self, y: u16, height: u16, rgb565: &[u16]) {
+            if y == 0 && height == LINE_H as u16 {
+                self.row0.copy_from_slice(rgb565);
+            }
+        }
+    }
+
+    #[test]
+    fn no_black_gap_after_narrow_text_in_colored_bar() {
+        let mut term = Terminal::new(TERM_COLS, TERM_ROWS).unwrap();
+        term.vt_write(b"\x1b[48;2;30;50;70m hi        \x1b[0m");
+        let mut rs = RenderState::new().unwrap();
+        let _ = rs.update(&term).unwrap();
+
+        let mut renderer = StripRenderer::new();
+        let mut sink = CaptureSink {
+            row0: [0u16; SCREEN_W * LINE_H],
+        };
+        renderer.draw_terminal(&mut sink, &mut rs, true).unwrap();
+
+        let bar_bg = Rgb { r: 30, g: 50, b: 70 }.to_rgb565();
+        // Bottom scanline (row 7) has no glyph ink for 'h'/'i'; every pixel in 0..32 must be bar_bg!
+        for x in 0..32 {
+            assert_eq!(
+                sink.row0[7 * SCREEN_W + x],
+                bar_bg,
+                "unexpected gap pixel at x={x}: got {:#06x}, expected {bar_bg:#06x}",
+                sink.row0[7 * SCREEN_W + x]
+            );
+        }
     }
 }

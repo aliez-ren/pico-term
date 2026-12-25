@@ -652,11 +652,13 @@ impl<D: DictSource> PicoRexApp<D> {
             &self.tree.rows,
             self.tree.selected,
         );
-        self.renderer.draw_status_bar(
-            hal.display_mut(),
-            "Ent:Open W:WiFi C:Srv F2-10",
-            &right,
-        );
+        let left = if status.is_empty() || status == "Press Enter to create shell" {
+            "Ent:Open W:WiFi C:Srv F2-10"
+        } else {
+            status
+        };
+        self.renderer
+            .draw_status_bar(hal.display_mut(), left, &right);
     }
 
     fn draw_term_status_bar<H: PlatformHal>(&mut self, hal: &mut H, pane: &PaneEntry) {

@@ -28,7 +28,57 @@ ensure_sources() {
   fi
 }
 
+patch_freestanding() {
+  # On freestanding microcontrollers (RP2350, 520 KiB SRAM, no virtual memory),
+  # libghostty-vt's desktop defaults preheat 4 x ~400 KiB (1.6 MiB!) per PageList
+  # in physical SRAM, causing immediate OOM in `Terminal::from_snapshot`.
+  # Gate preheat=0 and compact 80x48 std_capacity strictly on `.freestanding`.
+  python3 - "$SRC_DIR/src/terminal/PageList.zig" "$SRC_DIR/src/terminal/page.zig" <<'PY'
+import sys
+
+pl_path, pg_path = sys.argv[1], sys.argv[2]
+
+with open(pl_path, "r", encoding="utf-8") as f:
+    pl = f.read()
+old_pl = "const page_preheat = 4;"
+new_pl = "const page_preheat = if (native_freestanding) 0 else 4;"
+if old_pl in pl:
+    pl = pl.replace(old_pl, new_pl, 1)
+    with open(pl_path, "w", encoding="utf-8") as f:
+        f.write(pl)
+elif new_pl not in pl:
+    raise SystemExit(f"Expected `{old_pl}` not found in {pl_path}")
+
+with open(pg_path, "r", encoding="utf-8") as f:
+    pg = f.read()
+old_pg = """pub const std_capacity: Capacity = .{
+    .cols = 215,
+    .rows = 215,
+    .styles = 128,
+    .grapheme_bytes = if (builtin.is_test) 512 else 8192,
+};"""
+new_pg = """pub const std_capacity: Capacity = if (builtin.target.os.tag == .freestanding and !builtin.target.cpu.arch.isWasm()) .{
+    .cols = 80,
+    .rows = 48,
+    .styles = 64,
+    .grapheme_bytes = 1024,
+} else .{
+    .cols = 215,
+    .rows = 215,
+    .styles = 128,
+    .grapheme_bytes = if (builtin.is_test) 512 else 8192,
+};"""
+if old_pg in pg:
+    pg = pg.replace(old_pg, new_pg, 1)
+    with open(pg_path, "w", encoding="utf-8") as f:
+        f.write(pg)
+elif new_pg not in pg:
+    raise SystemExit(f"Expected std_capacity block not found in {pg_path}")
+PY
+}
+
 build_rp2350() {
+  patch_freestanding
   echo "Building libghostty-vt $VERSION for RP2350 (thumb-freestanding-eabihf / cortex_m33)..."
   local cache_dir="$POC_DIR/zig-cache-rp2350"
   local out_dir="$POC_DIR/out-rp2350"

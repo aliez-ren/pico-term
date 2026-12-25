@@ -369,7 +369,13 @@ impl StripRenderer {
                 let is_sel = idx == selected;
                 let rbg = if is_sel { sel_bg } else { bg };
                 let branch_col = if is_sel { sel_fg } else { tree_fg };
-                let badge_col = if is_sel { sel_fg } else { dim_fg };
+                let badge_col = if is_sel {
+                    sel_fg
+                } else if matches!(row.kind, PickerRowKind::Pane(_)) && row.badge.starts_with('F') {
+                    focus_fg
+                } else {
+                    dim_fg
+                };
                 self.fill_strip(rbg);
 
                 // Right-aligned badge (counts / active star / flavor + short block id)

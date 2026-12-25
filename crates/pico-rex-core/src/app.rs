@@ -523,27 +523,91 @@ impl<D: DictSource> PicoRexApp<D> {
         );
         self.renderer.draw_status_bar(
             hal.display_mut(),
-            "Ent:Open/Fold ←→:Tree N:New R:Ref",
+            "Ent:Open F2-10:Jump ←→:Fold",
             &right,
         );
     }
 
     fn draw_term_status_bar<H: PlatformHal>(&mut self, hal: &mut H, pane: &PaneEntry) {
         let (live, _) = memory_stats();
+        let left = match self.tree.hotkey_for_block(&pane.block_id) {
+            Some(f) => format!("F1:List F{f} {}", pane.title),
+            None => format!("F1:List | {}", pane.title),
+        };
         if let Some(view) = self.ime.bar_view() {
             self.renderer.draw_ime_status_bar(hal.display_mut(), &view);
         } else if self.ime.is_enabled() {
             self.renderer.draw_status_bar(
                 hal.display_mut(),
-                &format!("F1:List | {}/{}", pane.session_label, pane.title),
+                &left,
                 &format!("中[{}] {}K", self.ime.dict_tag(), live / 1024),
             );
         } else {
             self.renderer.draw_status_bar(
                 hal.display_mut(),
-                &format!("F1:List | {}/{}", pane.session_label, pane.title),
+                &left,
                 &format!("VT {}KB", live / 1024),
             );
+        }
+    }
+
+    /// Switches directly from an active pane to the pane assigned to `F2..=F10`.
+    async fn switch_pane_by_hotkey<H: PlatformHal>(
+        &mut self,
+        hal: &mut H,
+        current_pane: &PaneEntry,
+        f_num: u8,
+    ) -> bool {
+        // Refresh session list if any control events arrived or if slot isn't populated yet.
+        let need_refresh = self.tree.pane_for_hotkey(f_num).is_none()
+            || hal.poll_control_event().await.unwrap_or(false);
+        if need_refresh {
+            if let Ok(sessions) = Self::fetch_sessions(hal).await {
+                self.tree.set_sessions(sessions, Some(&current_pane.block_id));
+            }
+        }
+        let Some(target) = self.tree.pane_for_hotkey(f_num) else {
+            return true;
+        };
+        if target.block_id == current_pane.block_id {
+            // Already on this pane: if in scrollback, exit back to live view.
+            if let AppMode::Terminal { scrollback, .. } = &mut self.mode {
+                if scrollback.take().is_some() {
+                    self.need_full_redraw = true;
+                }
+            }
+            return true;
+        }
+
+        // Cleanly close current pane's data stream & disown it before opening target pane.
+        self.ime.clear();
+        self.ime_bar_dirty = false;
+        hal.close_data_stream().await;
+        let _ = Self::rpc(
+            hal,
+            "session.disown_block",
+            &SessionDisownBlockPayload {
+                session_id: &current_pane.session_id,
+                block_ids: [&current_pane.block_id],
+            },
+        )
+        .await;
+
+        self.tree.rebuild_rows(Some(&target.block_id));
+        if self.open_pane(hal, target).await.is_ok() {
+            true
+        } else {
+            // Target pane may have just exited; fall back to updated picker tree.
+            self.mode = AppMode::Picker {
+                status: String::from("Target pane closed"),
+            };
+            if let Ok(sessions) = Self::fetch_sessions(hal).await {
+                self.tree.set_sessions(sessions, None);
+                self.need_full_redraw = true;
+                true
+            } else {
+                false
+            }
         }
     }
 
@@ -603,6 +667,18 @@ impl<D: DictSource> PicoRexApp<D> {
                     }
                     Err(()) => return false,
                 },
+                Key::F(f @ 2..=10) => {
+                    if let Some(pane) = self.tree.pane_for_hotkey(f) {
+                        self.tree.rebuild_rows(Some(&pane.block_id));
+                        if self.open_pane(hal, pane).await.is_ok() {
+                            return true;
+                        }
+                        if let AppMode::Picker { status } = &mut self.mode {
+                            *status = String::from("Open pane failed");
+                        }
+                        self.need_full_redraw = true;
+                    }
+                }
                 Key::Enter => match self.tree.selected_row().map(|r| r.kind.clone()) {
                     Some(PickerRowKind::Pane(pane)) => {
                         if self.open_pane(hal, pane).await.is_ok() {
@@ -824,10 +900,13 @@ impl<D: DictSource> PicoRexApp<D> {
             _ => return true,
         };
 
-        // 1. Drain keyboard events (F1: picker; CapsLock: IME; PageUp: PSRAM scrollback)
+        // 1. Drain keyboard events (F1: picker; F2..F10: switch pane; CapsLock: IME; PageUp: scrollback)
         while let Some(key) = hal.poll_key().await {
             if key == Key::F(1) {
                 return self.leave_pane(hal, pane_clone, "Returned to picker", true).await;
+            }
+            if let Key::F(f @ 2..=10) = key {
+                return self.switch_pane_by_hotkey(hal, &pane_clone, f).await;
             }
 
             // If currently browsing PSRAM scrollback history, handle navigation locally

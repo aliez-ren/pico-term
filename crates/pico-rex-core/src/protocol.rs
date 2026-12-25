@@ -759,6 +759,7 @@ fn push_block_row(
     ancestor_cont: &[bool],
     depth: usize,
     is_last: bool,
+    hotkey_index: Option<usize>,
 ) {
     let suffix = short_id_suffix(&block.block_id);
     if block.is_terminal {
@@ -772,7 +773,10 @@ fn push_block_row(
             title: block.title.clone(),
             focused: block.focused,
         };
-        let badge = suffix.to_string();
+        let badge = match hotkey_index {
+            Some(idx) if idx < 9 => format!("F{}", idx + 2),
+            _ => suffix.to_string(),
+        };
         out.push(PickerRow {
             id: block.block_id.clone(),
             parent_idx: Some(parent_idx),
@@ -806,6 +810,70 @@ fn push_block_row(
     }
 }
 
+/// Collects all terminal panes across `sessions` in deterministic tree order
+/// (matching the dynamic `F2..=F10` hotkey assignment: slot `i` -> `F(i + 2)`).
+pub fn collect_ordered_panes(sessions: &[SessionNode]) -> Vec<PaneEntry> {
+    fn walk_layout(
+        out: &mut Vec<PaneEntry>,
+        session: &SessionNode,
+        win: &WindowNode,
+        layer: &LayerNode,
+        node: &LayoutTree,
+        visited: &mut Vec<String>,
+    ) {
+        match node {
+            LayoutTree::Leaf { block_id } => {
+                if let Some(block) = layer.blocks.iter().find(|b| b.block_id == *block_id) {
+                    visited.push(block.block_id.clone());
+                    if block.is_terminal {
+                        out.push(PaneEntry {
+                            session_id: session.session_id.clone(),
+                            session_label: session.label.clone(),
+                            window_id: win.window_id.clone(),
+                            window_label: win.label.clone(),
+                            block_id: block.block_id.clone(),
+                            creator_name: block.creator_name.clone(),
+                            title: block.title.clone(),
+                            focused: block.focused,
+                        });
+                    }
+                }
+            }
+            LayoutTree::Split { before, after, .. } => {
+                walk_layout(out, session, win, layer, before, visited);
+                walk_layout(out, session, win, layer, after, visited);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for session in sessions {
+        for win in &session.windows {
+            for layer in &win.layers {
+                let mut visited = Vec::new();
+                if let Some(layout) = layer.layout.as_ref() {
+                    walk_layout(&mut out, session, win, layer, layout, &mut visited);
+                }
+                for block in &layer.blocks {
+                    if block.is_terminal && !visited.iter().any(|v| v == &block.block_id) {
+                        out.push(PaneEntry {
+                            session_id: session.session_id.clone(),
+                            session_label: session.label.clone(),
+                            window_id: win.window_id.clone(),
+                            window_label: win.label.clone(),
+                            block_id: block.block_id.clone(),
+                            creator_name: block.creator_name.clone(),
+                            title: block.title.clone(),
+                            focused: block.focused,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn walk_layout_rows(
     out: &mut Vec<PickerRow>,
@@ -819,11 +887,13 @@ fn walk_layout_rows(
     is_last: bool,
     collapsed_ids: &[String],
     visited_blocks: &mut Vec<String>,
+    ordered_pane_ids: &[String],
 ) {
     match node {
         LayoutTree::Leaf { block_id } => {
             if let Some(block) = layer.blocks.iter().find(|b| b.block_id == *block_id) {
                 visited_blocks.push(block.block_id.clone());
+                let hk = ordered_pane_ids.iter().position(|id| id == &block.block_id);
                 push_block_row(
                     out,
                     session,
@@ -833,6 +903,7 @@ fn walk_layout_rows(
                     ancestor_cont,
                     depth,
                     is_last,
+                    hk,
                 );
             }
         }
@@ -875,6 +946,7 @@ fn walk_layout_rows(
                     false,
                     collapsed_ids,
                     visited_blocks,
+                    ordered_pane_ids,
                 );
                 walk_layout_rows(
                     out,
@@ -888,6 +960,7 @@ fn walk_layout_rows(
                     true,
                     collapsed_ids,
                     visited_blocks,
+                    ordered_pane_ids,
                 );
             }
         }
@@ -896,6 +969,10 @@ fn walk_layout_rows(
 
 /// Builds the flat visible tree rows for the hierarchical Session/Tab/Layer/Split/Pane picker.
 pub fn build_picker_rows(sessions: &[SessionNode], collapsed_ids: &[String]) -> Vec<PickerRow> {
+    let ordered_pane_ids: Vec<String> = collect_ordered_panes(sessions)
+        .into_iter()
+        .map(|p| p.block_id)
+        .collect();
     let mut out = Vec::new();
 
     for session in sessions {
@@ -1008,6 +1085,7 @@ pub fn build_picker_rows(sessions: &[SessionNode], collapsed_ids: &[String]) -> 
                         !extra_after,
                         collapsed_ids,
                         &mut visited,
+                        &ordered_pane_ids,
                     );
                 }
 
@@ -1026,6 +1104,7 @@ pub fn build_picker_rows(sessions: &[SessionNode], collapsed_ids: &[String]) -> 
                     .collect();
                 let rem_len = remaining.len();
                 for (bi, block) in remaining.into_iter().enumerate() {
+                    let hk = ordered_pane_ids.iter().position(|id| id == &block.block_id);
                     push_block_row(
                         &mut out,
                         session,
@@ -1035,6 +1114,7 @@ pub fn build_picker_rows(sessions: &[SessionNode], collapsed_ids: &[String]) -> 
                         &container_cont,
                         child_depth,
                         bi + 1 == rem_len,
+                        hk,
                     );
                 }
             }
@@ -1089,6 +1169,7 @@ pub struct TreePickerState {
     pub sessions: Vec<SessionNode>,
     pub collapsed_ids: Vec<String>,
     pub rows: Vec<PickerRow>,
+    pub ordered_panes: Vec<PaneEntry>,
     pub selected: usize,
 }
 
@@ -1104,18 +1185,41 @@ impl TreePickerState {
             sessions: Vec::new(),
             collapsed_ids: Vec::new(),
             rows: Vec::new(),
+            ordered_panes: Vec::new(),
             selected: 0,
         }
     }
 
     pub fn total_panes(&self) -> usize {
-        self.sessions.iter().map(SessionNode::pane_count).sum()
+        self.ordered_panes.len()
+    }
+
+    /// Resolves dynamic hotkey `F2..=F10` (`f_num` in `2..=10`) to the corresponding terminal pane.
+    pub fn pane_for_hotkey(&self, f_num: u8) -> Option<PaneEntry> {
+        if !(2..=10).contains(&f_num) {
+            return None;
+        }
+        self.ordered_panes.get((f_num - 2) as usize).cloned()
+    }
+
+    /// Returns the dynamic hotkey label (`Some("F2")`..`Some("F10")`) for a given `block_id`.
+    pub fn hotkey_for_block(&self, block_id: &str) -> Option<u8> {
+        let idx = self
+            .ordered_panes
+            .iter()
+            .position(|p| p.block_id == block_id)?;
+        if idx < 9 {
+            Some((idx + 2) as u8)
+        } else {
+            None
+        }
     }
 
     pub fn rebuild_rows(&mut self, prefer_id: Option<&str>) {
         let prev_id = prefer_id
             .map(ToString::to_string)
             .or_else(|| self.rows.get(self.selected).map(|r| r.id.clone()));
+        self.ordered_panes = collect_ordered_panes(&self.sessions);
         self.rows = build_picker_rows(&self.sessions, &self.collapsed_ids);
         if let Some(id) = prev_id {
             if let Some(idx) = self.rows.iter().position(|r| r.id == id) {
@@ -1130,6 +1234,7 @@ impl TreePickerState {
         let first_load = self.rows.is_empty();
         self.sessions = sessions;
         if first_load && prefer_id.is_none() {
+            self.ordered_panes = collect_ordered_panes(&self.sessions);
             self.rows = build_picker_rows(&self.sessions, &self.collapsed_ids);
             self.selected = default_picker_selection(&self.rows);
         } else {
@@ -1463,9 +1568,19 @@ mod tests {
         assert!(matches!(rows[1].kind, PickerRowKind::Tab { active: true, .. }));
         assert!(matches!(rows[2].kind, PickerRowKind::Split { horizontal: true, .. }));
         assert!(matches!(&rows[3].kind, PickerRowKind::Pane(p) if p.focused));
+        assert_eq!(rows[3].badge, "F2");
         assert!(matches!(&rows[4].kind, PickerRowKind::Pane(p) if !p.focused));
+        assert_eq!(rows[4].badge, "F3");
         assert!(matches!(rows[5].kind, PickerRowKind::NewShell));
         assert_eq!(default_picker_selection(&rows), 3);
+
+        let mut st = TreePickerState::new();
+        st.set_sessions(alloc::vec![node.clone()], None);
+        assert_eq!(st.pane_for_hotkey(2).unwrap().block_id, "block:aaaa1111");
+        assert_eq!(st.pane_for_hotkey(3).unwrap().block_id, "block:bbbb2222");
+        assert!(st.pane_for_hotkey(4).is_none());
+        assert_eq!(st.hotkey_for_block("block:aaaa1111"), Some(2));
+        assert_eq!(st.hotkey_for_block("block:bbbb2222"), Some(3));
 
         // Collapsing split hides its 2 child panes
         let collapsed = build_picker_rows(&[node], &[String::from("split:sp1")]);

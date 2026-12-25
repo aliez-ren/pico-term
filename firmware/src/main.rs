@@ -17,6 +17,7 @@ mod sdcard;
 mod ssh;
 mod ws_client;
 
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
@@ -27,6 +28,7 @@ use core::mem::MaybeUninit;
 use cyw43::aligned_bytes;
 use cyw43_pio::{PioSpi, RM2_CLOCK_DIVIDER};
 use embassy_executor::Spawner;
+use embassy_futures::select::{Either, select};
 use embassy_net::tcp::TcpSocket;
 use embassy_net::{Config as NetConfig, IpEndpoint, Stack, StackResources};
 use embassy_rp::block::ImageDef;
@@ -335,6 +337,8 @@ struct FirmwareHal<'a, 'b, C, D: DataOpener> {
     next_id: u64,
     opener: &'a mut D,
     data_ws: Option<WsClient<D::Stream>>,
+    pending_data_chunks: VecDeque<Vec<u8>>,
+    pending_data_closed: bool,
 }
 
 impl<'a, 'b, C: Read + Write, D: DataOpener> PlatformHal for FirmwareHal<'a, 'b, C, D> {
@@ -366,24 +370,84 @@ impl<'a, 'b, C: Read + Write, D: DataOpener> PlatformHal for FirmwareHal<'a, 'b,
         self.next_id += 1;
         let (id_str, text) = encode_control_request(id, method, payload).map_err(|_| ())?;
         self.ctrl_ws.send_text(&text).await.map_err(|_| ())?;
+
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut queued_bytes: usize = self.pending_data_chunks.iter().map(|c| c.len()).sum();
+
         loop {
-            match self.ctrl_ws.recv().await.map_err(|_| ())? {
-                WsMessage::Text(txt) => match decode_control_incoming(&txt) {
-                    Ok(ControlIncoming::Response {
-                        id: resp_id,
-                        payload,
-                        error,
-                        ..
-                    }) if resp_id == id_str => {
-                        if error.is_some() {
-                            return Err(());
+            loop {
+                match self.ctrl_ws.try_pop_message().map_err(|_| ())? {
+                    Some(WsMessage::Ping(p)) => self.ctrl_ws.send_pong(&p).await,
+                    Some(WsMessage::Text(txt)) => match decode_control_incoming(&txt) {
+                        Ok(ControlIncoming::Response {
+                            id: resp_id,
+                            payload,
+                            error,
+                            ..
+                        }) if resp_id == id_str => {
+                            if error.is_some() {
+                                return Err(());
+                            }
+                            return Ok(payload.unwrap_or(Value::Null));
                         }
-                        return Ok(payload.unwrap_or(Value::Null));
+                        _ => {}
+                    },
+                    Some(WsMessage::Close(_)) => return Err(()),
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(());
+            }
+            let remaining = deadline - now;
+
+            if !self.pending_data_closed
+                && let Some(data_ws) = self.data_ws.as_mut()
+            {
+                // Concurrently drain Channel 1 (`/api/data`) while awaiting Channel 0 RPC reply
+                // so a busy terminal stream never head-of-line blocks `sunset`'s shared `traf_in`.
+                match with_timeout(
+                    remaining,
+                    select(
+                        self.ctrl_ws.read_raw_into_decoder(),
+                        data_ws.read_raw_into_decoder(),
+                    ),
+                )
+                .await
+                {
+                    Ok(Either::First(Ok(_))) => {}
+                    Ok(Either::First(Err(_))) => return Err(()),
+                    Ok(Either::Second(Ok(_))) => {
+                        while let Ok(Some(msg)) = data_ws.try_pop_stream_event() {
+                            match msg {
+                                WsMessage::Ping(p) => data_ws.send_pong(&p).await,
+                                WsMessage::Binary(chunk) => {
+                                    if queued_bytes.saturating_add(chunk.len()) <= 64 * 1024 {
+                                        queued_bytes += chunk.len();
+                                        self.pending_data_chunks.push_back(chunk);
+                                    }
+                                }
+                                WsMessage::Close(_) => {
+                                    self.pending_data_closed = true;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
                     }
-                    _ => {}
-                },
-                WsMessage::Close(_) => return Err(()),
-                _ => {}
+                    Ok(Either::Second(Err(_))) => {
+                        self.pending_data_closed = true;
+                    }
+                    Err(_) => return Err(()),
+                }
+            } else {
+                with_timeout(remaining, self.ctrl_ws.read_raw_into_decoder())
+                    .await
+                    .map_err(|_| ())?
+                    .map_err(|_| ())?;
             }
         }
     }
@@ -401,25 +465,62 @@ impl<'a, 'b, C: Read + Write, D: DataOpener> PlatformHal for FirmwareHal<'a, 'b,
 
     async fn open_data_stream(&mut self, ticket: &str) -> Result<(), ()> {
         self.close_data_stream().await;
-        let mut ws = self.opener.open_data_ws().await.map_err(|_| ())?;
-        let hello = encode_data_hello(ticket).map_err(|_| ())?;
-        if ws.send_binary(&hello).await.is_err() {
-            self.opener.close_data_ws(ws).await;
-            return Err(());
+        self.pending_data_chunks.clear();
+        self.pending_data_closed = false;
+
+        let opener = &mut self.opener;
+        let ctrl_ws = &mut self.ctrl_ws;
+
+        let open_fut = async {
+            let mut ws = opener.open_data_ws().await.map_err(|_| ())?;
+            let hello = encode_data_hello(ticket).map_err(|_| ())?;
+            if ws.send_binary(&hello).await.is_err() {
+                opener.close_data_ws(ws).await;
+                return Err(());
+            }
+            let ok = matches!(
+                ws.recv().await,
+                Ok(WsMessage::Binary(b)) if decode_data_welcome(&b).is_ok()
+            );
+            if !ok {
+                opener.close_data_ws(ws).await;
+                return Err(());
+            }
+            Ok(ws)
+        };
+
+        // Drain Channel 0 (`/api/control`) concurrently so Rex control events
+        // (`block_owner_changed`, `session_view_changed`) cannot stall `sunset`'s
+        // shared `traf_in` buffer while Channel 1 (`/api/data`) is handshaking.
+        let ctrl_pump = async {
+            loop {
+                match ctrl_ws.read_raw_into_decoder().await {
+                    Ok(_) => {
+                        while let Ok(Some(msg)) = ctrl_ws.try_pop_message() {
+                            match msg {
+                                WsMessage::Ping(p) => ctrl_ws.send_pong(&p).await,
+                                WsMessage::Close(_) => return,
+                                _ => {}
+                            }
+                        }
+                    }
+                    Err(_) => return,
+                }
+            }
+        };
+
+        match select(open_fut, ctrl_pump).await {
+            Either::First(Ok(ws)) => {
+                self.data_ws = Some(ws);
+                Ok(())
+            }
+            _ => Err(()),
         }
-        let ok = matches!(
-            ws.recv().await,
-            Ok(WsMessage::Binary(b)) if decode_data_welcome(&b).is_ok()
-        );
-        if !ok {
-            self.opener.close_data_ws(ws).await;
-            return Err(());
-        }
-        self.data_ws = Some(ws);
-        Ok(())
     }
 
     async fn close_data_stream(&mut self) {
+        self.pending_data_chunks.clear();
+        self.pending_data_closed = false;
         if let Some(mut ws) = self.data_ws.take() {
             ws.send_close().await;
             self.opener.close_data_ws(ws).await;
@@ -427,13 +528,65 @@ impl<'a, 'b, C: Read + Write, D: DataOpener> PlatformHal for FirmwareHal<'a, 'b,
     }
 
     async fn poll_data_chunk(&mut self) -> Result<DataPoll, ()> {
-        let Some(ws) = self.data_ws.as_mut() else {
+        if let Some(chunk) = self.pending_data_chunks.pop_front() {
+            return Ok(DataPoll::Chunk(chunk));
+        }
+        if self.pending_data_closed {
+            self.pending_data_closed = false;
+            return Ok(DataPoll::Closed);
+        }
+        let Some(data_ws) = self.data_ws.as_mut() else {
             return Ok(DataPoll::None);
         };
-        match ws.recv_stream_timeout(Duration::from_millis(12)).await {
-            Ok(Some(WsMessage::Binary(bytes))) => Ok(DataPoll::Chunk(bytes)),
-            Ok(Some(WsMessage::Close(_))) | Err(_) => Ok(DataPoll::Closed),
-            Ok(_) => Ok(DataPoll::None),
+        let ctrl_ws = &mut self.ctrl_ws;
+
+        match data_ws.try_pop_stream_event() {
+            Ok(Some(WsMessage::Ping(p))) => {
+                data_ws.send_pong(&p).await;
+                return Ok(DataPoll::None);
+            }
+            Ok(Some(WsMessage::Binary(bytes))) => return Ok(DataPoll::Chunk(bytes)),
+            Ok(Some(WsMessage::Close(_))) | Err(_) => return Ok(DataPoll::Closed),
+            Ok(Some(_)) => return Ok(DataPoll::None),
+            Ok(None) => {}
+        }
+
+        // Poll Channel 1 (`/api/data`) and Channel 0 (`/api/control`) concurrently so
+        // unread control events never head-of-line block `sunset`'s shared `traf_in` buffer!
+        let deadline = Instant::now() + Duration::from_millis(12);
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(DataPoll::None);
+            }
+            match with_timeout(
+                deadline - now,
+                select(
+                    data_ws.read_raw_into_decoder(),
+                    ctrl_ws.read_raw_into_decoder(),
+                ),
+            )
+            .await
+            {
+                Ok(Either::First(Ok(_))) => match data_ws.try_pop_stream_event() {
+                    Ok(Some(WsMessage::Ping(p))) => data_ws.send_pong(&p).await,
+                    Ok(Some(WsMessage::Binary(bytes))) => return Ok(DataPoll::Chunk(bytes)),
+                    Ok(Some(WsMessage::Close(_))) | Err(_) => return Ok(DataPoll::Closed),
+                    Ok(Some(_)) | Ok(None) => {}
+                },
+                Ok(Either::First(Err(_))) => return Ok(DataPoll::Closed),
+                Ok(Either::Second(Ok(_))) => {
+                    while let Ok(Some(msg)) = ctrl_ws.try_pop_message() {
+                        match msg {
+                            WsMessage::Ping(p) => ctrl_ws.send_pong(&p).await,
+                            WsMessage::Close(_) => return Err(()),
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(Either::Second(Err(_))) => return Err(()),
+                Err(_) => return Ok(DataPoll::None),
+            }
         }
     }
 
@@ -528,6 +681,8 @@ where
         next_id: 1,
         opener,
         data_ws: None,
+        pending_data_chunks: VecDeque::new(),
+        pending_data_closed: false,
     };
 
     if app.init(&mut hal).await.is_err() {

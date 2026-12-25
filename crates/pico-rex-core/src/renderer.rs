@@ -2,13 +2,13 @@
 //!
 //! Uses Warren2060/ChillBitmap 7px with **every layout row strictly aligned to 8 pixels**:
 //! - Total screen: 320 x 320 = 40 rows x 8 px
-//! - Terminal view: **80 cols x 39 rows** (`4 px` base grid; `80 * 4 = 320 px`, `39 * 8 = 312 px`)
+//! - Status bar: 1 row x 8 px at the top (`y = 0..8`)
+//! - Terminal view: **80 cols x 39 rows** at `y = 8..320` (`4 px` base grid; `80 * 4 = 320 px`, `39 * 8 = 312 px`)
 //!   - Latin/ASCII text runs use **ChillBitmap 7px's native dynamic proportional advance widths** (`2..=6 px`)
 //!   - Chinese/Japanese/Fullwidth characters render at exact **`8 x 8` px** (`2 cols * 4 px = 8 px`)
 //!   - Box Drawing, Block Elements, Braille, colored space blocks, and multi-space gaps snap to the
 //!     `4 x 8` column grid so borders, mascots, tables, and right-aligned UI stay aligned
-//! - Status bar: 1 row x 8 px at `y = 312..320`
-//! - Picker view: Header (8 px) + 38 list rows (8 px each) + Status bar (8 px)
+//! - Picker view: Status bar (8 px) + Header (8 px) + 38 list rows (8 px each)
 //! - Strip buffer: `320 * 8 * 2` bytes = **5 KiB** (zero full framebuffer)
 
 use pico_rex_vt::{CursorInfo, CursorShape, RenderState, Rgb, VtError};
@@ -33,13 +33,14 @@ pub const LINE_H: usize = 8;
 pub const CELL_W: usize = 4;
 pub const CELL_H: usize = LINE_H;
 
-/// Single 8-pixel status bar at the bottom (`y = 312..320`).
+/// Single 8-pixel status bar at the very top (`y = 0..8`).
 pub const STATUS_BAR_H: usize = LINE_H;
+pub const STATUS_BAR_Y: usize = 0;
 
 pub const TERM_COLS: u16 = (SCREEN_W / CELL_W) as u16; // 80
 pub const TERM_ROWS: u16 = ((SCREEN_H - STATUS_BAR_H) / CELL_H) as u16; // 39
 pub const TERM_ORIGIN_X: usize = 0;
-pub const TERM_ORIGIN_Y: usize = 0;
+pub const TERM_ORIGIN_Y: usize = STATUS_BAR_H;
 
 /// Target sink receiving RGB565 horizontal strips (SPI LCD DMA or simulator window).
 pub trait DisplaySink {
@@ -174,7 +175,7 @@ impl StripRenderer {
         px
     }
 
-    /// Renders the 8px bottom status bar at `y = 312..320`.
+    /// Renders the 8px top status bar at `y = 0..8`.
     pub fn draw_status_bar<D: DisplaySink>(&mut self, sink: &mut D, left: &str, right: &str) {
         let bg = Rgb { r: 22, g: 28, b: 42 }.to_rgb565();
         let fg = Rgb { r: 225, g: 235, b: 248 }.to_rgb565();
@@ -191,14 +192,10 @@ impl StripRenderer {
             self.draw_ui_str(right, right_x, SCREEN_W - 2, accent, bg);
         }
 
-        sink.push_strip(
-            (SCREEN_H - STATUS_BAR_H) as u16,
-            STATUS_BAR_H as u16,
-            &self.buf,
-        );
+        sink.push_strip(STATUS_BAR_Y as u16, STATUS_BAR_H as u16, &self.buf);
     }
 
-    /// Reuses the exact same 8px bottom status bar (`y = 312..320`) to display
+    /// Reuses the exact same 8px top status bar (`y = 0..8`) to display
     /// active Chinese Pinyin preedit + pixel-fitted candidates (`1词 2词 ...`).
     pub fn draw_ime_status_bar<D: DisplaySink>(&mut self, sink: &mut D, view: &ImeBarView<'_>) {
         let bg = Rgb { r: 22, g: 28, b: 42 }.to_rgb565();
@@ -252,14 +249,11 @@ impl StripRenderer {
             self.draw_ui_str(">", SCREEN_W - 6, SCREEN_W, nav_fg, bg);
         }
 
-        sink.push_strip(
-            (SCREEN_H - STATUS_BAR_H) as u16,
-            STATUS_BAR_H as u16,
-            &self.buf,
-        );
+        sink.push_strip(STATUS_BAR_Y as u16, STATUS_BAR_H as u16, &self.buf);
     }
 
-    /// Renders the interactive Session/Window/Pane picker screen (320x312 = 39 rows x 8 px).
+    /// Renders the interactive Session/Window/Pane picker screen below the top status bar
+    /// (`y = 8..320`: 1 header row + 38 list rows, 8 px each).
     pub fn draw_picker<D: DisplaySink>(
         &mut self,
         sink: &mut D,
@@ -277,12 +271,12 @@ impl StripRenderer {
         let dim_fg = Rgb { r: 135, g: 150, b: 175 }.to_rgb565();
         let new_fg = Rgb { r: 120, g: 225, b: 165 }.to_rgb565();
 
-        // Row 0: 8px Header strip (y = 0..8)
+        // Row 1: 8px Header strip (y = 8..16, directly below top status bar)
         self.fill_strip(hdr_bg);
         self.draw_ui_str(header, 3, SCREEN_W - 2, hdr_fg, hdr_bg);
-        sink.push_strip(0, LINE_H as u16, &self.buf);
+        sink.push_strip(TERM_ORIGIN_Y as u16, LINE_H as u16, &self.buf);
 
-        // Rows 1..39: 38 visible list rows (y = 8..312, 8px each).
+        // Rows 2..40: 38 visible list rows (y = 16..320, 8px each).
         let visible_rows = (SCREEN_H - STATUS_BAR_H - LINE_H) / LINE_H; // 38
         let total_items = panes.len() + 1;
         let selected = selected.min(total_items - 1);
@@ -293,7 +287,7 @@ impl StripRenderer {
         };
 
         for row in 0..visible_rows {
-            let y = (LINE_H + row * LINE_H) as u16;
+            let y = (TERM_ORIGIN_Y + LINE_H + row * LINE_H) as u16;
             let idx = scroll + row;
             if let Some(pane) = panes.get(idx) {
                 let is_sel = idx == selected;
@@ -325,7 +319,7 @@ impl StripRenderer {
     }
 
     /// Renders the hierarchical tree picker (`Session -> Tab/Window -> Layer/Split -> Block/Pane`)
-    /// strictly aligned to 8-pixel rows (`320x312 = 1 header row + 38 tree rows`).
+    /// below the top status bar (`y = 8..320`: 1 header row + 38 tree rows, 8 px each).
     pub fn draw_tree_picker<D: DisplaySink>(
         &mut self,
         sink: &mut D,
@@ -348,12 +342,12 @@ impl StripRenderer {
         let dim_fg = Rgb { r: 132, g: 146, b: 172 }.to_rgb565();
         let new_fg = Rgb { r: 120, g: 225, b: 165 }.to_rgb565();
 
-        // Row 0: 8px Header strip (y = 0..8)
+        // Row 1: 8px Header strip (y = 8..16, directly below top status bar)
         self.fill_strip(hdr_bg);
         self.draw_ui_str(header, 3, SCREEN_W - 2, hdr_fg, hdr_bg);
-        sink.push_strip(0, LINE_H as u16, &self.buf);
+        sink.push_strip(TERM_ORIGIN_Y as u16, LINE_H as u16, &self.buf);
 
-        // Rows 1..39: 38 visible tree rows (y = 8..312, 8px each).
+        // Rows 2..40: 38 visible tree rows (y = 16..320, 8px each).
         let visible_rows = (SCREEN_H - STATUS_BAR_H - LINE_H) / LINE_H; // 38
         let selected = if rows.is_empty() {
             0
@@ -367,7 +361,7 @@ impl StripRenderer {
         };
 
         for vis_r in 0..visible_rows {
-            let y = (LINE_H + vis_r * LINE_H) as u16;
+            let y = (TERM_ORIGIN_Y + LINE_H + vis_r * LINE_H) as u16;
             let idx = scroll + vis_r;
             if let Some(row) = rows.get(idx) {
                 let is_sel = idx == selected;
@@ -735,7 +729,7 @@ impl StripRenderer {
     }
 
     /// Renders the 8px-aligned Wi-Fi & Connection configuration page (`320x320`:
-    /// Row 0 header, Rows 1..38 form + scanned AP list, Row 39 status bar).
+    /// Row 0 status bar, Row 1 header, Rows 2..39 form + scanned AP list).
     pub fn draw_wifi_config<D: DisplaySink>(
         &mut self,
         sink: &mut D,
@@ -756,27 +750,37 @@ impl StripRenderer {
         let scan_fg = Rgb { r: 120, g: 210, b: 255 }.to_rgb565();
         let warn_fg = Rgb { r: 245, g: 200, b: 108 }.to_rgb565();
 
-        // Row 0: Header
+        // Row 0: Top 8px status bar
+        let left_hint = if state.editing {
+            "Type text  Ent:Next  Ctrl+U:Clr  Esc:Done"
+        } else if state.mandatory {
+            "Ent:Edit/Run  ↑↓:Move  (Save to connect)"
+        } else {
+            "Ent:Edit/Run  Esc:Back  ↑↓:Move"
+        };
+        self.draw_status_bar(sink, left_hint, storage_tag);
+
+        // Row 1: Header
         self.fill_strip(hdr_bg);
         self.draw_ui_str("WIFI & CONNECTION CONFIG", 3, SCREEN_W - 2, hdr_fg, hdr_bg);
-        sink.push_strip(0, LINE_H as u16, &self.buf);
+        sink.push_strip(LINE_H as u16, LINE_H as u16, &self.buf);
 
-        // Row 1: Current network status
+        // Row 2: Current network status
         self.fill_strip(bg);
         let x = self.draw_ui_str("Status:", 4, SCREEN_W - 2, label_fg, bg);
         self.draw_ui_str(net_status, x + 4, SCREEN_W - 2, scan_fg, bg);
-        sink.push_strip(LINE_H as u16, LINE_H as u16, &self.buf);
+        sink.push_strip((2 * LINE_H) as u16, LINE_H as u16, &self.buf);
 
-        // Row 2: Thin horizontal divider
+        // Row 3: Thin horizontal divider
         self.fill_strip(bg);
         for px in 4..(SCREEN_W - 4) {
             self.set_px(px, 3, Rgb { r: 42, g: 52, b: 72 }.to_rgb565());
         }
-        sink.push_strip((2 * LINE_H) as u16, LINE_H as u16, &self.buf);
+        sink.push_strip((3 * LINE_H) as u16, LINE_H as u16, &self.buf);
 
-        // Rows 3..7: 5 editable fields
+        // Rows 4..8: 5 editable fields
         for idx in 0..=FIELD_SSH_PASS {
-            let y = ((3 + idx) * LINE_H) as u16;
+            let y = ((4 + idx) * LINE_H) as u16;
             let is_sel = state.selected == idx;
             let is_edit = is_sel && state.editing;
             let rbg = if is_edit {
@@ -818,7 +822,7 @@ impl StripRenderer {
             sink.push_strip(y, LINE_H as u16, &self.buf);
         }
 
-        // Row 8: [ Save & Connect ]
+        // Row 9: [ Save & Connect ]
         {
             let is_sel = state.selected == ACTION_SAVE_CONNECT;
             let rbg = if is_sel { sel_bg } else { bg };
@@ -827,10 +831,10 @@ impl StripRenderer {
             let marker = if is_sel { ">" } else { " " };
             self.draw_ui_str(marker, 2, 12, fg, rbg);
             self.draw_ui_str("[ Save & Connect ]", 12, SCREEN_W - 2, fg, rbg);
-            sink.push_strip((8 * LINE_H) as u16, LINE_H as u16, &self.buf);
+            sink.push_strip((9 * LINE_H) as u16, LINE_H as u16, &self.buf);
         }
 
-        // Row 9: [ Scan Wi-Fi Networks ]
+        // Row 10: [ Scan Wi-Fi Networks ]
         {
             let is_sel = state.selected == ACTION_SCAN_WIFI;
             let rbg = if is_sel { sel_bg } else { bg };
@@ -839,17 +843,17 @@ impl StripRenderer {
             let marker = if is_sel { ">" } else { " " };
             self.draw_ui_str(marker, 2, 12, fg, rbg);
             self.draw_ui_str("[ Scan Wi-Fi Networks ]", 12, SCREEN_W - 2, fg, rbg);
-            sink.push_strip((9 * LINE_H) as u16, LINE_H as u16, &self.buf);
+            sink.push_strip((10 * LINE_H) as u16, LINE_H as u16, &self.buf);
         }
 
-        // Row 10: Feedback / status message
+        // Row 11: Feedback / status message
         self.fill_strip(bg);
         if !state.status_msg.is_empty() {
             self.draw_ui_str(&state.status_msg, 4, SCREEN_W - 2, warn_fg, bg);
         }
-        sink.push_strip((10 * LINE_H) as u16, LINE_H as u16, &self.buf);
+        sink.push_strip((11 * LINE_H) as u16, LINE_H as u16, &self.buf);
 
-        // Row 11: Nearby Wi-Fi section header
+        // Row 12: Nearby Wi-Fi section header
         self.fill_strip(bg);
         let ap_hdr = if state.scanned_aps.is_empty() {
             "Nearby Wi-Fi: (select Scan above)"
@@ -857,9 +861,9 @@ impl StripRenderer {
             "Nearby Wi-Fi (Enter to fill SSID):"
         };
         self.draw_ui_str(ap_hdr, 4, SCREEN_W - 2, dim_fg, bg);
-        sink.push_strip((11 * LINE_H) as u16, LINE_H as u16, &self.buf);
+        sink.push_strip((12 * LINE_H) as u16, LINE_H as u16, &self.buf);
 
-        // Rows 12..39: up to 27 visible scanned AP rows
+        // Rows 13..40: up to 27 visible scanned AP rows
         let ap_visible = 27usize;
         let ap_sel = state.selected.checked_sub(AP_LIST_START);
         let ap_scroll = match ap_sel {
@@ -867,7 +871,7 @@ impl StripRenderer {
             _ => 0,
         };
         for r in 0..ap_visible {
-            let y = ((12 + r) * LINE_H) as u16;
+            let y = ((13 + r) * LINE_H) as u16;
             let ap_idx = ap_scroll + r;
             if let Some(ap) = state.scanned_aps.get(ap_idx) {
                 let is_sel = ap_sel == Some(ap_idx);
@@ -895,16 +899,6 @@ impl StripRenderer {
             }
             sink.push_strip(y, LINE_H as u16, &self.buf);
         }
-
-        // Row 39: Bottom 8px status bar
-        let left_hint = if state.editing {
-            "Type text  Ent:Next  Ctrl+U:Clr  Esc:Done"
-        } else if state.mandatory {
-            "Ent:Edit/Run  ↑↓:Move  (Save to connect)"
-        } else {
-            "Ent:Edit/Run  Esc:Back  ↑↓:Move"
-        };
-        self.draw_status_bar(sink, left_hint, storage_tag);
     }
 }
 
@@ -919,7 +913,7 @@ mod tests {
 
     impl DisplaySink for CaptureSink {
         fn push_strip(&mut self, y: u16, height: u16, rgb565: &[u16]) {
-            if y == 0 && height == LINE_H as u16 {
+            if y == TERM_ORIGIN_Y as u16 && height == LINE_H as u16 {
                 self.row0.copy_from_slice(rgb565);
             }
         }
@@ -951,7 +945,7 @@ mod tests {
     }
 
     #[test]
-    fn ime_status_bar_reuses_bottom_8px_strip_only() {
+    fn ime_status_bar_reuses_top_8px_strip_only() {
         use crate::ime::{ImeAction, PinyinIme, UserDb};
         use crate::key::Key;
 
@@ -977,6 +971,6 @@ mod tests {
             strips: alloc::vec::Vec::new(),
         };
         renderer.draw_ime_status_bar(&mut sink, &view);
-        assert_eq!(sink.strips, alloc::vec![(312, 8, SCREEN_W * 8)]);
+        assert_eq!(sink.strips, alloc::vec![(0, 8, SCREEN_W * 8)]);
     }
 }

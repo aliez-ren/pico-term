@@ -10,7 +10,7 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
   - Streaming `GHOSTSNP\x01\x00` snapshot assembler
   - Minimal RFC 6455 WebSocket client framing (`ws.rs`)
   - 320×320 zero-framebuffer RGB565 strip renderer using **ChillBitmap 7x7** (13,507 ASCII/CJK glyphs + procedural 4×8 Box/Block/Braille + TUI symbols, native dynamic width for Latin, exact `8×8` for CJK, strict **8 px** row alignment across `80×39` terminal and all UI rows, 5 KB strip buffer)
-  - Full-Pinyin (全拼) Chinese IME (`ime.rs`) powered by Rime `rime-ice` (`PRDB` v1): built-in ~967 KiB Flash dictionary (7,706 chars + 24,000 top words) + optional TF-card full `rime.bin` (888,253 words) cached in upper 4 MB PSRAM + persistent user frequency DB (`userdb.bin`), reusing the single 8 px bottom status bar
+  - Full-Pinyin (全拼) Chinese IME (`ime.rs`) powered by Rime `rime-ice` (`PRDB` v1): built-in ~967 KiB Flash dictionary (7,706 chars + 24,000 top words) + optional TF-card full `rime.bin` (888,253 words) cached in upper 4 MB PSRAM + persistent user frequency DB (`userdb.bin`), reusing the single 8 px top status bar
   - 8 MB PIO PSRAM block store abstraction (lower 4 MB snapshot LRU cache, upper 4 MB IME dictionary page cache)
 - **`crates/pico-rex-sim`**: Native macOS ClockworkPi PicoCalc simulator with matte gunmetal chassis, clickable 67-key keyboard (with sticky modifiers & real-time physical keyboard press highlight), `--bare` raw screen mode, `--smoke-test`, and `--demo`.
 - **`firmware/`**: Standalone RP2350 Embassy firmware (`embassy-rp`, `cyw43`, `embassy-net`, `sunset`, `embedded-sdmmc`):
@@ -52,7 +52,7 @@ Controls in simulator & on PicoCalc:
 - **Picker screen**: `↑` / `↓` select row, `←` / `→` collapse/expand tree, `Enter` open pane or toggle fold, **`W`** open Wi-Fi & SSH settings, **`F2–F10`** jump directly to pane, `N` create new shell, `R` refresh tree
 - **Wi-Fi & SSH config screen (`W`)**: `↑` / `↓` navigate fields / buttons / scanned AP list, `Enter` edit field / select AP / run `[ Scan Wi-Fi Networks ]` or `[ Save & Connect ]`, `Ctrl+U` clear text while editing, `Esc` cancel edit or return to picker
 - **Terminal screen**: type normally, `F1` return to tree picker, **`F2–F10`** switch directly between panes, **`CapsLock` / `Ctrl+Space` / `Shift+Space`** toggle Chinese Pinyin IME (全拼), **`PageUp` (`Shift+↑`)** enter PSRAM scrollback history (`↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End`/`Esc`, automatically passes through to `vim`/`less` in alternate screen)
-- **Chinese IME (reuses bottom 8 px status bar)**: `a–z` / `'` type pinyin, `Space` / `1–5` commit candidate, `-`/`=` or `,`/`.` or `↑`/`↓` flip pages, `←`/`→` move highlight, `Enter` commit raw pinyin, `Esc` cancel
+- **Chinese IME (reuses top 8 px status bar)**: `a–z` / `'` type pinyin, `Space` / `1–5` commit candidate, `-`/`=` or `,`/`.` or `↑`/`↓` flip pages, `←`/`→` move highlight, `Enter` commit raw pinyin, `Esc` cancel
 
 ### 2b. Full Rime `rime-ice` Dictionary on 32 GB TF Card (Optional)
 

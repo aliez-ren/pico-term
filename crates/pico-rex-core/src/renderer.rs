@@ -4,7 +4,7 @@
 //! - Default (`font-chill7`): ChillBitmap 7px, **8 px** line height (`4x8` cell, **40 rows** =
 //!   8 px top status bar + **80x39** terminal, 5.0 KiB strip buffer)
 //! - Optional (`font-boutique9`): BoutiqueBitmap 9x9, **10 px** line height (`5x10` cell, **32 rows** =
-//!   10 px top status bar + **60x31** terminal with 20px right headroom, 6.25 KiB strip buffer)
+//!   10 px top status bar + **64x31** terminal with two-pass proportional line fitting, 6.25 KiB strip buffer)
 
 use pico_rex_vt::{CursorInfo, CursorShape, RenderState, Rgb, VtError};
 
@@ -14,8 +14,9 @@ use crate::config::{
     WIFI_FIELD_PASS, WifiConfigState,
 };
 use crate::font::{
-    FONT_CELL_W, FONT_LINE_H, FONT_SPACE_ADV, FONT_TERM_COLS, is_grid_graphic, is_wide_char,
-    lookup_glyph, lookup_terminal_glyph, measure_str_px,
+    FONT_CELL_W, FONT_KERN_MIN_ADV, FONT_LINE_H, FONT_MIN_SPACE_ADV, FONT_SPACE_ADV,
+    FONT_TERM_COLS, is_grid_graphic, is_wide_char, lookup_glyph, lookup_terminal_glyph,
+    measure_str_px,
 };
 use crate::ime::ImeBarView;
 use crate::protocol::{PaneEntry, PickerRow, PickerRowKind};
@@ -31,7 +32,7 @@ pub const SCREEN_ROWS: usize = SCREEN_H / LINE_H;
 
 /// Base terminal grid cell size:
 /// - `font-chill7`: 4x8 -> 80x39 (wide CJK = 8x8)
-/// - `font-boutique9`: 5x10 -> 60x31 (wide CJK = 10x10; 20px right cushion for 6px Latin runs)
+/// - `font-boutique9`: 5x10 -> 64x31 (wide CJK = 10x10)
 pub const CELL_W: usize = FONT_CELL_W; // 4 (chill7) or 5 (boutique9)
 pub const CELL_H: usize = LINE_H;
 
@@ -39,7 +40,7 @@ pub const CELL_H: usize = LINE_H;
 pub const STATUS_BAR_H: usize = LINE_H;
 pub const STATUS_BAR_Y: usize = 0;
 
-pub const TERM_COLS: u16 = FONT_TERM_COLS; // 80 (chill7) or 60 (boutique9)
+pub const TERM_COLS: u16 = FONT_TERM_COLS; // 80 (chill7) or 64 (boutique9)
 pub const TERM_ROWS: u16 = ((SCREEN_H - STATUS_BAR_H) / CELL_H) as u16;
 pub const TERM_ORIGIN_X: usize = 0;
 pub const TERM_ORIGIN_Y: usize = STATUS_BAR_H;
@@ -502,9 +503,12 @@ impl StripRenderer {
         }
     }
 
-    /// Renders dirty (or all) terminal rows from `RenderState` into the 320x312 area
-    /// using ChillBitmap 7px dynamic widths for text, exact 8px width for CJK, and
-    /// 4px column snapping for Box/Block/Braille graphics and multi-space indentation.
+    /// Renders dirty (or all) terminal rows from `RenderState` using a unified two-pass
+    /// proportional line-fitting layout shared across all compiled fonts:
+    /// - Grid graphics (Box/Block/Braille) stay pinned to `col * CELL_W`
+    /// - Right-aligned text runs pull smoothly into preceding blank gaps so they never clip
+    /// - Overflowing dense text runs gently tighten word spaces (and 1px blank glyph margins)
+    ///   so full `TERM_COLS` lines fit cleanly inside `320 px` on both `80x39` and `64x31`.
     pub fn draw_terminal<D: DisplaySink>(
         &mut self,
         sink: &mut D,
@@ -527,17 +531,17 @@ impl StripRenderer {
         let max_cols = cols.min(TERM_COLS);
         let max_rows = rows.min(TERM_ROWS);
 
+        let mut row_cells = [RowCell::BLANK; MAX_ROW_CELLS];
+
         rs.visit_rows(!full_redraw, |y, cells| {
             if y >= max_rows {
                 return;
             }
             self.fill_strip(default_bg_565);
 
+            let mut n_cells = 0usize;
             let mut x: u16 = 0;
-            let mut pen_x: usize = TERM_ORIGIN_X;
-            let mut space_run: usize = 0;
             let mut skip_spacer = false;
-            let mut prev_bg: Rgb = default_bg;
 
             while let Some(cell) = cells.next_cell() {
                 if x >= max_cols {
@@ -548,155 +552,42 @@ impl StripRenderer {
                     x += 1;
                     continue;
                 }
-
-                let grid_x = TERM_ORIGIN_X + (x as usize) * CELL_W;
-                let bg_565 = cell.bg.to_rgb565();
-                let is_colored_space = cell.ch == ' ' && cell.bg != default_bg;
-                let is_graphic = is_grid_graphic(cell.ch);
-
-                if is_graphic || is_colored_space {
-                    space_run = 0;
-                    let is_cursor = cursor.visible && cursor.y == y && cursor.x == x;
-
-                    let mut fg_rgb = cell.fg;
-                    if cell.bold {
-                        fg_rgb = Self::brighten_rgb(fg_rgb);
-                    } else if cell.faint {
-                        fg_rgb = Self::dim_rgb(fg_rgb);
-                    }
-
-                    let (fg, bg) = if is_cursor && cursor.shape == CursorShape::Block {
-                        (bg_565, cursor_color)
-                    } else {
-                        let fg = if cell.invisible {
-                            bg_565
-                        } else {
-                            fg_rgb.to_rgb565()
-                        };
-                        (fg, bg_565)
-                    };
-
-                    if is_colored_space {
-                        if prev_bg == cell.bg {
-                            // Continue the same colored bar seamlessly from current `pen_x`
-                            // (no black gap after narrow glyphs like `i`, and never overwrite wide glyphs like `M`).
-                            let target = (grid_x + CELL_W).max(pen_x).min(SCREEN_W);
-                            if target > pen_x {
-                                self.fill_rect_x(pen_x, target, bg);
-                            }
-                            if is_cursor {
-                                let cw = target.saturating_sub(pen_x).max(CELL_W);
-                                self.draw_cursor_overlay(pen_x, cw, cursor.shape, cursor_color);
-                            }
-                            pen_x = target;
-                        } else {
-                            pen_x = grid_x;
-                            self.fill_rect_x(pen_x, pen_x + CELL_W, bg);
-                            if is_cursor {
-                                self.draw_cursor_overlay(pen_x, CELL_W, cursor.shape, cursor_color);
-                            }
-                            pen_x += CELL_W;
-                        }
-                    } else {
-                        if prev_bg == cell.bg && cell.bg != default_bg && grid_x > pen_x {
-                            self.fill_rect_x(pen_x, grid_x, bg_565);
-                        }
-                        pen_x = grid_x;
-                        let g = lookup_terminal_glyph(cell.ch, false);
-                        self.draw_bitmap(g.rows, pen_x, CELL_W, fg, bg, cell.underline);
-                        if is_cursor {
-                            self.draw_cursor_overlay(pen_x, CELL_W, cursor.shape, cursor_color);
-                        }
-                        pen_x += CELL_W;
-                    }
-                    prev_bg = cell.bg;
-                    x += 1;
-                    continue;
-                }
-
-                if cell.ch == ' ' {
-                    space_run += 1;
-                    let is_cursor = cursor.visible && cursor.y == y && cursor.x == x;
-                    let draw_x;
-                    let span_w;
-
-                    if x == 0 {
-                        // Leading 1-space indent aligns cleanly to 4px grid.
-                        draw_x = 0;
-                        span_w = CELL_W;
-                        pen_x = CELL_W;
-                    } else if space_run == 1 {
-                        // Single space inside a sentence uses the compiled font's natural word gap.
-                        let sp = FONT_SPACE_ADV as usize;
-                        draw_x = pen_x;
-                        span_w = sp;
-                        pen_x = (pen_x + sp).min(SCREEN_W);
-                    } else {
-                        // Multi-space gap (indentation, table columns, right-aligned text):
-                        // snap back onto the 4px column grid so columns never drift!
-                        let target = (grid_x + CELL_W).max(pen_x).min(SCREEN_W);
-                        draw_x = grid_x.min(SCREEN_W);
-                        span_w = CELL_W;
-                        if target > pen_x {
-                            self.fill_rect_x(pen_x, target, bg_565);
-                        }
-                        pen_x = target;
-                    }
-
-                    if is_cursor {
-                        if cursor.shape == CursorShape::Block {
-                            self.fill_rect_x(draw_x, draw_x + span_w, cursor_color);
-                        } else {
-                            self.draw_cursor_overlay(draw_x, span_w, cursor.shape, cursor_color);
-                        }
-                    }
-                    prev_bg = cell.bg;
-                    x += 1;
-                    continue;
-                }
-
-                // Printable text glyph (Latin proportional or 8px CJK)
-                space_run = 0;
-                let wide = is_wide_char(cell.ch) && (x + 1 < max_cols);
-                let g = lookup_terminal_glyph(cell.ch, wide);
-                let adv = g.advance as usize;
-
+                let wide = !is_grid_graphic(cell.ch)
+                    && cell.ch != ' '
+                    && is_wide_char(cell.ch)
+                    && (x + 1 < max_cols);
                 let is_cursor = cursor.visible
                     && cursor.y == y
                     && (cursor.x == x || (wide && cursor.x == x + 1));
 
-                let mut fg_rgb = cell.fg;
-                if cell.bold {
-                    fg_rgb = Self::brighten_rgb(fg_rgb);
-                } else if cell.faint {
-                    fg_rgb = Self::dim_rgb(fg_rgb);
-                }
-
-                let (fg, bg) = if is_cursor && cursor.shape == CursorShape::Block {
-                    (bg_565, cursor_color)
-                } else {
-                    let fg = if cell.invisible {
-                        bg_565
-                    } else {
-                        fg_rgb.to_rgb565()
+                if n_cells < MAX_ROW_CELLS {
+                    row_cells[n_cells] = RowCell {
+                        col: x,
+                        ch: cell.ch,
+                        fg: cell.fg,
+                        bg: cell.bg,
+                        bold: cell.bold,
+                        faint: cell.faint,
+                        underline: cell.underline,
+                        invisible: cell.invisible,
+                        wide,
+                        is_cursor,
                     };
-                    (fg, bg_565)
-                };
-
-                if pen_x < SCREEN_W {
-                    self.draw_bitmap(g.rows, pen_x, adv, fg, bg, cell.underline);
-                    if is_cursor {
-                        self.draw_cursor_overlay(pen_x, adv, cursor.shape, cursor_color);
-                    }
-                    pen_x = (pen_x + adv).min(SCREEN_W);
+                    n_cells += 1;
                 }
-
-                prev_bg = cell.bg;
                 if wide {
                     skip_spacer = true;
                 }
                 x += 1;
             }
+
+            self.render_fitted_row(
+                &row_cells[..n_cells],
+                default_bg,
+                cursor.shape,
+                cursor_color,
+                SCREEN_W,
+            );
 
             let screen_y = (TERM_ORIGIN_Y + (y as usize) * CELL_H) as u16;
             sink.push_strip(screen_y, LINE_H as u16, &self.buf);
@@ -713,6 +604,324 @@ impl StripRenderer {
         rs.clean()?;
         Ok(())
     }
+
+    /// Unified two-pass row renderer used by both `draw_terminal` and `draw_scrollback`.
+    fn render_fitted_row(
+        &mut self,
+        cells: &[RowCell],
+        default_bg: Rgb,
+        cursor_shape: CursorShape,
+        cursor_color: u16,
+        max_x: usize,
+    ) {
+        let mut i = 0usize;
+        let mut pen_x: usize = TERM_ORIGIN_X;
+        let mut prev_bg = default_bg;
+        let mut preceded_by_gap = false;
+        let mut gap_min_x: usize = 0;
+
+        let is_plain_text = |c: &RowCell| !is_grid_graphic(c.ch) && c.ch != ' ';
+        let is_blank_space = |c: &RowCell| c.ch == ' ' && c.bg == default_bg;
+
+        while i < cells.len() {
+            let c = cells[i];
+            let grid_x = TERM_ORIGIN_X + (c.col as usize) * CELL_W;
+
+            // 1. Grid-pinned graphic (Box Drawing, Block Elements, Braille, etc.)
+            if is_grid_graphic(c.ch) {
+                preceded_by_gap = false;
+                let (fg, bg) = Self::resolve_cell_colors(&c, cursor_shape, cursor_color);
+                let bg_565 = c.bg.to_rgb565();
+                if prev_bg == c.bg && c.bg != default_bg && grid_x > pen_x {
+                    self.fill_rect_x(pen_x, grid_x.min(max_x), bg_565);
+                }
+                pen_x = grid_x.min(max_x);
+                let w = CELL_W.min(max_x.saturating_sub(pen_x));
+                if w > 0 {
+                    let g = lookup_terminal_glyph(c.ch, false);
+                    self.draw_bitmap(g.rows, pen_x, w, fg, bg, c.underline);
+                    if c.is_cursor {
+                        self.draw_cursor_overlay(pen_x, w, cursor_shape, cursor_color);
+                    }
+                    pen_x += w;
+                }
+                prev_bg = c.bg;
+                i += 1;
+                continue;
+            }
+
+            // 2. Colored space (part of a highlighted bar or colored block)
+            if c.ch == ' ' && c.bg != default_bg {
+                preceded_by_gap = false;
+                let (_, bg) = Self::resolve_cell_colors(&c, cursor_shape, cursor_color);
+                if prev_bg == c.bg {
+                    let target = (grid_x + CELL_W).max(pen_x).min(max_x);
+                    if target > pen_x {
+                        self.fill_rect_x(pen_x, target, bg);
+                    }
+                    if c.is_cursor {
+                        let cw = target.saturating_sub(pen_x).max(CELL_W).min(max_x.saturating_sub(pen_x));
+                        self.draw_cursor_overlay(pen_x, cw, cursor_shape, cursor_color);
+                    }
+                    pen_x = target;
+                } else {
+                    pen_x = grid_x.min(max_x);
+                    let end = (pen_x + CELL_W).min(max_x);
+                    if end > pen_x {
+                        self.fill_rect_x(pen_x, end, bg);
+                        if c.is_cursor {
+                            self.draw_cursor_overlay(pen_x, end - pen_x, cursor_shape, cursor_color);
+                        }
+                    }
+                    pen_x = end;
+                }
+                prev_bg = c.bg;
+                i += 1;
+                continue;
+            }
+
+            // 3. Default-background blank space run
+            if is_blank_space(&c) {
+                let mut j = i + 1;
+                while j < cells.len() && is_blank_space(&cells[j]) {
+                    j += 1;
+                }
+                let gap_len = j - i;
+
+                // Render cursor if it sits inside this blank run
+                for k in i..j {
+                    if cells[k].is_cursor {
+                        let cx = if k == i && gap_len == 1 && cells[k].col > 0 {
+                            pen_x.min(max_x)
+                        } else {
+                            (TERM_ORIGIN_X + (cells[k].col as usize) * CELL_W).min(max_x)
+                        };
+                        let cw = if gap_len == 1 && cells[k].col > 0 {
+                            FONT_SPACE_ADV as usize
+                        } else {
+                            CELL_W
+                        }
+                        .min(max_x.saturating_sub(cx));
+                        if cw > 0 {
+                            if cursor_shape == CursorShape::Block {
+                                self.fill_rect_x(cx, cx + cw, cursor_color);
+                            } else {
+                                self.draw_cursor_overlay(cx, cw, cursor_shape, cursor_color);
+                            }
+                        }
+                    }
+                }
+
+                if j == cells.len() {
+                    break;
+                }
+
+                if i == 0 {
+                    // Preserve left-margin indentation on the exact column grid
+                    pen_x = (TERM_ORIGIN_X + (cells[j].col as usize) * CELL_W).min(max_x);
+                    preceded_by_gap = false;
+                } else if gap_len >= 2 {
+                    // Inter-column / right-alignment blank spring: let next text segment pull left if needed
+                    gap_min_x = (pen_x + FONT_SPACE_ADV as usize).min(max_x);
+                    preceded_by_gap = true;
+                } else {
+                    pen_x = (pen_x + FONT_SPACE_ADV as usize).min(max_x);
+                    preceded_by_gap = false;
+                }
+                prev_bg = default_bg;
+                i = j;
+                continue;
+            }
+
+            // 4. Contiguous proportional text segment (printable glyphs + single inter-word spaces)
+            let seg_start = i;
+            let mut seg_end = i + 1;
+            while seg_end < cells.len() {
+                if is_plain_text(&cells[seg_end]) {
+                    seg_end += 1;
+                } else if is_blank_space(&cells[seg_end])
+                    && seg_end + 1 < cells.len()
+                    && is_plain_text(&cells[seg_end + 1])
+                {
+                    seg_end += 1;
+                } else {
+                    break;
+                }
+            }
+
+            // Determine hard right boundary `limit_x` so text never overwrites a following box border
+            let mut look = seg_end;
+            while look < cells.len() && is_blank_space(&cells[look]) {
+                look += 1;
+            }
+            let limit_x = if look < cells.len()
+                && (is_grid_graphic(cells[look].ch)
+                    || (cells[look].ch == ' '
+                        && cells[look].bg != default_bg
+                        && cells[look].bg != cells[seg_end - 1].bg))
+            {
+                (TERM_ORIGIN_X + (cells[look].col as usize) * CELL_W).min(max_x)
+            } else {
+                max_x
+            };
+
+            // Pass 1: measure natural proportional width & compression capacity
+            let mut natural_px = 0usize;
+            let mut num_spaces = 0usize;
+            let mut num_shavable = 0usize;
+            for cell in &cells[seg_start..seg_end] {
+                if cell.ch == ' ' {
+                    natural_px += FONT_SPACE_ADV as usize;
+                    num_spaces += 1;
+                } else {
+                    let adv = lookup_terminal_glyph(cell.ch, cell.wide).advance as usize;
+                    natural_px += adv;
+                    if !cell.wide && adv >= FONT_KERN_MIN_ADV as usize {
+                        num_shavable += 1;
+                    }
+                }
+            }
+
+            // Place segment: if preceded by an inter-column blank gap and overflowing `limit_x`,
+            // pull start_x smoothly left into the blank gap (eliminates right-edge clipping!).
+            let start_x = if preceded_by_gap {
+                let desired = grid_x.max(gap_min_x).min(max_x);
+                if desired + natural_px > limit_x {
+                    limit_x.saturating_sub(natural_px).max(gap_min_x)
+                } else {
+                    desired
+                }
+            } else {
+                pen_x
+            };
+
+            let avail = limit_x.saturating_sub(start_x);
+            let mut excess = natural_px.saturating_sub(avail);
+
+            let max_sp_save =
+                num_spaces * (FONT_SPACE_ADV as usize).saturating_sub(FONT_MIN_SPACE_ADV as usize);
+            let sp_save = excess.min(max_sp_save);
+            excess -= sp_save;
+
+            let kern_save = excess.min(num_shavable);
+
+            // Pass 2: draw segment with evenly distributed space/margin adjustment (only when excess > 0)
+            pen_x = start_x;
+            let mut sp_acc = 0usize;
+            let mut kern_acc = 0usize;
+            let sp_step_max = (FONT_SPACE_ADV as usize).saturating_sub(FONT_MIN_SPACE_ADV as usize);
+
+            for cell in &cells[seg_start..seg_end] {
+                if pen_x >= limit_x {
+                    break;
+                }
+                if cell.ch == ' ' {
+                    let mut sp_w = FONT_SPACE_ADV as usize;
+                    if sp_save > 0 && num_spaces > 0 {
+                        // Distribute `sp_save` pixels evenly across `num_spaces`
+                        let base_cut = sp_save / num_spaces;
+                        let rem_cut = sp_save % num_spaces;
+                        let mut cut = base_cut;
+                        sp_acc += rem_cut;
+                        if sp_acc >= num_spaces {
+                            sp_acc -= num_spaces;
+                            cut += 1;
+                        }
+                        sp_w = sp_w.saturating_sub(cut.min(sp_step_max));
+                    }
+                    let draw_w = sp_w.min(limit_x.saturating_sub(pen_x));
+                    if cell.is_cursor && draw_w > 0 {
+                        if cursor_shape == CursorShape::Block {
+                            self.fill_rect_x(pen_x, pen_x + draw_w, cursor_color);
+                        } else {
+                            self.draw_cursor_overlay(pen_x, draw_w, cursor_shape, cursor_color);
+                        }
+                    }
+                    pen_x += draw_w;
+                    prev_bg = cell.bg;
+                    continue;
+                }
+
+                let g = lookup_terminal_glyph(cell.ch, cell.wide);
+                let mut adv = g.advance as usize;
+                if kern_save > 0 && !cell.wide && adv >= FONT_KERN_MIN_ADV as usize && num_shavable > 0 {
+                    kern_acc += kern_save;
+                    if kern_acc >= num_shavable {
+                        kern_acc -= num_shavable;
+                        adv -= 1;
+                    }
+                }
+                let draw_w = adv.min(limit_x.saturating_sub(pen_x));
+                let (fg, bg) = Self::resolve_cell_colors(cell, cursor_shape, cursor_color);
+                if draw_w > 0 {
+                    self.draw_bitmap(g.rows, pen_x, draw_w, fg, bg, cell.underline);
+                    if cell.is_cursor {
+                        self.draw_cursor_overlay(pen_x, draw_w, cursor_shape, cursor_color);
+                    }
+                    pen_x += draw_w;
+                }
+                prev_bg = cell.bg;
+            }
+
+            preceded_by_gap = false;
+            i = seg_end;
+        }
+    }
+
+    #[inline]
+    fn resolve_cell_colors(
+        cell: &RowCell,
+        cursor_shape: CursorShape,
+        cursor_color: u16,
+    ) -> (u16, u16) {
+        let bg_565 = cell.bg.to_rgb565();
+        if cell.is_cursor && cursor_shape == CursorShape::Block {
+            return (bg_565, cursor_color);
+        }
+        let mut fg_rgb = cell.fg;
+        if cell.bold {
+            fg_rgb = Self::brighten_rgb(fg_rgb);
+        } else if cell.faint {
+            fg_rgb = Self::dim_rgb(fg_rgb);
+        }
+        let fg = if cell.invisible {
+            bg_565
+        } else {
+            fg_rgb.to_rgb565()
+        };
+        (fg, bg_565)
+    }
+}
+
+const MAX_ROW_CELLS: usize = 80;
+
+#[derive(Clone, Copy)]
+struct RowCell {
+    col: u16,
+    ch: char,
+    fg: Rgb,
+    bg: Rgb,
+    bold: bool,
+    faint: bool,
+    underline: bool,
+    invisible: bool,
+    wide: bool,
+    is_cursor: bool,
+}
+
+impl RowCell {
+    const BLANK: Self = Self {
+        col: 0,
+        ch: ' ',
+        fg: Rgb { r: 0, g: 0, b: 0 },
+        bg: Rgb { r: 0, g: 0, b: 0 },
+        bold: false,
+        faint: false,
+        underline: false,
+        invisible: false,
+        wide: false,
+        is_cursor: false,
+    };
 }
 
 /// Active ANSI SGR style tracked while rendering `format: "vt"` scrollback lines.
@@ -947,12 +1156,11 @@ impl StripRenderer {
         default_bg: Rgb,
         max_x: usize,
     ) {
+        let mut row_cells = [RowCell::BLANK; MAX_ROW_CELLS];
+        let mut n_cells = 0usize;
         let bytes = line.as_bytes();
         let mut i = 0usize;
         let mut col: usize = 0;
-        let mut pen_x: usize = TERM_ORIGIN_X;
-        let mut space_run: usize = 0;
-        let mut prev_bg = default_bg;
 
         while i < bytes.len() {
             if bytes[i] == 0x1B && i + 1 < bytes.len() {
@@ -1001,99 +1209,61 @@ impl StripRenderer {
 
             if ch == '\t' {
                 let next_col = (col + 8) & !7;
-                col = next_col;
-                pen_x = (TERM_ORIGIN_X + col * CELL_W).min(max_x);
-                space_run = 2;
+                while col < next_col && col < TERM_COLS as usize && n_cells < MAX_ROW_CELLS {
+                    row_cells[n_cells] = RowCell {
+                        col: col as u16,
+                        ch: ' ',
+                        fg: default_fg,
+                        bg: style.bg.unwrap_or(default_bg),
+                        bold: false,
+                        faint: false,
+                        underline: false,
+                        invisible: false,
+                        wide: false,
+                        is_cursor: false,
+                    };
+                    n_cells += 1;
+                    col += 1;
+                }
                 continue;
             }
             if (ch as u32) < 0x20 || ch == '\x7F' {
                 continue;
             }
-            if pen_x >= max_x {
-                // Keep scanning rest of line so trailing SGR resets still update `style`!
+            if col >= TERM_COLS as usize || n_cells >= MAX_ROW_CELLS {
+                // Keep scanning so trailing SGR resets still update `style`.
                 continue;
             }
 
             let mut fg_rgb = style.fg.unwrap_or(default_fg);
             let mut bg_rgb = style.bg.unwrap_or(default_bg);
-            if style.bold {
-                fg_rgb = Self::brighten_rgb(fg_rgb);
-            } else if style.faint {
-                fg_rgb = Self::dim_rgb(fg_rgb);
-            }
             if style.inverse {
                 core::mem::swap(&mut fg_rgb, &mut bg_rgb);
             }
-            let fg_565 = fg_rgb.to_rgb565();
-            let bg_565 = bg_rgb.to_rgb565();
-
-            let grid_x = TERM_ORIGIN_X + col * CELL_W;
-            let is_colored_space = ch == ' ' && bg_rgb != default_bg;
-            let is_graphic = is_grid_graphic(ch);
-
-            if is_graphic || is_colored_space {
-                space_run = 0;
-                if is_colored_space {
-                    if prev_bg == bg_rgb {
-                        let target = (grid_x + CELL_W).max(pen_x).min(max_x);
-                        if target > pen_x {
-                            self.fill_rect_x(pen_x, target, bg_565);
-                        }
-                        pen_x = target;
-                    } else {
-                        pen_x = grid_x.min(max_x);
-                        let end = (pen_x + CELL_W).min(max_x);
-                        self.fill_rect_x(pen_x, end, bg_565);
-                        pen_x = end;
-                    }
-                } else {
-                    if prev_bg == bg_rgb && bg_rgb != default_bg && grid_x > pen_x {
-                        self.fill_rect_x(pen_x, grid_x.min(max_x), bg_565);
-                    }
-                    pen_x = grid_x.min(max_x);
-                    let g = lookup_terminal_glyph(ch, false);
-                    let w = CELL_W.min(max_x.saturating_sub(pen_x));
-                    if w > 0 {
-                        self.draw_bitmap(g.rows, pen_x, w, fg_565, bg_565, style.underline);
-                        pen_x += w;
-                    }
-                }
-                prev_bg = bg_rgb;
-                col += 1;
-                continue;
-            }
-
-            if ch == ' ' {
-                space_run += 1;
-                if col == 0 {
-                    pen_x = CELL_W.min(max_x);
-                } else if space_run == 1 {
-                    pen_x = (pen_x + FONT_SPACE_ADV as usize).min(max_x);
-                } else {
-                    let target = (grid_x + CELL_W).max(pen_x).min(max_x);
-                    if target > pen_x {
-                        self.fill_rect_x(pen_x, target, bg_565);
-                    }
-                    pen_x = target;
-                }
-                prev_bg = bg_rgb;
-                col += 1;
-                continue;
-            }
-
-            space_run = 0;
-            let wide = is_wide_char(ch);
-            let g = lookup_terminal_glyph(ch, wide);
-            let adv = g.advance as usize;
-            let avail = max_x.saturating_sub(pen_x);
-            if avail > 0 {
-                let w = adv.min(avail);
-                self.draw_bitmap(g.rows, pen_x, w, fg_565, bg_565, style.underline);
-                pen_x = (pen_x + adv).min(max_x);
-            }
-            prev_bg = bg_rgb;
+            let wide = !is_grid_graphic(ch) && ch != ' ' && is_wide_char(ch);
+            row_cells[n_cells] = RowCell {
+                col: col as u16,
+                ch,
+                fg: fg_rgb,
+                bg: bg_rgb,
+                bold: style.bold,
+                faint: style.faint,
+                underline: style.underline,
+                invisible: false,
+                wide,
+                is_cursor: false,
+            };
+            n_cells += 1;
             col += if wide { 2 } else { 1 };
         }
+
+        self.render_fitted_row(
+            &row_cells[..n_cells],
+            default_bg,
+            CursorShape::Block,
+            0,
+            max_x,
+        );
     }
 
     /// Renders the 8px-aligned Wi-Fi configuration page (`W`):
@@ -1554,5 +1724,38 @@ mod tests {
         renderer.draw_scrollback(&mut sink, &[], &lines, 0, 1, default_fg, default_bg);
         let expected = Rgb { r: 240, g: 114, b: 54 }.to_rgb565();
         assert_eq!(sink.row0[0], expected);
+    }
+
+    #[test]
+    fn right_aligned_segment_pulls_into_blank_gap_without_clipping() {
+        let mut term = Terminal::new(TERM_COLS, TERM_ROWS).unwrap();
+        let left = "? for shortcuts";
+        let right = "auto · Gemini Neon · high";
+        let pad = (TERM_COLS as usize).saturating_sub(left.chars().count() + right.chars().count());
+        let line = alloc::format!("{left}{}{right}", " ".repeat(pad));
+        term.vt_write(line.as_bytes());
+        let mut rs = RenderState::new().unwrap();
+        let _ = rs.update(&term).unwrap();
+
+        let mut renderer = StripRenderer::new();
+        let mut sink = CaptureSink {
+            row0: [0u16; SCREEN_W * LINE_H],
+        };
+        renderer.draw_terminal(&mut sink, &mut rs, true).unwrap();
+
+        // The final 'h' of "high" must have lit foreground pixels near the right edge (`310..320`),
+        // proving the right-aligned segment pulled cleanly into the gap instead of clipping.
+        let (_, default_bg) = rs.default_colors();
+        let bg_565 = default_bg.to_rgb565();
+        let mut lit_cols = 0usize;
+        for x in (SCREEN_W - 10)..SCREEN_W {
+            if (0..LINE_H).any(|r| sink.row0[r * SCREEN_W + x] != bg_565) {
+                lit_cols += 1;
+            }
+        }
+        assert!(
+            lit_cols >= 3,
+            "expected final 'h' of right-aligned 'high' to render cleanly near x=310..320 (lit_cols={lit_cols})"
+        );
     }
 }

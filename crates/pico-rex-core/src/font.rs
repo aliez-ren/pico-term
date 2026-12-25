@@ -2,13 +2,11 @@
 //! - Default (`font-chill7`): Warren2060 **ChillBitmap 7px** (`13,507` BMP glyphs, `4x8` grid,
 //!   strict **8 px** line height -> `80x39` terminal on 320x320, ~145 KiB Flash).
 //! - Optional (`font-boutique9`): scott0107000 **BoutiqueBitmap 9x9** (`13,037` BMP glyphs, `5x10`
-//!   grid, strict **10 px** line height -> `60x31` terminal on 320x320 with 20px right headroom
-//!   for 6px proportional Latin runs, ~293 KiB Flash).
+//!   grid, strict **10 px** line height -> `64x31` terminal on 320x320, ~293 KiB Flash).
 //!
-//! Both fonts use their **native proportional advance widths** for Latin/ASCII, native crisp
-//! CJK width (`8 px` / `10 px`), and pixel-exact **`CELL_W x LINE_H`** procedural Box Drawing,
-//! Block Elements, Braille, Miscellaneous Technical (`⎿` etc.), Legacy Computing sextants/borders,
-//! and TUI icons.
+//! Both fonts share the same two-pass proportional line-fitting renderer (with per-font metrics)
+//! so `CELL_W * TERM_COLS == 320` fills the display edge-to-edge while right-aligned TUI labels
+//! and wide ASCII runs never clip past `320 px`.
 
 #[cfg(feature = "font-boutique9")]
 pub const FONT_NAME: &str = "BoutiqueBitmap 9x9";
@@ -26,7 +24,7 @@ pub const FONT_CELL_W: usize = 5;
 pub const FONT_CELL_W: usize = 4;
 
 #[cfg(feature = "font-boutique9")]
-pub const FONT_TERM_COLS: u16 = 60;
+pub const FONT_TERM_COLS: u16 = 64;
 #[cfg(not(feature = "font-boutique9"))]
 pub const FONT_TERM_COLS: u16 = 80;
 
@@ -34,6 +32,15 @@ pub const FONT_TERM_COLS: u16 = 80;
 pub const FONT_SPACE_ADV: u8 = 4;
 #[cfg(not(feature = "font-boutique9"))]
 pub const FONT_SPACE_ADV: u8 = 3;
+
+/// Minimum single-space advance allowed when compressing an overflowing text segment.
+pub const FONT_MIN_SPACE_ADV: u8 = 2;
+
+/// Minimum glyph advance eligible for 1px blank-margin kerning when a segment still overflows.
+#[cfg(feature = "font-boutique9")]
+pub const FONT_KERN_MIN_ADV: u8 = 5;
+#[cfg(not(feature = "font-boutique9"))]
+pub const FONT_KERN_MIN_ADV: u8 = 4;
 
 #[cfg(feature = "font-boutique9")]
 pub const FONT_WIDE_W: u8 = 10;

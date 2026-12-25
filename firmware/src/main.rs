@@ -46,11 +46,11 @@ use static_cell::StaticCell;
 use pico_rex_core::key::Key;
 use pico_rex_core::protocol::{
     BootstrapPayload, CONTROL_PATH, CONTROL_SUBPROTOCOL, ControlIncoming, DATA_PATH,
-    DATA_SUBPROTOCOL, DataConnectPayload, DataConnectResponse, PaneEntry, SessionAttachPayload,
-    TERMINAL_DATA_REF, TerminalResizeArgs, TerminalResizePayload, TerminalWriteArgs,
-    TerminalWritePayload, decode_control_incoming, decode_data_welcome, encode_control_hello,
-    encode_control_request, encode_data_hello, extract_panes_from_view, parse_bootstrap_response,
-    session_create_shell_payload,
+    DATA_SUBPROTOCOL, DataConnectPayload, DataConnectResponse, EmptyPayload, PaneEntry,
+    SessionAttachPayload, TERMINAL_DATA_REF, TerminalResizeArgs, TerminalResizePayload,
+    TerminalWriteArgs, TerminalWritePayload, decode_control_incoming, decode_data_welcome,
+    encode_control_hello, encode_control_request, encode_data_hello, extract_panes_from_view,
+    parse_session_list, session_create_shell_payload,
 };
 use pico_rex_core::psram::{PsramSnapshotCache, PsramStore};
 use pico_rex_core::renderer::{CELL_H, CELL_W, StripRenderer, TERM_COLS, TERM_ROWS};
@@ -175,32 +175,21 @@ async fn create_shell_pane(
 }
 
 async fn fetch_panes(ws: &mut WsClient<'_>, next_id: &mut u64) -> Result<Vec<PaneEntry>, &'static str> {
-    let resp = control_rpc(
-        ws,
-        next_id,
-        "session.bootstrap",
-        &BootstrapPayload {
-            event_scope: "session",
-            attach_session_ids: None,
-        },
-    )
-    .await?;
-    let (sessions, mut panes) = parse_bootstrap_response(&resp);
-    let attached: Vec<String> = panes.iter().map(|p| p.session_id.clone()).collect();
+    let resp = control_rpc(ws, next_id, "session.list", &EmptyPayload {}).await?;
+    let sessions = parse_session_list(&resp);
+    let mut panes = Vec::new();
     for s in sessions {
-        if !attached.contains(&s.session_id) {
-            if let Ok(view) = control_rpc(
-                ws,
-                next_id,
-                "session.attach",
-                &SessionAttachPayload {
-                    session_id: &s.session_id,
-                },
-            )
-            .await
-            {
-                extract_panes_from_view(&view, &mut panes);
-            }
+        if let Ok(view) = control_rpc(
+            ws,
+            next_id,
+            "session.attach",
+            &SessionAttachPayload {
+                session_id: &s.session_id,
+            },
+        )
+        .await
+        {
+            extract_panes_from_view(&view, &mut panes);
         }
     }
     Ok(panes)
@@ -380,21 +369,36 @@ async fn main(spawner: Spawner) {
         }
 
         let mut next_id = 1u64;
-        let mut panes = match fetch_panes(&mut ctrl_ws, &mut next_id).await {
-            Ok(p) => p,
-            Err(_) => {
-                Timer::after(Duration::from_secs(2)).await;
-                continue;
-            }
-        };
+        // Bootstrap once per connection to subscribe to session events.
+        if control_rpc(
+            &mut ctrl_ws,
+            &mut next_id,
+            "session.bootstrap",
+            &BootstrapPayload {
+                event_scope: "session",
+                attach_session_ids: None,
+            },
+        )
+        .await
+        .is_err()
+        {
+            Timer::after(Duration::from_secs(2)).await;
+            continue;
+        }
         let mut selected: usize = 0;
 
         // Picker + Terminal session loop
         'session: loop {
+            let mut panes = match fetch_panes(&mut ctrl_ws, &mut next_id).await {
+                Ok(p) => p,
+                Err(_) => break 'session,
+            };
+            selected = selected.min(panes.len());
+
             renderer.draw_picker(
                 &mut display,
                 &format!("REX {REX_SERVER}"),
-                "No terminal panes",
+                "Press Enter to create shell",
                 &panes,
                 selected,
             );
@@ -405,7 +409,7 @@ async fn main(spawner: Spawner) {
                 &format!("{}p {}%", panes.len(), bat),
             );
 
-            // Picker input loop
+            // Picker input + live control event loop
             let chosen_pane = loop {
                 if let Some(key) = kbd.poll_key().await {
                     match key {
@@ -469,7 +473,33 @@ async fn main(spawner: Spawner) {
                         _ => {}
                     }
                 }
-                Timer::after(Duration::from_millis(15)).await;
+                match ctrl_ws.recv_timeout(Duration::from_millis(15)).await {
+                    Ok(Some(WsMessage::Text(txt))) => {
+                        if matches!(decode_control_incoming(&txt), Ok(ControlIncoming::Event { .. })) {
+                            match fetch_panes(&mut ctrl_ws, &mut next_id).await {
+                                Ok(p) => {
+                                    panes = p;
+                                    selected = selected.min(panes.len());
+                                    renderer.draw_picker(
+                                        &mut display,
+                                        &format!("REX {REX_SERVER}"),
+                                        "Press Enter to create shell",
+                                        &panes,
+                                        selected,
+                                    );
+                                    renderer.draw_status_bar(
+                                        &mut display,
+                                        "Ent:Open/New N:New R:Ref",
+                                        &format!("{}p {}%", panes.len(), bat),
+                                    );
+                                }
+                                Err(_) => break 'session,
+                            }
+                        }
+                    }
+                    Ok(Some(WsMessage::Close(_))) | Err(_) => break 'session,
+                    Ok(_) => {}
+                }
             };
 
             // Resize pane to PicoCalc 53x25 and obtain a data ticket

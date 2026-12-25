@@ -17,11 +17,11 @@ use minifb::{Key as FbKey, KeyRepeat, Scale, Window, WindowOptions};
 use pico_rex_core::key::Key;
 use pico_rex_core::protocol::{
     BootstrapPayload, CONTROL_PATH, CONTROL_SUBPROTOCOL, ControlIncoming, DATA_PATH,
-    DATA_SUBPROTOCOL, DataConnectPayload, DataConnectResponse, PaneEntry, SessionAttachPayload,
-    TERMINAL_DATA_REF, TerminalResizeArgs, TerminalResizePayload, TerminalWriteArgs,
-    TerminalWritePayload, decode_control_incoming, decode_data_welcome, encode_control_hello,
-    encode_control_request, encode_data_hello, extract_panes_from_view, parse_bootstrap_response,
-    session_create_shell_payload,
+    DATA_SUBPROTOCOL, DataConnectPayload, DataConnectResponse, EmptyPayload, PaneEntry,
+    SessionAttachPayload, TERMINAL_DATA_REF, TerminalResizeArgs, TerminalResizePayload,
+    TerminalWriteArgs, TerminalWritePayload, decode_control_incoming, decode_data_welcome,
+    encode_control_hello, encode_control_request, encode_data_hello, extract_panes_from_view,
+    parse_session_list, session_create_shell_payload,
 };
 use pico_rex_core::psram::{MockPsram, PICOCALC_PSRAM_BYTES, PsramSnapshotCache};
 use pico_rex_core::renderer::{
@@ -132,11 +132,20 @@ impl ControlClient {
             if let Message::Text(txt) = msg {
                 match decode_control_incoming(&txt) {
                     Ok(ControlIncoming::Welcome(_w)) => {
-                        return Ok(Self {
+                        let mut client = Self {
                             ws,
                             next_id: 1,
                             pending_events: VecDeque::new(),
-                        });
+                        };
+                        // Send session.bootstrap once on a new connection to enable event streaming.
+                        let _ = client.call(
+                            "session.bootstrap",
+                            &BootstrapPayload {
+                                event_scope: "session",
+                                attach_session_ids: None,
+                            },
+                        )?;
+                        return Ok(client);
                     }
                     other => return Err(format!("expected welcome, got {other:?}")),
                 }
@@ -182,26 +191,54 @@ impl ControlClient {
         }
     }
 
-    fn list_all_panes(&mut self) -> Result<Vec<PaneEntry>, String> {
-        let resp = self.call(
-            "session.bootstrap",
-            &BootstrapPayload {
-                event_scope: "session",
-                attach_session_ids: None,
-            },
-        )?;
-        let (sessions, mut panes) = parse_bootstrap_response(&resp);
-        let attached_ids: Vec<String> = panes.iter().map(|p| p.session_id.clone()).collect();
-        for s in sessions {
-            if !attached_ids.contains(&s.session_id) {
-                if let Ok(view) = self.call(
-                    "session.attach",
-                    &SessionAttachPayload {
-                        session_id: &s.session_id,
-                    },
-                ) {
-                    extract_panes_from_view(&view, &mut panes);
+    /// Non-blocking check for any server-pushed control events (e.g. `block_closed`,
+    /// `session_created`, `session_destroyed`) while idling on the picker screen.
+    fn poll_has_events(&mut self) -> bool {
+        if !self.pending_events.is_empty() {
+            self.pending_events.clear();
+            return true;
+        }
+        if let MaybeTlsStream::Plain(tcp) = self.ws.get_ref() {
+            let _ = tcp.set_nonblocking(true);
+        }
+        let mut saw_event = false;
+        loop {
+            match self.ws.read() {
+                Ok(Message::Text(txt)) => {
+                    if let Ok(ControlIncoming::Event { .. }) = decode_control_incoming(&txt) {
+                        saw_event = true;
+                    }
                 }
+                Ok(Message::Ping(p)) => {
+                    let _ = self.ws.send(Message::Pong(p));
+                }
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(ref e))
+                    if e.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        if let MaybeTlsStream::Plain(tcp) = self.ws.get_ref() {
+            let _ = tcp.set_nonblocking(false);
+        }
+        saw_event
+    }
+
+    fn list_all_panes(&mut self) -> Result<Vec<PaneEntry>, String> {
+        let resp = self.call("session.list", &EmptyPayload {})?;
+        let sessions = parse_session_list(&resp);
+        let mut panes = Vec::new();
+        for s in sessions {
+            if let Ok(view) = self.call(
+                "session.attach",
+                &SessionAttachPayload {
+                    session_id: &s.session_id,
+                },
+            ) {
+                extract_panes_from_view(&view, &mut panes);
             }
         }
         Ok(panes)
@@ -359,8 +396,8 @@ fn run_smoke_test(base_url: &str, ppm_out: Option<&str>) -> Result<(), String> {
         );
     }
 
-    let pane = if let Some(p) = panes.first().cloned() {
-        p
+    let (pane, created_by_smoke) = if let Some(p) = panes.first().cloned() {
+        (p, false)
     } else {
         println!("[smoke] server has 0 panes, creating a new shell session via session.create ...");
         let p = ctrl.create_shell_pane()?;
@@ -368,7 +405,7 @@ fn run_smoke_test(base_url: &str, ppm_out: Option<&str>) -> Result<(), String> {
             "[smoke] created {}/{} ({}) block={}",
             p.session_label, p.window_label, p.title, p.block_id
         );
-        p
+        (p, true)
     };
 
     let ticket = ctrl.request_terminal_ticket(&pane)?;
@@ -437,6 +474,27 @@ fn run_smoke_test(base_url: &str, ppm_out: Option<&str>) -> Result<(), String> {
             .save_ppm(path)
             .map_err(|e| format!("save ppm {path}: {e}"))?;
         println!("[smoke] saved 320x320 render to {path}");
+    }
+
+    if created_by_smoke {
+        ctrl.terminal_write(&pane, "exit\r")?;
+        let close_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let rem = close_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err("timeout waiting for exited pane data stream to close".into());
+            }
+            match rx.recv_timeout(rem) {
+                Ok(DataEvent::Closed(_)) => break,
+                Ok(DataEvent::Chunk(_)) => {}
+                Err(_) => return Err("timeout waiting for close event".into()),
+            }
+        }
+        let after = ctrl.list_all_panes()?;
+        println!("[smoke] after exit, remaining pane(s): {}", after.len());
+        if after.iter().any(|p| p.block_id == pane.block_id) {
+            return Err("exited pane still appeared in list_all_panes()".into());
+        }
     }
     Ok(())
 }
@@ -589,6 +647,13 @@ fn run_gui(base_url: Option<String>) -> Result<(), String> {
 
             match &mut mode {
                 AppMode::Picker { selected, status } => {
+                    if ctrl.poll_has_events() {
+                        if let Ok(p) = ctrl.list_all_panes() {
+                            panes = p;
+                            *selected = (*selected).min(panes.len());
+                            need_full = true;
+                        }
+                    }
                     for k in pressed {
                         match k {
                             FbKey::Up if *selected > 0 => {
@@ -722,6 +787,9 @@ fn run_gui(base_url: Option<String>) -> Result<(), String> {
                         }
                     }
                     if back_to_picker {
+                        if let Ok(p) = ctrl.list_all_panes() {
+                            panes = p;
+                        }
                         mode = AppMode::Picker {
                             selected: 0,
                             status: "Returned to picker".into(),
@@ -767,9 +835,12 @@ fn run_gui(base_url: Option<String>) -> Result<(), String> {
                             }
                             DataEvent::Closed(reason) => {
                                 eprintln!("data closed: {reason}");
+                                if let Ok(p) = ctrl.list_all_panes() {
+                                    panes = p;
+                                }
                                 mode = AppMode::Picker {
                                     selected: 0,
-                                    status: reason,
+                                    status: "Pane closed".into(),
                                 };
                                 need_full = true;
                                 break;

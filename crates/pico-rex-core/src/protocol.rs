@@ -160,6 +160,9 @@ pub struct BootstrapPayload<'a> {
 }
 
 #[derive(Serialize)]
+pub struct EmptyPayload {}
+
+#[derive(Serialize)]
 pub struct SessionAttachPayload<'a> {
     pub session_id: &'a str,
 }
@@ -254,6 +257,25 @@ pub struct PaneEntry {
 pub struct SessionSummary {
     pub session_id: String,
     pub label: String,
+}
+
+/// Parses `session.list` response (`{"sessions": [...]}`) into session summaries.
+pub fn parse_session_list(value: &Value) -> Vec<SessionSummary> {
+    let mut sessions = Vec::new();
+    if let Some(arr) = value.get("sessions").and_then(|v| v.as_array()) {
+        for s in arr {
+            if let (Some(id), Some(label)) = (
+                s.get("session_id").and_then(|v| v.as_str()),
+                s.get("label").and_then(|v| v.as_str()),
+            ) {
+                sessions.push(SessionSummary {
+                    session_id: id.to_string(),
+                    label: label.to_string(),
+                });
+            }
+        }
+    }
+    sessions
 }
 
 /// Parses `session.bootstrap` response into session summaries and initial terminal panes.

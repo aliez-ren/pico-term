@@ -1510,7 +1510,7 @@ fn run_gui(
                     &mut renderer,
                     &mut display,
                     &ime,
-                    "F2/Ctrl+Spc:中 | DEMO",
+                    "CapsLK:中 | DEMO",
                     live,
                 );
                 ime_bar_dirty = false;
@@ -1540,7 +1540,7 @@ fn render_demo_chassis_ppm(path: &str, ime_dict: Option<&str>) -> Result<(), Str
     term.vt_write(
         "=== \x1b[1;36mpico-rex 320x320 PicoCalc Simulator\x1b[0m ===\r\n\
          Engine: \x1b[1;32mlibghostty-vt 1.1.0\x1b[0m + \x1b[1;33mRime rime-ice\x1b[0m\r\n\
-         CJK:    \x1b[33m寒蝉点阵体_7px 中文输入法复用8px底栏\x1b[0m\r\n\
+         CJK:    \x1b[33m寒蝉点阵体_7px 中文输入法复用8px顶栏\x1b[0m\r\n\
          Box:    ╭──────────┬──────────╮\r\n\
                  │ PicoCalc │ RP2350 W │\r\n\
                  ╰──────────┴──────────╯\r\n\r\n$ 你好 "
@@ -1570,51 +1570,77 @@ fn render_demo_chassis_ppm(path: &str, ime_dict: Option<&str>) -> Result<(), Str
     Ok(())
 }
 
-fn render_tree_chassis_ppm(ep: &EndpointSpec, path: &str) -> Result<(), String> {
-    let psram = SharedMockPsram(Rc::new(RefCell::new(MockPsram::new(PICOCALC_PSRAM_BYTES))));
-    let ime = load_sim_ime(psram.clone(), None, None);
-    let mut hal = SimHal::connect(ep.clone(), psram, None, default_config_path())?;
-    let mut app =
-        PicoRexApp::new(ime, AppConfig::default()).map_err(|_| String::from("init app"))?;
-    block_on_ready(app.init(&mut hal)).map_err(|_| String::from("bootstrap Rex"))?;
-    let _ = block_on_ready(app.step(&mut hal));
-
-    let mut ch = PicoCalcChassis::new();
-    let now = Instant::now();
-    ch.compose(&hal.display.argb, now);
-    ch.save_ppm(path).map_err(|e| format!("save {path}: {e}"))?;
-    println!("[tree-ppm] saved {WIN_W}x{WIN_H} live PicoRexApp tree preview to {path}");
-    Ok(())
+#[derive(Clone, Copy, Debug)]
+enum PpmTarget {
+    Auto,
+    Demo,
+    Tree,
+    Wifi,
 }
 
-fn render_wifi_chassis_ppm(ep: &EndpointSpec, path: &str) -> Result<(), String> {
-    let psram = SharedMockPsram(Rc::new(RefCell::new(MockPsram::new(PICOCALC_PSRAM_BYTES))));
-    let ime = load_sim_ime(psram.clone(), None, None);
-    let mut hal = SimHal::connect(ep.clone(), psram, None, default_config_path())?;
-    let mut app =
-        PicoRexApp::new(ime, AppConfig::default()).map_err(|_| String::from("init app"))?;
-    block_on_ready(app.init(&mut hal)).map_err(|_| String::from("bootstrap Rex"))?;
-    hal.push_keys(vec![Key::Char('w')]);
-    let _ = block_on_ready(app.step(&mut hal));
-    let _ = block_on_ready(app.step(&mut hal));
+fn parse_ppm_spec(raw: &str) -> (PpmTarget, &str) {
+    if let Some(p) = raw.strip_prefix("demo:") {
+        (PpmTarget::Demo, p)
+    } else if let Some(p) = raw.strip_prefix("tree:") {
+        (PpmTarget::Tree, p)
+    } else if let Some(p) = raw.strip_prefix("wifi:") {
+        (PpmTarget::Wifi, p)
+    } else {
+        (PpmTarget::Auto, raw)
+    }
+}
 
-    let mut ch = PicoCalcChassis::new();
-    let now = Instant::now();
-    ch.flash_key(FbKey::W, now);
-    ch.compose(&hal.display.argb, now);
-    ch.save_ppm(path).map_err(|e| format!("save {path}: {e}"))?;
-    println!("[wifi-ppm] saved {WIN_W}x{WIN_H} live PicoRexApp Wi-Fi config preview to {path}");
-    Ok(())
+fn render_chassis_ppm(
+    target: PpmTarget,
+    url: Option<&str>,
+    path: &str,
+    ime_dict: Option<&str>,
+) -> Result<(), String> {
+    let resolved = match target {
+        PpmTarget::Auto => {
+            if url.is_some() {
+                PpmTarget::Tree
+            } else {
+                PpmTarget::Demo
+            }
+        }
+        other => other,
+    };
+
+    match resolved {
+        PpmTarget::Demo => render_demo_chassis_ppm(path, ime_dict),
+        PpmTarget::Tree | PpmTarget::Wifi => {
+            let ep = EndpointSpec::parse(url.unwrap_or("local"))?;
+            let psram = SharedMockPsram(Rc::new(RefCell::new(MockPsram::new(PICOCALC_PSRAM_BYTES))));
+            let ime = load_sim_ime(psram.clone(), ime_dict, None);
+            let mut hal = SimHal::connect(ep, psram, None, default_config_path())?;
+            let mut app = PicoRexApp::new(ime, AppConfig::default())
+                .map_err(|_| String::from("init app"))?;
+            block_on_ready(app.init(&mut hal)).map_err(|_| String::from("bootstrap Rex"))?;
+
+            let mut ch = PicoCalcChassis::new();
+            let now = Instant::now();
+            if matches!(resolved, PpmTarget::Wifi) {
+                hal.push_keys(vec![Key::Char('w')]);
+                let _ = block_on_ready(app.step(&mut hal));
+                ch.flash_key(FbKey::W, now);
+            }
+            let _ = block_on_ready(app.step(&mut hal));
+
+            ch.compose(&hal.display.argb, now);
+            ch.save_ppm(path).map_err(|e| format!("save {path}: {e}"))?;
+            println!("[ppm] saved {WIN_W}x{WIN_H} {resolved:?} preview to {path}");
+            Ok(())
+        }
+        PpmTarget::Auto => unreachable!(),
+    }
 }
 
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mut url: Option<String> = None;
     let mut smoke_test = false;
-    let mut ppm_out: Option<String> = None;
-    let mut demo_ppm: Option<String> = None;
-    let mut tree_ppm: Option<String> = None;
-    let mut wifi_ppm: Option<String> = None;
+    let mut ppm_spec: Option<String> = None;
     let mut ime_dict: Option<String> = None;
     let mut ime_userdb: Option<PathBuf> = default_userdb_path();
     let mut bare = false;
@@ -1631,19 +1657,7 @@ fn main() {
             "--bare" => bare = true,
             "--ppm" => {
                 i += 1;
-                ppm_out = args.get(i).cloned();
-            }
-            "--demo-ppm" => {
-                i += 1;
-                demo_ppm = args.get(i).cloned();
-            }
-            "--tree-ppm" => {
-                i += 1;
-                tree_ppm = args.get(i).cloned();
-            }
-            "--wifi-ppm" => {
-                i += 1;
-                wifi_ppm = args.get(i).cloned();
+                ppm_spec = args.get(i).cloned();
             }
             "--ime-dict" => {
                 i += 1;
@@ -1659,17 +1673,13 @@ fn main() {
         i += 1;
     }
 
-    let res = if let Some(path) = wifi_ppm {
+    let res = if smoke_test {
         let raw = url.unwrap_or_else(|| "local".into());
-        EndpointSpec::parse(&raw).and_then(|ep| render_wifi_chassis_ppm(&ep, &path))
-    } else if let Some(path) = tree_ppm {
-        let raw = url.unwrap_or_else(|| "local".into());
-        EndpointSpec::parse(&raw).and_then(|ep| render_tree_chassis_ppm(&ep, &path))
-    } else if let Some(path) = demo_ppm {
-        render_demo_chassis_ppm(&path, ime_dict.as_deref())
-    } else if smoke_test {
-        let raw = url.unwrap_or_else(|| "local".into());
-        EndpointSpec::parse(&raw).and_then(|ep| run_smoke_test(&ep, ppm_out.as_deref()))
+        let ppm_path = ppm_spec.as_deref().map(|s| parse_ppm_spec(s).1);
+        EndpointSpec::parse(&raw).and_then(|ep| run_smoke_test(&ep, ppm_path))
+    } else if let Some(spec) = ppm_spec.as_deref() {
+        let (target, path) = parse_ppm_spec(spec);
+        render_chassis_ppm(target, url.as_deref(), path, ime_dict.as_deref())
     } else {
         match url {
             Some(raw) => EndpointSpec::parse(&raw)

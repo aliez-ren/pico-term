@@ -8,8 +8,10 @@
 
 use std::collections::VecDeque;
 use std::env;
-use std::io::{Read, Write};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpStream};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc::{self, Receiver, Sender}};
@@ -17,6 +19,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use minifb::{Key as FbKey, KeyRepeat, Scale, Window, WindowOptions};
+use pico_rex_core::ime::{
+    BUILTIN_DICT_BYTES, DictSource, ImeAction, PinyinIme, PrdbDict, SliceDictSource, UserDb,
+};
 use pico_rex_core::key::Key;
 use pico_rex_core::protocol::{
     BootstrapPayload, CONTROL_PATH, CONTROL_SUBPROTOCOL, ControlIncoming, DATA_PATH,
@@ -908,9 +913,118 @@ fn open_pane_mode(
     })
 }
 
+/// Simulator dictionary source: prefers full `rime.bin` on disk (matching Tier B TF card),
+/// falling back to the built-in RP2350 Flash dictionary (Tier A).
+enum SimDictSource {
+    File(File, usize),
+    Builtin(SliceDictSource),
+}
+
+impl DictSource for SimDictSource {
+    fn len(&self) -> usize {
+        match self {
+            Self::File(_, len) => *len,
+            Self::Builtin(s) => s.len(),
+        }
+    }
+
+    fn read_at(&mut self, offset: usize, out: &mut [u8]) -> bool {
+        match self {
+            Self::File(f, len) => {
+                let Some(end) = offset.checked_add(out.len()) else {
+                    return false;
+                };
+                if end > *len {
+                    return false;
+                }
+                f.seek(SeekFrom::Start(offset as u64)).is_ok() && f.read_exact(out).is_ok()
+            }
+            Self::Builtin(s) => s.read_at(offset, out),
+        }
+    }
+}
+
+fn default_userdb_path() -> Option<PathBuf> {
+    env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/pico-rex/userdb.bin"))
+}
+
+fn load_sim_ime(dict_override: Option<&str>, userdb_path: Option<&PathBuf>) -> PinyinIme<SimDictSource> {
+    let userdb = userdb_path
+        .and_then(|p| fs::read(p).ok())
+        .map(|b| UserDb::from_bytes(&b, 1024))
+        .unwrap_or_else(|| UserDb::new(1024));
+
+    let candidates: Vec<PathBuf> = if let Some(p) = dict_override {
+        vec![PathBuf::from(p)]
+    } else {
+        let mut v = vec![PathBuf::from("poc/rime-ice/rime.bin")];
+        if let Some(h) = env::var_os("HOME") {
+            v.push(PathBuf::from(h).join(".config/pico-rex/rime.bin"));
+        }
+        v
+    };
+
+    for path in candidates {
+        if let Ok(file) = File::open(&path) {
+            if let Ok(meta) = file.metadata() {
+                let len = meta.len() as usize;
+                if let Some(dict) = PrdbDict::open(SimDictSource::File(file, len)) {
+                    eprintln!(
+                        "[ime] loaded full dictionary {} ({} words)",
+                        path.display(),
+                        dict.total_words()
+                    );
+                    return PinyinIme::new(dict, userdb, "SD");
+                }
+            }
+        }
+    }
+
+    let dict = PrdbDict::open(SimDictSource::Builtin(SliceDictSource(BUILTIN_DICT_BYTES)))
+        .expect("built-in PRDB must be valid");
+    eprintln!("[ime] loaded built-in dictionary ({} words)", dict.total_words());
+    PinyinIme::new(dict, userdb, "ROM")
+}
+
+fn flush_userdb_if_dirty<S: DictSource>(ime: &mut PinyinIme<S>, path: Option<&PathBuf>) {
+    if !ime.userdb().is_dirty() {
+        return;
+    }
+    if let Some(p) = path {
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let bytes = ime.userdb().to_bytes();
+        if fs::write(p, &bytes).is_ok() {
+            ime.userdb_mut().clear_dirty();
+        }
+    }
+}
+
+fn draw_term_status_bar<S: DictSource>(
+    renderer: &mut StripRenderer,
+    display: &mut SimDisplay,
+    ime: &PinyinIme<S>,
+    left: &str,
+    live_bytes: usize,
+) {
+    if let Some(view) = ime.bar_view() {
+        renderer.draw_ime_status_bar(display, &view);
+    } else if ime.is_enabled() {
+        renderer.draw_status_bar(
+            display,
+            left,
+            &format!("中[{}] {}KB", ime.dict_tag(), live_bytes / 1024),
+        );
+    } else {
+        renderer.draw_status_bar(display, left, &format!("VT {}KB", live_bytes / 1024));
+    }
+}
+
 fn translate_key(k: FbKey, ctrl: bool, shift: bool) -> Option<Key> {
     if ctrl {
         let ch = match k {
+            FbKey::Space => ' ',
             FbKey::A => 'a',
             FbKey::B => 'b',
             FbKey::C => 'c',
@@ -1008,7 +1122,11 @@ fn translate_key(k: FbKey, ctrl: bool, shift: bool) -> Option<Key> {
     }
 }
 
-fn run_gui(endpoint: Option<EndpointSpec>) -> Result<(), String> {
+fn run_gui(
+    endpoint: Option<EndpointSpec>,
+    ime_dict: Option<&str>,
+    ime_userdb: Option<PathBuf>,
+) -> Result<(), String> {
     let mut window = Window::new(
         "pico-rex simulator (320x320 PicoCalc)",
         SCREEN_W,
@@ -1026,6 +1144,8 @@ fn run_gui(endpoint: Option<EndpointSpec>) -> Result<(), String> {
     let mut rs = RenderState::new().map_err(|e| format!("render state: {e:?}"))?;
     let mut psram = MockPsram::new(PICOCALC_PSRAM_BYTES);
     let mut snap_cache = PsramSnapshotCache::new(0, 256 * 1024, 16);
+    let mut ime = load_sim_ime(ime_dict, ime_userdb.as_ref());
+    let mut ime_bar_dirty = false;
 
     if let Some(ep) = endpoint {
         let ep_label = ep.display_label();
@@ -1156,12 +1276,26 @@ fn run_gui(endpoint: Option<EndpointSpec>) -> Result<(), String> {
                             break;
                         }
                         if let Some(key) = translate_key(k, ctrl_down, shift_down) {
-                            if let Some(seq) = key.to_vt_string() {
-                                let _ = ctrl.terminal_write(pane, &seq);
+                            match ime.handle_key(key) {
+                                ImeAction::PassThrough => {
+                                    if let Some(seq) = key.to_vt_string() {
+                                        let _ = ctrl.terminal_write(pane, &seq);
+                                    }
+                                }
+                                ImeAction::Consumed => {
+                                    ime_bar_dirty = true;
+                                }
+                                ImeAction::Commit(text) => {
+                                    let _ = ctrl.terminal_write(pane, &text);
+                                    flush_userdb_if_dirty(&mut ime, ime_userdb.as_ref());
+                                    ime_bar_dirty = true;
+                                }
                             }
                         }
                     }
                     if back_to_picker {
+                        ime.clear();
+                        ime_bar_dirty = false;
                         let leaving_pane = pane.clone();
                         // Switch mode first so `DataStreamHandle::drop` closes `/api/data`
                         // immediately before we release ownership or re-open the same pane.
@@ -1242,18 +1376,34 @@ fn run_gui(endpoint: Option<EndpointSpec>) -> Result<(), String> {
                         ..
                     } = &mut mode
                     {
+                        let mut redrew_bar = false;
                         if let Ok(dirty) = rs.update(t) {
                             if need_full || dirty != DirtyState::Clean {
                                 let full = need_full || dirty == DirtyState::Full;
                                 let _ = renderer.draw_terminal(&mut display, &mut rs, full);
                                 let (live, _) = memory_stats();
-                                renderer.draw_status_bar(
+                                draw_term_status_bar(
+                                    &mut renderer,
                                     &mut display,
+                                    &ime,
                                     &format!("F1:List | {}/{}", pane.session_label, pane.title),
-                                    &format!("VT {}KB", live / 1024),
+                                    live,
                                 );
                                 need_full = false;
+                                ime_bar_dirty = false;
+                                redrew_bar = true;
                             }
+                        }
+                        if ime_bar_dirty && !redrew_bar {
+                            let (live, _) = memory_stats();
+                            draw_term_status_bar(
+                                &mut renderer,
+                                &mut display,
+                                &ime,
+                                &format!("F1:List | {}/{}", pane.session_label, pane.title),
+                                live,
+                            );
+                            ime_bar_dirty = false;
                         }
                     }
                 }
@@ -1289,15 +1439,28 @@ fn run_gui(endpoint: Option<EndpointSpec>) -> Result<(), String> {
                 window.is_key_down(FbKey::LeftShift) || window.is_key_down(FbKey::RightShift);
             for k in window.get_keys_pressed(KeyRepeat::Yes) {
                 if let Some(key) = translate_key(k, ctrl_down, shift_down) {
-                    if let Some(seq) = key.to_vt_bytes() {
-                        if seq == b"\r" {
-                            term.vt_write(b"\r\n$ ");
-                        } else {
-                            term.vt_write(&seq);
+                    match ime.handle_key(key) {
+                        ImeAction::PassThrough => {
+                            if let Some(seq) = key.to_vt_bytes() {
+                                if seq == b"\r" {
+                                    term.vt_write(b"\r\n$ ");
+                                } else {
+                                    term.vt_write(&seq);
+                                }
+                            }
+                        }
+                        ImeAction::Consumed => {
+                            ime_bar_dirty = true;
+                        }
+                        ImeAction::Commit(text) => {
+                            term.vt_write(text.as_bytes());
+                            flush_userdb_if_dirty(&mut ime, ime_userdb.as_ref());
+                            ime_bar_dirty = true;
                         }
                     }
                 }
             }
+            let mut redrew_bar = false;
             if let Ok(dirty) = rs.update(&term) {
                 if need_full || dirty != DirtyState::Clean {
                     let _ = renderer.draw_terminal(
@@ -1306,13 +1469,28 @@ fn run_gui(endpoint: Option<EndpointSpec>) -> Result<(), String> {
                         need_full || dirty == DirtyState::Full,
                     );
                     let (live, _) = memory_stats();
-                    renderer.draw_status_bar(
+                    draw_term_status_bar(
+                        &mut renderer,
                         &mut display,
-                        "pico-rex DEMO (80x39 8px)",
-                        &format!("VT {}KB", live / 1024),
+                        &ime,
+                        "F2/Ctrl+Spc:中 | DEMO",
+                        live,
                     );
                     need_full = false;
+                    ime_bar_dirty = false;
+                    redrew_bar = true;
                 }
+            }
+            if ime_bar_dirty && !redrew_bar {
+                let (live, _) = memory_stats();
+                draw_term_status_bar(
+                    &mut renderer,
+                    &mut display,
+                    &ime,
+                    "F2/Ctrl+Spc:中 | DEMO",
+                    live,
+                );
+                ime_bar_dirty = false;
             }
             window
                 .update_with_buffer(&display.argb, SCREEN_W, SCREEN_H)
@@ -1328,6 +1506,8 @@ fn main() {
     let mut url: Option<String> = None;
     let mut smoke_test = false;
     let mut ppm_out: Option<String> = None;
+    let mut ime_dict: Option<String> = None;
+    let mut ime_userdb: Option<PathBuf> = default_userdb_path();
 
     let mut i = 1;
     while i < args.len() {
@@ -1342,6 +1522,14 @@ fn main() {
                 i += 1;
                 ppm_out = args.get(i).cloned();
             }
+            "--ime-dict" => {
+                i += 1;
+                ime_dict = args.get(i).cloned();
+            }
+            "--ime-userdb" => {
+                i += 1;
+                ime_userdb = args.get(i).map(PathBuf::from);
+            }
             "--demo" => url = None,
             _ => {}
         }
@@ -1353,8 +1541,9 @@ fn main() {
         EndpointSpec::parse(&raw).and_then(|ep| run_smoke_test(&ep, ppm_out.as_deref()))
     } else {
         match url {
-            Some(raw) => EndpointSpec::parse(&raw).and_then(|ep| run_gui(Some(ep))),
-            None => run_gui(None),
+            Some(raw) => EndpointSpec::parse(&raw)
+                .and_then(|ep| run_gui(Some(ep), ime_dict.as_deref(), ime_userdb)),
+            None => run_gui(None, ime_dict.as_deref(), ime_userdb),
         }
     };
 

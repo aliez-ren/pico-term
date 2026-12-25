@@ -16,6 +16,7 @@ use pico_rex_vt::{CursorInfo, CursorShape, RenderState, Rgb, VtError};
 use crate::font::{
     is_grid_graphic, is_wide_char, lookup_glyph, lookup_terminal_glyph, measure_str_px,
 };
+use crate::ime::ImeBarView;
 use crate::protocol::PaneEntry;
 
 pub const SCREEN_W: usize = 320;
@@ -184,6 +185,67 @@ impl StripRenderer {
         self.draw_ui_str(left, 3, left_limit, fg, bg);
         if right_w + 6 < SCREEN_W {
             self.draw_ui_str(right, right_x, SCREEN_W - 2, accent, bg);
+        }
+
+        sink.push_strip(
+            (SCREEN_H - STATUS_BAR_H) as u16,
+            STATUS_BAR_H as u16,
+            &self.buf,
+        );
+    }
+
+    /// Reuses the exact same 8px bottom status bar (`y = 312..320`) to display
+    /// active Chinese Pinyin preedit + pixel-fitted candidates (`1词 2词 ...`).
+    pub fn draw_ime_status_bar<D: DisplaySink>(&mut self, sink: &mut D, view: &ImeBarView<'_>) {
+        let bg = Rgb { r: 22, g: 28, b: 42 }.to_rgb565();
+        let pre_fg = Rgb { r: 120, g: 225, b: 255 }.to_rgb565();
+        let sep_fg = Rgb { r: 95, g: 112, b: 140 }.to_rgb565();
+        let hi_bg = Rgb { r: 44, g: 92, b: 168 }.to_rgb565();
+        let hi_fg = Rgb { r: 255, g: 255, b: 255 }.to_rgb565();
+        let num_fg = Rgb { r: 140, g: 205, b: 255 }.to_rgb565();
+        let cand_fg = Rgb { r: 225, g: 235, b: 248 }.to_rgb565();
+        let nav_fg = Rgb { r: 120, g: 220, b: 175 }.to_rgb565();
+
+        self.fill_strip(bg);
+
+        // Right page arrows (`<` / `>`) reserve
+        let nav_reserve = if view.has_prev_page || view.has_next_page {
+            13
+        } else {
+            2
+        };
+        let max_cand_x = SCREEN_W.saturating_sub(nav_reserve);
+
+        // Preedit pinyin on the left
+        let mut x = self.draw_ui_str(&view.preedit_display, 2, max_cand_x, pre_fg, bg);
+        x = self.draw_ui_str("|", x + 2, max_cand_x, sep_fg, bg) + 2;
+
+        // Pixel-fitted candidates (1..=5)
+        for (i, cand) in view.candidates.iter().enumerate() {
+            let num_ch = (b'1' + (i as u8)) as char;
+            let mut num_buf = [0u8; 4];
+            let num_s = num_ch.encode_utf8(&mut num_buf);
+            let item_w = measure_str_px(num_s) + measure_str_px(&cand.text);
+            if x + item_w + 2 > max_cand_x && i > 0 {
+                break;
+            }
+            if i == view.highlighted {
+                self.fill_rect_x(x.saturating_sub(1), (x + item_w + 1).min(max_cand_x), hi_bg);
+                x = self.draw_ui_str(num_s, x, max_cand_x, hi_fg, hi_bg);
+                x = self.draw_ui_str(&cand.text, x, max_cand_x, hi_fg, hi_bg);
+                x += 4;
+            } else {
+                x = self.draw_ui_str(num_s, x, max_cand_x, num_fg, bg);
+                x = self.draw_ui_str(&cand.text, x, max_cand_x, cand_fg, bg);
+                x += 4;
+            }
+        }
+
+        if view.has_prev_page {
+            self.draw_ui_str("<", SCREEN_W - 12, SCREEN_W, nav_fg, bg);
+        }
+        if view.has_next_page {
+            self.draw_ui_str(">", SCREEN_W - 6, SCREEN_W, nav_fg, bg);
         }
 
         sink.push_strip(
@@ -510,5 +572,35 @@ mod tests {
                 sink.row0[7 * SCREEN_W + x]
             );
         }
+    }
+
+    #[test]
+    fn ime_status_bar_reuses_bottom_8px_strip_only() {
+        use crate::ime::{ImeAction, PinyinIme, UserDb};
+        use crate::key::Key;
+
+        struct BarSink {
+            strips: alloc::vec::Vec<(u16, u16, usize)>,
+        }
+        impl DisplaySink for BarSink {
+            fn push_strip(&mut self, y: u16, height: u16, rgb565: &[u16]) {
+                self.strips.push((y, height, rgb565.len()));
+            }
+        }
+
+        let mut ime = PinyinIme::new_builtin(UserDb::new(32));
+        assert_eq!(ime.handle_key(Key::Ctrl(' ')), ImeAction::Consumed);
+        for c in "zhongwen".chars() {
+            assert_eq!(ime.handle_key(Key::Char(c)), ImeAction::Consumed);
+        }
+        let view = ime.bar_view().expect("IME bar view");
+        assert!(!view.candidates.is_empty());
+
+        let mut renderer = StripRenderer::new();
+        let mut sink = BarSink {
+            strips: alloc::vec::Vec::new(),
+        };
+        renderer.draw_ime_status_bar(&mut sink, &view);
+        assert_eq!(sink.strips, alloc::vec![(312, 8, SCREEN_W * 8)]);
     }
 }

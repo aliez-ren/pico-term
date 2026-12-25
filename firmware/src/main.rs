@@ -16,12 +16,15 @@ extern crate alloc;
 mod display;
 mod keyboard;
 mod psram;
+mod sdcard;
 mod ssh;
 mod ws_client;
 
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use core::mem::MaybeUninit;
 
 use cyw43::aligned_bytes;
@@ -43,6 +46,10 @@ use serde_json::Value;
 use static_cell::StaticCell;
 use sunset_async::ChanInOut;
 
+use pico_rex_core::ime::{
+    BUILTIN_DICT_BYTES, DictSource, ImeAction, PinyinIme, PrdbDict, PsramCachedDict,
+    SliceDictSource, UserDb,
+};
 use pico_rex_core::key::Key;
 use pico_rex_core::protocol::{
     BootstrapPayload, CONTROL_PATH, CONTROL_SUBPROTOCOL, ControlIncoming, DATA_PATH,
@@ -61,6 +68,7 @@ use pico_rex_vt::{DirtyState, RenderState, Terminal, memory_stats};
 use crate::display::PicoCalcDisplay;
 use crate::keyboard::PicoCalcKeyboard;
 use crate::psram::PioPsram;
+use crate::sdcard::{SdCardStorage, SdRimeSource};
 use crate::ssh::{DEFAULT_DIAL_STDIO_CMD, SshConfig, SshTunnel, run_ssh_tunnel};
 use crate::ws_client::{NetError, WsClient, parse_ipv4_endpoint_with_default_port};
 
@@ -120,10 +128,72 @@ pub static PICOTOOL_ENTRIES: [embassy_rp::binary_info::EntryAddr; 4] = [
 #[global_allocator]
 static HEAP: Heap = Heap::empty();
 
-/// 272 KiB heap in on-chip SRAM for 80x39 libghostty-vt (~217 KiB) + JSON/WS buffers,
-/// leaving generous stack headroom for `sunset` SSH Curve25519 + Ed25519 crypto.
-const HEAP_SIZE: usize = 272 * 1024;
+/// 280 KiB heap in on-chip SRAM for 80x39 libghostty-vt (~217 KiB) + IME/JSON/WS buffers,
+/// leaving ~185 KiB free SRAM for stack + `sunset` SSH Curve25519/Ed25519 crypto.
+const HEAP_SIZE: usize = 280 * 1024;
 static mut HEAP_MEM: [MaybeUninit<u8>; HEAP_SIZE] = [MaybeUninit::uninit(); HEAP_SIZE];
+
+/// Shared handle to PicoCalc's 8 MB PIO PSRAM (lower 4 MB snapshots, upper 4 MB IME cache).
+#[derive(Clone)]
+struct SharedPsram(Rc<RefCell<PioPsram<'static>>>);
+
+impl PsramStore for SharedPsram {
+    fn capacity(&self) -> usize {
+        self.0.borrow().capacity()
+    }
+
+    fn read(&mut self, addr: usize, dst: &mut [u8]) -> bool {
+        self.0.borrow_mut().read(addr, dst)
+    }
+
+    fn write(&mut self, addr: usize, src: &[u8]) -> bool {
+        self.0.borrow_mut().write(addr, src)
+    }
+}
+
+/// Tier B (TF-card `RIME.BIN` + upper 4 MB PSRAM page cache) with Tier A Flash fallback.
+enum FirmwareDictSource {
+    SdCached(PsramCachedDict<SdRimeSource, SharedPsram>),
+    Builtin(SliceDictSource),
+}
+
+impl DictSource for FirmwareDictSource {
+    fn len(&self) -> usize {
+        match self {
+            Self::SdCached(c) => c.len(),
+            Self::Builtin(s) => s.len(),
+        }
+    }
+
+    fn read_at(&mut self, offset: usize, out: &mut [u8]) -> bool {
+        match self {
+            Self::SdCached(c) => c.read_at(offset, out),
+            Self::Builtin(s) => s.read_at(offset, out),
+        }
+    }
+}
+
+fn draw_fw_term_status_bar(
+    ui: &mut UiCtx<'_>,
+    pane: &PaneEntry,
+    live_bytes: usize,
+) {
+    if let Some(view) = ui.ime.bar_view() {
+        ui.renderer.draw_ime_status_bar(ui.display, &view);
+    } else if ui.ime.is_enabled() {
+        ui.renderer.draw_status_bar(
+            ui.display,
+            &format!("F1:List {}/{}", pane.session_label, pane.title),
+            &format!("中[{}] {}K", ui.ime.dict_tag(), live_bytes / 1024),
+        );
+    } else {
+        ui.renderer.draw_status_bar(
+            ui.display,
+            &format!("F1:List {}/{}", pane.session_label, pane.title),
+            &format!("{}KB", live_bytes / 1024),
+        );
+    }
+}
 
 bind_interrupts!(struct Irqs {
     PIO0_IRQ_0 => PioInterruptHandler<PIO0>;
@@ -262,9 +332,11 @@ struct UiCtx<'a> {
     display: &'a mut PicoCalcDisplay<'static>,
     renderer: &'a mut StripRenderer,
     kbd: &'a mut PicoCalcKeyboard<'static>,
-    psram: &'a mut PioPsram<'static>,
+    psram: &'a mut SharedPsram,
     snap_cache: &'a mut PsramSnapshotCache,
     rs: &'a mut RenderState,
+    ime: &'a mut PinyinIme<FirmwareDictSource>,
+    sd: Option<&'a Rc<RefCell<SdCardStorage>>>,
 }
 
 /// Shared Picker + Terminal loop over any already-connected control `WsClient`
@@ -498,14 +570,35 @@ async fn run_rex_session<C, D>(
             Some(SnapshotAssembler::new(96 * 1024, Some(0)));
         let mut term: Option<Terminal> = None;
         let mut need_full = true;
+        let mut ime_bar_dirty = false;
 
-        // Active terminal loop (F1 returns to pane picker)
+        // Active terminal loop (F1 returns to pane picker, Ctrl+Space / F2 toggles Chinese IME)
         loop {
             if let Some(key) = ui.kbd.poll_key().await {
                 if key == Key::F(1) {
+                    ui.ime.clear();
                     break;
                 }
-                if let Some(seq) = key.to_vt_string() {
+                let to_send: Option<String> = match ui.ime.handle_key(key) {
+                    ImeAction::PassThrough => key.to_vt_string(),
+                    ImeAction::Consumed => {
+                        ime_bar_dirty = true;
+                        None
+                    }
+                    ImeAction::Commit(text) => {
+                        ime_bar_dirty = true;
+                        if ui.ime.userdb().is_dirty() {
+                            if let Some(sd) = ui.sd {
+                                let bytes = ui.ime.userdb().to_bytes();
+                                if sd.borrow_mut().save_userdb(&bytes) {
+                                    ui.ime.userdb_mut().clear_dirty();
+                                }
+                            }
+                        }
+                        Some(text)
+                    }
+                };
+                if let Some(seq) = to_send {
                     if control_rpc(
                         &mut ctrl_ws,
                         &mut next_id,
@@ -519,6 +612,8 @@ async fn run_rex_session<C, D>(
                     .await
                     .is_err()
                     {
+                        ui.ime.clear();
+                        data_ws.send_close().await;
                         opener.close_data_ws(data_ws).await;
                         break 'session;
                     }
@@ -556,23 +651,24 @@ async fn run_rex_session<C, D>(
                 Ok(_) => {}
             }
 
+            let mut redrew_bar = false;
             if let Some(t) = term.as_ref() {
                 if let Ok(dirty) = ui.rs.update(t) {
                     if need_full || dirty != DirtyState::Clean {
                         let full = need_full || dirty == DirtyState::Full;
                         let _ = ui.renderer.draw_terminal(ui.display, ui.rs, full);
                         let (live, _) = memory_stats();
-                        ui.renderer.draw_status_bar(
-                            ui.display,
-                            &format!(
-                                "F1:List {}/{}",
-                                chosen_pane.session_label, chosen_pane.title
-                            ),
-                            &format!("{}KB", live / 1024),
-                        );
+                        draw_fw_term_status_bar(ui, &chosen_pane, live);
                         need_full = false;
+                        ime_bar_dirty = false;
+                        redrew_bar = true;
                     }
                 }
+            }
+            if ime_bar_dirty && !redrew_bar {
+                let (live, _) = memory_stats();
+                draw_fw_term_status_bar(ui, &chosen_pane, live);
+                ime_bar_dirty = false;
             }
         }
 
@@ -618,13 +714,45 @@ async fn main(spawner: Spawner) {
 
     // 3. Initialize PicoCalc 8 MB PIO1 PSRAM (APS6404L)
     let pio1 = Pio::new(p.PIO1, Irqs);
-    let mut psram = PioPsram::init(pio1, p.PIN_21, p.PIN_2, p.PIN_3, p.PIN_20);
-    let psram_mb = psram.capacity() / (1024 * 1024);
+    let psram_raw = PioPsram::init(pio1, p.PIN_21, p.PIN_2, p.PIN_3, p.PIN_20);
+    let psram_mb = psram_raw.capacity() / (1024 * 1024);
+    let mut psram = SharedPsram(Rc::new(RefCell::new(psram_raw)));
+    // Lower 4 MB of PSRAM (0..4 MB): terminal snapshot LRU cache (16 x 256 KB)
     let mut snap_cache = PsramSnapshotCache::new(0, 256 * 1024, 16);
+
+    // 3b. Mount optional SPI0 TF card (GP16-GP19, GP22) + initialize Rime Pinyin IME
+    let sd_storage = SdCardStorage::try_mount(
+        p.SPI0, p.PIN_16, p.PIN_17, p.PIN_18, p.PIN_19, p.PIN_22,
+    )
+    .map(|s| Rc::new(RefCell::new(s)));
+
+    let userdb = sd_storage
+        .as_ref()
+        .map(|sd| {
+            let bytes = sd.borrow_mut().load_userdb();
+            UserDb::from_bytes(&bytes, 256)
+        })
+        .unwrap_or_else(|| UserDb::new(256));
+
+    // Upper 4 MB of PSRAM (4 MB..8 MB): 4 KiB page cache (1024 slots) for TF card RIME.BIN
+    let mut ime = if let Some(sd_src) = sd_storage.as_ref().and_then(|sd| SdRimeSource::new(Rc::clone(sd))) {
+        let cached = PsramCachedDict::new(sd_src, psram.clone(), 4 * 1024 * 1024, 1024);
+        if let Some(dict) = PrdbDict::open(FirmwareDictSource::SdCached(cached)) {
+            PinyinIme::new(dict, userdb, "SD")
+        } else {
+            let dict = PrdbDict::open(FirmwareDictSource::Builtin(SliceDictSource(BUILTIN_DICT_BYTES)))
+                .expect("built-in PRDB");
+            PinyinIme::new(dict, UserDb::new(256), "ROM")
+        }
+    } else {
+        let dict = PrdbDict::open(FirmwareDictSource::Builtin(SliceDictSource(BUILTIN_DICT_BYTES)))
+            .expect("built-in PRDB");
+        PinyinIme::new(dict, userdb, "ROM")
+    };
 
     renderer.draw_picker(
         &mut display,
-        &format!("PICO-REX  PSRAM {}MB", psram_mb),
+        &format!("PICO-REX  PSRAM {}MB  IME:{}", psram_mb, ime.dict_tag()),
         "Starting CYW43439 Wi-Fi...",
         &[],
         0,
@@ -755,6 +883,8 @@ async fn main(spawner: Spawner) {
                 psram: &mut psram,
                 snap_cache: &mut snap_cache,
                 rs: &mut rs,
+                ime: &mut ime,
+                sd: sd_storage.as_ref(),
             };
 
             run_ssh_tunnel(
@@ -839,6 +969,8 @@ async fn main(spawner: Spawner) {
                 psram: &mut psram,
                 snap_cache: &mut snap_cache,
                 rs: &mut rs,
+                ime: &mut ime,
+                sd: sd_storage.as_ref(),
             };
             let mut opener = HeapTcpDataOpener {
                 stack,

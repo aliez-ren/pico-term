@@ -10,12 +10,14 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
   - Streaming `GHOSTSNP\x01\x00` snapshot assembler
   - Minimal RFC 6455 WebSocket client framing (`ws.rs`)
   - 320×320 zero-framebuffer RGB565 strip renderer using **ChillBitmap 7x7** (13,507 ASCII/CJK glyphs + procedural 4×8 Box/Block/Braille + TUI symbols, native dynamic width for Latin, exact `8×8` for CJK, strict **8 px** row alignment across `80×39` terminal and all UI rows, 5 KB strip buffer)
-  - 8 MB PIO PSRAM block store abstraction & LRU snapshot cache
+  - Full-Pinyin (全拼) Chinese IME (`ime.rs`) powered by Rime `rime-ice` (`PRDB` v1): built-in ~967 KiB Flash dictionary (7,706 chars + 24,000 top words) + optional TF-card full `rime.bin` (888,253 words) cached in upper 4 MB PSRAM + persistent user frequency DB (`userdb.bin`), reusing the single 8 px bottom status bar
+  - 8 MB PIO PSRAM block store abstraction (lower 4 MB snapshot LRU cache, upper 4 MB IME dictionary page cache)
 - **`crates/pico-rex-sim`**: Native macOS 320×320 desktop simulator (interactive GUI + `--smoke-test` + `--demo`).
-- **`firmware/`**: Standalone RP2350 Embassy firmware (`embassy-rp`, `cyw43`, `embassy-net`, `sunset`):
+- **`firmware/`**: Standalone RP2350 Embassy firmware (`embassy-rp`, `cyw43`, `embassy-net`, `sunset`, `embedded-sdmmc`):
   - SPI1 320×320 ILI9488/ST7365P LCD driver (`GP10–GP15`)
   - STM32F103 I2C1 keyboard & backlight driver (`GP6/GP7`, `0x1F`)
   - PIO1 8 MB APS6404L external PSRAM driver (`GP2/GP3/GP20/GP21`)
+  - SPI0 FAT32 TF-card driver (`GP16–GP19`, `GP22`) for `/PICO-REX/RIME.BIN` + `/PICO-REX/USERDB.BIN`
   - CYW43439 Wi-Fi (`PIO0`, `GP23/GP24/GP25/GP29`) + DHCPv4
   - Embedded `#![no_std]` SSH client (`sunset` 0.6.0, Curve25519 + Ed25519 / password) multiplexing `rex __internal dial-stdio` channels (no `--allow-anonymous` or plain HTTP port required), with plain TCP WebSocket fallback
 
@@ -48,7 +50,20 @@ cargo run -p pico-rex-sim -- --url ws://127.0.0.1:7297
 
 Controls in simulator & on PicoCalc:
 - **Picker screen**: `↑` / `↓` select pane, `Enter` open pane or create new shell, `N` create new shell, `R` refresh list
-- **Terminal screen**: type normally, `F1` return to pane picker
+- **Terminal screen**: type normally, `F1` return to pane picker, **`Ctrl+Space` or `F2`** toggle Chinese Pinyin IME (全拼)
+- **Chinese IME (reuses bottom 8 px status bar)**: `a–z` / `'` type pinyin, `Space` / `1–5` commit candidate, `-`/`=` or `,`/`.` or `↑`/`↓` flip pages, `←`/`→` move highlight, `Enter` commit raw pinyin, `Esc` cancel
+
+### 2b. Full Rime `rime-ice` Dictionary on 32 GB TF Card (Optional)
+
+The firmware embeds a 967 KiB built-in dictionary (~31k words, works with no TF card). To unlock the complete 888,253-word `rime-ice` dictionary + persistent user frequency learning on PicoCalc:
+
+```sh
+python3 ./scripts/build-rime-dict.py --only full
+# Copy poc/rime-ice/rime.bin to your FAT32 TF card at:
+#   /PICO-REX/RIME.BIN
+```
+
+User phrase frequency is automatically saved to `/PICO-REX/USERDB.BIN` on the TF card (and `~/.config/pico-rex/userdb.bin` in the macOS simulator).
 
 ### 3. Build RP2350 `.uf2` Firmware for PicoCalc (Pico 2 W)
 

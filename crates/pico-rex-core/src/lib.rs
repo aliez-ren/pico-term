@@ -3,6 +3,7 @@
 extern crate alloc;
 
 pub mod font;
+pub mod ime;
 pub mod key;
 pub mod protocol;
 pub mod psram;

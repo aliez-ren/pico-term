@@ -1,8 +1,9 @@
 //! Zero-copy `#![no_std]` compile-time selectable bitmap font engine:
 //! - Default (`font-chill7`): Warren2060 **ChillBitmap 7px** (`13,507` BMP glyphs, `4x8` grid,
 //!   strict **8 px** line height -> `80x39` terminal on 320x320, ~145 KiB Flash).
-//! - Optional (`font-boutique9`): scott0107000 **BoutiqueBitmap 9x9** (`13,037` BMP glyphs, `6x10`
-//!   grid, strict **10 px** line height -> `53x31` terminal on 320x320, ~293 KiB Flash).
+//! - Optional (`font-boutique9`): scott0107000 **BoutiqueBitmap 9x9** (`13,037` BMP glyphs, `5x10`
+//!   grid, strict **10 px** line height -> `60x31` terminal on 320x320 with 20px right headroom
+//!   for 6px proportional Latin runs, ~293 KiB Flash).
 //!
 //! Both fonts use their **native proportional advance widths** for Latin/ASCII, native crisp
 //! CJK width (`8 px` / `10 px`), and pixel-exact **`CELL_W x LINE_H`** procedural Box Drawing,
@@ -20,9 +21,14 @@ pub const FONT_LINE_H: usize = 10;
 pub const FONT_LINE_H: usize = 8;
 
 #[cfg(feature = "font-boutique9")]
-pub const FONT_CELL_W: usize = 6;
+pub const FONT_CELL_W: usize = 5;
 #[cfg(not(feature = "font-boutique9"))]
 pub const FONT_CELL_W: usize = 4;
+
+#[cfg(feature = "font-boutique9")]
+pub const FONT_TERM_COLS: u16 = 60;
+#[cfg(not(feature = "font-boutique9"))]
+pub const FONT_TERM_COLS: u16 = 80;
 
 #[cfg(feature = "font-boutique9")]
 pub const FONT_SPACE_ADV: u8 = 4;
@@ -144,37 +150,31 @@ fn lift_4x8_to_grid(rows: [u8; 8]) -> [u16; FONT_LINE_H] {
     ]
 }
 
-/// Morphologically scales a 4x8 grid graphic to 6x10:
-/// - Horizontal `(b3, b3&b2, b2, b1, b1&b0, b0)` centers the 1px vertical stem at col 2 of 6,
-///   centers 2px heavy vertical stems at cols 2..=3, maps left/right halves to exact 3px+3px,
-///   and keeps full bars seamless across all 6 pixels (`0xFC00`).
+/// Morphologically scales a 4x8 grid graphic to 5x10:
+/// - Horizontal `(b3, b3&b2, b2, b1, b0)` centers the 1px vertical stem at col 2 of 5
+///   while preserving 1px thickness, left/right edges, and continuous box junctions.
 /// - Vertical `[r0, r0&r1, r1, r2, r3, r4, r4&r5, r5, r6, r7]` centers horizontal bars
 ///   at row 4, keeps `━` 2px thick (rows 4..=5), `▀`/`▄` exact 5/10 halves, and `⎿` at baseline row 7.
 #[cfg(feature = "font-boutique9")]
 #[inline]
 fn lift_4x8_to_grid(rows: [u8; 8]) -> [u16; FONT_LINE_H] {
     #[inline]
-    fn h6(b: u8) -> u16 {
+    fn h5(b: u8) -> u16 {
         let b3 = ((b >> 7) & 1) as u16;
         let b2 = ((b >> 6) & 1) as u16;
         let b1 = ((b >> 5) & 1) as u16;
         let b0 = ((b >> 4) & 1) as u16;
-        (b3 << 15)
-            | ((b3 & b2) << 14)
-            | (b2 << 13)
-            | (b1 << 12)
-            | ((b1 & b0) << 11)
-            | (b0 << 10)
+        (b3 << 15) | ((b3 & b2) << 14) | (b2 << 13) | (b1 << 12) | (b0 << 11)
     }
     let r = [
-        h6(rows[0]),
-        h6(rows[1]),
-        h6(rows[2]),
-        h6(rows[3]),
-        h6(rows[4]),
-        h6(rows[5]),
-        h6(rows[6]),
-        h6(rows[7]),
+        h5(rows[0]),
+        h5(rows[1]),
+        h5(rows[2]),
+        h5(rows[3]),
+        h5(rows[4]),
+        h5(rows[5]),
+        h5(rows[6]),
+        h5(rows[7]),
     ];
     [
         r[0],
@@ -271,15 +271,15 @@ fn procedural_grid(ch: char) -> Option<Glyph> {
     }
     #[cfg(feature = "font-boutique9")]
     if matches!(cp, 0x256D..=0x2573) {
-        // Exact 6x10 rounded corners & diagonals (center cx=2, cy=4)
+        // Exact 5x10 rounded corners & diagonals (center cx=2, cy=4)
         let rows: [u16; 10] = match cp {
-            0x256D => [0, 0, 0, 0, 0x1C00, 0x2000, 0x2000, 0x2000, 0x2000, 0x2000], // ╭
+            0x256D => [0, 0, 0, 0, 0x1800, 0x2000, 0x2000, 0x2000, 0x2000, 0x2000], // ╭
             0x256E => [0, 0, 0, 0, 0xC000, 0x2000, 0x2000, 0x2000, 0x2000, 0x2000], // ╮
             0x256F => [0x2000, 0x2000, 0x2000, 0x2000, 0xC000, 0, 0, 0, 0, 0],     // ╯
-            0x2570 => [0x2000, 0x2000, 0x2000, 0x2000, 0x1C00, 0, 0, 0, 0, 0],     // ╰
-            0x2571 => [0x0400, 0x0400, 0x0800, 0x0800, 0x1000, 0x2000, 0x2000, 0x4000, 0x8000, 0x8000], // ╱
-            0x2572 => [0x8000, 0x8000, 0x4000, 0x4000, 0x2000, 0x1000, 0x1000, 0x0800, 0x0400, 0x0400], // ╲
-            0x2573 => [0x8400, 0x8400, 0x4800, 0x4800, 0x3000, 0x3000, 0x4800, 0x4800, 0x8400, 0x8400], // ╳
+            0x2570 => [0x2000, 0x2000, 0x2000, 0x2000, 0x1800, 0, 0, 0, 0, 0],     // ╰
+            0x2571 => [0x0800, 0x0800, 0x1000, 0x1000, 0x2000, 0x2000, 0x4000, 0x4000, 0x8000, 0x8000], // ╱
+            0x2572 => [0x8000, 0x8000, 0x4000, 0x4000, 0x2000, 0x2000, 0x1000, 0x1000, 0x0800, 0x0800], // ╲
+            0x2573 => [0x8800, 0x8800, 0x5000, 0x5000, 0x2000, 0x2000, 0x5000, 0x5000, 0x8800, 0x8800], // ╳
             _ => [0; 10],
         };
         return Some(Glyph {
@@ -1015,7 +1015,7 @@ mod tests {
             assert_eq!(lookup_terminal_glyph('A', false).advance, 6);
             assert_eq!(lookup_terminal_glyph('W', false).advance, 8);
             assert_eq!(lookup_terminal_glyph('中', true).advance, 10);
-            assert_eq!(lookup_terminal_glyph('▛', false).advance, 6);
+            assert_eq!(lookup_terminal_glyph('▛', false).advance, 5);
         }
 
         for ch in [

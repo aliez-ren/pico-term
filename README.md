@@ -11,7 +11,7 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
   - Minimal RFC 6455 WebSocket client framing (`ws.rs`)
   - 320×320 zero-framebuffer RGB565 strip renderer with compile-time selectable bitmap fonts (adaptive grid & row alignment):
     - **Default (`font-chill7`)**: **ChillBitmap 7x7** (13,507 glyphs, `4×8` grid, `8×8` CJK, **`80×39`** terminal, 5.0 KiB strip buffer)
-    - **Optional (`font-boutique9`)**: **BoutiqueBitmap 9x9** (13,037 glyphs, `6×10` grid, `10×10` CJK, **`53×31`** terminal, 6.25 KiB strip buffer)
+    - **Optional (`font-boutique9`)**: **BoutiqueBitmap 9x9** (13,037 glyphs, `5×10` grid, `10×10` CJK, **`60×31`** terminal, 6.25 KiB strip buffer)
   - Full-Pinyin (全拼) Chinese IME (`ime.rs`) powered by Rime `rime-ice` (`PRDB` v1): built-in ~967 KiB Flash dictionary (7,706 chars + 24,000 top words) + optional TF-card full `rime.bin` (888,253 words) cached in upper 4 MB PSRAM + persistent user frequency DB (`userdb.bin`), reusing the single 8 px top status bar
   - 8 MB PIO PSRAM block store abstraction (lower 4 MB snapshot LRU cache, upper 4 MB IME dictionary page cache)
 - **`crates/pico-rex-sim`**: Native macOS ClockworkPi PicoCalc simulator with matte gunmetal chassis, clickable 67-key keyboard (with sticky modifiers & real-time physical keyboard press highlight), `--bare` raw screen mode, `--smoke-test`, and `--demo`.
@@ -36,7 +36,7 @@ nix develop
 ### 2. Run the macOS 320×320 Simulator
 
 ```sh
-# Offline VT demo (default ChillBitmap 7x7 -> 80x39; or add `--features font-boutique9` -> 53x31)
+# Offline VT demo (default ChillBitmap 7x7 -> 80x39; or add `--features font-boutique9` -> 60x31)
 cargo run -p pico-rex-sim -- --demo
 cargo run -p pico-rex-sim --features font-boutique9 -- --url local
 
@@ -78,7 +78,7 @@ No compile-time credential environment variables are required—Wi-Fi and Rex se
 # Default: ChillBitmap 7x7 (8 px row height -> 80x39 terminal)
 ./scripts/build-uf2.sh
 
-# Optional: BoutiqueBitmap 9x9 (10 px row height -> 53x31 terminal)
+# Optional: BoutiqueBitmap 9x9 (10 px row height -> 60x31 terminal)
 ./scripts/build-uf2.sh --font boutique9
 ```
 

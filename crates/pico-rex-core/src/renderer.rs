@@ -3,8 +3,8 @@
 //! Strictly aligns every layout row to the compiled font's line height:
 //! - Default (`font-chill7`): ChillBitmap 7px, **8 px** line height (`4x8` cell, **40 rows** =
 //!   8 px top status bar + **80x39** terminal, 5.0 KiB strip buffer)
-//! - Optional (`font-boutique9`): BoutiqueBitmap 9x9, **10 px** line height (`6x10` cell, **32 rows** =
-//!   10 px top status bar + **53x31** terminal, 6.25 KiB strip buffer)
+//! - Optional (`font-boutique9`): BoutiqueBitmap 9x9, **10 px** line height (`5x10` cell, **32 rows** =
+//!   10 px top status bar + **60x31** terminal with 20px right headroom, 6.25 KiB strip buffer)
 
 use pico_rex_vt::{CursorInfo, CursorShape, RenderState, Rgb, VtError};
 
@@ -14,8 +14,8 @@ use crate::config::{
     WIFI_FIELD_PASS, WifiConfigState,
 };
 use crate::font::{
-    FONT_CELL_W, FONT_LINE_H, FONT_SPACE_ADV, is_grid_graphic, is_wide_char, lookup_glyph,
-    lookup_terminal_glyph, measure_str_px,
+    FONT_CELL_W, FONT_LINE_H, FONT_SPACE_ADV, FONT_TERM_COLS, is_grid_graphic, is_wide_char,
+    lookup_glyph, lookup_terminal_glyph, measure_str_px,
 };
 use crate::ime::ImeBarView;
 use crate::protocol::{PaneEntry, PickerRow, PickerRowKind};
@@ -31,15 +31,15 @@ pub const SCREEN_ROWS: usize = SCREEN_H / LINE_H;
 
 /// Base terminal grid cell size:
 /// - `font-chill7`: 4x8 -> 80x39 (wide CJK = 8x8)
-/// - `font-boutique9`: 6x10 -> 53x31 (wide CJK = 10x10)
-pub const CELL_W: usize = FONT_CELL_W; // 4 (chill7) or 6 (boutique9)
+/// - `font-boutique9`: 5x10 -> 60x31 (wide CJK = 10x10; 20px right cushion for 6px Latin runs)
+pub const CELL_W: usize = FONT_CELL_W; // 4 (chill7) or 5 (boutique9)
 pub const CELL_H: usize = LINE_H;
 
 /// Single status bar at the very top (`y = 0..LINE_H`).
 pub const STATUS_BAR_H: usize = LINE_H;
 pub const STATUS_BAR_Y: usize = 0;
 
-pub const TERM_COLS: u16 = (SCREEN_W / CELL_W) as u16; // 80 (chill7) or 53 (boutique9)
+pub const TERM_COLS: u16 = FONT_TERM_COLS; // 80 (chill7) or 60 (boutique9)
 pub const TERM_ROWS: u16 = ((SCREEN_H - STATUS_BAR_H) / CELL_H) as u16;
 pub const TERM_ORIGIN_X: usize = 0;
 pub const TERM_ORIGIN_Y: usize = STATUS_BAR_H;

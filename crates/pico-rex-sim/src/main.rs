@@ -881,11 +881,12 @@ fn run_gui(base_url: Option<String>) -> Result<(), String> {
         term.vt_write(
             "=== \x1b[1;36mpico-rex 320x320 Demo (ChillBitmap 7x7)\x1b[0m ===\r\n\
              Engine: \x1b[1;32mlibghostty-vt 1.1.0\x1b[0m (no_std)\r\n\
-             Layout: 64 cols x 39 rows (strict 8px line height)\r\n\
-             CJK:    \x1b[33m寒蝉点阵体 7x7 中文渲染 + 日本語テスト\x1b[0m\r\n\
-             Box:    ┌──────────┬──────────┐\r\n\
+             Layout: 80 cols x 39 rows (dynamic width + 8px CJK @ 8px row)\r\n\
+             Specimen: the quick brown fox jumps over the lazy dog\r\n\
+             CJK:    \x1b[33m寒蝉点阵体_7px 中文8px宽 + 日本語テスト\x1b[0m\r\n\
+             Box:    ╭──────────┬──────────╮\r\n\
                      │ PicoCalc │ RP2350 W │\r\n\
-                     └──────────┴──────────┘\r\n\r\n$ "
+                     ╰──────────┴──────────╯\r\n\r\n$ "
                 .as_bytes(),
         );
         let mut need_full = true;
@@ -913,7 +914,7 @@ fn run_gui(base_url: Option<String>) -> Result<(), String> {
                     let (live, _) = memory_stats();
                     renderer.draw_status_bar(
                         &mut display,
-                        "pico-rex DEMO (64x39 8px)",
+                        "pico-rex DEMO (80x39 8px)",
                         &format!("VT {}KB", live / 1024),
                     );
                     need_full = false;

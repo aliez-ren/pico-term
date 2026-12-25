@@ -2,14 +2,20 @@
 //!
 //! Uses Warren2060/ChillBitmap 7px with **every layout row strictly aligned to 8 pixels**:
 //! - Total screen: 320 x 320 = 40 rows x 8 px
-//! - Terminal view: 64 cols x 39 rows (5x8 narrow / 10x8 wide CJK) = 320 x 312 px
-//! - Status bar: 1 row x 8 px at y = 312..320
-//! - Picker view: Header (8 px, y=0..8) + 38 list rows (8 px each, y=8..312) + Status bar (8 px)
-//! - Strip buffer: 320 x 8 x 2 bytes = 5,120 bytes (5 KiB, zero full framebuffer!)
+//! - Terminal view: **80 cols x 39 rows** (`4 px` base grid; `80 * 4 = 320 px`, `39 * 8 = 312 px`)
+//!   - Latin/ASCII text runs use **ChillBitmap 7px's native dynamic proportional advance widths** (`2..=6 px`)
+//!   - Chinese/Japanese/Fullwidth characters render at exact **`8 x 8` px** (`2 cols * 4 px = 8 px`)
+//!   - Box Drawing, Block Elements, Braille, colored space blocks, and multi-space gaps snap to the
+//!     `4 x 8` column grid so borders, mascots, tables, and right-aligned UI stay aligned
+//! - Status bar: 1 row x 8 px at `y = 312..320`
+//! - Picker view: Header (8 px) + 38 list rows (8 px each) + Status bar (8 px)
+//! - Strip buffer: `320 * 8 * 2` bytes = **5 KiB** (zero full framebuffer)
 
 use pico_rex_vt::{CursorInfo, CursorShape, RenderState, Rgb, VtError};
 
-use crate::font::{is_wide_char, lookup_glyph, lookup_terminal_glyph, measure_str_px};
+use crate::font::{
+    is_grid_graphic, is_wide_char, lookup_glyph, lookup_terminal_glyph, measure_str_px,
+};
 use crate::protocol::PaneEntry;
 
 pub const SCREEN_W: usize = 320;
@@ -18,14 +24,14 @@ pub const SCREEN_H: usize = 320;
 /// Strict uniform line height across terminal and all UI layouts (40 rows = 320 px).
 pub const LINE_H: usize = 8;
 
-/// Narrow (half-width) terminal cell dimensions: 64 * 5 = 320 px, 39 * 8 = 312 px.
-pub const CELL_W: usize = 5;
+/// Base terminal grid cell size: 80 * 4 = 320 px, 39 * 8 = 312 px, wide CJK = 2 * 4 = 8 px exact.
+pub const CELL_W: usize = 4;
 pub const CELL_H: usize = LINE_H;
 
 /// Single 8-pixel status bar at the bottom (`y = 312..320`).
 pub const STATUS_BAR_H: usize = LINE_H;
 
-pub const TERM_COLS: u16 = (SCREEN_W / CELL_W) as u16; // 64
+pub const TERM_COLS: u16 = (SCREEN_W / CELL_W) as u16; // 80
 pub const TERM_ROWS: u16 = ((SCREEN_H - STATUS_BAR_H) / CELL_H) as u16; // 39
 pub const TERM_ORIGIN_X: usize = 0;
 pub const TERM_ORIGIN_Y: usize = 0;
@@ -59,6 +65,19 @@ impl StripRenderer {
     }
 
     #[inline]
+    fn fill_rect_x(&mut self, x0: usize, x1: usize, color: u16) {
+        let start = x0.min(SCREEN_W);
+        let end = x1.min(SCREEN_W);
+        if start >= end {
+            return;
+        }
+        for row in 0..LINE_H {
+            let base = row * SCREEN_W;
+            self.buf[base + start..base + end].fill(color);
+        }
+    }
+
+    #[inline]
     fn set_px(&mut self, x: usize, y: usize, color: u16) {
         if x < SCREEN_W && y < LINE_H {
             self.buf[y * SCREEN_W + x] = color;
@@ -83,36 +102,60 @@ impl StripRenderer {
         }
     }
 
-    /// Draws an 8x8 glyph bitmap into a fixed-width cell `[px .. px + cell_w]`
-    /// with optional horizontal offset `glyph_x_off` (e.g. +1 to center 8px CJK in 10px).
-    fn draw_cell_bitmap(
+    /// Blits a glyph of `width` pixels (`1..=8`) at `(px, 0..8)`.
+    fn draw_bitmap(
         &mut self,
         rows: [u8; 8],
         px: usize,
-        cell_w: usize,
-        glyph_x_off: usize,
+        width: usize,
         fg: u16,
         bg: u16,
         underline: bool,
     ) {
-        let max_w = cell_w.min(SCREEN_W.saturating_sub(px));
+        let max_w = width.min(SCREEN_W.saturating_sub(px));
         for row in 0..LINE_H {
             let bits = rows[row];
             let base = row * SCREEN_W + px;
             for col in 0..max_w {
-                let on = if col >= glyph_x_off && (col - glyph_x_off) < 8 {
-                    (bits & (0x80 >> (col - glyph_x_off))) != 0
-                } else {
-                    false
-                };
+                let on = col < 8 && (bits & (0x80 >> col)) != 0;
                 let lit = on || (underline && row == LINE_H - 1);
                 self.buf[base + col] = if lit { fg } else { bg };
             }
         }
     }
 
+    /// Draws cursor overlay (bar, underline, or hollow block) at `[px .. px + width]`.
+    fn draw_cursor_overlay(&mut self, px: usize, width: usize, shape: CursorShape, color: u16) {
+        let w = width.min(SCREEN_W.saturating_sub(px));
+        if w == 0 {
+            return;
+        }
+        match shape {
+            CursorShape::Bar => {
+                for cy in 0..LINE_H {
+                    self.set_px(px, cy, color);
+                }
+            }
+            CursorShape::Underline => {
+                for cx in 0..w {
+                    self.set_px(px + cx, LINE_H - 1, color);
+                }
+            }
+            CursorShape::HollowBlock => {
+                for cx in 0..w {
+                    self.set_px(px + cx, 0, color);
+                    self.set_px(px + cx, LINE_H - 1, color);
+                }
+                for cy in 0..LINE_H {
+                    self.set_px(px, cy, color);
+                    self.set_px(px + w - 1, cy, color);
+                }
+            }
+            CursorShape::Block => {}
+        }
+    }
+
     /// Draws proportional UI text strictly inside the 8-pixel strip (`y = 0..8`).
-    /// Returns the next x coordinate after the rendered text.
     fn draw_ui_str(&mut self, text: &str, mut px: usize, max_x: usize, fg: u16, bg: u16) -> usize {
         for ch in text.chars() {
             let g = lookup_glyph(ch);
@@ -120,17 +163,7 @@ impl StripRenderer {
             if px + adv > max_x {
                 break;
             }
-            for row in 0..LINE_H {
-                let bits = g.rows[row];
-                let base = row * SCREEN_W + px;
-                for col in 0..adv {
-                    if px + col >= SCREEN_W {
-                        break;
-                    }
-                    let on = (bits & (0x80 >> col)) != 0;
-                    self.buf[base + col] = if on { fg } else { bg };
-                }
-            }
+            self.draw_bitmap(g.rows, px, adv, fg, bg, false);
             px += adv;
         }
         px
@@ -160,9 +193,7 @@ impl StripRenderer {
         );
     }
 
-    /// Renders the interactive Session/Window/Pane picker screen (320x312 area = 39 rows x 8 px).
-    /// - Row 0 (`y = 0..8`): header bar
-    /// - Rows 1..39 (`y = 8..312`): 38 visible list rows (8 px each)
+    /// Renders the interactive Session/Window/Pane picker screen (320x312 = 39 rows x 8 px).
     pub fn draw_picker<D: DisplaySink>(
         &mut self,
         sink: &mut D,
@@ -186,7 +217,6 @@ impl StripRenderer {
         sink.push_strip(0, LINE_H as u16, &self.buf);
 
         // Rows 1..39: 38 visible list rows (y = 8..312, 8px each).
-        // Index `panes.len()` is always "+ New Shell Pane".
         let visible_rows = (SCREEN_H - STATUS_BAR_H - LINE_H) / LINE_H; // 38
         let total_items = panes.len() + 1;
         let selected = selected.min(total_items - 1);
@@ -229,7 +259,8 @@ impl StripRenderer {
     }
 
     /// Renders dirty (or all) terminal rows from `RenderState` into the 320x312 area
-    /// (39 rows x 8 px each, strictly 8-pixel aligned).
+    /// using ChillBitmap 7px dynamic widths for text, exact 8px width for CJK, and
+    /// 4px column snapping for Box/Block/Braille graphics and multi-space indentation.
     pub fn draw_terminal<D: DisplaySink>(
         &mut self,
         sink: &mut D,
@@ -259,7 +290,10 @@ impl StripRenderer {
             self.fill_strip(default_bg_565);
 
             let mut x: u16 = 0;
+            let mut pen_x: usize = TERM_ORIGIN_X;
+            let mut space_run: usize = 0;
             let mut skip_spacer = false;
+
             while let Some(cell) = cells.next_cell() {
                 if x >= max_cols {
                     break;
@@ -270,10 +304,92 @@ impl StripRenderer {
                     continue;
                 }
 
+                let grid_x = TERM_ORIGIN_X + (x as usize) * CELL_W;
+                let bg_565 = cell.bg.to_rgb565();
+                let is_colored_space = cell.ch == ' ' && cell.bg != default_bg;
+                let is_graphic = is_grid_graphic(cell.ch);
+
+                if is_graphic || is_colored_space {
+                    space_run = 0;
+                    pen_x = grid_x;
+                    let is_cursor = cursor.visible && cursor.y == y && cursor.x == x;
+
+                    let mut fg_rgb = cell.fg;
+                    if cell.bold {
+                        fg_rgb = Self::brighten_rgb(fg_rgb);
+                    } else if cell.faint {
+                        fg_rgb = Self::dim_rgb(fg_rgb);
+                    }
+
+                    let (fg, bg) = if is_cursor && cursor.shape == CursorShape::Block {
+                        (bg_565, cursor_color)
+                    } else {
+                        let fg = if cell.invisible {
+                            bg_565
+                        } else {
+                            fg_rgb.to_rgb565()
+                        };
+                        (fg, bg_565)
+                    };
+
+                    if is_colored_space {
+                        self.fill_rect_x(pen_x, pen_x + CELL_W, bg);
+                    } else {
+                        let g = lookup_terminal_glyph(cell.ch, false);
+                        self.draw_bitmap(g.rows, pen_x, CELL_W, fg, bg, cell.underline);
+                    }
+                    if is_cursor {
+                        self.draw_cursor_overlay(pen_x, CELL_W, cursor.shape, cursor_color);
+                    }
+                    pen_x += CELL_W;
+                    x += 1;
+                    continue;
+                }
+
+                if cell.ch == ' ' {
+                    space_run += 1;
+                    let is_cursor = cursor.visible && cursor.y == y && cursor.x == x;
+                    let draw_x;
+                    let span_w;
+
+                    if x == 0 {
+                        // Leading 1-space indent aligns cleanly to 4px grid.
+                        draw_x = 0;
+                        span_w = CELL_W;
+                        pen_x = CELL_W;
+                    } else if space_run == 1 {
+                        // Single space inside a sentence uses ChillBitmap's natural 3px word gap.
+                        draw_x = pen_x;
+                        span_w = 3;
+                        pen_x = (pen_x + 3).min(SCREEN_W);
+                    } else {
+                        // Multi-space gap (indentation, table columns, right-aligned text):
+                        // snap back onto the 4px column grid so columns never drift!
+                        let target = (grid_x + CELL_W).max(pen_x).min(SCREEN_W);
+                        draw_x = grid_x.min(SCREEN_W);
+                        span_w = CELL_W;
+                        if target > pen_x {
+                            self.fill_rect_x(pen_x, target, bg_565);
+                        }
+                        pen_x = target;
+                    }
+
+                    if is_cursor {
+                        if cursor.shape == CursorShape::Block {
+                            self.fill_rect_x(draw_x, draw_x + span_w, cursor_color);
+                        } else {
+                            self.draw_cursor_overlay(draw_x, span_w, cursor.shape, cursor_color);
+                        }
+                    }
+                    x += 1;
+                    continue;
+                }
+
+                // Printable text glyph (Latin proportional or 8px CJK)
+                space_run = 0;
                 let wide = is_wide_char(cell.ch) && (x + 1 < max_cols);
-                let cell_span_w = if wide { CELL_W * 2 } else { CELL_W };
-                let glyph_x_off = if wide { 1 } else { 0 };
-                let px = TERM_ORIGIN_X + (x as usize) * CELL_W;
+                let g = lookup_terminal_glyph(cell.ch, wide);
+                let adv = g.advance as usize;
 
                 let is_cursor = cursor.visible
                     && cursor.y == y
@@ -287,43 +403,22 @@ impl StripRenderer {
                 }
 
                 let (fg, bg) = if is_cursor && cursor.shape == CursorShape::Block {
-                    (cell.bg.to_rgb565(), cursor_color)
+                    (bg_565, cursor_color)
                 } else {
                     let fg = if cell.invisible {
-                        cell.bg.to_rgb565()
+                        bg_565
                     } else {
                         fg_rgb.to_rgb565()
                     };
-                    (fg, cell.bg.to_rgb565())
+                    (fg, bg_565)
                 };
 
-                let bitmap = lookup_terminal_glyph(cell.ch, wide);
-                self.draw_cell_bitmap(bitmap, px, cell_span_w, glyph_x_off, fg, bg, cell.underline);
-
-                if is_cursor {
-                    match cursor.shape {
-                        CursorShape::Bar => {
-                            for cy in 0..LINE_H {
-                                self.set_px(px, cy, cursor_color);
-                            }
-                        }
-                        CursorShape::Underline => {
-                            for cx in 0..cell_span_w {
-                                self.set_px(px + cx, LINE_H - 1, cursor_color);
-                            }
-                        }
-                        CursorShape::HollowBlock => {
-                            for cx in 0..cell_span_w {
-                                self.set_px(px + cx, 0, cursor_color);
-                                self.set_px(px + cx, LINE_H - 1, cursor_color);
-                            }
-                            for cy in 0..LINE_H {
-                                self.set_px(px, cy, cursor_color);
-                                self.set_px(px + cell_span_w - 1, cy, cursor_color);
-                            }
-                        }
-                        CursorShape::Block => {}
+                if pen_x < SCREEN_W {
+                    self.draw_bitmap(g.rows, pen_x, adv, fg, bg, cell.underline);
+                    if is_cursor {
+                        self.draw_cursor_overlay(pen_x, adv, cursor.shape, cursor_color);
                     }
+                    pen_x = (pen_x + adv).min(SCREEN_W);
                 }
 
                 if wide {

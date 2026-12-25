@@ -9,7 +9,7 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
   - `rex.control.v1` JSON RPC & `rex.data.terminal.v1` binary handshake codecs
   - Streaming `GHOSTSNP\x01\x00` snapshot assembler
   - Minimal RFC 6455 WebSocket client framing (`ws.rs`)
-  - 320×320 zero-framebuffer RGB565 strip renderer using **ChillBitmap 7x7** (13,507 ASCII/CJK/box-drawing glyphs, strict **8 px** row alignment across terminal `64×39` and all UI rows, 5 KB strip buffer)
+  - 320×320 zero-framebuffer RGB565 strip renderer using **ChillBitmap 7x7** (13,507 ASCII/CJK glyphs + procedural 4×8 Box/Block/Braille + TUI symbols, native dynamic width for Latin, exact `8×8` for CJK, strict **8 px** row alignment across `80×39` terminal and all UI rows, 5 KB strip buffer)
   - 8 MB PIO PSRAM block store abstraction & LRU snapshot cache
 - **`crates/pico-rex-sim`**: Native macOS 320×320 desktop simulator (interactive GUI + `--smoke-test` + `--demo`).
 - **`firmware/`**: Standalone RP2350 Embassy firmware (`embassy-rp`, `cyw43`, `embassy-net`):

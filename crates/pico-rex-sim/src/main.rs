@@ -21,6 +21,7 @@ use pico_rex_core::protocol::{
     TERMINAL_DATA_REF, TerminalResizeArgs, TerminalResizePayload, TerminalWriteArgs,
     TerminalWritePayload, decode_control_incoming, decode_data_welcome, encode_control_hello,
     encode_control_request, encode_data_hello, extract_panes_from_view, parse_bootstrap_response,
+    session_create_shell_payload,
 };
 use pico_rex_core::psram::{MockPsram, PICOCALC_PSRAM_BYTES, PsramSnapshotCache};
 use pico_rex_core::renderer::{
@@ -206,6 +207,21 @@ impl ControlClient {
         Ok(panes)
     }
 
+    fn create_shell_pane(&mut self) -> Result<PaneEntry, String> {
+        let created = self.call("session.create", &session_create_shell_payload())?;
+        let session_id = created
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "session.create missing session_id".to_string())?;
+        let view = self.call("session.attach", &SessionAttachPayload { session_id })?;
+        let mut new_panes = Vec::new();
+        extract_panes_from_view(&view, &mut new_panes);
+        new_panes
+            .into_iter()
+            .next()
+            .ok_or_else(|| "created session has no terminal pane".to_string())
+    }
+
     fn request_terminal_ticket(&mut self, pane: &PaneEntry) -> Result<String, String> {
         let resp = self.call(
             "data.connect",
@@ -343,10 +359,17 @@ fn run_smoke_test(base_url: &str, ppm_out: Option<&str>) -> Result<(), String> {
         );
     }
 
-    let pane = panes
-        .first()
-        .ok_or_else(|| "no terminal panes found on server".to_string())?
-        .clone();
+    let pane = if let Some(p) = panes.first().cloned() {
+        p
+    } else {
+        println!("[smoke] server has 0 panes, creating a new shell session via session.create ...");
+        let p = ctrl.create_shell_pane()?;
+        println!(
+            "[smoke] created {}/{} ({}) block={}",
+            p.session_label, p.window_label, p.title, p.block_id
+        );
+        p
+    };
 
     let ticket = ctrl.request_terminal_ticket(&pane)?;
     let (tx, rx) = mpsc::channel();
@@ -572,7 +595,7 @@ fn run_gui(base_url: Option<String>) -> Result<(), String> {
                                 *selected -= 1;
                                 need_full = true;
                             }
-                            FbKey::Down if *selected + 1 < panes.len() => {
+                            FbKey::Down if *selected < panes.len() => {
                                 *selected += 1;
                                 need_full = true;
                             }
@@ -580,14 +603,15 @@ fn run_gui(base_url: Option<String>) -> Result<(), String> {
                                 match ctrl.list_all_panes() {
                                     Ok(p) => {
                                         panes = p;
-                                        *selected = (*selected).min(panes.len().saturating_sub(1));
+                                        *selected = (*selected).min(panes.len());
                                     }
                                     Err(e) => *status = e,
                                 }
                                 need_full = true;
                             }
-                            FbKey::Enter => {
-                                if let Some(pane) = panes.get(*selected).cloned() {
+                            FbKey::N => match ctrl.create_shell_pane() {
+                                Ok(pane) => {
+                                    panes.push(pane.clone());
                                     let _ = ctrl.terminal_resize(&pane, TERM_COLS, TERM_ROWS);
                                     match ctrl.request_terminal_ticket(&pane) {
                                         Ok(ticket) => {
@@ -611,6 +635,50 @@ fn run_gui(base_url: Option<String>) -> Result<(), String> {
                                         }
                                     }
                                 }
+                                Err(e) => {
+                                    *status = e;
+                                    need_full = true;
+                                }
+                            },
+                            FbKey::Enter | FbKey::NumPadEnter => {
+                                let target_pane = if *selected < panes.len() {
+                                    Ok(panes[*selected].clone())
+                                } else {
+                                    ctrl.create_shell_pane().map(|p| {
+                                        panes.push(p.clone());
+                                        p
+                                    })
+                                };
+                                match target_pane {
+                                    Ok(pane) => {
+                                        let _ = ctrl.terminal_resize(&pane, TERM_COLS, TERM_ROWS);
+                                        match ctrl.request_terminal_ticket(&pane) {
+                                            Ok(ticket) => {
+                                                let (tx, rx) = mpsc::channel();
+                                                spawn_data_stream(url.clone(), ticket, tx);
+                                                mode = AppMode::Terminal {
+                                                    pane,
+                                                    assembler: Some(SnapshotAssembler::new(
+                                                        4 * 1024 * 1024,
+                                                        Some(0),
+                                                    )),
+                                                    term: None,
+                                                    rx,
+                                                };
+                                                need_full = true;
+                                                break;
+                                            }
+                                            Err(e) => {
+                                                *status = e;
+                                                need_full = true;
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        *status = e;
+                                        need_full = true;
+                                    }
+                                }
                             }
                             _ => {}
                         }
@@ -627,7 +695,7 @@ fn run_gui(base_url: Option<String>) -> Result<(), String> {
                             );
                             renderer.draw_status_bar(
                                 &mut display,
-                                "Enter:Open  R:Refresh",
+                                "Ent:Open/New N:New R:Ref",
                                 &format!("{} panes", panes.len()),
                             );
                             need_full = false;

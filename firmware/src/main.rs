@@ -50,6 +50,7 @@ use pico_rex_core::protocol::{
     TERMINAL_DATA_REF, TerminalResizeArgs, TerminalResizePayload, TerminalWriteArgs,
     TerminalWritePayload, decode_control_incoming, decode_data_welcome, encode_control_hello,
     encode_control_request, encode_data_hello, extract_panes_from_view, parse_bootstrap_response,
+    session_create_shell_payload,
 };
 use pico_rex_core::psram::{PsramSnapshotCache, PsramStore};
 use pico_rex_core::renderer::{CELL_H, CELL_W, StripRenderer, TERM_COLS, TERM_ROWS};
@@ -150,6 +151,27 @@ async fn control_rpc<P: serde::Serialize>(
             _ => {}
         }
     }
+}
+
+async fn create_shell_pane(
+    ws: &mut WsClient<'_>,
+    next_id: &mut u64,
+) -> Result<PaneEntry, &'static str> {
+    let created = control_rpc(ws, next_id, "session.create", &session_create_shell_payload()).await?;
+    let session_id = created
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .ok_or("missing session_id")?;
+    let view = control_rpc(
+        ws,
+        next_id,
+        "session.attach",
+        &SessionAttachPayload { session_id },
+    )
+    .await?;
+    let mut new_panes = Vec::new();
+    extract_panes_from_view(&view, &mut new_panes);
+    new_panes.into_iter().next().ok_or("no pane in new session")
 }
 
 async fn fetch_panes(ws: &mut WsClient<'_>, next_id: &mut u64) -> Result<Vec<PaneEntry>, &'static str> {
@@ -379,7 +401,7 @@ async fn main(spawner: Spawner) {
             let bat = kbd.battery_pct().await.unwrap_or(0);
             renderer.draw_status_bar(
                 &mut display,
-                "Ent:Open R:Reload",
+                "Ent:Open/New N:New R:Ref",
                 &format!("{}p {}%", panes.len(), bat),
             );
 
@@ -392,17 +414,17 @@ async fn main(spawner: Spawner) {
                             renderer.draw_picker(
                                 &mut display,
                                 &format!("REX {REX_SERVER}"),
-                                "No terminal panes",
+                                "Press Enter to create shell",
                                 &panes,
                                 selected,
                             );
                         }
-                        Key::Down if selected + 1 < panes.len() => {
+                        Key::Down if selected < panes.len() => {
                             selected += 1;
                             renderer.draw_picker(
                                 &mut display,
                                 &format!("REX {REX_SERVER}"),
-                                "No terminal panes",
+                                "Press Enter to create shell",
                                 &panes,
                                 selected,
                             );
@@ -411,21 +433,37 @@ async fn main(spawner: Spawner) {
                             match fetch_panes(&mut ctrl_ws, &mut next_id).await {
                                 Ok(p) => {
                                     panes = p;
-                                    selected = selected.min(panes.len().saturating_sub(1));
+                                    selected = selected.min(panes.len());
                                 }
                                 Err(_) => break 'session,
                             }
                             renderer.draw_picker(
                                 &mut display,
                                 &format!("REX {REX_SERVER}"),
-                                "No terminal panes",
+                                "Press Enter to create shell",
                                 &panes,
                                 selected,
                             );
                         }
+                        Key::Char('n') | Key::Char('N') => {
+                            match create_shell_pane(&mut ctrl_ws, &mut next_id).await {
+                                Ok(p) => {
+                                    panes.push(p.clone());
+                                    break p;
+                                }
+                                Err(_) => break 'session,
+                            }
+                        }
                         Key::Enter => {
                             if let Some(p) = panes.get(selected).cloned() {
                                 break p;
+                            }
+                            match create_shell_pane(&mut ctrl_ws, &mut next_id).await {
+                                Ok(p) => {
+                                    panes.push(p.clone());
+                                    break p;
+                                }
+                                Err(_) => break 'session,
                             }
                         }
                         _ => {}

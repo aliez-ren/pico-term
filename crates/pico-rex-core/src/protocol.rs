@@ -15,6 +15,7 @@ pub const DATA_PATH: &str = "/api/data";
 pub const DATA_SUBPROTOCOL: &str = "rex.data.terminal.v1";
 
 pub const TERMINAL_CREATOR: &str = "com.superlogical.terminal";
+pub const TERMINAL_SHELL_FLAVOR: &str = "com.superlogical.terminal.shell";
 pub const TERMINAL_DATA_REF: &str = "terminal";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,6 +165,38 @@ pub struct SessionAttachPayload<'a> {
 }
 
 #[derive(Serialize)]
+pub struct BlockSpec<'a> {
+    pub flavor: &'a str,
+}
+
+#[derive(Serialize)]
+pub struct LayoutNodeSpec<'a> {
+    pub block: BlockSpec<'a>,
+}
+
+#[derive(Serialize)]
+pub struct InitialWindowSpec<'a> {
+    pub layout: LayoutNodeSpec<'a>,
+}
+
+#[derive(Serialize)]
+pub struct SessionCreatePayload<'a> {
+    pub initial_windows: [InitialWindowSpec<'a>; 1],
+}
+
+pub fn session_create_shell_payload() -> SessionCreatePayload<'static> {
+    SessionCreatePayload {
+        initial_windows: [InitialWindowSpec {
+            layout: LayoutNodeSpec {
+                block: BlockSpec {
+                    flavor: TERMINAL_SHELL_FLAVOR,
+                },
+            },
+        }],
+    }
+}
+
+#[derive(Serialize)]
 pub struct DataConnectPayload<'a> {
     pub session_id: &'a str,
     pub block_id: &'a str,
@@ -259,8 +292,9 @@ pub fn parse_bootstrap_response(value: &Value) -> (Vec<SessionSummary>, Vec<Pane
     (sessions, panes)
 }
 
-/// Extracts all terminal blocks from a `session.view` / `session.attach` view JSON object.
-pub fn extract_panes_from_view(view: &Value, out: &mut Vec<PaneEntry>) {
+/// Extracts all terminal blocks from a `session.view` or `session.attach` (`{"view": ...}`) JSON object.
+pub fn extract_panes_from_view(value: &Value, out: &mut Vec<PaneEntry>) {
+    let view = value.get("view").unwrap_or(value);
     let session_id = view
         .get("session_id")
         .and_then(|v| v.as_str())

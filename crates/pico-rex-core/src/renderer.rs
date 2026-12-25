@@ -150,14 +150,18 @@ impl StripRenderer {
         let sel_fg = Rgb { r: 255, g: 255, b: 255 }.to_rgb565();
         let item_fg = Rgb { r: 210, g: 218, b: 230 }.to_rgb565();
         let dim_fg = Rgb { r: 130, g: 145, b: 168 }.to_rgb565();
+        let new_fg = Rgb { r: 120, g: 225, b: 165 }.to_rgb565();
 
         // Header strip (y = 0..20)
         self.fill_strip(STATUS_BAR_H, hdr_bg);
         self.draw_str(header, 6, 4, hdr_fg, hdr_bg, true);
         sink.push_strip(0, STATUS_BAR_H as u16, &self.buf[..SCREEN_W * STATUS_BAR_H]);
 
-        // List rows (y = 20..300 => 280px => 14 rows of 20px each)
+        // List rows (y = 20..300 => 280px => 14 rows of 20px each).
+        // Index `panes.len()` is always the "+ New Shell Pane" action item.
         let visible_rows = 14usize;
+        let total_items = panes.len() + 1;
+        let selected = selected.min(total_items - 1);
         let scroll = if selected >= visible_rows {
             selected - visible_rows + 1
         } else {
@@ -180,9 +184,17 @@ impl StripRenderer {
                     self.draw_str("/", sep_x, 4, dim_fg, rbg, false);
                     self.draw_str(&pane.title, sep_x + 8, 4, rfg, rbg, is_sel);
                 }
+            } else if idx == panes.len() {
+                let is_sel = idx == selected;
+                let rbg = if is_sel { sel_bg } else { bg };
+                let rfg = if is_sel { sel_fg } else { new_fg };
+                self.fill_strip(STATUS_BAR_H, rbg);
+                let marker = if is_sel { ">" } else { " " };
+                self.draw_str(marker, 4, 4, rfg, rbg, true);
+                self.draw_str("+ New Shell Pane", 14, 4, rfg, rbg, true);
             } else {
                 self.fill_strip(STATUS_BAR_H, bg);
-                if row == 1 && panes.is_empty() {
+                if row == 2 && !status_msg.is_empty() && panes.is_empty() {
                     self.draw_str(status_msg, 10, 4, dim_fg, bg, false);
                 }
             }

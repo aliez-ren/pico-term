@@ -27,6 +27,7 @@ pub enum SshFailReason {
     TcpRefused,
     KeyParseFailed,
     NoCredentials,
+    NoCredentialsNoSd,
     AuthRejected,
     AuthTimeout,
     Disconnected,
@@ -44,8 +45,9 @@ impl SshFailReason {
             Self::MissingUser => "SSH: username is empty",
             Self::TcpTimeout => "SSH: TCP connect timeout",
             Self::TcpRefused => "SSH: TCP connect refused",
-            Self::KeyParseFailed => "SSH: invalid SSH.KEY format",
-            Self::NoCredentials => "SSH: set SSH Pass or SSH.KEY",
+            Self::KeyParseFailed => "SSH: invalid SSH key format",
+            Self::NoCredentials => "SSH: no Pass or SSH.KEY on SD",
+            Self::NoCredentialsNoSd => "SSH: no Pass (SD not mounted!)",
             Self::AuthRejected => "SSH: auth rejected (user/pass/key)",
             Self::AuthTimeout => "SSH: handshake/auth timeout",
             Self::Disconnected => "SSH: peer disconnected",
@@ -88,6 +90,7 @@ pub struct SshConfig<'a> {
     pub user: &'a str,
     pub pass: &'a str,
     pub key: &'a str,
+    pub sd_mounted: bool,
     pub cmd: &'a str,
 }
 
@@ -166,7 +169,11 @@ where
         } else if pubkey_tried.get() || pass_tried.get() {
             SshFailReason::AuthRejected
         } else if cfg.pass.is_empty() && cfg.key.trim().is_empty() {
-            SshFailReason::NoCredentials
+            if cfg.sd_mounted {
+                SshFailReason::NoCredentials
+            } else {
+                SshFailReason::NoCredentialsNoSd
+            }
         } else {
             SshFailReason::Disconnected
         }

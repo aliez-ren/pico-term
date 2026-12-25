@@ -17,15 +17,17 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::ops::ControlFlow;
 
 use embassy_rp::Peri;
-use embassy_rp::gpio::{Input, Level, Output, Pull};
+use embassy_rp::gpio::{Level, Output};
 use embassy_rp::peripherals::{PIN_16, PIN_17, PIN_18, PIN_19, PIN_22, SPI0};
 use embassy_rp::spi::{Blocking, Config as SpiConfig, Spi};
 use embassy_time::Delay;
 use embedded_hal_bus::spi::ExclusiveDevice;
 use embedded_sdmmc::{
-    Mode, RawDirectory, RawFile, RawVolume, SdCard, TimeSource, Timestamp, VolumeIdx, VolumeManager,
+    LfnBuffer, Mode, RawDirectory, RawFile, RawVolume, SdCard, ShortFileName, TimeSource,
+    Timestamp, VolumeIdx, VolumeManager,
 };
 use pico_rex_core::config::PicoConfig;
 use pico_rex_core::ime::DictSource;
@@ -50,13 +52,56 @@ impl TimeSource for DummyClock {
 pub struct SdCardStorage {
     mgr: VolumeManager<SdBlockDev, DummyClock, 4, 4, 1>,
     _vol: RawVolume,
-    _root_dir: RawDirectory,
+    root_dir: RawDirectory,
     app_dir: RawDirectory,
     rime_file: Option<RawFile>,
     rime_len: usize,
 }
 
 impl SdCardStorage {
+    /// Finds a directory entry matching any name in `candidates` (priority order,
+    /// case-insensitive across both FAT32 Long File Names and 8.3 short names,
+    /// ignoring macOS `._*` AppleDouble metadata files).
+    fn find_entry_in_dir(
+        mgr: &VolumeManager<SdBlockDev, DummyClock, 4, 4, 1>,
+        dir: RawDirectory,
+        candidates: &[&str],
+        want_dir: bool,
+    ) -> Option<ShortFileName> {
+        let mut storage = [0u8; 128];
+        let mut lfn_buf = LfnBuffer::new(&mut storage);
+        let mut best: Option<(usize, ShortFileName)> = None;
+        let _ = mgr.iterate_dir_lfn(dir, &mut lfn_buf, |de, lfn| {
+            if de.attributes.is_volume() || de.attributes.is_directory() != want_dir {
+                return ControlFlow::Continue(());
+            }
+            let match_idx = lfn
+                .filter(|name| !name.starts_with("._"))
+                .and_then(|long_name| {
+                    candidates
+                        .iter()
+                        .position(|c| long_name.eq_ignore_ascii_case(c))
+                })
+                .or_else(|| {
+                    let sfn_str = alloc::format!("{}", de.name);
+                    candidates
+                        .iter()
+                        .position(|c| sfn_str.eq_ignore_ascii_case(c))
+                });
+
+            if let Some(idx) = match_idx {
+                if best.map_or(true, |(best_idx, _)| idx < best_idx) {
+                    best = Some((idx, de.name));
+                    if idx == 0 {
+                        return ControlFlow::Break(());
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        best.map(|(_, sfn)| sfn)
+    }
+
     /// Attempts to mount FAT32 Partition 0 on PicoCalc's SPI0 TF card slot.
     /// Returns `None` cleanly if no card is inserted or mounting fails.
     pub fn try_mount(
@@ -65,14 +110,9 @@ impl SdCardStorage {
         pin_cs: Peri<'static, PIN_17>,
         pin_sck: Peri<'static, PIN_18>,
         pin_mosi: Peri<'static, PIN_19>,
-        pin_cd: Peri<'static, PIN_22>,
+        _pin_cd: Peri<'static, PIN_22>,
     ) -> Option<Self> {
-        // Card Detect (GP22) is active-low when a TF card is inserted.
-        let cd = Input::new(pin_cd, Pull::Up);
-        if cd.is_high() {
-            return None;
-        }
-
+        // Probe SPI directly instead of gating on GP22 card-detect switch polarity.
         // Start at 400 kHz for SD SPI initialization, then switch to 12 MHz after init.
         let mut cfg = SpiConfig::default();
         cfg.frequency = 400_000;
@@ -94,20 +134,24 @@ impl SdCardStorage {
         let vol = mgr.open_raw_volume(VolumeIdx(0)).ok()?;
         let root_dir = mgr.open_root_dir(vol).ok()?;
 
-        // Ensure `/PICO-REX` directory exists; fall back to root if creating fails.
-        let app_dir = match mgr.open_dir(root_dir, "PICO-REX") {
-            Ok(d) => d,
-            Err(_) => {
-                let _ = mgr.make_dir_in_dir(root_dir, "PICO-REX");
-                mgr.open_dir(root_dir, "PICO-REX").unwrap_or(root_dir)
-            }
+        // Ensure `/PICO-REX` directory exists (matched via LFN/8.3 case-insensitively);
+        // fall back to root if creating fails.
+        let app_dir = if let Some(sfn) =
+            Self::find_entry_in_dir(&mgr, root_dir, &["PICO-REX"], true)
+        {
+            mgr.open_dir(root_dir, sfn).unwrap_or(root_dir)
+        } else {
+            let _ = mgr.make_dir_in_dir(root_dir, "PICO-REX");
+            mgr.open_dir(root_dir, "PICO-REX").unwrap_or(root_dir)
         };
 
         // Look for `/PICO-REX/RIME.BIN` first, then `/RIME.BIN`.
-        let rime_file = mgr
-            .open_file_in_dir(app_dir, "RIME.BIN", Mode::ReadOnly)
-            .or_else(|_| mgr.open_file_in_dir(root_dir, "RIME.BIN", Mode::ReadOnly))
-            .ok();
+        let rime_file = Self::find_entry_in_dir(&mgr, app_dir, &["RIME.BIN"], false)
+            .and_then(|sfn| mgr.open_file_in_dir(app_dir, sfn, Mode::ReadOnly).ok())
+            .or_else(|| {
+                Self::find_entry_in_dir(&mgr, root_dir, &["RIME.BIN"], false)
+                    .and_then(|sfn| mgr.open_file_in_dir(root_dir, sfn, Mode::ReadOnly).ok())
+            });
         let rime_len = rime_file
             .and_then(|f| mgr.file_length(f).ok())
             .unwrap_or(0) as usize;
@@ -115,7 +159,7 @@ impl SdCardStorage {
         Some(Self {
             mgr,
             _vol: vol,
-            _root_dir: root_dir,
+            root_dir,
             app_dir,
             rime_file,
             rime_len,
@@ -182,12 +226,9 @@ impl SdCardStorage {
         self.write_small_file("USERDB.BIN", data)
     }
 
-    /// Loads `/PICO-REX/CONFIG.JSN` (strict FAT 8.3 short name; falls back to macOS LFN alias `CONFIG~1.JSO`).
+    /// Loads `/PICO-REX/CONFIG.JSN` (or legacy LFN `CONFIG.JSON`).
     pub fn load_config(&mut self) -> PicoConfig {
-        let mut bytes = self.read_small_file("CONFIG.JSN", 8 * 1024);
-        if bytes.is_empty() {
-            bytes = self.read_small_file("CONFIG~1.JSO", 8 * 1024);
-        }
+        let bytes = self.read_first_matching(self.app_dir, &["CONFIG.JSN", "CONFIG.JSON"], 8 * 1024);
         PicoConfig::from_json_bytes(&bytes)
     }
 
@@ -197,18 +238,29 @@ impl SdCardStorage {
         self.write_small_file("CONFIG.JSN", &bytes)
     }
 
-    /// Loads optional OpenSSH Ed25519 private key from `/PICO-REX/SSH.KEY`
-    /// (also checks macOS FAT32 8.3 alias `ID_ED2~1` if user copied `ID_ED25519`).
+    /// Loads optional OpenSSH Ed25519 private key from `/PICO-REX/` (or `/` fallback),
+    /// matching `SSH.KEY`, `ID_ED25519`, `ID_ED25519.KEY`, or `ID_ED25519.PEM`
+    /// case-insensitively across both FAT32 Long File Names and 8.3 short names.
     pub fn load_ssh_key(&mut self) -> String {
-        let mut bytes = self.read_small_file("SSH.KEY", 4 * 1024);
-        if bytes.is_empty() {
-            bytes = self.read_small_file("ID_ED2~1", 4 * 1024);
+        const KEY_NAMES: &[&str] = &["SSH.KEY", "ID_ED25519", "ID_ED25519.KEY", "ID_ED25519.PEM"];
+        let mut bytes = self.read_first_matching(self.app_dir, KEY_NAMES, 4 * 1024);
+        if bytes.is_empty() && self.app_dir != self.root_dir {
+            bytes = self.read_first_matching(self.root_dir, KEY_NAMES, 4 * 1024);
         }
-        String::from_utf8(bytes).unwrap_or_default()
+        let s = String::from_utf8(bytes).unwrap_or_default();
+        String::from(s.trim_start_matches('\u{feff}'))
     }
 
-    fn read_small_file(&mut self, name: &str, max_bytes: usize) -> Vec<u8> {
-        let Ok(file) = self.mgr.open_file_in_dir(self.app_dir, name, Mode::ReadOnly) else {
+    fn read_first_matching(
+        &mut self,
+        dir: RawDirectory,
+        candidates: &[&str],
+        max_bytes: usize,
+    ) -> Vec<u8> {
+        let Some(sfn) = Self::find_entry_in_dir(&self.mgr, dir, candidates, false) else {
+            return Vec::new();
+        };
+        let Ok(file) = self.mgr.open_file_in_dir(dir, sfn, Mode::ReadOnly) else {
             return Vec::new();
         };
         let len = (self.mgr.file_length(file).unwrap_or(0) as usize).min(max_bytes);

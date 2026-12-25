@@ -1001,6 +1001,7 @@ async fn main(spawner: Spawner) {
                 user: profile.user.trim(),
                 pass: &profile.pass,
                 key: &ssh_key,
+                sd_mounted: sd_storage.is_some(),
                 cmd: DEFAULT_DIAL_STDIO_CMD,
             };
 

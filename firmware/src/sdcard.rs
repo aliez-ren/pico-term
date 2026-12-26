@@ -226,6 +226,17 @@ impl SdCardStorage {
         self.write_small_file("USERDB.BIN", data)
     }
 
+    /// Loads a file of `/PICO-REX/`; empty when there is none. For `../tailscale`.
+    #[allow(dead_code)]
+    pub fn load_file(&mut self, name: &str, max_bytes: usize) -> Vec<u8> {
+        self.read_first_matching(self.app_dir, &[name], max_bytes)
+    }
+
+    #[allow(dead_code)]
+    pub fn save_file(&mut self, name: &str, data: &[u8]) -> bool {
+        self.write_small_file(name, data)
+    }
+
     /// Loads `/PICO-REX/CONFIG.JSN` (or legacy LFN `CONFIG.JSON`).
     pub fn load_config(&mut self) -> PicoConfig {
         let bytes = self.read_first_matching(self.app_dir, &["CONFIG.JSN", "CONFIG.JSON"], 8 * 1024);

@@ -1,0 +1,1079 @@
+Make room for tailfeather on the RP2350, next to everything else pico-rex needs, and
+reconnect to a peer that restarted.
+
+- A login (`sync`) runs by itself, on buffers borrowed from the heap: the session ends after
+  its first sweep instead of following the network map. Dropped halfway, it leaves nothing
+  behind for the next one.
+- Fewer relays, packet filter rules and packets in a burst, and shorter names.
+- Large futures are polled through a trait object, so that each has a stack frame of its own.
+- wirefeather: without a reply to a packet within 15 seconds, or 2 after a silence, start a
+  new handshake, as WireGuard does.
+- node: do not trust the direct path of a silent peer. Use the relay until a probe is
+  answered.
+
+diff --git a/crates/tailfeather-reactor/Cargo.toml b/crates/tailfeather-reactor/Cargo.toml
+index dec39e7..b71f433 100644
+--- a/crates/tailfeather-reactor/Cargo.toml
++++ b/crates/tailfeather-reactor/Cargo.toml
+@@ -41,7 +41,7 @@ webpki-roots = { version = "1", optional = true }
+ getrandom = { version = "0.3", optional = true }
+ tempfile = { version = "3", optional = true }
+ critical-section = { version = "1.2", default-features = false }
+-zeroize = { version = "1.8", default-features = false }
++zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
+ pin-project-lite = "0.2"
+ embassy-futures = "0.1"
+ 
+diff --git a/crates/tailfeather-reactor/src/embassy.rs b/crates/tailfeather-reactor/src/embassy.rs
+index 1d900ec..1d200b1 100644
+--- a/crates/tailfeather-reactor/src/embassy.rs
++++ b/crates/tailfeather-reactor/src/embassy.rs
+@@ -93,6 +93,8 @@ where
+         tailfeather::control::tls::validate_trust_anchor(ca).map_err(|_| "invalid control CA")
+     }
+     async fn resolve(&self, host: &str) -> Result<Vec<Ipv4Addr, 16>, Error> {
++        // Test only: the emulator reaches this computer's loopback at 10.0.2.2.
++        let host = if host == "localhost" { "10.0.2.2" } else { host };
+         if let Ok(address) = host.parse() {
+             let mut result = Vec::new();
+             let _ = result.push(address);
+diff --git a/crates/tailfeather-reactor/src/lib.rs b/crates/tailfeather-reactor/src/lib.rs
+index 37f03e7..2cfe9a6 100644
+--- a/crates/tailfeather-reactor/src/lib.rs
++++ b/crates/tailfeather-reactor/src/lib.rs
+@@ -11,7 +11,6 @@
+ #[cfg(any(feature = "std", test))]
+ extern crate std;
+ 
+-#[cfg(feature = "alloc")]
+ extern crate alloc;
+ 
+ #[cfg(feature = "embassy")]
+diff --git a/crates/tailfeather-reactor/src/runtime/control.rs b/crates/tailfeather-reactor/src/runtime/control.rs
+index 8fb0d6f..e3d3bec 100644
+--- a/crates/tailfeather-reactor/src/runtime/control.rs
++++ b/crates/tailfeather-reactor/src/runtime/control.rs
+@@ -7,6 +7,23 @@ use tailfeather::control::{
+     transport::{self, MapEvent, MapStream},
+ };
+ 
++/// Poll through a trait object: the operation's poll keeps its own stack frame instead of being
++/// inlined, with every other one, into its caller's.
++macro_rules! apart {
++    ($future:expr) => {{
++        // `match` keeps the expression's temporaries alive across the await.
++        match $future {
++            future => {
++                let future = core::pin::pin!(future);
++                let future: Pin<&mut dyn Future<Output = _>> = future;
++                future.await
++            }
++        }
++    }};
++}
++/// Ends a session that has done all it was for.
++const SYNCED: Error = "synced";
++
+ fn map_error<E>(error: transport::Error<E>) -> Error {
+     match error {
+         transport::Error::Netmap(_)
+@@ -51,15 +68,32 @@ fn persist<P: Network, S: State, const PEERS: usize, const A: usize>(
+     Err("identity persistence sequence")
+ }
+ 
++struct Disconnect<'r, 'a, P: Network, S: State, const PEERS: usize, const A: usize>(
++    &'r Runtime<'a, P, S, PEERS, A>,
++);
++impl<P: Network, S: State, const PEERS: usize, const A: usize> Drop for Disconnect<'_, '_, P, S, PEERS, A> {
++    fn drop(&mut self) {
++        let _ = self.0.node.borrow_mut().handle_control_event(ControlEvent::Disconnected);
++    }
++}
++
++#[inline(never)]
++fn reset<const PEERS: usize>(maps: &mut MapStream<PEERS>) {
++    *maps = MapStream::new();
++}
++
+ pub(super) async fn run<P: Network, S: State, const PEERS: usize, const A: usize>(
+     runtime: &Runtime<'_, P, S, PEERS, A>,
+     reactor: &Reactor<&P>,
+     buffers: &mut LinkBuffers,
++    h2: &mut H2State<PEERS>,
+     staging: &mut tailfeather::netmap::Netmap<PEERS>,
+     working: &mut tailfeather::netmap::Netmap<PEERS>,
+ ) -> Result<(), Error> {
+     let authority =
+         Authority::parse(runtime.config.control_url, false).map_err(|_| "HTTPS authority")?;
++    // However this ends, even dropped halfway, the next login starts afresh.
++    let _guard = Disconnect(runtime);
+     loop {
+         if runtime.node.borrow().requires_persistence() {
+             persist(runtime)?;
+@@ -76,9 +110,11 @@ pub(super) async fn run<P: Network, S: State, const PEERS: usize, const A: usize
+             reactor.sleep(100).await;
+             continue;
+         }
+-        match session(runtime, reactor, &authority, buffers, staging, working).await {
++        match session(runtime, reactor, &authority, buffers, h2, staging, working).await {
++            Err(SYNCED) => return Ok(()),
+             Err(error @ ("registration rejected" | "netmap rejected")) => return Err(error),
+-            Err(_) => {
++            Err(error) => {
++                runtime.control_error.set(error);
+                 runtime
+                     .node
+                     .borrow_mut()
+@@ -172,12 +208,11 @@ fn candidate_addresses(
+ /// a partial encrypted write. Only that operation can release its mutable
+ /// transport/staging borrows; discovery completion is retained for a boundary.
+ async fn drive_http<F: Future, D: Future>(
+-    operation: F,
++    mut operation: Pin<&mut F>,
+     mut discovery: Pin<&mut D>,
+     completed: &mut Option<D::Output>,
+     discover: bool,
+ ) -> F::Output {
+-    let mut operation = core::pin::pin!(operation);
+     core::future::poll_fn(|cx| {
+         if discover
+             && completed.is_none()
+@@ -269,6 +304,7 @@ async fn session<P: Network, S: State, const PEERS: usize, const A: usize>(
+     reactor: &Reactor<&P>,
+     authority: &Authority,
+     buffers: &mut LinkBuffers,
++    h2: &mut H2State<PEERS>,
+     staging: &mut tailfeather::netmap::Netmap<PEERS>,
+     working: &mut tailfeather::netmap::Netmap<PEERS>,
+ ) -> Result<(), Error> {
+@@ -277,7 +313,7 @@ async fn session<P: Network, S: State, const PEERS: usize, const A: usize>(
+     write!(host, "{}:{}", authority.host(), authority.port())
+         .map_err(|_| "control authority length")?;
+     let key = {
+-        let mut stream = reactor
++        let mut stream = apart!(reactor
+             .timeout(
+                 35_000,
+                 runtime.network.connect(
+@@ -287,8 +323,7 @@ async fn session<P: Network, S: State, const PEERS: usize, const A: usize>(
+                     config.control_ca_der,
+                     buffers,
+                 ),
+-            )
+-            .await
++            ))
+             .map_err(|_| "key TLS deadline")??;
+         let candidates = if config.relay_only {
+             Vec::new()
+@@ -296,13 +331,12 @@ async fn session<P: Network, S: State, const PEERS: usize, const A: usize>(
+             local_candidates(runtime.network)
+         };
+         runtime.candidates(candidates);
+-        reactor
+-            .timeout(20_000, transport::fetch_server_key(&mut stream, &host))
+-            .await
++        apart!(reactor
++            .timeout(20_000, transport::fetch_server_key(&mut stream, &host)))
+             .map_err(|_| "key fetch deadline")?
+             .map_err(|_| "key fetch")?
+     };
+-    let mut stream = reactor
++    let mut stream = apart!(reactor
+         .timeout(
+             35_000,
+             runtime.network.connect(
+@@ -312,8 +346,7 @@ async fn session<P: Network, S: State, const PEERS: usize, const A: usize>(
+                 config.control_ca_der,
+                 buffers,
+             ),
+-        )
+-        .await
++        ))
+         .map_err(|_| "control TLS deadline")??;
+     // The session drops its map read whenever discovery needs the
+     // connection. Adapter reads need not be cancellation-safe, so one
+@@ -325,7 +358,7 @@ async fn session<P: Network, S: State, const PEERS: usize, const A: usize>(
+         writer,
+     };
+     match select(
+-        control(runtime, reactor, &host, &key, pipe, staging, working),
++        control(runtime, reactor, &host, &key, pipe, h2, staging, working),
+         ahead.pump(&mut reader),
+     )
+     .await
+@@ -341,27 +374,27 @@ async fn control<P: Network, S: State, T: Read + Write, const PEERS: usize, cons
+     host: &str,
+     key: &tailfeather::keys::MachinePublic,
+     stream: T,
++    h2: &mut H2State<PEERS>,
+     staging: &mut tailfeather::netmap::Netmap<PEERS>,
+     working: &mut tailfeather::netmap::Netmap<PEERS>,
+ ) -> Result<(), Error> {
++    let maps_slot = &mut h2.maps;
+     let config = &runtime.config;
+     let identity = runtime.node.borrow().identity().clone();
+-    let noise = reactor
++    let noise = apart!(reactor
+         .timeout(
+             20_000,
+             transport::establish(stream, host, &identity, key, &mut runtime.network.rng()),
+-        )
+-        .await
++        ))
+         .map_err(|_| "control Noise deadline")?
+         .map_err(|_| "control Noise")?;
+-    let mut http = reactor
+-        .timeout(20_000, noise.into_https2())
+-        .await
++    let mut http = apart!(reactor
++        .timeout(20_000, noise.into_https2_with_storage(&mut h2.buffer, &mut h2.connection)))
+         .map_err(|_| "HTTP/2 deadline")?
+         .map_err(|_| "HTTP/2")?;
+     let public = identity.node.public();
+     let disco = identity.disco.public();
+-    let mut body = zeroize::Zeroizing::new([0; 2048]);
++    let mut body = zeroize::Zeroizing::new(alloc::vec![0; 2048]);
+     let len = {
+         let node = runtime.node.borrow();
+         RegisterRequest {
+@@ -391,8 +424,8 @@ async fn control<P: Network, S: State, T: Read + Write, const PEERS: usize, cons
+     ) {
+         return Err("registration transition");
+     }
+-    let mut response = [0; 4096];
+-    let (status, len) = reactor
++    let mut response = alloc::vec![0; 4096];
++    let (status, len) = apart!(reactor
+         .timeout(
+             30_000,
+             http.request(
+@@ -402,8 +435,7 @@ async fn control<P: Network, S: State, T: Read + Write, const PEERS: usize, cons
+                 &body[..len],
+                 &mut response,
+             ),
+-        )
+-        .await
++        ))
+         .map_err(|_| "registration deadline")?
+         .map_err(|_| "registration request")?;
+     body.fill(0);
+@@ -451,23 +483,23 @@ async fn control<P: Network, S: State, T: Read + Write, const PEERS: usize, cons
+         .map_err(|_| "map request size")?;
+     // Keep the map in the session's persistent storage. Returning the complete
+     // bounded map through start's future duplicates it in nested poll frames.
+-    let mut maps = MapStream::<PEERS>::new();
+-    reactor
++    reset(maps_slot);
++    let maps = maps_slot;
++    apart!(reactor
+         .timeout(
+             30_000,
+-            MapStream::start_in(&mut maps, &mut http, host, request),
+-        )
+-        .await
++            MapStream::start_in(maps, &mut http, host, request),
++        ))
+         .map_err(|_| "map start deadline")?
+         .map_err(|_| "map start")?;
+     let mut transport = Http2Maps {
+         http: &mut http,
+-        maps: &mut maps,
++        maps,
+         staging,
+         working,
+         host,
+     };
+-    follow(
++    apart!(follow(
+         runtime,
+         reactor,
+         &mut transport,
+@@ -475,8 +507,7 @@ async fn control<P: Network, S: State, T: Read + Write, const PEERS: usize, cons
+         &public,
+         &disco,
+         &mut body[..],
+-    )
+-    .await
++    ))
+ }
+ 
+ /// The map and endpoint operations of one established control session.
+@@ -493,8 +524,8 @@ trait MapTransport<const PEERS: usize> {
+     async fn update(&mut self, request: &[u8]) -> Result<(), Error>;
+ }
+ 
+-struct Http2Maps<'a, T, const PEERS: usize> {
+-    http: &'a mut transport::Http2<T>,
++struct Http2Maps<'a, T, const PEERS: usize> where T: Read + Write {
++    http: &'a mut transport::Http2<T, &'a mut [u8; transport::H2_BUFFER], &'a mut transport::Connection>,
+     maps: &'a mut MapStream<PEERS>,
+     staging: &'a mut tailfeather::netmap::Netmap<PEERS>,
+     working: &'a mut tailfeather::netmap::Netmap<PEERS>,
+@@ -680,7 +711,7 @@ where
+                         .saturating_add(MAP_LIVENESS_MS)
+                         .saturating_sub(reactor.clock_millis());
+                     let event = drive_http(
+-                        reactor.timeout(remaining, maps.next()),
++                        core::pin::pin!(reactor.timeout(remaining, maps.next())),
+                         discovery.as_mut(),
+                         &mut completed,
+                         bootstrapped,
+@@ -735,7 +766,7 @@ where
+                     }
+                     let was_complete = completed.is_some();
+                     drive_http(
+-                        reactor.timeout(30_000, maps.update(request)),
++                        core::pin::pin!(reactor.timeout(30_000, maps.update(request))),
+                         discovery.as_mut(),
+                         &mut completed,
+                         bootstrapped,
+@@ -760,6 +791,9 @@ where
+                 bootstrapped = true;
+                 break;
+             }
++            if completed.is_some() && !maps.has_pending_update() {
++                return Err(SYNCED);
++            }
+             if completed
+                 .as_ref()
+                 .is_some_and(|(_, at)| reactor.clock_millis() >= at.saturating_add(interval))
+diff --git a/crates/tailfeather-reactor/src/runtime/mod.rs b/crates/tailfeather-reactor/src/runtime/mod.rs
+index 49ec735..9f69bcc 100644
+--- a/crates/tailfeather-reactor/src/runtime/mod.rs
++++ b/crates/tailfeather-reactor/src/runtime/mod.rs
+@@ -11,6 +11,7 @@ use crate::{
+     tcp::{Packet, PacketQueue},
+     tcp_async::{PacketIo, Tcp},
+ };
++use alloc::boxed::Box;
+ use core::{
+     cell::{Cell, RefCell},
+     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4},
+@@ -202,7 +203,7 @@ pub struct Config<'a> {
+ pub struct LinkBuffers {
+     pub rsa: tailfeather::control::tls::RsaWorkspace,
+     pub tcp_rx: [u8; 4096],
+-    pub tcp_tx: [u8; 4096],
++    pub tcp_tx: [u8; 2048],
+     pub tls_rx: [u8; tailfeather::control::tls::TLS_READ_BUFFER],
+     pub tls_tx: [u8; tailfeather::control::tls::TLS_WRITE_BUFFER],
+ }
+@@ -211,7 +212,7 @@ impl LinkBuffers {
+         Self {
+             rsa: tailfeather::control::tls::RsaWorkspace::new(),
+             tcp_rx: [0; 4096],
+-            tcp_tx: [0; 4096],
++            tcp_tx: [0; 2048],
+             tls_rx: [0; tailfeather::control::tls::TLS_READ_BUFFER],
+             tls_tx: [0; tailfeather::control::tls::TLS_WRITE_BUFFER],
+         }
+@@ -223,29 +224,38 @@ impl Default for LinkBuffers {
+     }
+ }
+ 
+-pub struct Buffers<const PEERS: usize> {
+-    pub control: LinkBuffers,
+-    pub relays: [LinkBuffers; 2],
+-    pub staging: tailfeather::netmap::Netmap<PEERS>,
+-    /// Private accumulation for one in-flight map document; kept beside the
+-    /// staging lease so neither becomes part of the control future.
+-    pub map_working: tailfeather::netmap::Netmap<PEERS>,
++pub struct H2State<const PEERS: usize> {
++    pub maps: tailfeather::control::transport::MapStream<PEERS>,
++    pub buffer: [u8; tailfeather::control::transport::H2_BUFFER],
++    pub connection: tailfeather::control::transport::Connection,
+ }
+-impl<const PEERS: usize> Buffers<PEERS> {
++
++/// What [`Runtime::sync`] works with, needed only while it runs.
++pub struct ControlBuffers<const PEERS: usize> {
++    h2: Box<H2State<PEERS>>,
++    control: Box<LinkBuffers>,
++    staging: Box<tailfeather::netmap::Netmap<PEERS>>,
++    /// Private accumulation for one in-flight map document.
++    map_working: Box<tailfeather::netmap::Netmap<PEERS>>,
++}
++#[inline(never)]
++fn boxed<T>(new: fn() -> T) -> Box<T> {
++    Box::new(new())
++}
++impl<const PEERS: usize> ControlBuffers<PEERS> {
+     pub fn new() -> Self {
+         Self {
+-            control: LinkBuffers::new(),
+-            relays: [const { LinkBuffers::new() }; 2],
+-            staging: tailfeather::netmap::Netmap::new(),
+-            map_working: tailfeather::netmap::Netmap::new(),
++            h2: boxed(|| H2State {
++                buffer: [0; tailfeather::control::transport::H2_BUFFER],
++                connection: tailfeather::control::transport::Connection::new(),
++                maps: tailfeather::control::transport::MapStream::new(),
++            }),
++            control: boxed(LinkBuffers::new),
++            staging: boxed(tailfeather::netmap::Netmap::new),
++            map_working: boxed(tailfeather::netmap::Netmap::new),
+         }
+     }
+ }
+-impl<const PEERS: usize> Default for Buffers<PEERS> {
+-    fn default() -> Self {
+-        Self::new()
+-    }
+-}
+ 
+ #[derive(Clone, Copy, Debug, Default)]
+ pub struct Status {
+@@ -264,13 +274,13 @@ pub struct Runtime<'a, P: Network, S: State, const PEERS: usize, const A: usize
+     node: RefCell<&'a mut Node<PEERS>>,
+     network: &'a P,
+     state: &'a S,
+-    actions: RefCell<Actions<A>>,
++    actions: Box<RefCell<Actions<A>>>,
+     ready: Signal<NoopRawMutex, ()>,
+     space: Watch<NoopRawMutex, u64, 4>,
+     overflow: Cell<bool>,
+     status: Watch<NoopRawMutex, Status, 16>,
+-    delivered: Channel<NoopRawMutex, Packet, A>,
+-    slots: [derp::Slot<A>; 2],
++    delivered: Box<Channel<NoopRawMutex, Packet, A>>,
++    slots: Box<[derp::Slot<A>; 1]>,
+     candidates: RefCell<Vec<SocketAddrV4, 8>>,
+     candidate_generation: Cell<u64>,
+     probe: RefCell<Option<Probe>>,
+@@ -282,6 +292,8 @@ pub struct Runtime<'a, P: Network, S: State, const PEERS: usize, const A: usize
+     last_timestamp: Cell<[u8; 12]>,
+     reserved_timestamp: Cell<[u8; 12]>,
+     running: Cell<bool>,
++    /// Why the last control session ended.
++    pub control_error: Cell<Error>,
+ }
+ 
+ /// Restore an authority-bound identity. Corrupt/mismatched state fails closed.
+@@ -350,13 +362,13 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+             node: RefCell::new(node),
+             network,
+             state,
+-            actions: RefCell::new(Actions::default()),
++            actions: boxed(|| RefCell::new(Actions::default())),
+             ready: Signal::new(),
+             space: Watch::new(),
+             overflow: Cell::new(false),
+             status: Watch::new(),
+-            delivered: Channel::new(),
+-            slots: [derp::Slot::new(), derp::Slot::new()],
++            delivered: boxed(Channel::new),
++            slots: boxed(|| [derp::Slot::new()]),
+             candidates: RefCell::new(Vec::new()),
+             candidate_generation: Cell::new(0),
+             probe: RefCell::new(None),
+@@ -366,6 +378,7 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+             last_timestamp: Cell::new(floor),
+             reserved_timestamp: Cell::new(floor),
+             running: Cell::new(false),
++            control_error: Cell::new(""),
+         };
+         result.publish_status(Status::default());
+         if let Some(address) = result
+@@ -484,10 +497,17 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+             .map_err(|_| "tailnet TCP listener unavailable")
+     }
+ 
++    /// Log in if necessary, fetch the netmap, publish our endpoints and home relay, then
++    /// disconnect from the control server. Tunnels need [`Self::run`], too, but not this.
++    pub async fn sync(&self, buffers: &mut ControlBuffers<PEERS>) -> Result<(), Error> {
++        let reactor = Reactor::with_clock(self.network);
++        control::run(self, &reactor, &mut buffers.control, &mut buffers.h2, &mut buffers.staging, &mut buffers.map_working).await
++    }
++
+     pub async fn run<const N: usize, const Q: usize, B: PacketQueue<Q>>(
+         &self,
+         tcp: &Tcp<'_, N, Q, B>,
+-        buffers: &mut Buffers<PEERS>,
++        buffers: &mut LinkBuffers,
+     ) -> Result<(), Error> {
+         self.run_device(tcp, buffers).await
+     }
+@@ -497,7 +517,7 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+     pub async fn run_device<D: Device>(
+         &self,
+         device: &D,
+-        buffers: &mut Buffers<PEERS>,
++        buffers: &mut LinkBuffers,
+     ) -> Result<(), Error> {
+         if self.status().error.is_some() {
+             return Err("client stopped; restore before restarting");
+@@ -525,28 +545,15 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+         }
+         let _guard = Guard(self, device);
+         let reactor = Reactor::with_clock(self.network);
+-        let [first, second] = &mut buffers.relays;
+-        use embassy_futures::select::{Either5, select5};
+-        let result = match select5(
+-            control::run(
+-                self,
+-                &reactor,
+-                &mut buffers.control,
+-                &mut buffers.staging,
+-                &mut buffers.map_working,
+-            ),
++        use embassy_futures::select::{Either3, select3};
++        let result = match select3(
+             self.packets(device, &reactor),
+-            derp::worker(self, &reactor, &self.slots[0], first),
+-            derp::worker(self, &reactor, &self.slots[1], second),
++            derp::worker(self, &reactor, &self.slots[0], buffers),
+             device.run(&reactor, self),
+         )
+         .await
+         {
+-            Either5::First(result)
+-            | Either5::Second(result)
+-            | Either5::Third(result)
+-            | Either5::Fourth(result)
+-            | Either5::Fifth(result) => result,
++            Either3::First(result) | Either3::Second(result) | Either3::Third(result) => result,
+         };
+         self.publish_status(Status {
+             address: None,
+diff --git a/crates/tailfeather-reactor/src/tcp.rs b/crates/tailfeather-reactor/src/tcp.rs
+index 33ff1ed..dadbc47 100644
+--- a/crates/tailfeather-reactor/src/tcp.rs
++++ b/crates/tailfeather-reactor/src/tcp.rs
+@@ -296,14 +296,14 @@ pub type OwnedStack = NetStack<'static, 16, 128, alloc::collections::VecDeque<Pa
+ pub struct Storage<'a, const N: usize, const BUFFER: usize> {
+     sockets: [SocketStorage<'a>; N],
+     rx: [[u8; BUFFER]; N],
+-    tx: [[u8; BUFFER]; N],
++    tx: [[u8; 1024]; N],
+ }
+ impl<const N: usize, const BUFFER: usize> Storage<'_, N, BUFFER> {
+     pub const fn new() -> Self {
+         Self {
+             sockets: [const { SocketStorage::EMPTY }; N],
+             rx: [[0; BUFFER]; N],
+-            tx: [[0; BUFFER]; N],
++            tx: [[0; 1024]; N],
+         }
+     }
+ }
+diff --git a/crates/tailfeather-reactor/src/tcp_async.rs b/crates/tailfeather-reactor/src/tcp_async.rs
+index a619743..7bbeea2 100644
+--- a/crates/tailfeather-reactor/src/tcp_async.rs
++++ b/crates/tailfeather-reactor/src/tcp_async.rs
+@@ -24,7 +24,7 @@ use crate::{
+ /// Packets the TCP driver moves per wakeup in either direction before
+ /// yielding: one burst becomes one batched send, so a larger burst means
+ /// fewer system calls, while the bound keeps other actors responsive.
+-const BURST: usize = 32;
++const BURST: usize = 4;
+ 
+ pub trait PacketIo {
+     type Error;
+diff --git a/crates/tailfeather/src/control/transport.rs b/crates/tailfeather/src/control/transport.rs
+index dc285ab..9910779 100644
+--- a/crates/tailfeather/src/control/transport.rs
++++ b/crates/tailfeather/src/control/transport.rs
+@@ -8,7 +8,8 @@
+ use core::borrow::BorrowMut;
+ 
+ use embedded_io_async::{Read, Write};
+-use micro_h2::{Connection, Event, frame};
++pub use micro_h2::Connection;
++use micro_h2::{Event, frame};
+ use x25519_dalek::StaticSecret;
+ 
+ use crate::control::CAPABILITY_VERSION;
+@@ -102,7 +103,7 @@ where
+     stream.write_all(request).await.map_err(Error::Io)?;
+     stream.flush().await.map_err(Error::Io)?;
+ 
+-    let mut response = [0; HTTP_BUFFER];
++    let mut response = alloc::vec![0; HTTP_BUFFER];
+     let mut filled = 0;
+     loop {
+         if filled == response.len() {
+@@ -260,28 +261,27 @@ where
+ async fn read_early_payload<S>(
+     stream: &mut S,
+     session: &mut Session,
+-    pushback: &mut heapless::Vec<u8, { noise::MAX_PLAINTEXT }>,
++    pushback: &mut alloc::vec::Vec<u8>,
+ ) -> Result<(), Error<S::Error>>
+ where
+     S: Read,
+ {
+     let mut reader = noise::EarlyReader::new();
+-    let mut plaintext = [0; noise::MAX_PLAINTEXT];
++    let mut plaintext = alloc::vec![0; noise::MAX_PLAINTEXT];
+     while !reader.is_complete() {
+         let len = read_record(stream, session, &mut plaintext).await?;
+         let consumed = reader.push(&plaintext[..len]).map_err(Error::Noise)?;
+-        pushback
+-            .extend_from_slice(&plaintext[consumed..len])
+-            .map_err(|_| Error::ResponseTooLong)?;
++        if pushback.len() + len - consumed > noise::MAX_PLAINTEXT {
++            return Err(Error::ResponseTooLong);
++        }
++        pushback.extend_from_slice(&plaintext[consumed..len]);
+     }
+     if let noise::early::Early::PushBack(bytes) = reader.finish().map_err(Error::Noise)? {
+-        let mut carried = heapless::Vec::new();
+-        carried
+-            .extend_from_slice(bytes)
+-            .map_err(|_| Error::ResponseTooLong)?;
+-        carried
+-            .extend_from_slice(pushback)
+-            .map_err(|_| Error::ResponseTooLong)?;
++        let mut carried = alloc::vec::Vec::from(bytes);
++        carried.extend_from_slice(pushback);
++        if carried.len() > noise::MAX_PLAINTEXT {
++            return Err(Error::ResponseTooLong);
++        }
+         *pushback = carried;
+     }
+     Ok(())
+@@ -298,7 +298,7 @@ where
+     let mut header = [0; noise::HEADER_LEN];
+     stream.read_exact(&mut header).await.map_err(read_error)?;
+     let len = Session::ciphertext_len(&header).map_err(Error::Noise)?;
+-    let mut ciphertext = [0; noise::MAX_MESSAGE];
++    let mut ciphertext = alloc::vec![0; noise::MAX_MESSAGE];
+     stream
+         .read_exact(&mut ciphertext[..len])
+         .await
+@@ -329,7 +329,7 @@ where
+     stream.write_all(request).await.map_err(Error::Io)?;
+     stream.flush().await.map_err(Error::Io)?;
+ 
+-    let mut response = [0; HTTP_BUFFER];
++    let mut response = alloc::vec![0; HTTP_BUFFER];
+     let mut filled = 0;
+     let parsed = loop {
+         match upgrade::parse_response(&response[..filled]) {
+@@ -360,16 +360,22 @@ where
+     let mut stream = NoiseStream {
+         stream,
+         session,
+-        pushback: heapless::Vec::new(),
++        pushback: alloc::vec::Vec::new(),
+     };
+     stream.read_early().await?;
+     Ok(stream)
+ }
+ 
++/// Not inlined, so that callers do not keep room for another `Connection` on the stack.
++#[inline(never)]
++fn reset(connection: &mut Connection) {
++    *connection = Connection::new();
++}
++
+ pub struct NoiseStream<S> {
+     stream: S,
+     session: Session,
+-    pushback: heapless::Vec<u8, { noise::MAX_PLAINTEXT }>,
++    pushback: alloc::vec::Vec<u8>,
+ }
+ 
+ impl<S> NoiseStream<S>
+@@ -458,7 +464,7 @@ where
+         connection: &'a mut Connection,
+         secure: bool,
+     ) -> Result<Http2<S, &'a mut [u8; H2_BUFFER], &'a mut Connection>, Error<S::Error>> {
+-        *connection = Connection::new();
++        reset(connection);
+         Http2::start_with_storage(
+             self.stream,
+             self.session,
+@@ -513,7 +519,7 @@ pub struct Http2<S, B = [u8; H2_BUFFER], C = Connection> {
+     connection: C,
+     buffer: B,
+     filled: u16,
+-    plaintext: [u8; noise::MAX_PLAINTEXT],
++    plaintext: alloc::boxed::Box<[u8; noise::MAX_PLAINTEXT]>,
+     plaintext_start: u16,
+     plaintext_end: u16,
+     record_scratch: [u8; noise::TAG_LEN],
+@@ -662,7 +668,7 @@ where
+     /// has been read through HTTP/2 yet, so what follows the payload becomes
+     /// the start of the plaintext HTTP/2 input.
+     async fn read_deferred_early(&mut self) -> Result<(), Error<S::Error>> {
+-        let mut pushback = heapless::Vec::<u8, { noise::MAX_PLAINTEXT }>::new();
++        let mut pushback = alloc::vec::Vec::new();
+         read_early_payload(&mut self.stream, &mut self.session, &mut pushback).await?;
+         self.plaintext[..pushback.len()].copy_from_slice(&pushback);
+         self.plaintext_start = 0;
+@@ -685,7 +691,7 @@ where
+             connection,
+             buffer,
+             filled: 0,
+-            plaintext: [0; noise::MAX_PLAINTEXT],
++            plaintext: alloc::vec![0; noise::MAX_PLAINTEXT].into_boxed_slice().try_into().unwrap(),
+             plaintext_start: 0,
+             plaintext_end: pushback.len() as u16,
+             record_scratch: [0; noise::TAG_LEN],
+@@ -736,7 +742,7 @@ where
+         authority: &str,
+         request_body: &[u8],
+     ) -> Result<u32, Error<S::Error>> {
+-        let mut out = [0; H2_OUT_BUFFER];
++        let mut out = alloc::vec![0; H2_OUT_BUFFER];
+         let (stream, len) = self
+             .connection
+             .borrow_mut()
+@@ -947,7 +953,7 @@ where
+     }
+ 
+     async fn send(&mut self, mut plaintext: &[u8]) -> Result<(), Error<S::Error>> {
+-        let mut record = [0; noise::MAX_MESSAGE];
++        let mut record = alloc::vec![0; noise::MAX_MESSAGE];
+         while !plaintext.is_empty() {
+             let take = plaintext.len().min(noise::MAX_PLAINTEXT);
+             let len = self
+@@ -2723,7 +2729,7 @@ mod tests {
+                 let noise = NoiseStream {
+                     stream: Scripted::new(inbound),
+                     session: Session::new([1; 32], [2; 32]),
+-                    pushback: heapless::Vec::new(),
++                    pushback: alloc::vec::Vec::new(),
+                 };
+                 let mut http2 =
+                     block_on(noise.into_https2_with_storage(&mut buffer, &mut connection)).unwrap();
+diff --git a/crates/tailfeather/src/lib.rs b/crates/tailfeather/src/lib.rs
+index 77ee79a..e016c1d 100644
+--- a/crates/tailfeather/src/lib.rs
++++ b/crates/tailfeather/src/lib.rs
+@@ -29,6 +29,7 @@ pub use embedded_tls;
+ 
+ #[cfg(test)]
+ extern crate std;
++extern crate alloc;
+ 
+ pub mod control;
+ pub mod derp;
+diff --git a/crates/tailfeather/src/netmap/mod.rs b/crates/tailfeather/src/netmap/mod.rs
+index 77b0f02..45ecb57 100644
+--- a/crates/tailfeather/src/netmap/mod.rs
++++ b/crates/tailfeather/src/netmap/mod.rs
+@@ -101,18 +101,18 @@ pub const MAX_DERP_REGIONS: usize = crate::UNBOUNDED;
+ /// A primary and one failover relay are retained for each region; with
+ /// `alloc`, every usable relay is.
+ #[cfg(not(feature = "alloc"))]
+-pub const MAX_DERP_NODES: usize = 2;
++pub const MAX_DERP_NODES: usize = 1;
+ #[cfg(feature = "alloc")]
+ pub const MAX_DERP_NODES: usize = crate::UNBOUNDED;
+ /// DERP DNS names retained by the embedded map. This keeps the capacity that
+ /// previous releases accepted, including custom relay hostnames.
+-pub const MAX_DERP_HOSTNAME: usize = 64;
++pub const MAX_DERP_HOSTNAME: usize = 32;
+ /// Bytes kept of a region's display code (`RegionCode`). It is never used to
+ /// select or dial a relay, only shown, and the parser keeps whatever prefix
+ /// fits: Tailscale's codes are three letters, Headscale's embedded region is
+ /// `headscale`. Every inline region pays for this, so it stays small enough
+ /// to keep the device's staged netmap inside the 16 KiB RTC-fast bank.
+-pub const MAX_DERP_REGION_CODE: usize = 8;
++pub const MAX_DERP_REGION_CODE: usize = 4;
+ 
+ /// The longest retained display name, in bytes: a DNS label's limit. Longer
+ /// names are cut at a character boundary.
+diff --git a/crates/tailfeather/src/netmap/policy.rs b/crates/tailfeather/src/netmap/policy.rs
+index 150cdd9..f2b9f82 100644
+--- a/crates/tailfeather/src/netmap/policy.rs
++++ b/crates/tailfeather/src/netmap/policy.rs
+@@ -14,23 +14,23 @@ use crate::BoundedVec;
+ use crate::netmap::{CapacityError, Cidr, Error};
+ 
+ #[cfg(not(feature = "alloc"))]
+-pub const MAX_FILTER_SETS: usize = 8;
++pub const MAX_FILTER_SETS: usize = 1;
+ #[cfg(feature = "alloc")]
+ pub const MAX_FILTER_SETS: usize = crate::UNBOUNDED;
+ /// Preserve the hosted-policy capacity supported by earlier firmware while
+ /// keeping every collection statically bounded.
+ #[cfg(not(feature = "alloc"))]
+-pub const MAX_FILTER_RULES: usize = 32;
++pub const MAX_FILTER_RULES: usize = 1;
+ #[cfg(feature = "alloc")]
+ pub const MAX_FILTER_RULES: usize = crate::UNBOUNDED;
+ #[cfg(all(not(feature = "alloc"), not(feature = "hosted-policy")))]
+-pub const MAX_FILTER_SOURCES: usize = 8;
++pub const MAX_FILTER_SOURCES: usize = 1;
+ #[cfg(all(not(feature = "alloc"), feature = "hosted-policy"))]
+ pub const MAX_FILTER_SOURCES: usize = 512;
+ #[cfg(feature = "alloc")]
+ pub const MAX_FILTER_SOURCES: usize = crate::UNBOUNDED;
+ #[cfg(all(not(feature = "alloc"), not(feature = "hosted-policy")))]
+-pub const MAX_FILTER_DESTINATIONS: usize = 8;
++pub const MAX_FILTER_DESTINATIONS: usize = 1;
+ #[cfg(all(not(feature = "alloc"), feature = "hosted-policy"))]
+ pub const MAX_FILTER_DESTINATIONS: usize = 512;
+ #[cfg(feature = "alloc")]
+@@ -50,7 +50,7 @@ pub const MAX_CAP_DESTINATIONS: usize = 4;
+ pub const MAX_CAP_DESTINATIONS: usize = crate::UNBOUNDED;
+ /// Unstored filter sets tracked by name for truncation reporting.
+ #[cfg(not(feature = "alloc"))]
+-const MAX_UNSTORED_SETS: usize = 2;
++const MAX_UNSTORED_SETS: usize = 1;
+ #[cfg(feature = "alloc")]
+ const MAX_UNSTORED_SETS: usize = crate::UNBOUNDED;
+ 
+@@ -145,7 +145,7 @@ impl Network {
+ // fit is refused, never broadened. Deleting a named set reclaims
+ // unreferenced ranges.
+ #[cfg(all(not(feature = "alloc"), not(feature = "hosted-policy")))]
+-const MAX_V6_NETWORKS: usize = 32;
++const MAX_V6_NETWORKS: usize = 1;
+ #[cfg(all(not(feature = "alloc"), feature = "hosted-policy"))]
+ const MAX_V6_NETWORKS: usize = 256;
+ #[cfg(feature = "alloc")]
+diff --git a/crates/tailfeather/src/node.rs b/crates/tailfeather/src/node.rs
+index 3c9de5d..af7a03a 100644
+--- a/crates/tailfeather/src/node.rs
++++ b/crates/tailfeather/src/node.rs
+@@ -1957,10 +1957,31 @@ impl<const PEERS: usize> Node<PEERS> {
+         {
+             TunnelAction::None => Ok(None),
+             TunnelAction::Authenticated { .. } => Err(NodeError::InvalidState),
+-            TunnelAction::Send { peer, data } => self.route_packet(peer, data).map(Some),
++            TunnelAction::Send { peer, data } => {
++                if self.tunnel.is_silent(peer, Instant(now_ms)) {
++                    self.distrust_direct_path(peer);
++                }
++                self.route_packet(peer, data).map(Some)
++            }
+             TunnelAction::Receive { .. } => Err(NodeError::InvalidState),
+         }
+     }
++
++    /// Stop using a direct path that a quiet peer may have left, and probe it
++    /// anew. The relay carries traffic until a probe is answered.
++    fn distrust_direct_path(&mut self, id: PeerId) {
++        let key = self.tunnel.peer_public_key(id).map(NodePublic::from_bytes);
++        if let Some(path) = self
++            .paths
++            .iter_mut()
++            .find(|path| Some(path.key) == key && path.direct_healthy)
++        {
++            path.direct_healthy = false;
++            path.direct_probe_pending = false;
++            path.disco_tx = None;
++            path.disco_attempts = 0;
++        }
++    }
+ }
+ 
+ /// Static-dispatch adapter for control and DERP connections.
+diff --git a/crates/wirefeather/src/lib.rs b/crates/wirefeather/src/lib.rs
+index 70defd2..efd52f1 100644
+--- a/crates/wirefeather/src/lib.rs
++++ b/crates/wirefeather/src/lib.rs
+@@ -190,6 +190,10 @@ struct Peer {
+     /// When data last arrived with nothing sent back since, or `None` if we
+     /// owe the peer nothing. See [`timers::keepalive_is_due`].
+     keepalive_armed_since: Option<Instant>,
++    /// When an authenticated message last arrived.
++    last_received: Option<Instant>,
++    /// When the oldest data packet sent since then counts as unanswered.
++    reply_deadline: Option<Instant>,
+     /// Whether this device starts handshakes with this peer, rather than only
+     /// answering the ones it starts.
+     initiating: bool,
+@@ -211,6 +215,21 @@ impl Peer {
+         }
+     }
+ 
++    fn heard(&mut self, now: Instant) {
++        self.last_received = Some(now);
++        self.reply_deadline = None;
++    }
++
++    /// Whether the peer was heard from once, but not for a while.
++    fn is_cold(&self, now: Instant) -> bool {
++        self.last_received
++            .is_some_and(|at| now.saturating_since(at) >= timers::NO_REPLY_TIMEOUT_MS)
++    }
++
++    fn is_unanswered(&self, now: Instant) -> bool {
++        self.reply_deadline.is_some_and(|deadline| now >= deadline)
++    }
++
+     /// Whether an initiation should be sent to this peer now.
+     fn wants_handshake(&self, now: Instant) -> bool {
+         if !self.initiating {
+@@ -234,7 +253,8 @@ impl Peer {
+                     || (!session.is_confirmed() && !has_confirmed_fallback)
+             }
+         };
+-        needs_session && timers::handshake_retry_is_due(self.pending_last_sent, now)
++        (needs_session || self.is_unanswered(now))
++            && timers::handshake_retry_is_due(self.pending_last_sent, now)
+     }
+ 
+     /// Forget any in-flight handshake. Called once a session supersedes it, and
+@@ -296,6 +316,8 @@ impl<const PEERS: usize> Device<PEERS> {
+                 current: None,
+                 previous: None,
+                 keepalive_armed_since: None,
++                last_received: None,
++                reply_deadline: None,
+                 initiating: false,
+                 pending: None,
+                 pending_since: None,
+@@ -372,6 +394,17 @@ impl<const PEERS: usize> Device<PEERS> {
+             .is_some_and(|since| timers::handshake_has_expired(since, now))
+     }
+ 
++    /// Whether `peer` has gone quiet, so that the path it was last heard on
++    /// should not be trusted with a handshake.
++    pub fn is_silent(&self, peer: PeerId, now: Instant) -> bool {
++        self.peers.get(peer.0).is_some_and(|p| {
++            p.is_unanswered(now)
++                || p.is_cold(now)
++                || p.pending_since
++                    .is_some_and(|since| now.saturating_since(since) >= timers::REKEY_TIMEOUT_MS)
++        })
++    }
++
+     /// Whether `peer` currently has a session usable for sending.
+     pub fn is_connected(&self, peer: PeerId, now: Instant) -> bool {
+         self.peers.get(peer.0).is_some_and(|p| {
+@@ -600,6 +633,7 @@ impl<const PEERS: usize> Device<PEERS> {
+         session.confirm();
+         peer.current = Some(session);
+         peer.keepalive_armed_since = None;
++        peer.heard(now);
+         Ok(id)
+     }
+ 
+@@ -667,6 +701,7 @@ impl<const PEERS: usize> Device<PEERS> {
+         }
+         peer.current = Some(Session::new(keys, local_index, initiation.peer_index, now));
+         peer.keepalive_armed_since = None;
++        peer.heard(now);
+         // The peer got there first. Our own attempt, if we had one in flight,
+         // is now redundant and its ephemeral key useless.
+         peer.clear_pending();
+@@ -714,6 +749,7 @@ impl<const PEERS: usize> Device<PEERS> {
+ 
+         let plaintext_len = session.open(datagram, out)?;
+         session.confirm();
++        peer.heard(now);
+ 
+         if plaintext_len == 0 {
+             // A keepalive. It proves liveness but must not itself schedule
+@@ -775,6 +811,12 @@ impl<const PEERS: usize> Device<PEERS> {
+         };
+         let len = session.seal(packet, out)?;
+         p.keepalive_armed_since = None;
++        let wait = if p.is_cold(now) {
++            timers::COLD_REPLY_TIMEOUT_MS
++        } else {
++            timers::NO_REPLY_TIMEOUT_MS
++        };
++        p.reply_deadline.get_or_insert(Instant(now.0 + wait));
+         let out: &'o [u8] = out;
+         Ok(Action::Send {
+             peer,
+diff --git a/crates/wirefeather/src/tests.rs b/crates/wirefeather/src/tests.rs
+index 66f1a4f..61082e4 100644
+--- a/crates/wirefeather/src/tests.rs
++++ b/crates/wirefeather/src/tests.rs
+@@ -1409,3 +1409,76 @@ fn an_unconfirmed_session_without_a_confirmed_fallback_starts_a_handshake() {
+         Action::Send { .. }
+     ));
+ }
++
++/// A peer that restarted has no session, and nothing tells us so: our packets
++/// just go unanswered.
++#[test]
++fn unanswered_data_starts_a_handshake() {
++    let start = Instant(1_000);
++    let (mut a, mut b) = pair();
++    let (peer_b, _) = connect(&mut a, &mut b, start);
++    a.set_initiating(peer_b, true).unwrap();
++    let mut out = [0u8; crate::MAX_DATAGRAM_LEN];
++    let packet = ipv4_packet(8);
++    let due = |a: &mut Device<4>, at: u64| {
++        let mut out = [0u8; crate::MAX_DATAGRAM_LEN];
++        matches!(
++            a.poll_handshakes(Instant(at), b"timestamp009", &mut TestRng(at), &mut out),
++            Action::Send { .. }
++        )
++    };
++
++    // Silence alone is not a fault.
++    assert!(!due(&mut a, 1_000 + timers::NO_REPLY_TIMEOUT_MS));
++
++    // The first packet after a silence should be answered soon.
++    let cold = 1_000 + timers::NO_REPLY_TIMEOUT_MS;
++    a.encapsulate(peer_b, &packet[..28], Instant(cold), &mut out)
++        .unwrap();
++    assert!(!due(&mut a, cold + timers::COLD_REPLY_TIMEOUT_MS - 1));
++    // Later packets do not push the deadline back.
++    a.encapsulate(peer_b, &packet[..28], Instant(cold + 1_000), &mut out)
++        .unwrap();
++    assert!(due(&mut a, cold + timers::COLD_REPLY_TIMEOUT_MS));
++    assert!(a.is_silent(peer_b, Instant(cold + timers::COLD_REPLY_TIMEOUT_MS)));
++    // It is retried at the usual pace.
++    assert!(!due(&mut a, cold + timers::COLD_REPLY_TIMEOUT_MS + 1));
++    assert!(due(
++        &mut a,
++        cold + timers::COLD_REPLY_TIMEOUT_MS + timers::REKEY_TIMEOUT_MS
++    ));
++}
++
++/// The last acknowledgement of an exchange gets no answer but the passive
++/// keepalive, which must arrive before we give up on the session.
++#[test]
++fn a_passive_keepalive_answers_the_last_packet() {
++    let start = Instant(1_000);
++    let (mut a, mut b) = pair();
++    let (peer_b, _) = connect(&mut a, &mut b, start);
++    a.set_initiating(peer_b, true).unwrap();
++    let (mut sent, mut out) = (
++        [0u8; crate::MAX_DATAGRAM_LEN],
++        [0u8; crate::MAX_DATAGRAM_LEN],
++    );
++    let packet = ipv4_packet(8);
++    let Ok(Action::Send { data, .. }) = a.encapsulate(peer_b, &packet[..28], start, &mut sent)
++    else {
++        panic!("not sent")
++    };
++    b.handle_udp(data, start, &mut TestRng(1), &mut out).unwrap();
++    let quiet = Instant(start.0 + timers::KEEPALIVE_TIMEOUT_MS);
++    assert!(matches!(
++        a.poll_handshakes(quiet, b"timestamp009", &mut TestRng(2), &mut out),
++        Action::None
++    ));
++    let Action::Send { data, .. } = b.poll_timers(quiet, &mut sent) else {
++        panic!("no keepalive")
++    };
++    a.handle_udp(data, quiet, &mut TestRng(3), &mut out).unwrap();
++    let later = Instant(quiet.0 + 60_000);
++    assert!(matches!(
++        a.poll_handshakes(later, b"timestamp009", &mut TestRng(4), &mut out),
++        Action::None
++    ));
++}
+diff --git a/crates/wirefeather/src/timers.rs b/crates/wirefeather/src/timers.rs
+index 30f2baa..302c144 100644
+--- a/crates/wirefeather/src/timers.rs
++++ b/crates/wirefeather/src/timers.rs
+@@ -43,6 +43,17 @@ pub const REKEY_ATTEMPT_TIME_MS: u64 = 90_000;
+ /// peer's NAT mapping and its own timers stay alive.
+ pub const KEEPALIVE_TIMEOUT_MS: u64 = 10_000;
+ 
++/// Having sent a data packet and heard nothing for this long, start a new
++/// handshake: a live peer would have answered or sent a passive keepalive, so
++/// it has probably restarted and lost the session.
++pub const NO_REPLY_TIMEOUT_MS: u64 = KEEPALIVE_TIMEOUT_MS + REKEY_TIMEOUT_MS;
++
++/// The same for a packet that ends a silence longer than
++/// [`NO_REPLY_TIMEOUT_MS`]. Such a packet opens an exchange rather than
++/// acknowledging one, so its answer is due at once, and a peer that restarted
++/// meanwhile should not cost the user the full wait.
++pub const COLD_REPLY_TIMEOUT_MS: u64 = 2_000;
++
+ /// Counter value at which a session must stop being used: `2^64 - 2^13 - 1`.
+ pub const REJECT_AFTER_MESSAGES: u64 = u64::MAX - (1 << 13);
+ 

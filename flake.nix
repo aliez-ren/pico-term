@@ -101,6 +101,19 @@
         } // {
           inherit libghostty-vt;
 
+          # Tailscale for microcontrollers, with patches/tailfeather/*.patch. Only the sources:
+          # tailscale/build.sh links to them.
+          tailfeather = pkgs.applyPatches {
+            name = "tailfeather";
+            src = pkgs.fetchFromGitHub {
+              owner = "no-std-rs";
+              repo = "tailfeather";
+              rev = "ccdf77f09f7baf734de2fcf5b70eb47b08bc1e37";
+              hash = "sha256-3GaGq4NqKgU0Wbu0GAAdpfI+ARb+n04nDag90wYBt7Q=";
+            };
+            patches = patchesIn ./patches/tailfeather;
+          };
+
           # An instruction-level RP2350 and PicoCalc emulator, with patches/picocalc-sim/*.patch.
           picocalc-sim = stdenv.mkDerivation (finalAttrs: {
             pname = "picocalc-sim";

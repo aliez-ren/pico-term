@@ -34,7 +34,7 @@ nix develop   # the first time, this also builds libghostty-vt for the RP2350
 ./scripts/fetch-cyw43-firmware.sh
 ```
 
-`flake.nix` pins libghostty-vt and applies `patches/libghostty-vt/`. See [Changing the patches](#6-changing-the-patches).
+`flake.nix` pins libghostty-vt and applies `patches/libghostty-vt/`. See [Changing the patches](#7-changing-the-patches).
 
 ### 2. Run the Firmware in the Emulator
 
@@ -52,7 +52,7 @@ nix develop   # the first time, this also builds libghostty-vt for the RP2350
 
 - **TF card**: `poc/sd.img`, created on the first run with Wi-Fi configured and, if you built it, the full Rime dictionary. It keeps your settings between runs; `--new-card` starts over.
 - **Network**: the emulated PicoCalc reaches this computer's `127.0.0.1` at **`10.0.2.2`**, and other machines at their usual addresses. To use Rex on this Mac, turn on *System Settings → General → Sharing → Remote Login*, then add a server (`C`) with host `10.0.2.2`.
-- **Changing the emulator**: see [Changing the patches](#6-changing-the-patches).
+- **Changing the emulator**: see [Changing the patches](#7-changing-the-patches).
 - **What it does not show**: radio range and interference, real SD card and Wi-Fi timing, and power problems still need the device.
 
 Controls:
@@ -119,13 +119,24 @@ cargo test                           # crates/picocalc-chassis, the only crate f
 
 Everything else is built only for the RP2350, so `test.sh` builds the tests as firmware (`firmware/src/bin/selftest.rs`) and runs them in the emulator, on the same libghostty-vt, heap and PSRAM driver as the real thing. Each `tests` module lists its tests in `TESTS` or `BOARD_TESTS`; one missing from the list does not compile.
 
-### 6. Changing the Patches
+### 6. Tailscale (Not Part of pico-rex Yet)
 
-`nix build .#picocalc-sim` and `.#libghostty-vt` build the pinned sources with every patch in `patches/<name>/`, in order. To work on the sources, unpack them in a shell of their own:
+`tailscale/` is firmware of its own: it logs a PicoCalc in to Tailscale with a QR code, lists the devices, and tries the SSH port of one. It uses [tailfeather](https://github.com/no-std-rs/tailfeather), pinned by `flake.nix` and patched with `patches/tailfeather/`.
+
+```sh
+./tailscale/build.sh                 # tslogin.uf2; takes the Wi-Fi settings of pico-rex from the TF card
+./tailscale/test/run.sh login        # in the emulator, with Headscale and an official client; no name lists them all
+```
+
+The login is kept, unencrypted, in `/PICO-REX/TS0.KEY` and `TS1.KEY` on the TF card.
+
+### 7. Changing the Patches
+
+`nix build .#picocalc-sim`, `.#libghostty-vt` and `.#tailfeather` build the pinned sources with every patch in `patches/<name>/`, in order. To work on the sources, unpack them in a shell of their own:
 
 ```sh
 mkdir -p poc/edit && cd poc/edit
-nix develop ../..#picocalc-sim          # or ../..#libghostty-vt
+nix develop ../..#picocalc-sim          # or ../..#libghostty-vt, ../..#tailfeather
 runPhase unpackPhase                    # enters the sources
 git init -q && git add -Af . && git commit -qm upstream
 runPhase patchPhase && git add -A && git commit -qm patches
@@ -133,6 +144,8 @@ runPhase patchPhase && git add -A && git commit -qm patches
 ```
 
 For the emulator, `runPhase configurePhase` once and `runPhase buildPhase` after each edit build it in `build/`. From the root of this repository, `PICOCALC_SIM_BUILD=poc/edit/source/build ./scripts/sim.sh` runs that build.
+
+For tailfeather, `TAILFEATHER=poc/edit/source ./tailscale/build.sh` builds with those sources.
 
 Nix sees only files that Git tracks, so `git add` a new patch before building.
 

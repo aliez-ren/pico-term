@@ -15,7 +15,7 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
   - Full-Pinyin (全拼) Chinese IME (`ime.rs`) powered by Rime `rime-ice` (`PRDB` v1): built-in ~967 KiB Flash dictionary (7,706 chars + 24,000 top words) + optional TF-card full `rime.bin` (888,253 words) cached in upper 4 MB PSRAM + persistent user frequency DB (`userdb.bin`), reusing the single bottom status bar
   - 8 MB PIO PSRAM block store abstraction (lower 4 MB snapshot LRU cache, upper 4 MB IME dictionary page cache)
 - **`crates/picocalc-chassis`**: The PicoCalc's case and clickable 67-key keyboard (sticky modifiers, highlighting of keys that are down), traced from the official product render. A static library with a C API, drawn around the emulator's LCD.
-- **Emulator**: [picocalc-sim](https://github.com/sg/picocalc-sim) (MIT), pinned by `scripts/build-picocalc-sim.sh` and patched with `patches/picocalc-sim/`. It runs the real `pico-rex.uf2` instruction by instruction on an emulated RP2350: both cores, 520 KB SRAM, PIO, DMA, PSRAM, TF card, keyboard controller, LCD, and CYW43439.
+- **Emulator**: [picocalc-sim](https://github.com/sg/picocalc-sim) (MIT), pinned by `flake.nix` and patched with `patches/picocalc-sim/`. It runs the real `pico-rex.uf2` instruction by instruction on an emulated RP2350: both cores, 520 KB SRAM, PIO, DMA, PSRAM, TF card, keyboard controller, LCD, and CYW43439.
 - **`firmware/`**: Standalone RP2350 Embassy firmware (`embassy-rp`, `cyw43`, `embassy-net`, `sunset`, `embedded-sdmmc`):
   - SPI1 320×320 ILI9488/ST7365P LCD driver (`GP10–GP15`)
   - STM32F103 I2C1 keyboard & backlight driver (`GP6/GP7`, `0x1F`)
@@ -26,18 +26,19 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
 
 ## Quick Start
 
-### 1. Enter Nix DevShell & Fetch/Build Dependencies
+### 1. Enter Nix DevShell & Fetch Dependencies
 
 ```sh
-nix develop
-./scripts/build-libghostty-vt.sh all
+nix develop   # the first time, this also builds libghostty-vt for the RP2350 and for this computer
 ./scripts/fetch-cyw43-firmware.sh
 ```
+
+`flake.nix` pins libghostty-vt and applies `patches/libghostty-vt/`. See [Changing the patches](#5-changing-the-patches).
 
 ### 2. Run the Firmware in the Emulator
 
 ```sh
-# Builds the emulator (first run downloads it into poc/) and the firmware, then opens the window
+# Builds the emulator (`nix build .#picocalc-sim`) and the firmware, then opens the window
 ./scripts/sim.sh
 ./scripts/sim.sh --font boutique9
 
@@ -50,7 +51,7 @@ nix develop
 
 - **TF card**: `poc/sd.img`, created on the first run with Wi-Fi configured and, if you built it, the full Rime dictionary. It keeps your settings between runs; `--new-card` starts over.
 - **Network**: the emulated PicoCalc reaches this computer's `127.0.0.1` at **`10.0.2.2`**, and other machines at their usual addresses. To use Rex on this Mac, turn on *System Settings → General → Sharing → Remote Login*, then add a server (`C`) with host `10.0.2.2`.
-- **Changing the emulator**: edit `poc/picocalc-sim` and run the script again. `git -C poc/picocalc-sim diff` shows edits that are not in `patches/picocalc-sim/` yet.
+- **Changing the emulator**: see [Changing the patches](#5-changing-the-patches).
 - **What it does not show**: radio range and interference, real SD card and Wi-Fi timing, and power problems still need the device.
 
 Controls:
@@ -92,3 +93,20 @@ Hold **BOOTSEL** on the Pico 2 W, plug in USB, and copy `pico-rex.uf2` to the `R
 - **Rex Server (`C`)**: Press **`C`** on the homepage tree (or automatically when no server is configured yet) to add/edit Rex servers with a custom **Alias**, `Host` (`192.168.1.50` / `192.168.1.50:2222` for SSH, or `ws://192.168.1.50:7297` for plain LAN WebSocket), `SSH User`, and `SSH Pass`. Saved servers appear as top-level nodes (`◆` / `◇`) in the homepage tree.
 - Settings are persisted on the FAT32 TF card at `/PICO-REX/CONFIG.JSN` (strict FAT 8.3 short filename), immediately after Wi-Fi connects and whenever a server profile is saved.
 - For key-based SSH authentication (instead of SSH password), copy your OpenSSH Ed25519 private key to `/PICO-REX/SSH.KEY` on the TF card.
+
+### 5. Changing the Patches
+
+`nix build .#picocalc-sim`, `.#libghostty-vt-rp2350` and `.#libghostty-vt-host` build the pinned sources with every patch in `patches/<name>/`, in order. To work on the sources, unpack them in a shell of their own:
+
+```sh
+mkdir -p poc/edit && cd poc/edit
+nix develop ../..#picocalc-sim          # or ../..#libghostty-vt-rp2350
+runPhase unpackPhase                    # enters the sources
+git init -q && git add -Af . && git commit -qm upstream
+runPhase patchPhase && git add -A && git commit -qm patches
+# Edit, then `git diff` shows what to add to the patches.
+```
+
+For the emulator, `runPhase configurePhase` once and `runPhase buildPhase` after each edit build it in `build/`. From the root of this repository, `PICOCALC_SIM_BUILD=poc/edit/source/build ./scripts/sim.sh` runs that build.
+
+Nix sees only files that Git tracks, so `git add` a new patch before building.

@@ -43,9 +43,6 @@ esac
 OUT_UF2="${OUT_UF2:-$ROOT_DIR/pico-rex.uf2}"
 
 "$ROOT_DIR/scripts/fetch-cyw43-firmware.sh"
-if [[ ! -f "$ROOT_DIR/poc/out-rp2350/lib/libghostty-vt.a" || "$ROOT_DIR/scripts/build-libghostty-vt.sh" -nt "$ROOT_DIR/poc/out-rp2350/lib/libghostty-vt.a" ]]; then
-  "$ROOT_DIR/scripts/build-libghostty-vt.sh" rp2350
-fi
 
 (
   cd "$ROOT_DIR/firmware"

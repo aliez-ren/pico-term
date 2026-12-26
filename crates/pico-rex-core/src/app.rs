@@ -13,20 +13,23 @@ use pico_rex_vt::{DirtyState, RenderState, Rgb, Terminal, VtError, memory_stats}
 use serde_json::Value;
 
 use crate::config::{
-    PicoConfig, ServerConfigAction, ServerConfigState, WifiAp, WifiConfigAction, WifiConfigState,
+    PicoConfig, ServerConfigAction, ServerConfigState, ThemeMode, WifiAp, WifiConfigAction,
+    WifiConfigState,
 };
 use crate::ime::{DictSource, ImeAction, PinyinIme};
 use crate::key::Key;
 use crate::protocol::{
-    BootstrapPayload, DATA_SUBPROTOCOL, DataConnectPayload, DataConnectResponse, EmptyPayload,
-    PaneEntry, PickerRowKind, ServerConnState, SessionAttachPayload, SessionDisownBlockPayload,
-    SessionNode, SessionOwnBlockPayload, TERMINAL_DATA_REF, TerminalBlobReadArgs,
-    TerminalBlobReadPayload, TerminalBlobReadResponse, TerminalBlockMeta, TerminalFormatArgs,
-    TerminalFormatPayload, TerminalFormatResponse, TerminalModesPayload, TerminalProcessPayload,
-    TerminalResizeArgs, TerminalResizePayload, TerminalTitlePayload, TerminalWriteArgs,
-    TerminalWritePayload, TreePickerState, extract_panes_from_view, format_pane_display_title,
-    is_alternate_screen, parse_session_list, parse_session_view, parse_terminal_process_resp,
-    parse_terminal_title_resp, refresh_window_titles, session_create_shell_payload,
+    BootstrapPayload, ClientPerformPayload, DATA_SUBPROTOCOL, DataConnectPayload,
+    DataConnectResponse, EmptyPayload, PaneEntry, PickerRowKind, ServerConnState,
+    SessionAttachPayload, SessionDisownBlockPayload, SessionNode, SessionOwnBlockPayload,
+    SwitchAppearanceArgs, TERMINAL_DATA_REF, TerminalBlobReadArgs, TerminalBlobReadPayload,
+    TerminalBlobReadResponse, TerminalBlockMeta, TerminalFormatArgs, TerminalFormatPayload,
+    TerminalFormatResponse, TerminalModesPayload, TerminalProcessPayload, TerminalResizeArgs,
+    TerminalResizePayload, TerminalSetThemeArgs, TerminalSetThemePayload, TerminalTitlePayload,
+    TerminalWriteArgs, TerminalWritePayload, TreePickerState, extract_panes_from_view,
+    format_pane_display_title, is_alternate_screen, parse_other_app_client_ids, parse_session_list,
+    parse_session_view, parse_terminal_process_resp, parse_terminal_title_resp,
+    refresh_window_titles, session_create_shell_payload,
 };
 use crate::psram::{PsramSnapshotCache, PsramStore};
 use crate::renderer::{CELL_H, CELL_W, DisplaySink, StripRenderer, TERM_COLS, TERM_ROWS};
@@ -334,6 +337,7 @@ enum AppMode {
 /// Single shared `#![no_std]` application core for PicoCalc `pico-rex`.
 pub struct PicoRexApp<D: DictSource> {
     renderer: StripRenderer,
+    theme: ThemeMode,
     rs: Option<RenderState>,
     snap_cache: PsramSnapshotCache,
     ime: PinyinIme<D>,
@@ -350,6 +354,7 @@ impl<D: DictSource> PicoRexApp<D> {
     pub fn new(ime: PinyinIme<D>, cfg: AppConfig) -> Result<Self, ()> {
         Ok(Self {
             renderer: StripRenderer::new(),
+            theme: ThemeMode::Dark,
             rs: None,
             // Lower 3 MiB of PSRAM (`0..3 MiB`): terminal snapshot LRU cache (12 x 256 KiB);
             // `3 MiB..4 MiB`: on-demand Rex server scrollback text buffer;
@@ -378,6 +383,15 @@ impl<D: DictSource> PicoRexApp<D> {
 
     pub fn is_ime_enabled(&self) -> bool {
         self.ime.is_enabled()
+    }
+
+    pub fn set_theme(&mut self, theme: ThemeMode) {
+        self.theme = theme;
+        self.renderer.set_theme(theme);
+    }
+
+    pub const fn theme(&self) -> ThemeMode {
+        self.theme
     }
 
     /// Reuses the app's single `StripRenderer` for boot / Wi-Fi / SSH splash screens
@@ -533,6 +547,7 @@ impl<D: DictSource> PicoRexApp<D> {
         self.ime.clear();
         self.ime_bar_dirty = false;
         let cfg = hal.load_config();
+        self.set_theme(cfg.theme);
         self.mode = AppMode::WifiConfig(WifiConfigState::new(cfg, status_msg, mandatory));
         self.need_full_redraw = true;
     }
@@ -548,6 +563,7 @@ impl<D: DictSource> PicoRexApp<D> {
         self.ime.clear();
         self.ime_bar_dirty = false;
         let cfg = hal.load_config();
+        self.set_theme(cfg.theme);
         self.mode = AppMode::ServerConfig(ServerConfigState::new(cfg, status_msg, mandatory));
         self.need_full_redraw = true;
     }
@@ -650,6 +666,8 @@ impl<D: DictSource> PicoRexApp<D> {
         self.bootstrapped_servers.clear();
         self.ime.clear();
         self.ime_bar_dirty = false;
+        let saved_theme = hal.load_config().theme;
+        self.set_theme(saved_theme);
         self.mode = AppMode::Picker {
             status: String::from("Press Enter to create shell"),
         };
@@ -726,6 +744,18 @@ impl<D: DictSource> PicoRexApp<D> {
                     cell_width_px: CELL_W as u16,
                     cell_height_px: CELL_H as u16,
                 },
+            },
+        )
+        .await;
+
+        let _ = Self::rpc(
+            hal,
+            &pane.server_id,
+            "com.superlogical.terminal.set_theme",
+            &TerminalSetThemePayload {
+                session_id: &pane.session_id,
+                block_id: &pane.block_id,
+                args: TerminalSetThemeArgs::for_mode(self.theme),
             },
         )
         .await;
@@ -830,12 +860,113 @@ impl<D: DictSource> PicoRexApp<D> {
             self.tree.selected,
         );
         let left = if status.is_empty() || status == "Press Enter to create shell" {
-            "Ent:Open W:WiFi C:Srv F2-10"
+            "W:WiFi C:Srv T:Theme F2-10"
         } else {
             status
         };
         self.renderer
             .draw_status_bar(hal.display_mut(), left, &right);
+    }
+
+    /// Toggles Dark/Light mode locally (UI + persisted config) and syncs the new scheme
+    /// to every connected Rex server:
+    /// 1. Connected desktop/mobile Rex app clients via `client.perform("client.appearance.switch_mode")`
+    /// 2. Every terminal block on each server via `com.superlogical.terminal.set_theme`
+    async fn toggle_theme_and_sync<H: PlatformHal>(&mut self, hal: &mut H) {
+        let next = self.theme.toggle();
+        self.set_theme(next);
+
+        // Persist theme preference to TF card / host config.
+        let mut cfg = hal.load_config();
+        cfg.theme = next;
+        let _ = hal.save_config(&cfg);
+
+        let syncing = format!("Theme: {} (syncing...)", next.label());
+        self.draw_picker_screen(hal, &syncing);
+
+        // Snapshot targets across all currently connected servers.
+        let mut server_ids: Vec<String> = Vec::new();
+        let mut blocks: Vec<(String, String, String)> = Vec::new();
+        for srv in &self.tree.servers {
+            if srv.state != ServerConnState::Connected {
+                continue;
+            }
+            server_ids.push(srv.server_id.clone());
+            for sess in &srv.sessions {
+                for win in &sess.windows {
+                    for layer in &win.layers {
+                        for blk in &layer.blocks {
+                            if blk.is_terminal {
+                                blocks.push((
+                                    srv.server_id.clone(),
+                                    sess.session_id.clone(),
+                                    blk.block_id.clone(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let theme_args = TerminalSetThemeArgs::for_mode(next);
+        let mut synced_apps = 0usize;
+        let mut synced_panes = 0usize;
+
+        for sid in &server_ids {
+            if let Ok(clients_val) = Self::rpc(hal, sid, "client.list", &EmptyPayload {}).await {
+                for cid in parse_other_app_client_ids(&clients_val) {
+                    if Self::rpc(
+                        hal,
+                        sid,
+                        "client.perform",
+                        &ClientPerformPayload {
+                            client_id: &cid,
+                            action: "client.appearance.switch_mode",
+                            args: SwitchAppearanceArgs {
+                                mode: next.as_scheme(),
+                            },
+                            timeout_ms: 1500,
+                        },
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        synced_apps += 1;
+                    }
+                }
+            }
+        }
+
+        for (sid, sess_id, block_id) in &blocks {
+            if Self::rpc(
+                hal,
+                sid,
+                "com.superlogical.terminal.set_theme",
+                &TerminalSetThemePayload {
+                    session_id: sess_id,
+                    block_id,
+                    args: theme_args,
+                },
+            )
+            .await
+            .is_ok()
+            {
+                synced_panes += 1;
+            }
+        }
+
+        let done_msg = if synced_apps > 0 {
+            format!("Theme: {} ({}p +{}app)", next.label(), synced_panes, synced_apps)
+        } else if synced_panes > 0 {
+            format!("Theme: {} ({}p synced)", next.label(), synced_panes)
+        } else {
+            format!("Theme: {}", next.label())
+        };
+        if let AppMode::Picker { status } = &mut self.mode {
+            *status = done_msg;
+        }
+        self.need_full_redraw = true;
     }
 
     fn draw_term_status_bar<H: PlatformHal>(&mut self, hal: &mut H, pane: &PaneEntry) {
@@ -1241,6 +1372,10 @@ impl<D: DictSource> PicoRexApp<D> {
                 Key::Char('r') | Key::Char('R') => {
                     self.refresh_all_connected(hal).await;
                     self.need_full_redraw = true;
+                }
+                Key::Char('t') | Key::Char('T') => {
+                    self.toggle_theme_and_sync(hal).await;
+                    break;
                 }
                 Key::Char('n') | Key::Char('N') => {
                     if let Some(sid) = self.tree.selected_server_id().map(ToString::to_string) {

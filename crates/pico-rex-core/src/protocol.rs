@@ -9,6 +9,8 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::config::ThemeMode;
+
 pub const CONTROL_PATH: &str = "/api/control";
 pub const CONTROL_SUBPROTOCOL: &str = "rex.control.v1";
 
@@ -252,6 +254,120 @@ pub struct TerminalResizeArgs {
     pub rows: u16,
     pub cell_width_px: u16,
     pub cell_height_px: u16,
+}
+
+#[derive(Serialize)]
+pub struct TerminalSetThemePayload<'a> {
+    pub session_id: &'a str,
+    pub block_id: &'a str,
+    pub args: TerminalSetThemeArgs,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct TerminalSetThemeArgs {
+    pub background: &'static str,
+    pub foreground: &'static str,
+    pub cursor: &'static str,
+    pub scheme: &'static str,
+    pub palette: [&'static str; 16],
+}
+
+impl TerminalSetThemeArgs {
+    pub const fn for_mode(mode: ThemeMode) -> Self {
+        match mode {
+            ThemeMode::Dark => Self {
+                background: "#0e1118",
+                foreground: "#dce4f0",
+                cursor: "#78dcaf",
+                scheme: "dark",
+                palette: [
+                    "0=#181c24",
+                    "1=#e06060",
+                    "2=#6ed782",
+                    "3=#ebc35f",
+                    "4=#69a5f5",
+                    "5=#cd87eb",
+                    "6=#5fd2dc",
+                    "7=#d7deea",
+                    "8=#738094",
+                    "9=#ff8080",
+                    "10=#91f2a5",
+                    "11=#ffe182",
+                    "12=#8cc3ff",
+                    "13=#e8a5ff",
+                    "14=#87eef8",
+                    "15=#fafcff",
+                ],
+            },
+            ThemeMode::Light => Self {
+                background: "#f8fafc",
+                foreground: "#18202e",
+                cursor: "#2563cd",
+                scheme: "light",
+                palette: [
+                    "0=#24292f",
+                    "1=#cf222e",
+                    "2=#116329",
+                    "3=#9a6700",
+                    "4=#0969da",
+                    "5=#8250df",
+                    "6=#1b7c83",
+                    "7=#6e7781",
+                    "8=#57606a",
+                    "9=#a40e26",
+                    "10=#1a7f37",
+                    "11=#7d4e00",
+                    "12=#218bff",
+                    "13=#a475f9",
+                    "14=#3192aa",
+                    "15=#8c959f",
+                ],
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct SwitchAppearanceArgs {
+    pub mode: &'static str,
+}
+
+#[derive(Serialize)]
+pub struct ClientPerformPayload<'a, A: Serialize> {
+    pub client_id: &'a str,
+    pub action: &'a str,
+    pub args: A,
+    pub timeout_ms: u32,
+}
+
+/// Extracts connected non-`pico-rex` Rex app client IDs from a `client.list` response
+/// so appearance changes (`client.appearance.switch_mode`) can be synced to desktop/mobile Rex apps.
+pub fn parse_other_app_client_ids(val: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(arr) = val.get("clients").and_then(|v| v.as_array()) else {
+        return out;
+    };
+    for client in arr {
+        let state = client
+            .get("connection_state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if state != "connected" {
+            continue;
+        }
+        let Some(info) = client.get("info") else {
+            continue;
+        };
+        let kind = info.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        let name = info.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if kind != "app" || name == "pico-rex" {
+            continue;
+        }
+        if let Some(id) = client.get("client_id").and_then(|v| v.as_str()) {
+            out.push(id.to_string());
+        }
+    }
+    out
 }
 
 #[derive(Serialize)]
@@ -1855,5 +1971,55 @@ mod tests {
         // Collapsing srv:0 hides srv:0 children while srv:1 stays expanded
         let srv_collapsed = build_picker_rows(&servers[..2], &[String::from("srv:0")]);
         assert_eq!(srv_collapsed.len(), 8);
+    }
+
+    #[test]
+    fn theme_payload_and_app_client_filter() {
+        let dark = serde_json::to_value(TerminalSetThemePayload {
+            session_id: "session:1",
+            block_id: "block:2",
+            args: TerminalSetThemeArgs::for_mode(ThemeMode::Dark),
+        })
+        .unwrap();
+        assert_eq!(dark["args"]["scheme"], "dark");
+        assert_eq!(dark["args"]["palette"].as_array().unwrap().len(), 16);
+
+        let light = serde_json::to_value(TerminalSetThemePayload {
+            session_id: "session:1",
+            block_id: "block:2",
+            args: TerminalSetThemeArgs::for_mode(ThemeMode::Light),
+        })
+        .unwrap();
+        assert_eq!(light["args"]["scheme"], "light");
+        assert_eq!(light["args"]["background"], "#f8fafc");
+
+        let list = serde_json::json!({
+            "clients": [
+                {
+                    "client_id": "client:rex-mac",
+                    "connection_state": "connected",
+                    "info": { "kind": "app", "name": "Rex" }
+                },
+                {
+                    "client_id": "client:self",
+                    "connection_state": "connected",
+                    "info": { "kind": "app", "name": "pico-rex" }
+                },
+                {
+                    "client_id": "client:cli",
+                    "connection_state": "connected",
+                    "info": { "kind": "cli", "name": "rex" }
+                },
+                {
+                    "client_id": "client:offline",
+                    "connection_state": "reconnecting",
+                    "info": { "kind": "app", "name": "Rex" }
+                }
+            ]
+        });
+        assert_eq!(
+            parse_other_app_client_ids(&list),
+            alloc::vec![String::from("client:rex-mac")]
+        );
     }
 }

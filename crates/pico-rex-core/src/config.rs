@@ -15,6 +15,39 @@ use serde::{Deserialize, Serialize};
 
 use crate::key::Key;
 
+/// UI & Rex terminal color scheme (`Dark` or `Light`), toggled with `T` on the homepage
+/// and persisted in `CONFIG.JSON`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+}
+
+impl ThemeMode {
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Dark => Self::Light,
+            Self::Light => Self::Dark,
+        }
+    }
+
+    pub const fn as_scheme(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+        }
+    }
+}
+
 /// One saved Rex server connection profile with a user-defined alias.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RexServerProfile {
@@ -113,6 +146,8 @@ pub struct PicoConfig {
     pub servers: Vec<RexServerProfile>,
     #[serde(default)]
     pub active_server: usize,
+    #[serde(default)]
+    pub theme: ThemeMode,
     // Legacy single-server fields (auto-migrated into `servers` on load).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ssh_host: String,
@@ -763,15 +798,18 @@ mod tests {
             "MacBook · user@192.168.1.50"
         );
 
+        sst.cfg.theme = ThemeMode::Light;
         let json = sst.cfg.to_json_bytes();
         let parsed = PicoConfig::from_json_bytes(&json);
         assert_eq!(parsed, sst.cfg);
+        assert_eq!(parsed.theme, ThemeMode::Light);
 
-        // 3. Legacy single-server JSON migrates cleanly into `servers[0]`
+        // 3. Legacy single-server JSON migrates cleanly into `servers[0]` (default Dark theme)
         let legacy = br#"{"wifi_ssid":"Net","ssh_host":"10.0.0.5","ssh_user":"bob"}"#;
         let migrated = PicoConfig::from_json_bytes(legacy);
         assert_eq!(migrated.servers.len(), 1);
         assert_eq!(migrated.servers[0].host, "10.0.0.5");
         assert_eq!(migrated.servers[0].user, "bob");
+        assert_eq!(migrated.theme, ThemeMode::Dark);
     }
 }

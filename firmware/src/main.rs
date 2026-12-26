@@ -676,6 +676,7 @@ async fn main(spawner: Spawner) {
 
     let dict_tag = ime.dict_tag();
     let mut app = PicoRexApp::new(ime, AppConfig::rp2350()).unwrap();
+    app.set_theme(cfg.theme);
 
     app.draw_status_screen(
         &mut display,

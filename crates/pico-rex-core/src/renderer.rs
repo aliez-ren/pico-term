@@ -10,8 +10,8 @@ use pico_rex_vt::{CursorInfo, CursorShape, RenderState, Rgb, VtError};
 
 use crate::config::{
     SRV_ACTION_NEW, SRV_ACTION_SAVE_CONNECT, SRV_FIELD_LABELS, SRV_FIELD_PASS, SRV_LIST_START,
-    ServerConfigState, WIFI_ACTION_SAVE, WIFI_ACTION_SCAN, WIFI_AP_LIST_START, WIFI_FIELD_LABELS,
-    WIFI_FIELD_PASS, WifiConfigState,
+    ServerConfigState, ThemeMode, WIFI_ACTION_SAVE, WIFI_ACTION_SCAN, WIFI_AP_LIST_START,
+    WIFI_FIELD_LABELS, WIFI_FIELD_PASS, WifiConfigState,
 };
 use crate::font::{
     FONT_CELL_W, FONT_KERN_MIN_ADV, FONT_LINE_H, FONT_MIN_SPACE_ADV, FONT_SPACE_ADV,
@@ -50,9 +50,108 @@ pub trait DisplaySink {
     fn push_strip(&mut self, y: u16, height: u16, rgb565: &[u16]);
 }
 
+/// Theme-aware RGB565 palette shared by all PicoCalc UI screens.
+#[derive(Clone, Copy)]
+struct UiPalette {
+    bg: u16,
+    hdr_bg: u16,
+    hdr_fg: u16,
+    bar_bg: u16,
+    bar_fg: u16,
+    bar_accent: u16,
+    sel_bg: u16,
+    edit_bg: u16,
+    sel_fg: u16,
+    sel_dim_fg: u16,
+    tree_fg: u16,
+    sess_fg: u16,
+    tab_fg: u16,
+    split_fg: u16,
+    pane_fg: u16,
+    focus_fg: u16,
+    dim_fg: u16,
+    new_fg: u16,
+    label_fg: u16,
+    divider: u16,
+    ime_pre_fg: u16,
+    ime_sep_fg: u16,
+    ime_num_fg: u16,
+    scroll_track: u16,
+    scroll_thumb: u16,
+}
+
+impl UiPalette {
+    fn for_theme(theme: ThemeMode) -> Self {
+        let c = |r, g, b| Rgb { r, g, b }.to_rgb565();
+        match theme {
+            ThemeMode::Dark => Self {
+                bg: c(14, 17, 24),
+                hdr_bg: c(28, 38, 60),
+                hdr_fg: c(140, 205, 255),
+                bar_bg: c(22, 28, 42),
+                bar_fg: c(225, 235, 248),
+                bar_accent: c(120, 220, 175),
+                sel_bg: c(44, 92, 168),
+                edit_bg: c(34, 112, 84),
+                sel_fg: c(255, 255, 255),
+                sel_dim_fg: c(195, 215, 245),
+                tree_fg: c(84, 100, 126),
+                sess_fg: c(120, 210, 255),
+                tab_fg: c(245, 196, 105),
+                split_fg: c(180, 155, 255),
+                pane_fg: c(232, 238, 248),
+                focus_fg: c(95, 230, 155),
+                dim_fg: c(132, 146, 172),
+                new_fg: c(120, 225, 165),
+                label_fg: c(155, 175, 205),
+                divider: c(42, 52, 72),
+                ime_pre_fg: c(120, 225, 255),
+                ime_sep_fg: c(95, 112, 140),
+                ime_num_fg: c(140, 205, 255),
+                scroll_track: c(28, 36, 52),
+                scroll_thumb: c(100, 185, 255),
+            },
+            ThemeMode::Light => Self {
+                bg: c(248, 250, 252),
+                hdr_bg: c(226, 234, 244),
+                hdr_fg: c(22, 72, 148),
+                bar_bg: c(230, 236, 244),
+                bar_fg: c(24, 32, 46),
+                bar_accent: c(15, 118, 78),
+                sel_bg: c(37, 99, 205),
+                edit_bg: c(21, 128, 61),
+                sel_fg: c(255, 255, 255),
+                sel_dim_fg: c(214, 228, 250),
+                tree_fg: c(148, 163, 184),
+                sess_fg: c(18, 86, 178),
+                tab_fg: c(168, 96, 8),
+                split_fg: c(112, 56, 192),
+                pane_fg: c(24, 32, 46),
+                focus_fg: c(15, 126, 72),
+                dim_fg: c(100, 114, 136),
+                new_fg: c(15, 126, 72),
+                label_fg: c(71, 85, 105),
+                divider: c(203, 213, 225),
+                ime_pre_fg: c(18, 86, 178),
+                ime_sep_fg: c(148, 163, 184),
+                ime_num_fg: c(29, 78, 216),
+                scroll_track: c(226, 232, 240),
+                scroll_thumb: c(59, 130, 246),
+            },
+        }
+    }
+}
+
+#[inline]
+fn is_light_rgb(c: Rgb) -> bool {
+    let luma = (c.r as u16) * 3 + (c.g as u16) * 6 + (c.b as u16);
+    luma >= 1280
+}
+
 pub struct StripRenderer {
-    /// Single 8-pixel-tall RGB565 strip buffer: 320 * 8 * 2 = 5,120 bytes.
+    /// Single 8- or 10-pixel-tall RGB565 strip buffer (5.0 KiB or 6.25 KiB).
     buf: [u16; SCREEN_W * LINE_H],
+    theme: ThemeMode,
 }
 
 impl Default for StripRenderer {
@@ -65,7 +164,21 @@ impl StripRenderer {
     pub const fn new() -> Self {
         Self {
             buf: [0u16; SCREEN_W * LINE_H],
+            theme: ThemeMode::Dark,
         }
+    }
+
+    pub fn set_theme(&mut self, theme: ThemeMode) {
+        self.theme = theme;
+    }
+
+    pub const fn theme(&self) -> ThemeMode {
+        self.theme
+    }
+
+    #[inline]
+    fn palette(&self) -> UiPalette {
+        UiPalette::for_theme(self.theme)
     }
 
     #[inline]
@@ -94,20 +207,36 @@ impl StripRenderer {
     }
 
     #[inline]
-    fn brighten_rgb(c: Rgb) -> Rgb {
-        Rgb {
-            r: c.r.saturating_add(45),
-            g: c.g.saturating_add(45),
-            b: c.b.saturating_add(45),
+    fn brighten_rgb(c: Rgb, on_light_bg: bool) -> Rgb {
+        if on_light_bg {
+            Rgb {
+                r: c.r.saturating_sub(35),
+                g: c.g.saturating_sub(35),
+                b: c.b.saturating_sub(35),
+            }
+        } else {
+            Rgb {
+                r: c.r.saturating_add(45),
+                g: c.g.saturating_add(45),
+                b: c.b.saturating_add(45),
+            }
         }
     }
 
     #[inline]
-    fn dim_rgb(c: Rgb) -> Rgb {
-        Rgb {
-            r: (c.r >> 1).saturating_add(c.r >> 2),
-            g: (c.g >> 1).saturating_add(c.g >> 2),
-            b: (c.b >> 1).saturating_add(c.b >> 2),
+    fn dim_rgb(c: Rgb, on_light_bg: bool) -> Rgb {
+        if on_light_bg {
+            Rgb {
+                r: c.r.saturating_add((255u8.saturating_sub(c.r)) >> 1),
+                g: c.g.saturating_add((255u8.saturating_sub(c.g)) >> 1),
+                b: c.b.saturating_add((255u8.saturating_sub(c.b)) >> 1),
+            }
+        } else {
+            Rgb {
+                r: (c.r >> 1).saturating_add(c.r >> 2),
+                g: (c.g >> 1).saturating_add(c.g >> 2),
+                b: (c.b >> 1).saturating_add(c.b >> 2),
+            }
         }
     }
 
@@ -197,9 +326,10 @@ impl StripRenderer {
 
     /// Renders the bottom status bar at `y = STATUS_BAR_Y..SCREEN_H`.
     pub fn draw_status_bar<D: DisplaySink>(&mut self, sink: &mut D, left: &str, right: &str) {
-        let bg = Rgb { r: 22, g: 28, b: 42 }.to_rgb565();
-        let fg = Rgb { r: 225, g: 235, b: 248 }.to_rgb565();
-        let accent = Rgb { r: 120, g: 220, b: 175 }.to_rgb565();
+        let p = self.palette();
+        let bg = p.bar_bg;
+        let fg = p.bar_fg;
+        let accent = p.bar_accent;
 
         self.fill_strip(bg);
 
@@ -218,14 +348,15 @@ impl StripRenderer {
     /// Reuses the exact same bottom status bar (`y = STATUS_BAR_Y..SCREEN_H`) to display
     /// active Chinese Pinyin preedit + pixel-fitted candidates (`1词 2词 ...`).
     pub fn draw_ime_status_bar<D: DisplaySink>(&mut self, sink: &mut D, view: &ImeBarView<'_>) {
-        let bg = Rgb { r: 22, g: 28, b: 42 }.to_rgb565();
-        let pre_fg = Rgb { r: 120, g: 225, b: 255 }.to_rgb565();
-        let sep_fg = Rgb { r: 95, g: 112, b: 140 }.to_rgb565();
-        let hi_bg = Rgb { r: 44, g: 92, b: 168 }.to_rgb565();
-        let hi_fg = Rgb { r: 255, g: 255, b: 255 }.to_rgb565();
-        let num_fg = Rgb { r: 140, g: 205, b: 255 }.to_rgb565();
-        let cand_fg = Rgb { r: 225, g: 235, b: 248 }.to_rgb565();
-        let nav_fg = Rgb { r: 120, g: 220, b: 175 }.to_rgb565();
+        let p = self.palette();
+        let bg = p.bar_bg;
+        let pre_fg = p.ime_pre_fg;
+        let sep_fg = p.ime_sep_fg;
+        let hi_bg = p.sel_bg;
+        let hi_fg = p.sel_fg;
+        let num_fg = p.ime_num_fg;
+        let cand_fg = p.bar_fg;
+        let nav_fg = p.bar_accent;
 
         self.fill_strip(bg);
 
@@ -282,10 +413,11 @@ impl StripRenderer {
     /// Renders a clean full-screen status / progress splash (used during RP2350 hardware boot,
     /// Wi-Fi joining, DHCP, and SSH/WS handshakes) without any spurious picker rows.
     pub fn draw_status_screen<D: DisplaySink>(&mut self, sink: &mut D, header: &str, message: &str) {
-        let bg = Rgb { r: 14, g: 17, b: 24 }.to_rgb565();
-        let hdr_bg = Rgb { r: 28, g: 38, b: 60 }.to_rgb565();
-        let hdr_fg = Rgb { r: 140, g: 205, b: 255 }.to_rgb565();
-        let msg_fg = Rgb { r: 225, g: 235, b: 248 }.to_rgb565();
+        let p = self.palette();
+        let bg = p.bg;
+        let hdr_bg = p.hdr_bg;
+        let hdr_fg = p.hdr_fg;
+        let msg_fg = p.pane_fg;
 
         // Row 0: Header strip
         self.fill_strip(hdr_bg);
@@ -314,19 +446,20 @@ impl StripRenderer {
         rows: &[PickerRow],
         selected: usize,
     ) {
-        let bg = Rgb { r: 14, g: 17, b: 24 }.to_rgb565();
-        let hdr_bg = Rgb { r: 28, g: 38, b: 60 }.to_rgb565();
-        let hdr_fg = Rgb { r: 140, g: 205, b: 255 }.to_rgb565();
-        let sel_bg = Rgb { r: 44, g: 92, b: 168 }.to_rgb565();
-        let sel_fg = Rgb { r: 255, g: 255, b: 255 }.to_rgb565();
-        let tree_fg = Rgb { r: 84, g: 100, b: 126 }.to_rgb565();
-        let sess_fg = Rgb { r: 120, g: 210, b: 255 }.to_rgb565();
-        let tab_fg = Rgb { r: 245, g: 196, b: 105 }.to_rgb565();
-        let split_fg = Rgb { r: 180, g: 155, b: 255 }.to_rgb565();
-        let pane_fg = Rgb { r: 232, g: 238, b: 248 }.to_rgb565();
-        let focus_fg = Rgb { r: 95, g: 230, b: 155 }.to_rgb565();
-        let dim_fg = Rgb { r: 132, g: 146, b: 172 }.to_rgb565();
-        let new_fg = Rgb { r: 120, g: 225, b: 165 }.to_rgb565();
+        let p = self.palette();
+        let bg = p.bg;
+        let hdr_bg = p.hdr_bg;
+        let hdr_fg = p.hdr_fg;
+        let sel_bg = p.sel_bg;
+        let sel_fg = p.sel_fg;
+        let tree_fg = p.tree_fg;
+        let sess_fg = p.sess_fg;
+        let tab_fg = p.tab_fg;
+        let split_fg = p.split_fg;
+        let pane_fg = p.pane_fg;
+        let focus_fg = p.focus_fg;
+        let dim_fg = p.dim_fg;
+        let new_fg = p.new_fg;
 
         // Row 1: 8px Header strip (y = 8..16, directly below top status bar)
         self.fill_strip(hdr_bg);
@@ -501,14 +634,12 @@ impl StripRenderer {
         let (_, default_bg) = rs.default_colors();
         let default_bg_565 = default_bg.to_rgb565();
         let cursor: CursorInfo = rs.cursor();
-        let cursor_color = cursor
-            .color
-            .unwrap_or(Rgb {
-                r: 235,
-                g: 240,
-                b: 255,
-            })
-            .to_rgb565();
+        let fallback_cursor = if is_light_rgb(default_bg) {
+            Rgb { r: 37, g: 99, b: 205 }
+        } else {
+            Rgb { r: 235, g: 240, b: 255 }
+        };
+        let cursor_color = cursor.color.unwrap_or(fallback_cursor).to_rgb565();
 
         let (cols, rows) = rs.dims();
         let max_cols = cols.min(TERM_COLS);
@@ -866,10 +997,11 @@ impl StripRenderer {
             return (bg_565, cursor_color);
         }
         let mut fg_rgb = cell.fg;
+        let on_light_bg = is_light_rgb(cell.bg);
         if cell.bold {
-            fg_rgb = Self::brighten_rgb(fg_rgb);
+            fg_rgb = Self::brighten_rgb(fg_rgb, on_light_bg);
         } else if cell.faint {
-            fg_rgb = Self::dim_rgb(fg_rgb);
+            fg_rgb = Self::dim_rgb(fg_rgb, on_light_bg);
         }
         let fg = if cell.invisible {
             bg_565
@@ -922,8 +1054,8 @@ struct AnsiStyle {
     inverse: bool,
 }
 
-fn ansi_256_color(idx: u8) -> Rgb {
-    const ANSI16: [(u8, u8, u8); 16] = [
+fn ansi_256_color(idx: u8, light_theme: bool) -> Rgb {
+    const ANSI16_DARK: [(u8, u8, u8); 16] = [
         (24, 28, 36),    // 0 black
         (224, 96, 96),   // 1 red
         (110, 215, 130), // 2 green
@@ -941,8 +1073,27 @@ fn ansi_256_color(idx: u8) -> Rgb {
         (135, 238, 248), // 14 bright cyan
         (250, 252, 255), // 15 bright white
     ];
+    const ANSI16_LIGHT: [(u8, u8, u8); 16] = [
+        (36, 41, 47),    // 0 black
+        (207, 34, 46),   // 1 red
+        (17, 99, 41),    // 2 green
+        (154, 103, 0),   // 3 yellow
+        (9, 105, 218),   // 4 blue
+        (130, 80, 223),  // 5 magenta
+        (27, 124, 131),  // 6 cyan
+        (110, 119, 129), // 7 white (mid gray on light bg)
+        (87, 96, 106),   // 8 bright black
+        (164, 14, 38),   // 9 bright red
+        (26, 127, 55),   // 10 bright green
+        (125, 78, 0),    // 11 bright yellow
+        (33, 139, 255),  // 12 bright blue
+        (164, 117, 249), // 13 bright magenta
+        (49, 146, 170),  // 14 bright cyan
+        (140, 149, 159), // 15 bright white
+    ];
     if idx < 16 {
-        let (r, g, b) = ANSI16[idx as usize];
+        let table = if light_theme { &ANSI16_LIGHT } else { &ANSI16_DARK };
+        let (r, g, b) = table[idx as usize];
         return Rgb { r, g, b };
     }
     if idx < 232 {
@@ -957,7 +1108,7 @@ fn ansi_256_color(idx: u8) -> Rgb {
     Rgb { r: v, g: v, b: v }
 }
 
-fn apply_sgr_params(style: &mut AnsiStyle, params_str: &str) {
+fn apply_sgr_params(style: &mut AnsiStyle, params_str: &str, light_theme: bool) {
     if params_str.is_empty() {
         *style = AnsiStyle::default();
         return;
@@ -987,16 +1138,16 @@ fn apply_sgr_params(style: &mut AnsiStyle, params_str: &str) {
             }
             24 => style.underline = false,
             27 => style.inverse = false,
-            30..=37 => style.fg = Some(ansi_256_color((nums[i] - 30) as u8)),
+            30..=37 => style.fg = Some(ansi_256_color((nums[i] - 30) as u8, light_theme)),
             39 => style.fg = None,
-            40..=47 => style.bg = Some(ansi_256_color((nums[i] - 40) as u8)),
+            40..=47 => style.bg = Some(ansi_256_color((nums[i] - 40) as u8, light_theme)),
             49 => style.bg = None,
-            90..=97 => style.fg = Some(ansi_256_color((nums[i] - 90 + 8) as u8)),
-            100..=107 => style.bg = Some(ansi_256_color((nums[i] - 100 + 8) as u8)),
+            90..=97 => style.fg = Some(ansi_256_color((nums[i] - 90 + 8) as u8, light_theme)),
+            100..=107 => style.bg = Some(ansi_256_color((nums[i] - 100 + 8) as u8, light_theme)),
             38 | 48 => {
                 let is_fg = nums[i] == 38;
                 if i + 2 < count && nums[i + 1] == 5 {
-                    let c = ansi_256_color(nums[i + 2].min(255) as u8);
+                    let c = ansi_256_color(nums[i + 2].min(255) as u8, light_theme);
                     if is_fg {
                         style.fg = Some(c);
                     } else {
@@ -1030,7 +1181,7 @@ fn apply_sgr_params(style: &mut AnsiStyle, params_str: &str) {
 }
 
 /// Scans a single VT line solely to advance `style` across ANSI SGR sequences.
-fn advance_ansi_style(line: &str, style: &mut AnsiStyle) {
+fn advance_ansi_style(line: &str, style: &mut AnsiStyle, light_theme: bool) {
     let bytes = line.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -1044,7 +1195,7 @@ fn advance_ansi_style(line: &str, style: &mut AnsiStyle) {
                     }
                     if j < bytes.len() && bytes[j] == b'm' {
                         if let Ok(params) = core::str::from_utf8(&bytes[start..j]) {
-                            apply_sgr_params(style, params);
+                            apply_sgr_params(style, params, light_theme);
                         }
                     }
                     i = (j + 1).min(bytes.len());
@@ -1090,9 +1241,11 @@ impl StripRenderer {
         default_fg: Rgb,
         default_bg: Rgb,
     ) {
+        let p = self.palette();
         let default_bg_565 = default_bg.to_rgb565();
-        let track_col = Rgb { r: 28, g: 36, b: 52 }.to_rgb565();
-        let thumb_col = Rgb { r: 100, g: 185, b: 255 }.to_rgb565();
+        let track_col = p.scroll_track;
+        let thumb_col = p.scroll_thumb;
+        let light_theme = is_light_rgb(default_bg);
 
         let rows = TERM_ROWS as usize;
         let max_text_x = SCREEN_W - 2;
@@ -1100,7 +1253,7 @@ impl StripRenderer {
         // Seed ANSI style from a few lines immediately preceding the visible viewport.
         let mut style = AnsiStyle::default();
         for ctx in context_lines {
-            advance_ansi_style(ctx, &mut style);
+            advance_ansi_style(ctx, &mut style, light_theme);
         }
 
         // Compute scrollbar thumb span in rows (0..rows)
@@ -1160,7 +1313,7 @@ impl StripRenderer {
                         }
                         if j < bytes.len() && bytes[j] == b'm' {
                             if let Ok(params) = core::str::from_utf8(&bytes[start..j]) {
-                                apply_sgr_params(style, params);
+                                apply_sgr_params(style, params, is_light_rgb(default_bg));
                             }
                         }
                         i = (j + 1).min(bytes.len());
@@ -1267,19 +1420,21 @@ impl StripRenderer {
         net_status: &str,
         storage_tag: &str,
     ) {
-        let bg = Rgb { r: 14, g: 17, b: 24 }.to_rgb565();
-        let hdr_bg = Rgb { r: 28, g: 38, b: 60 }.to_rgb565();
-        let hdr_fg = Rgb { r: 140, g: 205, b: 255 }.to_rgb565();
-        let sel_bg = Rgb { r: 44, g: 92, b: 168 }.to_rgb565();
-        let edit_bg = Rgb { r: 34, g: 112, b: 84 }.to_rgb565();
-        let sel_fg = Rgb { r: 255, g: 255, b: 255 }.to_rgb565();
-        let label_fg = Rgb { r: 155, g: 175, b: 205 }.to_rgb565();
-        let val_fg = Rgb { r: 235, g: 240, b: 248 }.to_rgb565();
-        let dim_fg = Rgb { r: 118, g: 132, b: 156 }.to_rgb565();
-        let sel_dim_fg = Rgb { r: 195, g: 215, b: 245 }.to_rgb565();
-        let save_fg = Rgb { r: 110, g: 232, b: 165 }.to_rgb565();
-        let scan_fg = Rgb { r: 120, g: 210, b: 255 }.to_rgb565();
-        let warn_fg = Rgb { r: 245, g: 200, b: 108 }.to_rgb565();
+        let p = self.palette();
+        let bg = p.bg;
+        let hdr_bg = p.hdr_bg;
+        let hdr_fg = p.hdr_fg;
+        let sel_bg = p.sel_bg;
+        let edit_bg = p.edit_bg;
+        let sel_fg = p.sel_fg;
+        let label_fg = p.label_fg;
+        let val_fg = p.pane_fg;
+        let dim_fg = p.dim_fg;
+        let sel_dim_fg = p.sel_dim_fg;
+        let save_fg = p.new_fg;
+        let scan_fg = p.sess_fg;
+        let warn_fg = p.tab_fg;
+        let divider = p.divider;
 
         // Row 0: Header
         self.fill_strip(hdr_bg);
@@ -1295,7 +1450,7 @@ impl StripRenderer {
         // Row 2: Thin horizontal divider
         self.fill_strip(bg);
         for px in 4..(SCREEN_W - 4) {
-            self.set_px(px, LINE_H / 2, Rgb { r: 42, g: 52, b: 72 }.to_rgb565());
+            self.set_px(px, LINE_H / 2, divider);
         }
         sink.push_strip((2 * LINE_H) as u16, LINE_H as u16, &self.buf);
 
@@ -1441,19 +1596,21 @@ impl StripRenderer {
         current_server: &str,
         storage_tag: &str,
     ) {
-        let bg = Rgb { r: 14, g: 17, b: 24 }.to_rgb565();
-        let hdr_bg = Rgb { r: 28, g: 38, b: 60 }.to_rgb565();
-        let hdr_fg = Rgb { r: 140, g: 205, b: 255 }.to_rgb565();
-        let sel_bg = Rgb { r: 44, g: 92, b: 168 }.to_rgb565();
-        let edit_bg = Rgb { r: 34, g: 112, b: 84 }.to_rgb565();
-        let sel_fg = Rgb { r: 255, g: 255, b: 255 }.to_rgb565();
-        let label_fg = Rgb { r: 155, g: 175, b: 205 }.to_rgb565();
-        let val_fg = Rgb { r: 235, g: 240, b: 248 }.to_rgb565();
-        let dim_fg = Rgb { r: 118, g: 132, b: 156 }.to_rgb565();
-        let sel_dim_fg = Rgb { r: 195, g: 215, b: 245 }.to_rgb565();
-        let save_fg = Rgb { r: 110, g: 232, b: 165 }.to_rgb565();
-        let scan_fg = Rgb { r: 120, g: 210, b: 255 }.to_rgb565();
-        let warn_fg = Rgb { r: 245, g: 200, b: 108 }.to_rgb565();
+        let p = self.palette();
+        let bg = p.bg;
+        let hdr_bg = p.hdr_bg;
+        let hdr_fg = p.hdr_fg;
+        let sel_bg = p.sel_bg;
+        let edit_bg = p.edit_bg;
+        let sel_fg = p.sel_fg;
+        let label_fg = p.label_fg;
+        let val_fg = p.pane_fg;
+        let dim_fg = p.dim_fg;
+        let sel_dim_fg = p.sel_dim_fg;
+        let save_fg = p.new_fg;
+        let scan_fg = p.sess_fg;
+        let warn_fg = p.tab_fg;
+        let divider = p.divider;
 
         // Row 0: Header
         self.fill_strip(hdr_bg);
@@ -1474,7 +1631,7 @@ impl StripRenderer {
         // Row 2: Thin horizontal divider
         self.fill_strip(bg);
         for px in 4..(SCREEN_W - 4) {
-            self.set_px(px, LINE_H / 2, Rgb { r: 42, g: 52, b: 72 }.to_rgb565());
+            self.set_px(px, LINE_H / 2, divider);
         }
         sink.push_strip((2 * LINE_H) as u16, LINE_H as u16, &self.buf);
 
@@ -1783,5 +1940,30 @@ mod tests {
         assert_eq!(sink.row0[(LINE_H - 1) * SCREEN_W + (CELL_W * 3 - 1)], blue);
         // Check green filled the slack right before `` (at x = CELL_W * 5 - 1) on bottom scanline
         assert_eq!(sink.row0[(LINE_H - 1) * SCREEN_W + (CELL_W * 5 - 1)], green);
+    }
+
+    #[test]
+    fn theme_mode_switches_picker_and_status_bar_palette() {
+        let mut renderer = StripRenderer::new();
+        let mut dark_sink = CaptureSink {
+            row0: [0u16; SCREEN_W * LINE_H],
+        };
+        renderer.draw_status_screen(&mut dark_sink, "HDR", "");
+
+        renderer.set_theme(ThemeMode::Light);
+        let mut light_sink = CaptureSink {
+            row0: [0u16; SCREEN_W * LINE_H],
+        };
+        renderer.draw_status_screen(&mut light_sink, "HDR", "");
+
+        // Far-right background pixel of row 0 header strip switches from dark navy to light tint.
+        assert_eq!(
+            dark_sink.row0[SCREEN_W - 1],
+            Rgb { r: 28, g: 38, b: 60 }.to_rgb565()
+        );
+        assert_eq!(
+            light_sink.row0[SCREEN_W - 1],
+            Rgb { r: 226, g: 234, b: 244 }.to_rgb565()
+        );
     }
 }

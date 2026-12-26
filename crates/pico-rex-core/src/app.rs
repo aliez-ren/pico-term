@@ -38,6 +38,8 @@ use crate::snapshot_stream::{SnapshotAssembler, SnapshotError, SnapshotEvent};
 pub enum DataPoll {
     None,
     Chunk(Vec<u8>),
+    /// There was no room for some output, so nothing more comes until the stream is opened again.
+    Lost,
     Closed,
 }
 
@@ -896,7 +898,16 @@ impl<D: DictSource> PicoRexApp<D> {
         )
         .await;
 
-        // 2. Request a one-time `/api/data` ticket and open the binary stream.
+        self.open_stream(hal, pane).await?;
+        self.ime.clear();
+        self.ime_bar_dirty = false;
+        Ok(())
+    }
+
+    /// Requests a one-time `/api/data` ticket and opens the binary stream, which starts with a
+    /// snapshot of the pane's screen.
+    async fn open_stream<H: PlatformHal>(&mut self, hal: &mut H, pane: PaneEntry) -> Result<(), ()> {
+        self.release_terminal_resources();
         let ticket_resp = Self::rpc(
             hal,
             &pane.server_id,
@@ -912,11 +923,9 @@ impl<D: DictSource> PicoRexApp<D> {
         let parsed: DataConnectResponse = serde_json::from_value(ticket_resp).map_err(|_| ())?;
         hal.open_data_stream(&pane.server_id, &parsed.ticket).await?;
 
+        let open_msg = format!("Opening {}/{}...", pane.session_label, pane.title);
         self.renderer
             .draw_status_bar(hal.display_mut(), &open_msg, "Loading snap...");
-
-        self.ime.clear();
-        self.ime_bar_dirty = false;
         self.mode = AppMode::Terminal {
             pane,
             assembler: Some(SnapshotAssembler::new(
@@ -2063,6 +2072,7 @@ impl<D: DictSource> PicoRexApp<D> {
         // 2. Drain available `/api/data` binary chunks (even while viewing scrollback!)
         let mut close_reason: Option<String> = None;
         let mut got_chunk = false;
+        let mut lost = false;
         let mut bell_rang = false;
         let max_chunks = if matches!(self.mode, AppMode::Terminal { assembler: Some(_), .. }) {
             64
@@ -2072,6 +2082,10 @@ impl<D: DictSource> PicoRexApp<D> {
         for chunk_idx in 0..max_chunks {
             match hal.poll_data_chunk(chunk_idx == 0).await {
                 Ok(DataPoll::None) => break,
+                Ok(DataPoll::Lost) => {
+                    lost = true;
+                    break;
+                }
                 Ok(DataPoll::Closed) | Err(()) => {
                     close_reason = Some(String::from(
                         if matches!(self.mode, AppMode::Terminal { term: None, .. }) {
@@ -2220,6 +2234,14 @@ impl<D: DictSource> PicoRexApp<D> {
             return self.leave_pane(hal, pane_clone, &reason, false).await;
         }
 
+        // Start again from a new snapshot, but not before the user is done with the history.
+        if lost && !matches!(self.mode, AppMode::Terminal { scrollback: Some(_), .. }) {
+            if self.open_stream(hal, pane_clone.clone()).await.is_err() {
+                return self.leave_pane(hal, pane_clone, "Pane closed", false).await;
+            }
+            return true;
+        }
+
         // 3. Render either the PSRAM scrollback viewer or the live terminal + status bar
         if matches!(
             self.mode,
@@ -2287,6 +2309,7 @@ pub mod tests {
         scrollback_opens_with_only_the_newest_text,
         scrollback_segments_may_start_inside_a_character,
         output_bursts_are_drawn_in_few_frames_and_up_to_the_end,
+        lost_output_is_replaced_by_a_snapshot,
         heap_stays_within_budget,
     ];
 
@@ -2396,6 +2419,8 @@ pub mod tests {
         psram: BoardPsram,
         display: TestDisplay,
         output: VecDeque<Vec<u8>>,
+        /// Report `DataPoll::Lost` until the stream is opened, which then sends this.
+        snapshot_after_loss: Option<Vec<u8>>,
         /// `(requested offset, starts on a character boundary)` per `blob_read`.
         reads: Vec<(usize, bool)>,
     }
@@ -2450,6 +2475,7 @@ pub mod tests {
                     let (data, eof) = self.read(offset, max_bytes);
                     Ok(serde_json::json!({"data": data, "eof": eof}))
                 }
+                "data.connect" => Ok(serde_json::json!({"ticket": "t", "expires_in_ms": 1000})),
                 _ => Err(()),
             }
         }
@@ -2457,7 +2483,8 @@ pub mod tests {
             Vec::new()
         }
         async fn open_data_stream(&mut self, _server_id: &str, _ticket: &str) -> Result<(), ()> {
-            Err(())
+            self.output = [self.snapshot_after_loss.take().ok_or(())?].into();
+            Ok(())
         }
         async fn close_data_stream(&mut self) {}
         /// A chunk arrives per millisecond, so only one is there at a time.
@@ -2466,6 +2493,9 @@ pub mod tests {
                 return Ok(DataPoll::None);
             }
             self.display.clock_us += if self.output.is_empty() { 3000 } else { 1000 };
+            if self.snapshot_after_loss.is_some() {
+                return Ok(DataPoll::Lost);
+            }
             Ok(self.output.pop_front().map_or(DataPoll::None, DataPoll::Chunk))
         }
         fn save_userdb(&mut self, _bytes: &[u8]) -> bool {
@@ -2512,6 +2542,7 @@ pub mod tests {
                 pixels: alloc::vec![0; crate::renderer::SCREEN_H],
             },
             output: VecDeque::new(),
+            snapshot_after_loss: None,
             reads: Vec::new(),
         }
     }
@@ -2653,6 +2684,54 @@ pub mod tests {
         // A redraw the user asked for does not wait for the pause to end.
         assert_eq!(step(&mut hal, true), frame);
         assert_eq!(step(&mut hal, true), frame);
+    }
+
+    fn lost_output_is_replaced_by_a_snapshot(board: &Board) {
+        let live = |text: &str| {
+            let mut term = Terminal::new(TERM_COLS, TERM_ROWS).unwrap();
+            term.vt_write(text.as_bytes());
+            term
+        };
+        let first_char = |app: &TestApp| match &app.mode {
+            AppMode::Terminal { term: Some(term), .. } => {
+                term.screen().row(0).unwrap().next_cell().unwrap().ch
+            }
+            _ => panic!("no terminal"),
+        };
+        let history = || (0..200).map(|i| format!("line {i}\r\n"));
+        let mut app = test_app();
+        let mut hal = test_hal(blob(board, history()));
+        let sb = block_on(app.open_scrollback(&mut hal, &test_pane())).unwrap();
+        assert!(sb.is_some());
+        app.mode = AppMode::Terminal {
+            pane: test_pane(),
+            assembler: None,
+            term: Some(live("old")),
+            scrollback: sb,
+            loading_idle_ticks: 0,
+            sync_skipped_bytes: 0,
+        };
+        hal.snapshot_after_loss = Some(live("new").encode_snapshot(64 * 1024).unwrap());
+
+        // Browsing the history goes on undisturbed.
+        for _ in 0..5 {
+            assert!(block_on(app.step(&mut hal)));
+        }
+        assert!(hal.snapshot_after_loss.is_some());
+        assert_eq!(first_char(&app), 'o');
+
+        if let AppMode::Terminal { scrollback, .. } = &mut app.mode {
+            *scrollback = None;
+        }
+        for _ in 0..5 {
+            assert!(block_on(app.step(&mut hal)));
+        }
+        assert!(hal.snapshot_after_loss.is_none());
+        assert_eq!(first_char(&app), 'n');
+        // Output goes on from there.
+        hal.output.push_back(b"\rX".to_vec());
+        assert!(block_on(app.step(&mut hal)));
+        assert_eq!(first_char(&app), 'X');
     }
 
     /// Most of the firmware's 384 KiB heap that a pane may take. Each server connection needs

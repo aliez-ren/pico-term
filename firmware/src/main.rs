@@ -495,7 +495,7 @@ impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
                     self.live_queue.push(self.hw.psram, &bytes);
                 }
                 Either::Second(DataPoll::Closed) => self.live_queue_closed = true,
-                Either::Second(DataPoll::None) => {}
+                Either::Second(DataPoll::None | DataPoll::Lost) => {}
             }
         }
     }
@@ -588,6 +588,11 @@ impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
             }
             return Ok(DataPoll::None);
         };
+        let slot = &self.pool.slots[idx];
+        if slot.data_lost.get() {
+            // The new snapshot will have what this leads to.
+            self.live_queue.clear();
+        }
         if let Some(chunk) = self.live_queue.pop(self.hw.psram, 2048) {
             self.hw.last_activity = Instant::now();
             return Ok(DataPoll::Chunk(chunk));
@@ -597,7 +602,6 @@ impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
             self.active_data_slot = None;
             return Ok(DataPoll::Closed);
         }
-        let slot = &self.pool.slots[idx];
         if let Ok(item) = slot.data_ch.try_receive() {
             if matches!(item, DataPoll::Closed) {
                 self.active_data_slot = None;
@@ -609,6 +613,12 @@ impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
         if slot.status.borrow().conn_state != ServerConnState::Connected {
             self.active_data_slot = None;
             return Ok(DataPoll::Closed);
+        }
+        if slot.data_lost.get() {
+            if wait {
+                Timer::after(Duration::from_millis(3)).await;
+            }
+            return Ok(DataPoll::Lost);
         }
         if !wait {
             return Ok(DataPoll::None);

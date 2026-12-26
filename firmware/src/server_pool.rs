@@ -10,7 +10,7 @@ use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
 use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_net::tcp::TcpSocket;
@@ -46,8 +46,9 @@ const DATA_READ_BUF: usize = 2048;
 /// round trip.
 const STREAM_TCP_RX_BUF: usize = 8 * 1024;
 
-/// Terminal output held in SRAM during an RPC while the app has not taken it yet.
-const MAX_PENDING_DATA: usize = 64 * 1024;
+/// Terminal output held in SRAM during an RPC. Little builds up until the app's queue in PSRAM is
+/// full: the app empties `data_ch` into it faster than output arrives.
+const MAX_PENDING_DATA: usize = 8 * 1024;
 
 /// Stable key identifying a server endpoint (preserved across alias edits & list reorders).
 pub fn profile_server_id(prof: &RexServerProfile) -> String {
@@ -110,6 +111,9 @@ pub struct ServerSlot {
     pub open_data_resp: Signal<NoopRawMutex, Result<(), ()>>,
     pub close_data_done: Signal<NoopRawMutex, ()>,
     pub data_ch: Channel<NoopRawMutex, DataPoll, 6>,
+    /// Terminal output was dropped. All of it is until the data stream is closed, as a new
+    /// snapshot has to replace it.
+    pub data_lost: Cell<bool>,
     pub status: RefCell<SlotStatus>,
 }
 
@@ -121,6 +125,7 @@ impl ServerSlot {
             open_data_resp: Signal::new(),
             close_data_done: Signal::new(),
             data_ch: Channel::new(),
+            data_lost: Cell::new(false),
             status: RefCell::new(SlotStatus::empty()),
         }
     }
@@ -540,8 +545,14 @@ async fn exec_control_rpc<C: Read + Write, D: DataOpener>(
                 while let Some(dws) = data_ws.as_mut() {
                     match dws.try_pop_stream_event() {
                         Ok(Some(WsMessage::Ping(p))) => dws.send_pong(&p).await,
-                        // Dropping output garbles the screen, but beats a stuck connection.
-                        Ok(Some(WsMessage::Binary(chunk))) if !full => {
+                        Ok(Some(WsMessage::Binary(_))) if slot.data_lost.get() => {}
+                        // The app has to open the stream again, but that beats a stuck connection.
+                        Ok(Some(WsMessage::Binary(_))) if full => {
+                            pending_data.clear();
+                            slot.drain_data_channel();
+                            slot.data_lost.set(true);
+                        }
+                        Ok(Some(WsMessage::Binary(chunk))) => {
                             pending_data.push_back(DataPoll::Chunk(chunk));
                         }
                         Ok(Some(WsMessage::Close(_))) | Err(_) => {
@@ -652,6 +663,7 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
                                    pd: &mut VecDeque<DataPoll>| {
         pd.clear();
         slot.drain_data_channel();
+        slot.data_lost.set(false);
         slot.status.borrow_mut().data_open = false;
         if let Some(mut ws) = dws.take() {
             ws.send_close().await;
@@ -670,6 +682,7 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
             while pending_data.len() < 4 {
                 match dws.try_pop_stream_event() {
                     Ok(Some(WsMessage::Ping(p))) => dws.send_pong(&p).await,
+                    Ok(Some(WsMessage::Binary(_))) if slot.data_lost.get() => {}
                     Ok(Some(WsMessage::Binary(bytes))) => {
                         if let Err(TrySendError::Full(ret)) =
                             slot.data_ch.try_send(DataPoll::Chunk(bytes))
@@ -769,6 +782,7 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
                     while let Ok(Some(msg)) = dws.try_pop_stream_event() {
                         match msg {
                             WsMessage::Ping(p) => dws.send_pong(&p).await,
+                            WsMessage::Binary(_) if slot.data_lost.get() => {}
                             WsMessage::Binary(bytes) => {
                                 if let Err(TrySendError::Full(ret)) =
                                     slot.data_ch.try_send(DataPoll::Chunk(bytes))

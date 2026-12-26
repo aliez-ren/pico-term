@@ -2299,6 +2299,8 @@ impl<D: DictSource> PicoRexApp<D> {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
     use crate::psram::{MockPsram, PICOCALC_PSRAM_BYTES};
     use crate::renderer::{SCREEN_H, SCREEN_W, STATUS_BAR_Y};
@@ -2611,5 +2613,104 @@ mod tests {
         // A redraw the user asked for does not wait for the pause to end.
         assert_eq!(step(&mut hal, true), frame);
         assert_eq!(step(&mut hal, true), frame);
+    }
+
+    /// Counts what each test thread allocates, `libghostty-vt` included.
+    struct CountingAlloc;
+
+    std::thread_local! {
+        /// `(live, peak)` bytes. Live goes below zero when a thread frees another one's memory.
+        static HEAP_USE: core::cell::Cell<(isize, isize)> = const { core::cell::Cell::new((0, 0)) };
+    }
+
+    fn count_heap(change: isize) {
+        // The thread may be exiting.
+        let _ = HEAP_USE.try_with(|heap| {
+            let (live, peak) = heap.get();
+            heap.set((live + change, peak.max(live + change)));
+        });
+    }
+
+    // `realloc` stays the default one: allocate, copy, free, as the firmware's heap does.
+    unsafe impl core::alloc::GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+            count_heap(layout.size() as isize);
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: core::alloc::Layout) {
+            count_heap(-(layout.size() as isize));
+            unsafe { std::alloc::System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING_ALLOC: CountingAlloc = CountingAlloc;
+
+    /// Most heap the app may use here. The firmware's 384 KiB also hold what this does not count:
+    /// terminal pages, which `libghostty-vt` maps from the system on a computer, and about 24 KiB
+    /// per server connection.
+    const APP_HEAP_BUDGET: usize = 208 * 1024;
+
+    #[test]
+    fn heap_stays_within_budget() {
+        // Each line changes color ten times, like highlighted code. `RenderState` takes 32 more
+        // bytes per change: at one per cell it does not fit in the firmware's heap.
+        let colored = |lines: usize| -> String {
+            let word = |i: usize| format!("\x1b[38;5;{};48;5;{}mword123", i % 256, i % 251);
+            let line = |y: usize| (0..10).map(|x| word(x * 11 + y * 7)).collect::<String>();
+            (0..lines).map(|y| line(y) + "\x1b[0m\r\n").collect()
+        };
+        let mut hal = test_hal(colored(5000));
+        let snapshot = {
+            let mut server = Terminal::new(TERM_COLS, TERM_ROWS).unwrap();
+            server.set_scrollback_limit(4 * 1024 * 1024).unwrap();
+            server.vt_write(colored(400).as_bytes());
+            server.vt_write(b"\x1b[?1049h");
+            server.vt_write(colored(TERM_ROWS as usize).as_bytes());
+            server.encode_snapshot(16 * 1024 * 1024).unwrap()
+        };
+        let live_output = colored(60);
+
+        let start = HEAP_USE.get().0;
+        HEAP_USE.set((start, start));
+        let used = || (HEAP_USE.get().1 - start) as usize;
+        let mut app = test_app();
+        app.mode = AppMode::Terminal {
+            pane: test_pane(),
+            assembler: Some(SnapshotAssembler::new(
+                app.cfg.max_snapshot_bytes,
+                app.cfg.max_history_pages,
+                SNAPSHOT_PSRAM_AREA,
+            )),
+            term: None,
+            scrollback: None,
+            loading_idle_ticks: 0,
+            sync_skipped_bytes: 0,
+        };
+        let mut feed = |app: &mut TestApp, bytes: &[u8]| {
+            for chunk in bytes.chunks(4096) {
+                hal.output.push_back(chunk.to_vec());
+                assert!(block_on(app.step(&mut hal)));
+                if let AppMode::Picker { status } = &app.mode {
+                    panic!("left the pane: {status}");
+                }
+            }
+        };
+        feed(&mut app, &snapshot);
+        assert!(matches!(app.mode, AppMode::Terminal { assembler: None, term: Some(_), .. }));
+        let opened = used();
+        feed(&mut app, live_output.as_bytes());
+        feed(&mut app, b"\x1b[?1049l");
+        feed(&mut app, live_output.as_bytes());
+        let live = used();
+        assert!(app.rs.is_some());
+        let mut sb = block_on(app.open_scrollback(&mut hal, &test_pane())).unwrap().unwrap();
+        while !sb.complete {
+            block_on(TestApp::load_older_scrollback(&mut hal, &test_pane(), &mut sb)).unwrap();
+        }
+        let peak = used();
+
+        std::println!("app heap: {opened} opening a pane, {live} with output, {peak} with scrollback");
+        assert!(peak <= APP_HEAP_BUDGET, "{peak} bytes of heap, {APP_HEAP_BUDGET} allowed");
     }
 }

@@ -19,6 +19,7 @@ pub mod protocol;
 pub mod psram;
 pub mod renderer;
 mod rex;
+pub mod rex_output;
 mod scrollback;
 #[cfg(feature = "selftest")]
 pub mod selftest;

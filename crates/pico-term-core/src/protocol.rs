@@ -123,7 +123,8 @@ pub fn encode_control_hello(
 ) -> String {
     let msg = ControlHello {
         kind: "hello",
-        api_revision: 31,
+        // 37 is the first that can format only a part of a terminal.
+        api_revision: 37,
         api_min_revision: 0,
         client: ControlClientInfo {
             kind: "app",
@@ -694,6 +695,28 @@ pub struct TerminalFormatArgs<'a> {
     pub format: &'a str,
     pub max_bytes: u32,
     pub trim: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub area: Option<TerminalArea>,
+    pub extra_cursor: bool,
+    pub extra_modes: bool,
+}
+
+/// From a cell to the end of the screen.
+#[derive(Serialize)]
+pub struct TerminalArea {
+    pub from: TerminalPoint,
+}
+
+impl TerminalArea {
+    /// The screen without its history.
+    pub const SCREEN: Self = Self { from: TerminalPoint { tag: "active", x: 0, y: 0 } };
+}
+
+#[derive(Serialize)]
+pub struct TerminalPoint {
+    pub tag: &'static str,
+    pub x: u16,
+    pub y: u16,
 }
 
 #[derive(Debug, Clone, Deserialize)]

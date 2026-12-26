@@ -138,6 +138,7 @@ Later versions can come over Wi-Fi: see *Update* below. The first one with *Upda
   - It is read completely into the PSRAM and checked first. Then the screen says which version it is and asks; until you press `Enter` nothing is changed.
   - Only what differs is written, not the fonts and the dictionary as long as they are the same. Below 20 % of battery it has to be plugged in.
   - If the power fails while it writes, nothing starts any more, but nothing is broken either: the Pico shows up as the `RP2350` drive over USB, and takes `pico-term.uf2` as in step 3. The settings are on the TF card.
+- **Panes with a long history**: Rex sends all of it when a pane is opened, and new output only after that. Until then the bottom right counts the KB that came, and the screen is read again every second and after each key.
 - **herdr-core**: Set `Runs` to `herdr-core` to use the terminals of [herdr-core](https://github.com/herdrdev/herdr-core) instead of Rex. It needs SSH (`ws://` is for Rex only) and `hc` on the server, in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin` or the `PATH` of SSH commands. The tree groups the terminals by machine, `N` starts a shell, and a program that reports it is blocked, done or failed shows up as a notification.
   - When another client gives the open terminal its own size, the screen here is garbled until you press a key, which takes the size back.
   - `Home` goes back up to 4096 lines, fewer if they take more than 992 KiB.

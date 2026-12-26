@@ -7,6 +7,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use base64::{Engine, engine::general_purpose::STANDARD};
 
+use crate::rex_output::RexOutput;
+
 pub const OP_CONT: u8 = 0x0;
 pub const OP_TEXT: u8 = 0x1;
 pub const OP_BINARY: u8 = 0x2;
@@ -38,8 +40,15 @@ pub fn build_upgrade_request(
     path: &str,
     subprotocol: &str,
     nonce: &[u8; 16],
+    compress: bool,
 ) -> String {
     let key = STANDARD.encode(nonce);
+    let extensions = if compress {
+        // Each message by itself, so that nothing has to be kept in between.
+        "Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover\r\n"
+    } else {
+        ""
+    };
     format!(
         "GET {path} HTTP/1.1\r\n\
          Host: {host_header}\r\n\
@@ -48,8 +57,19 @@ pub fn build_upgrade_request(
          Sec-WebSocket-Key: {key}\r\n\
          Sec-WebSocket-Version: 13\r\n\
          Sec-WebSocket-Protocol: {subprotocol}\r\n\
-         \r\n"
+         {extensions}\r\n"
     )
+}
+
+/// Whether the server agreed to compress, given its HTTP response header.
+#[must_use]
+pub fn is_compression_accepted(header: &[u8]) -> bool {
+    header.split(|&byte| byte == b'\n').any(|line| {
+        let mut parts = line.splitn(2, |&byte| byte == b':');
+        let (name, value) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+        name.eq_ignore_ascii_case(b"Sec-WebSocket-Extensions")
+            && value.trim_ascii_start().starts_with(b"permessage-deflate")
+    })
 }
 
 /// Checks whether `buf` contains a complete HTTP response header (`\r\n\r\n`).
@@ -126,6 +146,10 @@ pub struct WsDecoder {
     frag_opcode: Option<u8>,
     frag_buf: Vec<u8>,
     stream_bin_remaining: usize,
+    /// The binary message being streamed is compressed, and this frame is its last.
+    stream_compressed: bool,
+    stream_fin: bool,
+    rex_output: Option<RexOutput>,
 }
 
 impl WsDecoder {
@@ -137,7 +161,20 @@ impl WsDecoder {
             frag_opcode: None,
             frag_buf: Vec::new(),
             stream_bin_remaining: 0,
+            stream_compressed: false,
+            stream_fin: false,
+            rex_output: None,
         }
+    }
+
+    /// From now on [`Self::next_stream_event`] returns what `output` makes of the messages.
+    pub fn set_rex_output(&mut self, output: RexOutput) {
+        self.rex_output = Some(output);
+    }
+
+    #[must_use]
+    pub const fn rex_output(&self) -> Option<&RexOutput> {
+        self.rex_output.as_ref()
     }
 
     pub fn push_bytes(&mut self, data: &[u8]) {
@@ -185,6 +222,23 @@ impl WsDecoder {
     /// server->client binary frame payloads incrementally as bytes arrive without
     /// ever buffering a whole 64 KiB+ WebSocket frame in SRAM.
     pub fn next_stream_event(&mut self) -> Result<Option<WsMessage>, WsError> {
+        loop {
+            if let Some(output) = &mut self.rex_output
+                && let Some(chunk) = output.next_chunk().map_err(|_| WsError::Protocol)?
+            {
+                return Ok(Some(WsMessage::Binary(chunk)));
+            }
+            match (self.next_stream_part()?, &mut self.rex_output) {
+                (Some(WsMessage::Binary(part)), Some(output)) => {
+                    let ends = self.stream_fin && self.stream_bin_remaining == 0;
+                    output.push(part, self.stream_compressed, ends);
+                }
+                (event, _) => return Ok(event),
+            }
+        }
+    }
+
+    fn next_stream_part(&mut self) -> Result<Option<WsMessage>, WsError> {
         loop {
             if self.stream_bin_remaining > 0 {
                 if self.buf.is_empty() {
@@ -244,6 +298,14 @@ impl WsDecoder {
                 self.buf.drain(..offset);
                 self.maybe_shrink_buf();
                 self.stream_bin_remaining = payload_len;
+                self.stream_fin = b0 & 0x80 != 0;
+                if opcode == OP_BINARY {
+                    self.stream_compressed = b0 & 0x40 != 0;
+                }
+                if payload_len == 0 && self.stream_compressed {
+                    // It may still end a message.
+                    return Ok(Some(WsMessage::Binary(Vec::new())));
+                }
                 continue;
             }
 
@@ -389,9 +451,17 @@ pub mod tests {
     ];
 
     fn upgrade_request_and_response() {
-        let req = build_upgrade_request("192.168.1.50:7297", "/api/control", "rex.control.v1", &[7u8; 16]);
+        let req = build_upgrade_request("192.168.1.50:7297", "/api/control", "rex.control.v1", &[7u8; 16], false);
         assert!(req.starts_with("GET /api/control HTTP/1.1\r\n"));
         assert!(req.contains("Sec-WebSocket-Protocol: rex.control.v1\r\n"));
+        assert!(req.ends_with("\r\n\r\n") && !req.contains("permessage-deflate"));
+        let req = build_upgrade_request("h", "/api/data", "p", &[7u8; 16], true);
+        assert!(req.contains("\r\nSec-WebSocket-Extensions: permessage-deflate;"));
+        assert!(req.ends_with("\r\n\r\n"));
+        // As Rex writes it.
+        let accepted = b"HTTP/1.1 101 Switching Protocols\r\nSec-Websocket-Extensions: permessage-deflate; server_no_context_takeover\r\n\r\n";
+        assert!(is_compression_accepted(accepted));
+        assert!(!is_compression_accepted(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n"));
 
         let resp = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\nEXTRA";
         let end = parse_upgrade_response(resp).unwrap().unwrap();

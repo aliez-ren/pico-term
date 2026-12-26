@@ -13,12 +13,12 @@ use pico_term_vt::{Terminal, VtError};
 use crate::page_trim::PageSpill;
 use crate::psram::PsramStore;
 
-const ENVELOPE: &[u8; 10] = b"GHOSTSNP\x01\x00";
+pub(crate) const ENVELOPE: &[u8; 10] = b"GHOSTSNP\x01\x00";
 pub(crate) const RECORD_HEADER_LEN: usize = 10;
 const TAG_TERMINAL: u16 = 1;
 pub(crate) const TAG_PAGE: u16 = 3;
-const TAG_READY: u16 = 5;
-const TAG_FINISH: u16 = 6;
+pub(crate) const TAG_READY: u16 = 5;
+pub(crate) const TAG_FINISH: u16 = 6;
 
 /// PAGE payloads up to this size are decoded from SRAM as they are.
 const SPILL_MIN_BYTES: usize = 16 * 1024;

@@ -3,17 +3,18 @@
 
 use alloc::vec::Vec;
 
-use pico_term_vt::Rgb;
+use pico_term_vt::{Rgb, Terminal};
 use serde_json::Value;
 
 use crate::font::FontSize;
 use crate::app::PlatformHal;
+use crate::backend;
 use crate::config::ThemeMode;
 use crate::protocol::{
     BlockClosePayload, BootstrapPayload, ClientPerformPayload, DATA_SUBPROTOCOL,
     DataConnectPayload, DataConnectResponse, EmptyPayload, PaneEntry, SHELL_LAYOUT,
     SessionAttachPayload, SessionDisownBlockPayload, SessionNewWindowPayload, SessionNode,
-    SessionOwnBlockPayload, SwitchAppearanceArgs, TERMINAL_DATA_REF,
+    SessionOwnBlockPayload, SwitchAppearanceArgs, TERMINAL_DATA_REF, TerminalArea,
     TerminalBlobReadArgs, TerminalBlobReadPayload, TerminalBlobReadResponse, TerminalBlockMeta,
     TerminalFormatArgs, TerminalFormatPayload, TerminalFormatResponse, TerminalModesPayload,
     TerminalProcessPayload, TerminalResizeArgs, TerminalResizePayload, TerminalSetThemeArgs,
@@ -234,6 +235,71 @@ pub(crate) async fn open_stream<H: PlatformHal>(hal: &mut H, pane: &PaneEntry) -
     hal.open_data_stream(&pane.server_id, &parsed.ticket).await
 }
 
+/// Like `SCROLLBACK_MAX_RESPONSE`, but there is less memory left while a snapshot arrives. Most
+/// screens fit.
+const SCREEN_MAX_RESPONSE: usize = 6 * 1024;
+/// Not wanted in [`read_screen`]: it would take the memory of a second screen and look the same.
+const ALTERNATE_SCREEN: &str = "\x1b[?1049h";
+
+/// See [`backend::read_screen`].
+pub(crate) async fn read_screen<H: PlatformHal>(
+    hal: &mut H,
+    pane: &PaneEntry,
+    theme: ThemeMode,
+    font: FontSize,
+    screen: &mut Option<Terminal>,
+) -> Result<bool, ()> {
+    // Not left behind half read.
+    let term = screen.take();
+    let args = TerminalFormatArgs {
+        format: "vt",
+        max_bytes: SCREEN_MAX_RESPONSE as u32,
+        trim: false,
+        area: Some(TerminalArea::SCREEN),
+        extra_cursor: true,
+        extra_modes: true,
+    };
+    let payload =
+        TerminalFormatPayload { session_id: &pane.session_id, block_id: &pane.block_id, args };
+    let resp = rpc(hal, &pane.server_id, "com.superlogical.terminal.format", &payload).await?;
+    let first: TerminalFormatResponse = serde_json::from_value(resp).map_err(|_| ())?;
+    let (id, total) = (first.id, first.total.unwrap_or(0));
+
+    let mut term = match term {
+        Some(term) => term,
+        None => backend::new_terminal(theme, font).ok_or(())?,
+    };
+    term.vt_write(b"\x1bc");
+    let mut text = first.content;
+    let (mut offset, mut line_feeds) = (0, 0);
+    loop {
+        // Servers before API revision 37 send the history too.
+        line_feeds += text.bytes().filter(|&byte| byte == b'\n').count();
+        if line_feeds >= usize::from(font.rows()) {
+            return Ok(false);
+        }
+        offset += text.len();
+        for part in text.split(ALTERNATE_SCREEN) {
+            term.vt_write(part.as_bytes());
+        }
+        let Some(id) = id.filter(|_| offset < total) else {
+            break;
+        };
+        let args = TerminalBlobReadArgs { id, offset, max_bytes: SCREEN_MAX_RESPONSE as u32 };
+        let payload =
+            TerminalBlobReadPayload { session_id: &pane.session_id, block_id: &pane.block_id, args };
+        let resp =
+            rpc(hal, &pane.server_id, "com.superlogical.terminal.blob_read", &payload).await?;
+        let more: TerminalBlobReadResponse = serde_json::from_value(resp).map_err(|_| ())?;
+        if more.data.is_empty() {
+            return Err(());
+        }
+        text = more.data;
+    }
+    *screen = Some(term);
+    Ok(true)
+}
+
 pub(crate) async fn write_input<H: PlatformHal>(
     hal: &mut H,
     pane: &PaneEntry,
@@ -340,6 +406,9 @@ pub(crate) async fn open_scrollback<H: PlatformHal>(
                 format: "vt",
                 max_bytes: 512,
                 trim: true,
+                area: None,
+                extra_cursor: false,
+                extra_modes: false,
             },
         },
     )

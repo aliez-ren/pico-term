@@ -465,6 +465,8 @@ struct MultiServerHal<'a> {
     live_queue: PsramQueue,
     /// The data stream closed after what is in `live_queue`.
     live_queue_closed: bool,
+    /// What `dropped_history` returned last.
+    dropped_history: usize,
     history: HistoryDownload,
     link_down_since: Option<Instant>,
 }
@@ -813,6 +815,17 @@ impl PlatformHal for MultiServerHal<'_> {
             let _ = with_timeout(Duration::from_secs(3), slot.close_data_done.wait()).await;
             slot.drain_data_channel();
         }
+    }
+
+    fn dropped_history(&mut self) -> usize {
+        let slot = self.active_data_slot.map(|idx| &self.pool.slots[idx]);
+        let dropped = slot.map_or(0, |slot| slot.dropped_history.get());
+        if dropped != self.dropped_history {
+            self.dropped_history = dropped;
+            // So that the radio does not go to sleep meanwhile.
+            self.hw.last_activity = Instant::now();
+        }
+        dropped
     }
 
     async fn write_data_stream(&mut self, input: &[u8]) -> Result<(), ()> {
@@ -1295,6 +1308,7 @@ async fn main(spawner: Spawner) {
             active_data_slot: None,
             live_queue: PsramQueue::new(LIVE_DATA_PSRAM_AREA),
             live_queue_closed: false,
+            dropped_history: 0,
             history: HistoryDownload::default(),
             link_down_since: None,
         };

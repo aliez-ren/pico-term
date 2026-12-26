@@ -10,8 +10,9 @@ use embassy_time::{Duration, Instant, with_timeout};
 use embedded_io_async::{Read, Write};
 use pico_term_core::ws::{
     WsDecoder, WsMessage, build_upgrade_request, encode_binary, encode_close, encode_pong,
-    encode_text, parse_upgrade_response,
+    encode_text, is_compression_accepted, parse_upgrade_response,
 };
+use pico_term_core::rex_output::{Inflater, RexOutput};
 
 use crate::net::DialError;
 
@@ -84,9 +85,13 @@ pub struct WsClient<S> {
     decoder: WsDecoder,
     read_buf: Box<[u8]>,
     mask_state: u32,
+    inflater: Option<Inflater>,
 }
 
 impl<S: Read + Write> WsClient<S> {
+    /// Offers the server to compress if there is an `inflater`, which only
+    /// [`Self::start_rex_output`] uses.
+    #[expect(clippy::too_many_arguments, reason = "each is one of the connection's properties")]
     pub async fn connect_stream(
         mut stream: S,
         host_header: &str,
@@ -95,6 +100,7 @@ impl<S: Read + Write> WsClient<S> {
         max_frame_bytes: usize,
         read_buf_bytes: usize,
         seed: u32,
+        mut inflater: Option<Inflater>,
     ) -> Result<Self, NetError> {
         let mut nonce = [0u8; 16];
         let mut st = seed ^ 0xA5A5_5A5A;
@@ -105,7 +111,7 @@ impl<S: Read + Write> WsClient<S> {
             chunk.copy_from_slice(&st.to_le_bytes());
         }
 
-        let req = build_upgrade_request(host_header, path, subprotocol, &nonce);
+        let req = build_upgrade_request(host_header, path, subprotocol, &nonce, inflater.is_some());
         with_timeout(Duration::from_secs(10), stream.write_all(req.as_bytes()))
             .await
             .map_err(|_| NetError::HandshakeTimeout)?
@@ -133,7 +139,12 @@ impl<S: Read + Write> WsClient<S> {
             resp_buf.try_reserve(n).map_err(|_| NetError::Handshake)?;
             resp_buf.extend_from_slice(&tmp[..n]);
             match parse_upgrade_response(&resp_buf) {
-                Ok(Some(end)) => break resp_buf[end..].to_vec(),
+                Ok(Some(end)) => {
+                    if !is_compression_accepted(&resp_buf[..end]) {
+                        inflater = None;
+                    }
+                    break resp_buf[end..].to_vec();
+                }
                 Ok(None) => {}
                 Err(_) => return Err(NetError::Handshake),
             }
@@ -157,7 +168,18 @@ impl<S: Read + Write> WsClient<S> {
             decoder,
             read_buf: read_buf.into_boxed_slice(),
             mask_state: st,
+            inflater,
         })
+    }
+
+    /// The messages from now on are a terminal's output from Rex.
+    pub fn start_rex_output(&mut self) {
+        self.decoder.set_rex_output(RexOutput::new(self.inflater.take()));
+    }
+
+    /// Bytes of history that were dropped on arrival.
+    pub fn dropped_history(&self) -> usize {
+        self.decoder.rex_output().map_or(0, RexOutput::dropped)
     }
 
     pub fn into_inner(self) -> S {

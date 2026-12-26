@@ -20,6 +20,7 @@ pub const TESTS: &[&[Test]] = &[
     crate::prediction::tests::TESTS,
     crate::protocol::tests::TESTS,
     crate::renderer::tests::TESTS,
+    crate::rex_output::tests::TESTS,
     crate::tailscale::tests::TESTS,
     crate::ui::tests::TESTS,
     crate::update::tests::TESTS,

@@ -13,6 +13,7 @@ use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 
 use crate::agent::program_name;
+use crate::backend;
 use crate::font::FontSize;
 use crate::app::{HistoryPoll, PlatformHal};
 use crate::config::ThemeMode;
@@ -499,7 +500,7 @@ pub(crate) async fn open_stream<H: PlatformHal>(
     theme: ThemeMode,
     font: FontSize,
 ) -> Result<Terminal, ()> {
-    let term = new_terminal(theme, font).ok_or(())?;
+    let term = backend::new_terminal(theme, font).ok_or(())?;
     let params = json!({
         "terminal": pane.block_id,
         "cols": font.cols(),
@@ -510,33 +511,6 @@ pub(crate) async fn open_stream<H: PlatformHal>(
     });
     hal.open_data_stream(&pane.server_id, &params.to_string()).await?;
     Ok(term)
-}
-
-fn new_terminal(theme: ThemeMode, font: FontSize) -> Option<Terminal> {
-    let rgb = |hex: &str| {
-        let n = u32::from_str_radix(hex.rsplit('#').next()?, 16).ok()?;
-        Some(Rgb {
-            r: (n >> 16) as u8,
-            g: (n >> 8) as u8,
-            b: n as u8,
-        })
-    };
-    let colors = TerminalSetThemeArgs::for_mode(theme);
-    let mut palette = [Rgb::BLACK; 16];
-    for (to, hex) in palette.iter_mut().zip(colors.palette) {
-        *to = rgb(hex)?;
-    }
-    let mut term = Terminal::new(font.cols(), font.rows()).ok()?;
-    term.set_scrollback_limit(0).ok()?;
-    term.set_default_colors(
-        rgb(colors.foreground)?,
-        rgb(colors.background)?,
-        rgb(colors.cursor)?,
-        &palette,
-    )
-    .ok()?;
-    term.enable_bell();
-    Some(term)
 }
 
 /// Lines of history to ask for first, enough to show and scroll a little, and then.

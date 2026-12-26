@@ -131,6 +131,11 @@ pub trait PlatformHal {
     /// `/api/data` stream of Rex, or the JSON parameters of herdr-core's `terminal.attach`.
     async fn open_data_stream(&mut self, server_id: &str, request: &str) -> Result<(), ()>;
 
+    /// Bytes of history in the terminal stream that were dropped without giving them to the app.
+    fn dropped_history(&mut self) -> usize {
+        0
+    }
+
     /// Sends input to the program on the terminal stream (herdr-core only).
     async fn write_data_stream(&mut self, _input: &[u8]) -> Result<(), ()> {
         Err(())
@@ -269,6 +274,10 @@ const LIVE_DRAW_PAUSE_MAX_US: u64 = 100_000;
 /// How long the app says what it did, and what is new in another pane.
 const TOAST_US: u64 = 4_000_000;
 const NOTICE_US: u64 = 8_000_000;
+/// How often [`Preview`] is read again.
+const PREVIEW_PAUSE_US: u64 = 1_000_000;
+/// Time for the program to answer what was typed.
+const PREVIEW_ECHO_US: u64 = 50_000;
 /// The list is read again only when no key was pressed for this long, as that takes a while, and
 /// not more often than that.
 const REFRESH_IDLE_US: u64 = 400_000;
@@ -315,7 +324,17 @@ enum AppMode {
         scrollback: Option<PsramScrollback>,
         loading_idle_ticks: u16,
         sync_skipped_bytes: usize,
+        preview: Preview,
     },
+}
+
+/// What is on the pane's screen while its history is still arriving. Output comes only after that,
+/// so `term` has to stay as it was in the snapshot, and the user would not see what they type.
+#[derive(Default)]
+struct Preview {
+    screen: Option<Terminal>,
+    /// When to read it again.
+    next_us: u64,
 }
 
 /// The newest notice, as the key of its pane and what it says.
@@ -809,6 +828,7 @@ impl<D: DictSource> PicoTermApp<D> {
             scrollback: None,
             loading_idle_ticks: 0,
             sync_skipped_bytes: 0,
+            preview: Preview::default(),
         };
         self.need_full_redraw = true;
         Ok(())
@@ -1635,6 +1655,24 @@ impl<D: DictSource> PicoTermApp<D> {
         }
     }
 
+    /// Reads the screen again if it is time to, while its output has to wait for the history.
+    async fn read_preview<H: PlatformHal>(&mut self, hal: &mut H, pane: &PaneEntry) {
+        let AppMode::Terminal { assembler: Some(_), term: Some(_), preview, .. } = &mut self.mode
+        else {
+            return;
+        };
+        if hal.now_us() < preview.next_us {
+            return;
+        }
+        let (font, had_screen) = (self.renderer.font(), preview.screen.is_some());
+        let read = backend::read_screen(hal, pane, self.theme, font, &mut preview.screen).await;
+        self.need_full_redraw |= had_screen && preview.screen.is_none();
+        preview.next_us = match read {
+            Ok(false) => u64::MAX,
+            Ok(true) | Err(()) => hal.now_us() + PREVIEW_PAUSE_US,
+        };
+    }
+
     /// Fetches one more segment of older history if the user is getting close to it.
     async fn load_scrollback_ahead<H: PlatformHal>(&mut self, hal: &mut H, pane: &PaneEntry) {
         let AppMode::Terminal {
@@ -1716,14 +1754,21 @@ impl<D: DictSource> PicoTermApp<D> {
         }
         if !self.need_full_redraw
             && self.prediction.take_changed()
-            && let AppMode::Terminal { term: Some(term), .. } = &self.mode
+            && let AppMode::Terminal { term: Some(term), preview, .. } = &self.mode
         {
+            let term = preview.screen.as_ref().unwrap_or(term);
             // The next frame tells if this fails.
             let _ = self.renderer.draw_terminal(hal.display_mut(), term, &self.prediction, false);
         }
         if backend::write_input(hal, pane, &core::mem::take(typed)).await.is_err() {
             self.leave_pane(hal, pane.clone(), Some("Lost the connection")).await;
             return false;
+        }
+        if let AppMode::Terminal { preview, .. } = &mut self.mode {
+            // Not if the server cannot do it.
+            if preview.next_us != u64::MAX {
+                preview.next_us = preview.next_us.min(hal.now_us() + PREVIEW_ECHO_US);
+            }
         }
         true
     }
@@ -1848,7 +1893,8 @@ impl<D: DictSource> PicoTermApp<D> {
             let to_send: Option<String> = match self.ime.handle_key(key) {
                 ImeAction::PassThrough => {
                     let mut app_cursor = false;
-                    if let AppMode::Terminal { term: Some(term), .. } = &self.mode {
+                    if let AppMode::Terminal { term: Some(term), preview, .. } = &self.mode {
+                        let term = preview.screen.as_ref().unwrap_or(term);
                         app_cursor = term.app_cursor_keys();
                         if let Key::Char(ch) = key {
                             let cols = self.renderer.font().cols();
@@ -1911,6 +1957,7 @@ impl<D: DictSource> PicoTermApp<D> {
                         scrollback,
                         loading_idle_ticks,
                         sync_skipped_bytes,
+                        preview,
                         ..
                     } = &mut self.mode
                     {
@@ -1939,7 +1986,9 @@ impl<D: DictSource> PicoTermApp<D> {
                                     terminal.enable_bell();
                                     *term = Some(terminal);
                                     *sync_skipped_bytes = total_bytes;
-                                    if !history_pending {
+                                    if history_pending {
+                                        preview.next_us = hal.now_us() + PREVIEW_PAUSE_US;
+                                    } else {
                                         *assembler = None;
                                     }
                                     if scrollback.is_none() {
@@ -1960,19 +2009,11 @@ impl<D: DictSource> PicoTermApp<D> {
                                     }
                                     *sync_skipped_bytes = total_bytes;
                                     *assembler = None;
+                                    self.need_full_redraw |= preview.screen.is_some();
+                                    *preview = Preview::default();
                                     self.ime_bar_dirty = true;
                                 }
-                                Ok(None) => {
-                                    if term.is_some() {
-                                        let now_bytes = asm.total_bytes();
-                                        if now_bytes / (32 * 1024)
-                                            != *sync_skipped_bytes / (32 * 1024)
-                                        {
-                                            *sync_skipped_bytes = now_bytes;
-                                            self.ime_bar_dirty = true;
-                                        }
-                                    }
-                                }
+                                Ok(None) => {}
                                 Err(err) => {
                                     let (live, peak) = memory_stats();
                                     let msg = match err {
@@ -2001,6 +2042,18 @@ impl<D: DictSource> PicoTermApp<D> {
                         }
                     }
                 }
+            }
+        }
+
+        // Most of the history does not even get here.
+        let dropped = hal.dropped_history();
+        if let AppMode::Terminal { assembler: Some(asm), term: Some(_), sync_skipped_bytes, .. } =
+            &mut self.mode
+        {
+            let bytes = asm.total_bytes() + dropped;
+            if bytes / (32 * 1024) != *sync_skipped_bytes / (32 * 1024) {
+                *sync_skipped_bytes = bytes;
+                self.ime_bar_dirty = true;
             }
         }
 
@@ -2055,7 +2108,9 @@ impl<D: DictSource> PicoTermApp<D> {
             return true;
         }
 
-        if let AppMode::Terminal { term: Some(term), .. } = &self.mode {
+        self.read_preview(hal, &pane_clone).await;
+        if let AppMode::Terminal { term: Some(term), preview, .. } = &self.mode {
+            let term = preview.screen.as_ref().unwrap_or(term);
             self.prediction.check(term, hal.now_us());
         }
 
@@ -2064,7 +2119,8 @@ impl<D: DictSource> PicoTermApp<D> {
         let mut redrew_bar = false;
         let draw_start = hal.now_us();
         let mut draw_error = None;
-        if let AppMode::Terminal { term: Some(term), .. } = &mut self.mode {
+        if let AppMode::Terminal { term: Some(term), preview, .. } = &mut self.mode {
+            let term = preview.screen.as_mut().unwrap_or(term);
             let full = self.need_full_redraw;
             if full
                 || (draw_start >= self.next_live_draw_us
@@ -2121,6 +2177,9 @@ pub mod tests {
         scrollback_segments_may_start_inside_a_character,
         output_bursts_are_drawn_in_few_frames_and_up_to_the_end,
         lost_output_is_replaced_by_a_snapshot,
+        screen_stays_current_while_history_arrives,
+        old_servers_show_the_snapshot_while_history_arrives,
+        preview_stays_within_heap_budget,
         heap_stays_within_budget,
         config_pages_let_other_tasks_run,
         settings_are_saved_when_leaving,
@@ -2251,6 +2310,8 @@ pub mod tests {
         news: Vec<RexNotification>,
         chimes: usize,
         network_lost: bool,
+        /// What the pane got on Rex.
+        typed: String,
     }
 
     /// Id of a Rex server.
@@ -2416,6 +2477,10 @@ pub mod tests {
                     let (data, eof) = self.read(offset, max_bytes);
                     Ok(serde_json::json!({"data": data, "eof": eof}))
                 }
+                "com.superlogical.terminal.write" => {
+                    self.typed.push_str(payload["args"]["data"].as_str().unwrap());
+                    Ok(Value::Null)
+                }
                 "session.bootstrap" => Ok(Value::Null),
                 "session.list" => {
                     Ok(serde_json::json!({"sessions": [{"session_id": "s", "label": "work"}]}))
@@ -2507,10 +2572,10 @@ pub mod tests {
     }
 
     fn row_text(app: &TestApp, y: u16) -> String {
-        let AppMode::Terminal { term: Some(term), .. } = &app.mode else {
+        let AppMode::Terminal { term: Some(term), preview, .. } = &app.mode else {
             panic!("no terminal");
         };
-        let screen = term.screen();
+        let screen = preview.screen.as_ref().unwrap_or(term).screen();
         let mut row = screen.row(y).unwrap();
         let text: String = core::iter::from_fn(|| row.next_cell()).map(|cell| cell.ch).collect();
         String::from(text.trim_end())
@@ -2542,6 +2607,7 @@ pub mod tests {
             news: Vec::new(),
             chimes: 0,
             network_lost: false,
+            typed: String::new(),
         }
     }
 
@@ -2648,6 +2714,7 @@ pub mod tests {
             scrollback: None,
             loading_idle_ticks: 0,
             sync_skipped_bytes: 0,
+            preview: Preview::default(),
         };
         let mut hal = test_hal(blob(board, [""]));
         let mut step = |hal: &mut BlobHal, full: bool| {
@@ -2713,6 +2780,7 @@ pub mod tests {
             scrollback: sb,
             loading_idle_ticks: 0,
             sync_skipped_bytes: 0,
+            preview: Preview::default(),
         };
         hal.snapshot_after_loss = Some(live("new").encode_snapshot(64 * 1024).unwrap());
 
@@ -2735,6 +2803,131 @@ pub mod tests {
         hal.output.push_back(b"\rX".to_vec());
         assert!(block_on(app.step(&mut hal)));
         assert_eq!(first_char(&app), 'X');
+    }
+
+    /// Opens a pane with `snapshot` and stops where its history would start. Returns the rest.
+    fn open_without_history<'a>(app: &mut TestApp, hal: &mut BlobHal, snapshot: &'a [u8]) -> &'a [u8] {
+        app.mode = AppMode::Terminal {
+            pane: test_pane(),
+            assembler: Some(SnapshotAssembler::new(
+                app.cfg.max_snapshot_bytes,
+                app.cfg.max_history_pages,
+                SNAPSHOT_PSRAM_AREA,
+            )),
+            term: None,
+            scrollback: None,
+            loading_idle_ticks: 0,
+            sync_skipped_bytes: 0,
+            preview: Preview::default(),
+        };
+        // Records have a tag, a length and a checksum before what they hold. READY is 5.
+        let mut end = 10;
+        loop {
+            let tag = snapshot[end];
+            let len = u32::from_le_bytes(snapshot[end + 2..end + 6].try_into().unwrap());
+            end += 10 + len as usize;
+            if tag == 5 {
+                break;
+            }
+        }
+        for chunk in snapshot[..end].chunks(4096) {
+            hal.output.push_back(chunk.to_vec());
+            assert!(block_on(app.step(hal)));
+        }
+        assert!(matches!(app.mode, AppMode::Terminal { assembler: Some(_), term: Some(_), .. }));
+        &snapshot[end..]
+    }
+
+    /// Steps until `us` have passed.
+    fn wait_us(app: &mut TestApp, hal: &mut BlobHal, us: u64) {
+        let end = hal.now_us() + us;
+        while hal.now_us() < end {
+            assert!(block_on(app.step(hal)));
+        }
+    }
+
+    fn snapshot_of(text: &str) -> Vec<u8> {
+        let mut term = Terminal::new(FontSize::Px8.cols(), FontSize::Px8.rows()).unwrap();
+        term.vt_write(text.as_bytes());
+        term.encode_snapshot(64 * 1024).unwrap()
+    }
+
+    fn screen_stays_current_while_history_arrives(board: &Board) {
+        let mut app = test_app();
+        let mut hal = test_hal(blob(board, ["\x1b[?1h$ ls\r\nfile\r\n$ \x1b[3;3H"]));
+        let snapshot = snapshot_of("$ ");
+        let rest = open_without_history(&mut app, &mut hal, &snapshot);
+        assert_eq!(row_text(&app, 0), "$");
+        wait_us(&mut app, &mut hal, PREVIEW_PAUSE_US + 10_000);
+        assert_eq!([0, 1, 2].map(|y| row_text(&app, y)), ["$ ls", "file", "$"]);
+        // On the display too, in the same colors as the terminal's own.
+        let shown = hal.display.pixels.clone();
+        app.need_full_redraw = true;
+        assert!(block_on(app.step(&mut hal)));
+        assert!(shown == hal.display.pixels, "the display is out of date");
+        let AppMode::Terminal { preview: Preview { screen: Some(screen), .. }, .. } = &app.mode else {
+            panic!("no preview");
+        };
+        let expected = backend::new_terminal(app.theme, FontSize::Px8).unwrap();
+        assert_eq!(screen.default_colors(), expected.default_colors());
+
+        // What is typed shows up soon, and nothing is left of the screen before. Keys follow the
+        // modes that the program has now.
+        hal.blob = blob(board, ["$ x\x1b[1;4H"]);
+        hal.keys.push_back(Key::Up);
+        assert!(block_on(app.step(&mut hal)));
+        assert_eq!(hal.typed, "\x1bOA");
+        wait_us(&mut app, &mut hal, PREVIEW_ECHO_US + 50_000);
+        assert_eq!([0, 1, 2].map(|y| row_text(&app, y)), ["$ x", "", ""]);
+
+        // The output that waited applies to the snapshot, not to what was shown meanwhile.
+        hal.output.push_back([rest, b"pwd\r\n/root"].concat());
+        wait_us(&mut app, &mut hal, 200_000);
+        let AppMode::Terminal { assembler: None, preview, .. } = &app.mode else {
+            panic!("still waiting for the history");
+        };
+        assert!(preview.screen.is_none());
+        assert_eq!([0, 1].map(|y| row_text(&app, y)), ["$ pwd", "/root"]);
+        let shown = hal.display.pixels.clone();
+        app.need_full_redraw = true;
+        assert!(block_on(app.step(&mut hal)));
+        assert!(shown == hal.display.pixels, "the display is out of date");
+    }
+
+    fn old_servers_show_the_snapshot_while_history_arrives(board: &Board) {
+        let mut app = test_app();
+        // They send the history when asked for the screen.
+        let mut hal = test_hal(blob(board, (0..3000).map(|i| format!("line {i}\r\n"))));
+        let snapshot = snapshot_of("$ ");
+        open_without_history(&mut app, &mut hal, &snapshot);
+        for _ in 0..3 {
+            wait_us(&mut app, &mut hal, PREVIEW_PAUSE_US);
+            hal.keys.push_back(Key::Char('x'));
+            assert_eq!([0, 1].map(|y| row_text(&app, y)), ["$", ""]);
+        }
+        assert!(matches!(&app.mode, AppMode::Terminal { preview, .. } if preview.next_us == u64::MAX));
+        assert_eq!(hal.typed, "xx");
+    }
+
+    fn preview_stays_within_heap_budget(board: &Board) {
+        let word = |i: usize| format!("\x1b[38;5;{};48;5;{}mwo", i % 256, i % 251);
+        let line = |y: usize| {
+            let end = if y + 1 < ROWS { "\x1b[0m\r\n" } else { "" };
+            (0..25).map(|x| word(x * 11 + y * 7)).collect::<String>() + end
+        };
+        let parts = core::iter::once(String::from("\x1b[?1049h")).chain((0..ROWS).map(line));
+        let mut hal = test_hal(blob(board, parts));
+        let mut app = test_app();
+        let start = (board.heap_use)().0;
+        (board.reset_heap_peak)();
+        open_without_history(&mut app, &mut hal, BOTH_SCREENS);
+        for _ in 0..3 {
+            wait_us(&mut app, &mut hal, PREVIEW_PAUSE_US);
+        }
+        let peak = (board.heap_use)().1 - start;
+        assert!(row_text(&app, ROWS as u16 - 1).starts_with("wowowo"));
+        assert!(!hal.reads.is_empty(), "it came in one piece");
+        assert!(peak <= PANE_HEAP_BUDGET, "{PANE_HEAP_BUDGET} bytes of heap allowed: {peak}");
     }
 
     /// Most of the firmware's 412 KiB heap that a pane may take. Each server connection needs
@@ -2765,6 +2958,7 @@ pub mod tests {
             scrollback: None,
             loading_idle_ticks: 0,
             sync_skipped_bytes: 0,
+            preview: Preview::default(),
         };
         let mut feed = |app: &mut TestApp, bytes: &[u8]| {
             hal.output.push_back(bytes.to_vec());
@@ -3053,6 +3247,7 @@ pub mod tests {
             scrollback: None,
             loading_idle_ticks: 0,
             sync_skipped_bytes: 0,
+            preview: Preview::default(),
         };
         let top = |app: &TestApp, hal: &mut BlobHal| {
             let AppMode::Terminal { scrollback: Some(sb), .. } = &app.mode else {

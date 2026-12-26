@@ -97,6 +97,7 @@ inout = { opt-level = 3 }
 sha2 = { opt-level = 3 }
 curve25519-dalek = { opt-level = 3 }
 sunset = { opt-level = 3 }
+miniz_oxide = { opt-level = 3 }
 sunset-async = { opt-level = 3 }
 smoltcp = { opt-level = 3 }
 embassy-net = { opt-level = 3 }

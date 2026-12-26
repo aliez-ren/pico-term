@@ -7,7 +7,7 @@ use pico_term_vt::{Rgb, Terminal};
 use crate::app::PlatformHal;
 use crate::config::{ServerKind, ThemeMode};
 use crate::font::FontSize;
-use crate::protocol::{PaneEntry, SessionNode};
+use crate::protocol::{PaneEntry, SessionNode, TerminalSetThemeArgs};
 use crate::scrollback::PsramScrollback;
 use crate::{herdr, rex};
 
@@ -93,6 +93,49 @@ pub(crate) async fn open_stream<H: PlatformHal>(
     match ServerKind::of_server_id(&pane.server_id) {
         ServerKind::Rex => rex::open_stream(hal, pane).await.map(|()| None),
         ServerKind::HerdrCore => herdr::open_stream(hal, pane, theme, font).await.map(Some),
+    }
+}
+
+/// Makes an empty terminal without history, of our size and colors.
+pub(crate) fn new_terminal(theme: ThemeMode, font: FontSize) -> Option<Terminal> {
+    let rgb = |hex: &str| {
+        let n = u32::from_str_radix(hex.rsplit('#').next()?, 16).ok()?;
+        Some(Rgb {
+            r: (n >> 16) as u8,
+            g: (n >> 8) as u8,
+            b: n as u8,
+        })
+    };
+    let colors = TerminalSetThemeArgs::for_mode(theme);
+    let mut palette = [Rgb::BLACK; 16];
+    for (to, hex) in palette.iter_mut().zip(colors.palette) {
+        *to = rgb(hex)?;
+    }
+    let mut term = Terminal::new(font.cols(), font.rows()).ok()?;
+    term.set_scrollback_limit(0).ok()?;
+    term.set_default_colors(
+        rgb(colors.foreground)?,
+        rgb(colors.background)?,
+        rgb(colors.cursor)?,
+        &palette,
+    )
+    .ok()?;
+    term.enable_bell();
+    Some(term)
+}
+
+/// Reads what is on the pane's screen into `screen`, without its output stream. Returns whether
+/// the server can do that. `screen` is `None` afterwards if it was not read.
+pub(crate) async fn read_screen<H: PlatformHal>(
+    hal: &mut H,
+    pane: &PaneEntry,
+    theme: ThemeMode,
+    font: FontSize,
+    screen: &mut Option<Terminal>,
+) -> Result<bool, ()> {
+    match ServerKind::of_server_id(&pane.server_id) {
+        ServerKind::Rex => rex::read_screen(hal, pane, theme, font, screen).await,
+        ServerKind::HerdrCore => Ok(false),
     }
 }
 

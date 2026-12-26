@@ -27,8 +27,10 @@ use pico_term_core::protocol::{
     RexNotification, ServerConnState, decode_control_incoming, decode_data_welcome,
     encode_control_hello, encode_control_request, encode_data_hello, parse_rex_notification,
 };
+use pico_term_core::rex_output::Inflater;
 use pico_term_core::ws::WsMessage;
 
+use crate::heap;
 use crate::herdr_client::serve_herdr_slot;
 use crate::net::{Dialer, Socket, alloc_zeroed_box, try_boxed};
 use crate::ssh::{
@@ -50,6 +52,9 @@ const STREAM_TCP_RX_BUF: usize = 8 * 1024;
 /// Terminal output held in SRAM during an RPC. Little builds up until the app's queue in PSRAM is
 /// full: the app empties `data_ch` into it faster than output arrives.
 const MAX_PENDING_DATA: usize = 8 * 1024;
+
+/// How long the app has to make room before output is dropped.
+const FULL_WAIT: Duration = Duration::from_millis(50);
 
 /// herdr-core sends at most 256 KiB of a stream that we did not say to have consumed. It hears of
 /// it in steps of this size.
@@ -132,6 +137,8 @@ pub struct ServerSlot {
     /// Terminal output was dropped. All of it is until the data stream is closed, as a new
     /// snapshot has to replace it.
     pub data_lost: Cell<bool>,
+    /// Bytes of history in the data stream that were dropped on arrival.
+    pub dropped_history: Cell<usize>,
     pub status: RefCell<SlotStatus>,
 }
 
@@ -144,6 +151,7 @@ impl ServerSlot {
             close_data_done: Signal::new(),
             data_ch: Channel::new(),
             data_lost: Cell::new(false),
+            dropped_history: Cell::new(0),
             status: RefCell::new(SlotStatus::empty()),
         }
     }
@@ -344,6 +352,25 @@ impl ServerPool {
     }
 }
 
+/// Heap that has to stay free for a pane and what else may need some while it is open.
+const PANE_HEAP: usize = 216 * 1024;
+
+/// For a compressed terminal stream, or `None` if the memory is needed for more important things.
+fn new_inflater() -> Option<Inflater> {
+    let free = heap::SIZE - heap::usage().0;
+    if free < Inflater::BYTES + PANE_HEAP { None } else { Inflater::new() }
+}
+
+/// Like `WsClient::try_pop_stream_event`, and tells the app of history that was dropped.
+fn pop_output<S: Read + Write>(
+    slot: &ServerSlot,
+    data_ws: &mut WsClient<S>,
+) -> Result<Option<WsMessage>, NetError> {
+    let event = data_ws.try_pop_stream_event();
+    slot.dropped_history.set(data_ws.dropped_history());
+    event
+}
+
 #[allow(async_fn_in_trait)]
 trait DataOpener {
     type Stream: Read + Write;
@@ -371,6 +398,7 @@ impl<'c> DataOpener for SshDataOpener<'_, 'c, '_> {
             96 * 1024,
             DATA_READ_BUF,
             (Instant::now().as_ticks() as u32) ^ 0x1357_9BDF,
+            new_inflater(),
         )
         .await
     }
@@ -400,6 +428,7 @@ impl DataOpener for TcpDataOpener {
             96 * 1024,
             DATA_READ_BUF,
             (Instant::now().as_ticks() as u32) ^ 0x1357_9BDF,
+            new_inflater(),
         )
         .await
     }
@@ -492,18 +521,41 @@ async fn exec_control_rpc<C: Read + Write, D: DataOpener>(
         // The app moves output from `data_ch` to PSRAM while it waits for this RPC, so
         // `pending_data` stays short.
         flush_pending_data(slot, pending_data);
-        let queued: usize = pending_data
+        let mut queued: usize = pending_data
             .iter()
             .map(|p| match p {
                 DataPoll::Chunk(c) => c.len(),
                 _ => 0,
             })
             .sum();
+        while queued < MAX_PENDING_DATA
+            && let Some(dws) = data_ws.as_mut()
+        {
+            match pop_output(slot, dws) {
+                Ok(Some(WsMessage::Ping(p))) => dws.send_pong(&p).await,
+                Ok(Some(WsMessage::Binary(_))) if slot.data_lost.get() => {}
+                Ok(Some(WsMessage::Binary(chunk))) => {
+                    queued += chunk.len();
+                    pending_data.push_back(DataPoll::Chunk(chunk));
+                }
+                Ok(Some(WsMessage::Close(_))) | Err(_) => {
+                    pending_data.push_back(DataPoll::Closed);
+                    *data_ws = None;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+            }
+        }
         let full = queued >= MAX_PENDING_DATA;
         let read_data = async {
             match data_ws.as_mut() {
-                // Over SSH, output left unread would block the response as well.
-                Some(dws) if !full || D::SHARES_TRANSPORT => dws.read_raw_into_decoder().await,
+                Some(dws) if !full => dws.read_raw_into_decoder().await,
+                // Over SSH, output left unread would block the response as well. But first the
+                // app gets a chance to make room.
+                Some(dws) if D::SHARES_TRANSPORT => {
+                    Timer::after(FULL_WAIT).await;
+                    dws.read_raw_into_decoder().await
+                }
                 _ => core::future::pending().await,
             }
         };
@@ -521,26 +573,11 @@ async fn exec_control_rpc<C: Read + Write, D: DataOpener>(
             Ok(Either3::First(Ok(_)) | Either3::Third(())) => {}
             Ok(Either3::First(Err(_))) => return Err(RpcError::ControlLost),
             Ok(Either3::Second(Ok(_))) => {
-                while let Some(dws) = data_ws.as_mut() {
-                    match dws.try_pop_stream_event() {
-                        Ok(Some(WsMessage::Ping(p))) => dws.send_pong(&p).await,
-                        Ok(Some(WsMessage::Binary(_))) if slot.data_lost.get() => {}
-                        // The app has to open the stream again, but that beats a stuck connection.
-                        Ok(Some(WsMessage::Binary(_))) if full => {
-                            pending_data.clear();
-                            slot.drain_data_channel();
-                            slot.data_lost.set(true);
-                        }
-                        Ok(Some(WsMessage::Binary(chunk))) => {
-                            pending_data.push_back(DataPoll::Chunk(chunk));
-                        }
-                        Ok(Some(WsMessage::Close(_))) | Err(_) => {
-                            pending_data.push_back(DataPoll::Closed);
-                            *data_ws = None;
-                        }
-                        Ok(Some(_)) => {}
-                        Ok(None) => break,
-                    }
+                // The app has to open the stream again, but that beats a stuck connection.
+                if full {
+                    pending_data.clear();
+                    slot.drain_data_channel();
+                    slot.data_lost.set(true);
                 }
             }
             Ok(Either3::Second(Err(_))) => {
@@ -650,6 +687,7 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
         pd.clear();
         slot.drain_data_channel();
         slot.data_lost.set(false);
+        slot.dropped_history.set(0);
         slot.status.borrow_mut().data_open = false;
         if let Some(mut ws) = dws.take() {
             ws.send_close().await;
@@ -666,7 +704,7 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
             && let Some(dws) = data_ws.as_mut()
         {
             while pending_data.len() < 4 {
-                match dws.try_pop_stream_event() {
+                match pop_output(slot, dws) {
                     Ok(Some(WsMessage::Ping(p))) => dws.send_pong(&p).await,
                     Ok(Some(WsMessage::Binary(_))) if slot.data_lost.get() => {}
                     Ok(Some(WsMessage::Binary(bytes))) => {
@@ -757,7 +795,7 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
             }
             Step::DataRead(Ok(_)) => {
                 if let Some(dws) = data_ws.as_mut() {
-                    while let Ok(Some(msg)) = dws.try_pop_stream_event() {
+                    while let Ok(Some(msg)) = pop_output(slot, dws) {
                         match msg {
                             WsMessage::Ping(p) => dws.send_pong(&p).await,
                             WsMessage::Binary(_) if slot.data_lost.get() => {}
@@ -817,7 +855,8 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
                 close_active_data(&mut data_ws, opener, &mut pending_data).await;
                 let res = open_data_stream_pumped(opener, &mut ctrl_ws, &ticket, slot).await;
                 match res {
-                    Ok(ws) => {
+                    Ok(mut ws) => {
+                        ws.start_rex_output();
                         data_ws = Some(ws);
                         slot.status.borrow_mut().data_open = true;
                         slot.open_data_resp.signal(Ok(()));
@@ -869,6 +908,7 @@ async fn run_server(
                         64 * 1024,
                         CTRL_READ_BUF,
                         (Instant::now().as_ticks() as u32) ^ (slot_idx as u32 * 0x9E37),
+                        None,
                     )
                     .await
                 };
@@ -945,6 +985,7 @@ async fn run_server(
                                     CTRL_READ_BUF,
                                     (Instant::now().as_ticks() as u32)
                                         ^ (slot_idx as u32 * 0x517C),
+                                    None,
                                 )
                                 .await
                                 {

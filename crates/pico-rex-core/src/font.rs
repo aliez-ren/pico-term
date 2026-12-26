@@ -245,10 +245,11 @@ pub fn is_powerline_sep(ch: char) -> bool {
 }
 
 /// Returns true for grid-aligned graphic glyphs (Box Drawing, Block Elements, Braille,
-/// Powerline & Powerline Extra separators `U+E0B0..=U+E0D7`, Miscellaneous Technical
+/// Powerline & Powerline Extra separators `U+E0B0..=U+E0D7`, Git Branch Drawing symbols
+/// `U+F5D0..=U+F60D` used by lazygit / vim-flog / Ghostty / Kitty, Miscellaneous Technical
 /// box/line/dentistry/bracket/scan-line pieces such as `⎿`, Dingbat vertical bars, and
 /// Legacy Computing block/box graphics) that must snap to the `FONT_CELL_W x FONT_LINE_H`
-/// terminal grid so borders, Powerline pills/arrows, trees, mascots, and charts align seamlessly.
+/// terminal grid so borders, git commit graphs, Powerline pills, trees, and charts align seamlessly.
 #[inline]
 pub fn is_grid_graphic(ch: char) -> bool {
     if is_powerline_sep(ch) {
@@ -266,6 +267,7 @@ pub fn is_grid_graphic(ch: char) -> bool {
             | 0x2500..=0x259F
             | 0x2758..=0x275A
             | 0x2800..=0x28FF
+            | 0xF5D0..=0xF60D
             | 0xFFE8
             | 0x1FB00..=0x1FB3B
             | 0x1FB70..=0x1FB92
@@ -278,6 +280,7 @@ pub fn is_grid_graphic(ch: char) -> bool {
 /// - Block Elements (`U+2580..=U+259F`, 32 chars)
 /// - Braille Patterns (`U+2800..=U+28FF`, 256 chars)
 /// - Powerline & Powerline Extra Separators (`U+E0B0..=U+E0D7`, exact native 4x8 & 5x10!)
+/// - Git Branch Drawing (`U+F5D0..=U+F60D`, 62 chars for lazygit / vim-flog, exact native 4x8 & 5x10!)
 /// - Extended Box/Line/Technical Drawing (`U+2308..=U+2310`, `U+2319`, `U+231C..=U+2321`,
 ///   `U+239B..=U+23CC` incl. `⎿`, `U+23D0`, `U+23E4`, `U+2758..=U+275A`, `U+FFE8`)
 /// - Symbols for Legacy Computing (`U+1FB00..=U+1FB3B`, `U+1FB70..=U+1FB92`, `U+1FB94..=U+1FBAF`)
@@ -298,6 +301,13 @@ fn procedural_grid(ch: char) -> Option<Glyph> {
         return Some(Glyph {
             advance: FONT_CELL_W as u8,
             rows: render_powerline_5x10(cp),
+        });
+    }
+    #[cfg(feature = "font-boutique9")]
+    if matches!(cp, 0xF5D0..=0xF60D) {
+        return Some(Glyph {
+            advance: FONT_CELL_W as u8,
+            rows: render_git_branch_5x10(cp),
         });
     }
     #[cfg(feature = "font-boutique9")]
@@ -325,6 +335,7 @@ fn procedural_grid(ch: char) -> Option<Glyph> {
         0xE0B0..=0xE0C8 | 0xE0CA | 0xE0CC..=0xE0D2 | 0xE0D4 | 0xE0D6..=0xE0D7 => {
             render_powerline_4x8(cp)
         }
+        0xF5D0..=0xF60D => render_git_branch_4x8(cp),
         0x2308..=0x2310
         | 0x2319
         | 0x231C..=0x2321
@@ -440,6 +451,225 @@ fn render_powerline_4x8(cp: u32) -> [u8; 8] {
         0xE0D7 => [0x30, 0x10, 0x00, 0x00, 0x00, 0x00, 0x10, 0x30], // 
         _ => [0; 8],
     }
+}
+
+/// Bitmasks shared by `4x8` and `5x10` Git Branch Drawing renderers (`U+F5D0..=U+F60D`).
+/// Spec: Kitty / Ghostty / rbong/flog-symbols / lazygit `commitGraphStyle: detailed`.
+const GB_HLINE: u8 = 0x01;
+const GB_VLINE: u8 = 0x02;
+const GB_ARC_BR: u8 = 0x04; // ╭ (bottom + right)
+const GB_ARC_BL: u8 = 0x08; // ╮ (bottom + left)
+const GB_ARC_TR: u8 = 0x10; // ╰ (top + right)
+const GB_ARC_TL: u8 = 0x20; // ╯ (top + left)
+
+/// Line & arc combinations for `U+F5D6..=U+F5ED` (24 glyphs).
+const GB_LINE_ARCS: [u8; 24] = [
+    GB_ARC_BR,                        // F5D6 ╭
+    GB_ARC_BL,                        // F5D7 ╮
+    GB_ARC_TR,                        // F5D8 ╰
+    GB_ARC_TL,                        // F5D9 ╯
+    GB_VLINE | GB_ARC_TR,             // F5DA
+    GB_VLINE | GB_ARC_BR,             // F5DB
+    GB_ARC_TR | GB_ARC_BR,            // F5DC
+    GB_VLINE | GB_ARC_TL,             // F5DD
+    GB_VLINE | GB_ARC_BL,             // F5DE
+    GB_ARC_TL | GB_ARC_BL,            // F5DF
+    GB_HLINE | GB_ARC_BL,             // F5E0
+    GB_HLINE | GB_ARC_BR,             // F5E1
+    GB_ARC_BR | GB_ARC_BL,            // F5E2
+    GB_HLINE | GB_ARC_TL,             // F5E3
+    GB_HLINE | GB_ARC_TR,             // F5E4
+    GB_ARC_TR | GB_ARC_TL,            // F5E5
+    GB_VLINE | GB_ARC_TL | GB_ARC_TR, // F5E6
+    GB_VLINE | GB_ARC_BL | GB_ARC_BR, // F5E7
+    GB_HLINE | GB_ARC_BL | GB_ARC_TL, // F5E8
+    GB_HLINE | GB_ARC_TR | GB_ARC_BR, // F5E9
+    GB_VLINE | GB_ARC_TL | GB_ARC_BR, // F5EA
+    GB_VLINE | GB_ARC_TR | GB_ARC_BL, // F5EB
+    GB_HLINE | GB_ARC_TL | GB_ARC_BR, // F5EC
+    GB_HLINE | GB_ARC_TR | GB_ARC_BL, // F5ED
+];
+
+/// Connected arm bitmasks (`bit0=up, bit1=right, bit2=down, bit3=left`) for the 16 filled/hollow
+/// commit circle pairs `U+F5EE..=U+F60D` (even = filled, odd = hollow).
+const GB_NODE_ARMS: [u8; 16] = [
+    0b0000, // F5EE/F5EF: isolated
+    0b0010, // F5F0/F5F1: R
+    0b1000, // F5F2/F5F3: L
+    0b1010, // F5F4/F5F5: L R
+    0b0100, // F5F6/F5F7: D
+    0b0001, // F5F8/F5F9: U
+    0b0101, // F5FA/F5FB: U D
+    0b0110, // F5FC/F5FD: R D
+    0b1100, // F5FE/F5FF: L D
+    0b0011, // F600/F601: U R
+    0b1001, // F602/F603: U L
+    0b0111, // F604/F605: U R D
+    0b1101, // F606/F607: U D L
+    0b1110, // F608/F609: R D L
+    0b1011, // F60A/F60B: U R L
+    0b1111, // F60C/F60D: U R D L
+];
+
+/// Renders Git Branch Drawing symbols (`U+F5D0..=U+F60D`) pixel-exact for `5x10`
+/// (`font-boutique9`, center `cx = 2` = `0x2000`, `cy = 4`, full 5x5 commit circles).
+#[cfg(feature = "font-boutique9")]
+fn render_git_branch_5x10(cp: u32) -> [u16; 10] {
+    let mut r = [0u16; 10];
+    match cp {
+        0xF5D0 => r[4] = 0xF800,
+        0xF5D1 => r.fill(0x2000),
+        0xF5D2 => r[4] = 0xD000, // fade right: ##.#.
+        0xF5D3 => r[4] = 0x5800, // fade left:  .#.##
+        0xF5D4 => {
+            for y in [0, 1, 2, 3, 4, 6, 8] {
+                r[y] = 0x2000;
+            }
+        }
+        0xF5D5 => {
+            for y in [1, 3, 5, 6, 7, 8, 9] {
+                r[y] = 0x2000;
+            }
+        }
+        0xF5D6..=0xF5ED => {
+            let m = GB_LINE_ARCS[(cp - 0xF5D6) as usize];
+            if (m & GB_HLINE) != 0 {
+                r[4] |= 0xF800;
+            }
+            if (m & GB_VLINE) != 0 {
+                for row in &mut r {
+                    *row |= 0x2000;
+                }
+            }
+            if (m & GB_ARC_BR) != 0 {
+                r[4] |= 0x1800;
+                for y in 5..10 {
+                    r[y] |= 0x2000;
+                }
+            }
+            if (m & GB_ARC_BL) != 0 {
+                r[4] |= 0xC000;
+                for y in 5..10 {
+                    r[y] |= 0x2000;
+                }
+            }
+            if (m & GB_ARC_TR) != 0 {
+                for y in 0..4 {
+                    r[y] |= 0x2000;
+                }
+                r[4] |= 0x1800;
+            }
+            if (m & GB_ARC_TL) != 0 {
+                for y in 0..4 {
+                    r[y] |= 0x2000;
+                }
+                r[4] |= 0xC000;
+            }
+        }
+        0xF5EE..=0xF60D => {
+            let off = (cp - 0xF5EE) as usize;
+            let filled = (off & 1) == 0;
+            let arms = GB_NODE_ARMS[off >> 1];
+            // Vertical stems aligned seamlessly with `│` at col 2 (`0x2000`)
+            if (arms & 0b0001) != 0 {
+                r[0] |= 0x2000;
+                r[1] |= 0x2000;
+            }
+            if (arms & 0b0100) != 0 {
+                r[7] |= 0x2000;
+                r[8] |= 0x2000;
+                r[9] |= 0x2000;
+            }
+            // Symmetric 5x5 circle centered at (cx=2, cy=4), touching left/right cell edges
+            let mid = if filled { 0xF800 } else { 0x8800 };
+            r[2] |= 0x7000;
+            r[3] |= mid;
+            r[4] |= mid;
+            r[5] |= mid;
+            r[6] |= 0x7000;
+        }
+        _ => {}
+    }
+    r
+}
+
+/// Renders Git Branch Drawing symbols (`U+F5D0..=U+F60D`) pixel-exact for `4x8`
+/// (`font-chill7`, center `cx = 1` = `0x40`, `cy = 3`, 4x4 commit circles).
+fn render_git_branch_4x8(cp: u32) -> [u8; 8] {
+    let mut r = [0u8; 8];
+    match cp {
+        0xF5D0 => r[3] = 0xF0,
+        0xF5D1 => r.fill(0x40),
+        0xF5D2 => r[3] = 0xA0, // fade right: #.#.
+        0xF5D3 => r[3] = 0x50, // fade left:  .#.#
+        0xF5D4 => {
+            for y in [0, 1, 2, 3, 5, 7] {
+                r[y] = 0x40;
+            }
+        }
+        0xF5D5 => {
+            for y in [0, 2, 4, 5, 6, 7] {
+                r[y] = 0x40;
+            }
+        }
+        0xF5D6..=0xF5ED => {
+            let m = GB_LINE_ARCS[(cp - 0xF5D6) as usize];
+            if (m & GB_HLINE) != 0 {
+                r[3] |= 0xF0;
+            }
+            if (m & GB_VLINE) != 0 {
+                for row in &mut r {
+                    *row |= 0x40;
+                }
+            }
+            if (m & GB_ARC_BR) != 0 {
+                r[3] |= 0x30;
+                for y in 4..8 {
+                    r[y] |= 0x40;
+                }
+            }
+            if (m & GB_ARC_BL) != 0 {
+                r[3] |= 0x80;
+                for y in 4..8 {
+                    r[y] |= 0x40;
+                }
+            }
+            if (m & GB_ARC_TR) != 0 {
+                for y in 0..3 {
+                    r[y] |= 0x40;
+                }
+                r[3] |= 0x30;
+            }
+            if (m & GB_ARC_TL) != 0 {
+                for y in 0..3 {
+                    r[y] |= 0x40;
+                }
+                r[3] |= 0x80;
+            }
+        }
+        0xF5EE..=0xF60D => {
+            let off = (cp - 0xF5EE) as usize;
+            let filled = (off & 1) == 0;
+            let arms = GB_NODE_ARMS[off >> 1];
+            // Vertical stems aligned seamlessly with `│` at col 1 (`0x40`)
+            if (arms & 0b0001) != 0 {
+                r[0] |= 0x40;
+                r[1] |= 0x40;
+            }
+            if (arms & 0b0100) != 0 {
+                r[6] |= 0x40;
+                r[7] |= 0x40;
+            }
+            // Round 4x4 circle spanning cols 0..3, rows 2..5
+            let mid = if filled { 0xF0 } else { 0x90 };
+            r[2] |= 0x60;
+            r[3] |= mid;
+            r[4] |= mid;
+            r[5] |= 0x60;
+        }
+        _ => {}
+    }
+    r
 }
 
 /// Renders all 32 Unicode Block Elements (`U+2580..=U+259F`) pixel-exact for a 4x8 cell.
@@ -970,7 +1200,7 @@ fn lookup_extra_symbol(ch: char) -> Option<Glyph> {
         '•' => (4, [0x00, 0x00, 0x60, 0x60, 0x00, 0x00, 0x00, 0x00]),
         '◦' => (4, [0x00, 0x00, 0xE0, 0xA0, 0xE0, 0x00, 0x00, 0x00]),
         '●' | '⏺' => (6, [0x00, 0x70, 0xF8, 0xF8, 0xF8, 0x70, 0x00, 0x00]),
-        '○' => (6, [0x00, 0x70, 0x88, 0x88, 0x88, 0x70, 0x00, 0x00]),
+        '○' | '◯' => (6, [0x00, 0x70, 0x88, 0x88, 0x88, 0x70, 0x00, 0x00]),
         '◉' | '◎' => (6, [0x00, 0x70, 0x88, 0xA8, 0x88, 0x70, 0x00, 0x00]),
         '◐' => (6, [0x00, 0x70, 0xE8, 0xE8, 0xE8, 0x70, 0x00, 0x00]),
         '◑' => (6, [0x00, 0x70, 0xB8, 0xB8, 0xB8, 0x70, 0x00, 0x00]),
@@ -1217,6 +1447,9 @@ mod tests {
             '\u{F07B}', '\u{F07C}', '\u{E5FF}', '\u{F408}', '\u{E725}', '\u{EA9C}',
             '\u{EBA2}', '\u{F073}', '\u{E285}', '\u{EAB6}',
             '\u{F126}', '\u{F017}', '\u{F120}', '\u{F179}', '\u{F313}',
+            // Git Branch Drawing (lazygit / vim-flog `U+F5D0..=U+F60D`) + classic `◯`
+            '◯', '\u{F5D0}', '\u{F5D1}', '\u{F5D2}', '\u{F5D6}', '\u{F5DA}',
+            '\u{F5EE}', '\u{F5EF}', '\u{F5FA}', '\u{F5FB}', '\u{F60C}', '\u{F60D}',
         ] {
             let g = lookup_terminal_glyph(ch, false);
             assert_ne!(g.rows, FALLBACK_GLYPH.rows, "missing glyph for {ch:?}");
@@ -1238,6 +1471,7 @@ mod tests {
         // Grid graphics must stay strictly in sync with procedural_grid and advance=FONT_CELL_W
         for cp in (0x2300u32..=0x28FF)
             .chain(0xE0B0..=0xE0DF)
+            .chain(0xF5C0..=0xF61F)
             .chain(0xFFE0..=0xFFEF)
             .chain(0x1FB00..=0x1FBBF)
         {
@@ -1253,6 +1487,9 @@ mod tests {
                         g.advance, FONT_CELL_W as u8,
                         "expected {FONT_CELL_W}px grid advance at U+{cp:04X}"
                     );
+                    if cp != 0x2800 {
+                        assert_ne!(g.rows, [0; FONT_LINE_H], "blank grid glyph at U+{cp:04X}");
+                    }
                 }
             }
         }

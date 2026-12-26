@@ -86,6 +86,9 @@ pub trait PlatformHal {
         None
     }
 
+    /// Plays a short, non-blocking terminal BEL (`0x07`) audio beep (PicoCalc PWM speaker / host alert).
+    fn beep(&mut self) {}
+
     /// Calls a `rex.control.v1` JSON RPC method on `server_id` and awaits its response payload.
     async fn control_rpc_raw(
         &mut self,
@@ -1812,6 +1815,7 @@ impl<D: DictSource> PicoRexApp<D> {
         // 2. Drain available `/api/data` binary chunks (even while viewing scrollback!)
         let mut close_reason: Option<String> = None;
         let mut got_chunk = false;
+        let mut bell_rang = false;
         let max_chunks = if matches!(self.mode, AppMode::Terminal { assembler: Some(_), .. }) {
             64
         } else {
@@ -1871,6 +1875,9 @@ impl<D: DictSource> PicoRexApp<D> {
                                     if !tail_vt.is_empty() {
                                         terminal.vt_write(&tail_vt);
                                     }
+                                    // Arm BEL callback only after snapshot + tail catch-up so
+                                    // opening a pane never replays stale bells.
+                                    terminal.enable_bell();
                                     *term = Some(terminal);
                                     *sync_skipped_bytes = total_bytes;
                                     if !history_pending {
@@ -1887,6 +1894,9 @@ impl<D: DictSource> PicoRexApp<D> {
                                     if let Some(t) = term.as_mut() {
                                         if !tail_vt.is_empty() {
                                             t.vt_write(&tail_vt);
+                                            if t.take_bell() {
+                                                bell_rang = true;
+                                            }
                                         }
                                     }
                                     *sync_skipped_bytes = total_bytes;
@@ -1935,10 +1945,17 @@ impl<D: DictSource> PicoRexApp<D> {
                             }
                         } else if let Some(t) = term.as_mut() {
                             t.vt_write(&bytes);
+                            if t.take_bell() {
+                                bell_rang = true;
+                            }
                         }
                     }
                 }
             }
+        }
+
+        if bell_rang {
+            hal.beep();
         }
 
         // Watchdog: if `/api/data` stays completely silent while waiting for `TAG_READY`,

@@ -14,6 +14,7 @@
 
 extern crate alloc;
 
+mod audio;
 mod display;
 mod keyboard;
 mod psram;
@@ -231,6 +232,10 @@ impl<'a, 'b> PlatformHal for OfflineConfigHal<'a, 'b> {
         self.hw.kbd.battery_pct().await
     }
 
+    fn beep(&mut self) {
+        audio::trigger_beep();
+    }
+
     async fn control_rpc_raw(
         &mut self,
         _server_id: &str,
@@ -373,6 +378,10 @@ impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
 
     async fn battery_pct(&mut self) -> Option<u8> {
         self.hw.kbd.battery_pct().await
+    }
+
+    fn beep(&mut self) {
+        audio::trigger_beep();
     }
 
     async fn control_rpc_raw(
@@ -624,11 +633,13 @@ async fn main(spawner: Spawner) {
         boot_renderer.draw_status_bar(&mut display, "Init I2C + PSRAM + SD...", "libghostty-vt");
     }
 
-    // 2. Initialize STM32 I2C1 keyboard & backlight
+    // 2. Initialize STM32 I2C1 keyboard & backlight, and spawn PicoCalc PWM speaker task
     let i2c = I2c::new_async(p.I2C1, p.PIN_7, p.PIN_6, Irqs, PicoCalcKeyboard::i2c_config());
     let mut kbd = PicoCalcKeyboard::new(i2c);
     kbd.set_lcd_backlight(180).await;
     kbd.set_kbd_backlight(40).await;
+    spawner
+        .spawn(audio::audio_task(p.PWM_SLICE5, p.PIN_26, p.PIN_27).unwrap());
 
     // 3. Initialize PicoCalc 8 MB PIO1 PSRAM (APS6404L)
     let pio1 = Pio::new(p.PIO1, Irqs);

@@ -8,7 +8,10 @@ pub mod allocator;
 pub mod ffi;
 mod shims;
 
+use alloc::boxed::Box;
+use core::ffi::c_void;
 use core::ptr;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 pub use allocator::{memory_stats, reset_peak_memory};
 
@@ -113,9 +116,18 @@ pub struct CellInfo {
     pub invisible: bool,
 }
 
+unsafe extern "C" fn on_terminal_bell(_terminal: ffi::GhosttyTerminal, userdata: *mut c_void) {
+    if !userdata.is_null() {
+        let flag = unsafe { &*(userdata as *const AtomicBool) };
+        flag.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Owned `GhosttyTerminal` backed by Rust's global allocator.
 pub struct Terminal {
     raw: ffi::GhosttyTerminal,
+    /// Heap-pinned bell flag so `GHOSTTY_TERMINAL_OPT_USERDATA` stays valid across moves.
+    bell_pending: Box<AtomicBool>,
 }
 
 impl Terminal {
@@ -124,7 +136,10 @@ impl Terminal {
         VtError::check(unsafe {
             ffi::ghostty_terminal_new(&allocator::RUST_ALLOCATOR, &mut raw, cols, rows)
         })?;
-        Ok(Self { raw })
+        Ok(Self {
+            raw,
+            bell_pending: Box::new(AtomicBool::new(false)),
+        })
     }
 
     /// Restores a terminal from a `GHOSTSNP` binary snapshot.
@@ -161,7 +176,10 @@ impl Terminal {
 
         let mut term_raw: ffi::GhosttyTerminal = ptr::null_mut();
         VtError::check(unsafe { ffi::ghostty_snapshot_decoder_ready(decoder, &mut term_raw) })?;
-        let terminal = Self { raw: term_raw };
+        let terminal = Self {
+            raw: term_raw,
+            bell_pending: Box::new(AtomicBool::new(false)),
+        };
 
         let mut pages_decoded = 0usize;
         loop {
@@ -188,6 +206,33 @@ impl Terminal {
         };
 
         Ok((terminal, consumed))
+    }
+
+    /// Registers the `libghostty-vt` BEL (`0x07`) callback so live terminal bells
+    /// (excluding OSC terminators like `\x1b]0;title\x07`) can be polled via [`Self::take_bell`].
+    pub fn enable_bell(&mut self) {
+        self.bell_pending.store(false, Ordering::Relaxed);
+        let userdata: *const AtomicBool = &*self.bell_pending;
+        let bell_fn: ffi::GhosttyTerminalBellFn = on_terminal_bell;
+        unsafe {
+            let _ = ffi::ghostty_terminal_set(
+                self.raw,
+                ffi::GHOSTTY_TERMINAL_OPT_USERDATA,
+                userdata.cast(),
+            );
+            let _ = ffi::ghostty_terminal_set(
+                self.raw,
+                ffi::GHOSTTY_TERMINAL_OPT_BELL,
+                bell_fn as *const c_void,
+            );
+        }
+    }
+
+    /// Returns `true` if one or more BEL (`0x07`) events fired since the last check,
+    /// resetting the latched flag.
+    #[inline]
+    pub fn take_bell(&self) -> bool {
+        self.bell_pending.swap(false, Ordering::Relaxed)
     }
 
     pub fn vt_write(&mut self, data: &[u8]) {
@@ -228,7 +273,19 @@ impl Terminal {
 impl Drop for Terminal {
     fn drop(&mut self) {
         if !self.raw.is_null() {
-            unsafe { ffi::ghostty_terminal_free(self.raw) };
+            unsafe {
+                let _ = ffi::ghostty_terminal_set(
+                    self.raw,
+                    ffi::GHOSTTY_TERMINAL_OPT_BELL,
+                    ptr::null(),
+                );
+                let _ = ffi::ghostty_terminal_set(
+                    self.raw,
+                    ffi::GHOSTTY_TERMINAL_OPT_USERDATA,
+                    ptr::null(),
+                );
+                ffi::ghostty_terminal_free(self.raw);
+            }
             self.raw = ptr::null_mut();
         }
     }
@@ -609,5 +666,21 @@ mod tests {
             drop(t);
             assert_eq!(memory_stats().0, 0, "cycle leaked libghostty-vt memory");
         }
+    }
+
+    #[test]
+    fn terminal_bell_triggers_on_bel_and_ignores_osc_terminator() {
+        let mut term = Terminal::new(80, 24).expect("create terminal");
+        term.enable_bell();
+        assert!(!term.take_bell());
+
+        // OSC window title terminated by BEL (0x07) must NOT trigger an audible bell.
+        term.vt_write(b"\x1b]0;pico-rex title\x07hello");
+        assert!(!term.take_bell(), "OSC terminator should not ring bell");
+
+        // Standalone BEL (0x07) MUST trigger the bell and clear once consumed.
+        term.vt_write(b"ping\x07");
+        assert!(term.take_bell(), "standalone BEL should ring bell");
+        assert!(!term.take_bell(), "bell flag should reset after take_bell");
     }
 }

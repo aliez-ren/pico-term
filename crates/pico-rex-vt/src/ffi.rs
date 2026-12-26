@@ -139,6 +139,14 @@ pub const GHOSTTY_CURSOR_STYLE_BLOCK: GhosttyCursorStyle = 1;
 pub const GHOSTTY_CURSOR_STYLE_UNDERLINE: GhosttyCursorStyle = 2;
 pub const GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW: GhosttyCursorStyle = 3;
 
+// Terminal options & callbacks
+pub type GhosttyTerminalOption = c_int;
+pub const GHOSTTY_TERMINAL_OPT_USERDATA: GhosttyTerminalOption = 1;
+pub const GHOSTTY_TERMINAL_OPT_BELL: GhosttyTerminalOption = 3;
+
+pub type GhosttyTerminalBellFn =
+    unsafe extern "C" fn(terminal: GhosttyTerminal, userdata: *mut c_void);
+
 // Terminal scroll viewport
 pub type GhosttyTerminalScrollViewportTag = c_int;
 pub const GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP: GhosttyTerminalScrollViewportTag = 0;
@@ -175,6 +183,11 @@ unsafe extern "C" {
         rows: u16,
     ) -> GhosttyResult;
     pub fn ghostty_terminal_free(terminal: GhosttyTerminal);
+    pub fn ghostty_terminal_set(
+        terminal: GhosttyTerminal,
+        option: GhosttyTerminalOption,
+        value: *const c_void,
+    ) -> GhosttyResult;
     pub fn ghostty_terminal_reset(terminal: GhosttyTerminal);
     pub fn ghostty_terminal_resize(
         terminal: GhosttyTerminal,

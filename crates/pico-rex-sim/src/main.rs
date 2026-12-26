@@ -1185,6 +1185,16 @@ impl PlatformHal for SimHal {
     type Display = SimDisplay;
     type Psram = SharedMockPsram;
 
+    fn beep(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            unsafe extern "C" {
+                fn NSBeep();
+            }
+            unsafe { NSBeep() };
+        }
+    }
+
     fn display_mut(&mut self) -> &mut Self::Display {
         &mut self.display
     }

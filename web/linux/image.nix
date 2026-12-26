@@ -107,6 +107,8 @@ stdenv.mkDerivation {
     cp ${./init} root/init
     cp ${./ctl.sh} root/lib/ctl.sh
     cp ${./session.sh} root/lib/session.sh
+    cp ${./scene.lua} root/lib/scene.lua
+    ${programs.lua} ${./donut.lua} ${./scene.lua} >root/lib/donut-frames.lua
     cp -r ${./root}/. root/root/
     # There is no turning this computer back on.
     for name in reboot poweroff halt; do

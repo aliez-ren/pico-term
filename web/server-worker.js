@@ -2,7 +2,7 @@
 "use strict";
 importScripts("libv86.js", "vt.js", "demo-server.js");
 
-const TTYS = 4; // hvc0 to hvc3, which v86 has
+const TTYS = 8; // hvc0 to hvc7: package.nix gives v86 that many
 
 async function load(url) {
   const r = await fetch(url);
@@ -46,7 +46,8 @@ class Linux {
     }
   }
 
-  open(tty, cols, rows) { this.ready.then(() => this.control(`open ${tty} ${cols} ${rows}`)); }
+  open(tty, cols, rows, program = "") { this.ready.then(() => this.control(`open ${tty} ${cols} ${rows} ${program}`)); }
+  seen(tty, on) { this.ready.then(() => this.control(`seen ${tty} ${on ? 1 : 0}`)); }
   // Not with the console's own resize message: v86 and Linux disagree on which number is first.
   resize(tty, cols, rows) { this.ready.then(() => this.control(`size ${tty} ${cols} ${rows}`)); }
   input(tty, bytes) { this.pc.bus.send(`virtio-console${tty}-input-bytes`, bytes); }

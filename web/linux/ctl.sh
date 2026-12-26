@@ -1,6 +1,7 @@
-# Runs on ttyS0, where the page's server asks for shells on hvc0 to hvc3:
-#   open N COLS ROWS   ->  @exit N        once the shell there has exited
+# Runs on ttyS0, where the page's server asks for shells on hvc0 to hvc7:
+#   open N COLS ROWS [PROGRAM]   ->  @exit N   once the shell there has exited
 #   size N COLS ROWS
+#   seen N 0|1         whether a client shows it, for programs that only draw
 #   info N             ->  @info N PID COMMAND DIRECTORY
 exec 2>/dev/null
 stty -echo
@@ -18,16 +19,17 @@ others() {
 }
 
 echo "@ready"
-while read -r cmd n cols rows; do
+while read -r cmd n cols rows program; do
   case $cmd in
   open)
     (
-      setsid sh /lib/session.sh "$n" "$cols" "$rows"
+      setsid sh /lib/session.sh "$n" "$cols" "$rows" "$program"
       kill -9 $(others "$(cat /run/shell$n)")
       echo "@exit $n"
     ) &
     ;;
   size) stty -F /dev/hvc$n cols "$cols" rows "$rows" ;;
+  seen) if [ "$cols" = 1 ]; then : >/run/seen$n; else rm -f /run/seen$n; fi ;;
   info)
     pid=$(cat /run/shell$n)
     set -- $(sed 's/^.*) //' /proc/$pid/stat)

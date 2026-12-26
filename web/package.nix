@@ -75,6 +75,11 @@ runCommand "pico-rex-web" { passthru = { inherit linux sim vt chassis; }; } ''
   tar xzf ${v86} -C v86 --strip-components=1
   tar xzOf ${libghostty-vt.src} libghostty-vt-${libghostty-vt.version}/LICENSE >ghostty.txt
   cp v86/build/{libv86.js,v86.wasm} $out/
+  # As many terminals as TTYS in server-worker.js, and room for the messages that set them up:
+  # when some are lost, the terminals get mixed up.
+  substituteInPlace $out/libv86.js \
+    --replace-fail "this.cols=80;this.ports=4;" "this.cols=80;this.ports=8;" \
+    --replace-fail "{size_supported:16,notify_offset:2}" "{size_supported:64,notify_offset:2}"
   cp ${bios "seabios.bin" "sha256-c+PzWRAuOpmCw1/OmOt80I8YMDrH8bpuv75s3BwkTZg="} $out/seabios.bin
   cp ${bios "vgabios.bin" "sha256-pLwNgMw8oCjHPa+o/uOWuNBUzofr2Kv70xsGtDdgeIA="} $out/vgabios.bin
 

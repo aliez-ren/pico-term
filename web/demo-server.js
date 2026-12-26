@@ -44,37 +44,44 @@
       this.blobs = new Map();
       this.next = 1;
       this.seq = 1;
-      this.addSession("demo", ["shell", "playground"]);
+      this.addSession("demo", [["shell", ["shell"]], ["show", ["rex", "rain", "donut", "stars"]]]);
     }
 
     id(kind) { return `${kind}:${(this.next++).toString(16).padStart(8, "0")}`; }
 
-    addSession(label, titles) {
+    // windows: [label, [pane, ...]]. A pane is a shell, or starts with the program of its name.
+    addSession(label, windows) {
       const session = { id: this.id("session"), label, windows: [] };
-      for (const title of titles) {
-        const id = this.id("block");
-        const tty = Array.from({ length: this.ttys }, (_, i) => i).find((i) => !this.blockOn(i));
-        const block = { id, session, title, tty };
-        block.term = new VtTerminal(this.vt, 80, 39, {
-          reply: (bytes) => this.linux.input(tty, bytes),
-          notify: (title, body) => this.notify(block, title, body),
-        });
-        this.blocks.set(id, block);
-        this.linux.open(tty, 80, 39);
-        session.windows.push({ id: this.id("window"), title, block: id });
+      for (const [title, panes] of windows) {
+        const blocks = panes.map((name) => this.addBlock(session, name));
+        session.windows.push({ id: this.id("window"), title, blocks });
       }
       this.sessions.push(session);
       return session;
     }
 
+    addBlock(session, title) {
+      const id = this.id("block");
+      const tty = Array.from({ length: this.ttys }, (_, i) => i).find((i) => !this.blockOn(i));
+      const block = { id, session, title, tty };
+      block.term = new VtTerminal(this.vt, 80, 39, {
+        reply: (bytes) => this.linux.input(tty, bytes),
+        notify: (title, body) => this.notify(block, title, body),
+      });
+      this.blocks.set(id, block);
+      this.linux.open(tty, 80, 39, title === "shell" ? "" : title);
+      return id;
+    }
+
     blockOn(tty) { return [...this.blocks.values()].find((b) => b.tty === tty); }
 
-    // A shell exited: its window goes, with the session if that was the last one. The client
+    // A shell exited: its pane goes, with the window and the session if that was the last one. The client
     // learns it from the end of the data stream, and an event has it read the sessions again.
     remove({ id: block, session, term }) {
       this.blocks.delete(block);
       term.free();
-      session.windows = session.windows.filter((w) => w.block !== block);
+      for (const w of session.windows) w.blocks = w.blocks.filter((b) => b !== block);
+      session.windows = session.windows.filter((w) => w.blocks.length);
       if (!session.windows.length) this.sessions = this.sessions.filter((s) => s !== session);
       for (const c of [...this.conns.values()]) {
         if (c.block !== block) continue;
@@ -90,19 +97,35 @@
       for (const c of this.conns.values()) if (c.kind === "control") this.json(c, { type: "event", seq: this.seq++, payload });
     }
 
+    // Halves of halves: four panes are two by two.
+    layout(id, blocks, across) {
+      if (blocks.length === 1) return { block_id: blocks[0] };
+      const half = Math.ceil(blocks.length / 2);
+      return { split: { split_id: `${id}:${blocks[0]}`, direction: across ? "horizontal" : "vertical",
+        before: this.layout(id, blocks.slice(0, half), !across), after: this.layout(id, blocks.slice(half), !across) } };
+    }
+
     view(s) {
       return { view: {
         session_id: s.id, label: s.label, active_window_id: s.windows[0].id,
         windows: s.windows.map((w) => ({
-          window_id: w.id, label: w.title, focused_block_id: w.block,
-          layers: [{ layer_id: `${w.id}:layer`, kind: "tiled", layout: { block_id: w.block },
-            blocks: [{ block_id: w.block, creator_name: TERMINAL, flavor: `${TERMINAL}.shell`, title: w.title }] }],
+          window_id: w.id, label: w.title, focused_block_id: w.blocks[0],
+          layers: [{ layer_id: `${w.id}:layer`, kind: "tiled", layout: this.layout(w.id, w.blocks, true),
+            blocks: w.blocks.map((id) => ({ block_id: id, creator_name: TERMINAL, flavor: `${TERMINAL}.shell`, title: this.blocks.get(id).title })) }],
         })),
       } };
     }
 
     open(fd) { this.conns.set(fd, { fd, buf: new Uint8Array(0), kind: null, block: null, sent: 0, taken: 0 }); }
-    closed(fd) { this.conns.delete(fd); this.pace(); }
+    closed(fd) { this.conns.delete(fd); this.pace(); this.watch(); }
+
+    // Tells the PC which terminals a client shows.
+    watch() {
+      for (const b of this.blocks.values()) {
+        const seen = [...this.conns.values()].some((c) => c.block === b.id);
+        if (seen !== !!b.seen) this.linux.seen(b.tty, b.seen = seen);
+      }
+    }
 
     // The client has read total bytes of the connection so far.
     taken(fd, total) {
@@ -149,7 +172,7 @@
       const payload = b.slice(at + 4, at + 4 + n).map((v, i) => v ^ b[at + (i & 3)]);
       const op = b[0] & 15;
       c.buf = b.slice(at + 4 + n);
-      if (op === 8) { this.sendRaw(c.fd, frame(8, payload)); this.closeRaw(c.fd); this.conns.delete(c.fd); return false; }
+      if (op === 8) { this.sendRaw(c.fd, frame(8, payload)); this.closeRaw(c.fd); this.conns.delete(c.fd); this.watch(); return false; }
       if (op === 9) this.sendRaw(c.fd, frame(10, payload));
       else if (op === 1) this.control(c, JSON.parse(dec.decode(payload)));
       else if (op === 2) this.hello(c, payload);
@@ -185,7 +208,7 @@
       }
       case "session.create": {
         if (this.blocks.size >= this.ttys) throw new Error(`the demo stops at ${this.ttys} terminals`);
-        return { session_id: this.addSession(`shell ${++this.created}`, ["shell"]).id };
+        return { session_id: this.addSession(`shell ${++this.created}`, [["shell", ["shell"]]]).id };
       }
       case "client.list": return { clients: [] };
       case "data.connect": {
@@ -245,6 +268,7 @@
       welcome[24] = 1;
       this.sendRaw(c.fd, frame(2, welcome));
       c.block = block;
+      this.watch();
       this.stream(c, this.blocks.get(block).term.snapshot());
     }
 

@@ -6,24 +6,19 @@
 //! scrollback history records until `FINISH` (`tag == 6`) with zero heap allocation—
 //! allowing arbitrarily large server scrollback histories to open cleanly on 520 KiB SRAM.
 //! Large PAGE records before `READY` go through PSRAM (see [`crate::page_trim`]).
-//! Images are listed before `READY` and have their pixels after it. Both go to [`Images`].
 
 use alloc::vec::Vec;
 use pico_term_vt::{Terminal, VtError};
 
-use crate::images::Images;
 use crate::page_trim::PageSpill;
 use crate::psram::PsramStore;
 
 pub(crate) const ENVELOPE: &[u8; 10] = b"GHOSTSNP\x01\x00";
 pub(crate) const RECORD_HEADER_LEN: usize = 10;
 const TAG_TERMINAL: u16 = 1;
-const TAG_SCREEN: u16 = 2;
 pub(crate) const TAG_PAGE: u16 = 3;
 pub(crate) const TAG_READY: u16 = 5;
 pub(crate) const TAG_FINISH: u16 = 6;
-const TAG_IMAGE_LIST: u16 = 8;
-pub(crate) const TAG_IMAGE_PIXELS: u16 = 9;
 
 /// PAGE payloads up to this size are decoded from SRAM as they are.
 const SPILL_MIN_BYTES: usize = 16 * 1024;
@@ -140,10 +135,6 @@ enum Phase {
         pages: Vec<StoredPage>,
         /// Rows of the active area, from the TERMINAL record.
         rows: u16,
-        /// Rows of each page of the last screen, before any were left out.
-        page_rows: Vec<u16>,
-        /// Bytes of a list of images that have not arrived.
-        list_left: usize,
     },
     /// Viewport already decoded and handed to the caller at `TAG_READY`; skipping
     /// history records in-place with zero heap allocation until `TAG_FINISH` completes.
@@ -152,8 +143,6 @@ enum Phase {
         hdr_len: usize,
         skip_body: usize,
         finish_seen: bool,
-        /// The record has the pixels of an image.
-        is_image: bool,
         total_bytes: usize,
     },
 }
@@ -180,8 +169,6 @@ impl SnapshotAssembler {
                 spill: None,
                 pages: Vec::new(),
                 rows: 0,
-                page_rows: Vec::new(),
-                list_left: 0,
             },
             max_bytes,
             max_history_pages,
@@ -211,7 +198,6 @@ impl SnapshotAssembler {
     pub fn push<P: PsramStore>(
         &mut self,
         psram: &mut P,
-        images: &mut Images,
         mut chunk: &[u8],
     ) -> Result<Option<SnapshotEvent>, SnapshotError> {
         let viewport_only = self.max_history_pages == Some(0);
@@ -221,11 +207,9 @@ impl SnapshotAssembler {
             spill,
             pages,
             rows,
-            page_rows,
-            list_left,
         } = &mut self.phase
         else {
-            return self.skip_to_finish(psram, images, chunk);
+            return self.skip_to_finish(chunk);
         };
 
         loop {
@@ -238,9 +222,6 @@ impl SnapshotAssembler {
                 if !page.is_complete() {
                     return Ok(None);
                 }
-                let mut page_header = [0; 4];
-                psram.read(spill_start + RECORD_HEADER_LEN, &mut page_header);
-                page_rows.push(u16::from_le_bytes([page_header[2], page_header[3]]));
                 if let Some(page) = spill.take() {
                     pages
                         .try_reserve_exact(1)
@@ -252,16 +233,6 @@ impl SnapshotAssembler {
                     });
                 }
                 continue;
-            }
-
-            if *list_left > 0 {
-                let (now, rest) = chunk.split_at(chunk.len().min(*list_left));
-                images.push_list(now, page_rows, *rows);
-                *list_left -= now.len();
-                chunk = rest;
-                if chunk.is_empty() {
-                    return Ok(None);
-                }
             }
 
             if *scan == 0 {
@@ -295,14 +266,6 @@ impl SnapshotAssembler {
                 continue;
             }
 
-            // The terminal does without it, and it can have a large image that is not complete.
-            if viewport_only && tag == TAG_IMAGE_LIST {
-                buf.truncate(*scan);
-                images.start_list();
-                *list_left = len;
-                continue;
-            }
-
             if len > self.max_bytes.saturating_sub(body) {
                 return Err(SnapshotError::TooLarge);
             }
@@ -311,16 +274,12 @@ impl SnapshotAssembler {
                 return Ok(None);
             }
             *scan = end;
-            match tag {
-                TAG_TERMINAL if len >= 4 => *rows = u16::from_le_bytes([buf[body + 2], buf[body + 3]]),
-                TAG_SCREEN => page_rows.clear(),
-                TAG_PAGE if len >= 4 => page_rows.push(u16::from_le_bytes([buf[body + 2], buf[body + 3]])),
-                _ => {}
+            if tag == TAG_TERMINAL && len >= 4 {
+                *rows = u16::from_le_bytes([buf[body + 2], buf[body + 3]]);
             }
 
             if viewport_only && tag == TAG_READY {
                 let terminal = decode_viewport(psram, buf, pages).map_err(SnapshotError::Vt)?;
-                images.background = terminal.default_colors().1;
                 let total_bytes = end + pages.iter().map(|page| page.len).sum::<usize>();
                 // Drops `buf` before skipping history records!
                 self.phase = Phase::SkippingToFinish {
@@ -328,10 +287,9 @@ impl SnapshotAssembler {
                     hdr_len: 0,
                     skip_body: 0,
                     finish_seen: false,
-                    is_image: false,
                     total_bytes,
                 };
-                let (tail_vt, history_pending) = match self.skip_to_finish(psram, images, chunk)? {
+                let (tail_vt, history_pending) = match self.skip_to_finish(chunk)? {
                     Some(SnapshotEvent::Finished { tail_vt, .. }) => (tail_vt, false),
                     _ => (Vec::new(), true),
                 };
@@ -358,18 +316,12 @@ impl SnapshotAssembler {
         }
     }
 
-    fn skip_to_finish<P: PsramStore>(
-        &mut self,
-        psram: &mut P,
-        images: &mut Images,
-        mut slice: &[u8],
-    ) -> Result<Option<SnapshotEvent>, SnapshotError> {
+    fn skip_to_finish(&mut self, mut slice: &[u8]) -> Result<Option<SnapshotEvent>, SnapshotError> {
         let Phase::SkippingToFinish {
             hdr,
             hdr_len,
             skip_body,
             finish_seen,
-            is_image,
             total_bytes,
         } = &mut self.phase
         else {
@@ -381,15 +333,9 @@ impl SnapshotAssembler {
                 let take = slice.len().min(*skip_body);
                 *skip_body -= take;
                 *total_bytes += take;
-                if *is_image {
-                    images.push_payload(psram, &slice[..take]);
-                }
                 slice = &slice[take..];
                 if *skip_body > 0 {
                     return Ok(None);
-                }
-                if core::mem::take(is_image) {
-                    images.finish_payload();
                 }
                 if *finish_seen {
                     return Ok(Some(SnapshotEvent::Finished {
@@ -416,10 +362,6 @@ impl SnapshotAssembler {
                 *hdr_len = 0;
                 *skip_body = len;
                 *finish_seen = tag == TAG_FINISH;
-                *is_image = tag == TAG_IMAGE_PIXELS;
-                if *is_image {
-                    images.start_payload();
-                }
                 if *finish_seen && *skip_body == 0 {
                     return Ok(Some(SnapshotEvent::Finished {
                         tail_vt: try_clone_slice(slice)?,
@@ -527,7 +469,7 @@ pub mod tests {
                     if chunks.peek().is_none() {
                         chunk.extend_from_slice(b"live");
                     }
-                    match asm.push(&mut psram, &mut Images::new(), &chunk).unwrap() {
+                    match asm.push(&mut psram, &chunk).unwrap() {
                         Some(SnapshotEvent::Ready {
                             terminal,
                             tail_vt,
@@ -573,7 +515,7 @@ pub mod tests {
             .find_map(|(i, chunk)| {
                 let mut chunk = chunk.to_vec();
                 chunk[0] ^= u8::from(i == middle);
-                asm.push(&mut psram, &mut Images::new(), &chunk).transpose()
+                asm.push(&mut psram, &chunk).transpose()
             });
         assert!(matches!(result, Some(Err(SnapshotError::InvalidEnvelope))));
     }
@@ -585,7 +527,6 @@ pub mod tests {
                 hdr_len: 0,
                 skip_body: 0,
                 finish_seen: false,
-                is_image: false,
                 total_bytes: 1000,
             },
             max_bytes: 32 * 1024,
@@ -609,7 +550,7 @@ pub mod tests {
         while finished.is_none() {
             let chunk: Vec<u8> = stream.by_ref().take(137).collect();
             assert!(!chunk.is_empty(), "must finish after 256 KiB history");
-            finished = asm.push(&mut psram, &mut Images::new(), &chunk).unwrap();
+            finished = asm.push(&mut psram, &chunk).unwrap();
         }
         match finished.unwrap() {
             SnapshotEvent::Finished {

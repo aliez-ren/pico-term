@@ -178,17 +178,17 @@ pub mod tests {
         type_with_echo(&mut p, &mut term, "ls");
         let mut renderer = StripRenderer::new();
         let mut row = Row0(Vec::new());
-        renderer.draw_terminal(&mut row, &term, &p, None, true).unwrap();
+        renderer.draw_terminal(&mut row, &term, &p, true).unwrap();
         let before = row.0.clone();
         for ch in " -a".chars() {
             p.type_char(&term, COLS, ch, 0);
         }
-        assert_eq!(renderer.draw_terminal(&mut row, &term, &p, None, false), Ok(1));
+        assert_eq!(renderer.draw_terminal(&mut row, &term, &p, false), Ok(1));
         let shown = row.0.clone();
         assert_ne!(shown, before);
         term.vt_write(b" -a");
         p.check(&term, 0);
-        renderer.draw_terminal(&mut row, &term, &p, None, true).unwrap();
+        renderer.draw_terminal(&mut row, &term, &p, true).unwrap();
         assert_eq!(row.0, shown);
     }
 

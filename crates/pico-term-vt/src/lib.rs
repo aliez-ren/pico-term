@@ -227,7 +227,7 @@ impl Terminal {
     ) -> Result<(Self, usize), VtError> {
         let decoder = guard.0;
 
-        // This build has no images (see `images.rs` in pico-term-core).
+        // Disable Kitty image storage on embedded targets.
         let zero_u64: u64 = 0;
         let _ = unsafe {
             ffi::ghostty_snapshot_decoder_set(
@@ -431,30 +431,6 @@ impl Terminal {
         self.mode(ffi::GHOSTTY_MODE_CURSOR_KEYS)
     }
 
-    /// Whether lines are counted from the top of the scrolling region (DECOM).
-    #[must_use]
-    pub fn origin_mode(&self) -> bool {
-        self.mode(ffi::GHOSTTY_MODE_ORIGIN)
-    }
-
-    /// Columns and rows.
-    #[must_use]
-    pub fn size(&self) -> (u16, u16) {
-        (
-            self.get(ffi::GHOSTTY_TERMINAL_DATA_COLS, 0),
-            self.get(ffi::GHOSTTY_TERMINAL_DATA_ROWS, 0),
-        )
-    }
-
-    /// Column and row of the cursor.
-    #[must_use]
-    pub fn cursor_position(&self) -> (u16, u16) {
-        (
-            self.get(ffi::GHOSTTY_TERMINAL_DATA_CURSOR_X, 0),
-            self.get(ffi::GHOSTTY_TERMINAL_DATA_CURSOR_Y, 0),
-        )
-    }
-
     fn mode(&self, mode: u16) -> bool {
         let mut config = ffi::GhosttyTerminalModeConfig { mode, value: false };
         self.get_into(ffi::GHOSTTY_TERMINAL_DATA_MODE, &mut config);
@@ -529,11 +505,10 @@ impl<'a> Screen<'a> {
             .fold(0, |hash, Rgb { r, g, b }| {
                 mix(hash, u32::from_be_bytes([0, r, g, b]).into())
             });
-        let (cols, rows) = term.size();
         Self {
             term,
-            cols,
-            rows,
+            cols: term.get(ffi::GHOSTTY_TERMINAL_DATA_COLS, 0),
+            rows: term.get(ffi::GHOSTTY_TERMINAL_DATA_ROWS, 0),
             default_fg,
             default_bg,
             palette,
@@ -557,12 +532,11 @@ impl<'a> Screen<'a> {
         let term = self.term;
         let mut color = ffi::GhosttyColorRgb::default();
         let has_color = term.get_into(ffi::GHOSTTY_TERMINAL_DATA_COLOR_CURSOR, &mut color);
-        let (x, y) = term.cursor_position();
         CursorInfo {
             visible: term.get(ffi::GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE, false)
                 && term.get(ffi::GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE, false),
-            x,
-            y,
+            x: term.get(ffi::GHOSTTY_TERMINAL_DATA_CURSOR_X, 0),
+            y: term.get(ffi::GHOSTTY_TERMINAL_DATA_CURSOR_Y, 0),
             shape: match term.get(
                 ffi::GHOSTTY_TERMINAL_DATA_CURSOR_VISUAL_STYLE,
                 ffi::GHOSTTY_CURSOR_STYLE_BLOCK,

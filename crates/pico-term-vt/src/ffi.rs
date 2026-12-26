@@ -169,8 +169,6 @@ pub struct GhosttyTerminalModeConfig {
 pub const GHOSTTY_MODE_CURSOR_KEYS: u16 = 1;
 /// DECSCNM: swaps the default foreground and background.
 pub const GHOSTTY_MODE_REVERSE_COLORS: u16 = 5;
-/// DECOM: positions are counted from the scrolling region.
-pub const GHOSTTY_MODE_ORIGIN: u16 = 6;
 /// Characters that belong together share their cells.
 pub const GHOSTTY_MODE_GRAPHEME_CLUSTER: u16 = 2027;
 

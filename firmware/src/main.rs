@@ -367,10 +367,6 @@ impl PlatformHal for OfflineConfigHal<'_> {
         &mut self.hw.psram
     }
 
-    fn display_and_psram(&mut self) -> (&mut Self::Display, &mut Self::Psram) {
-        (&mut self.hw.display, &mut self.hw.psram)
-    }
-
     fn servers(&self) -> Vec<HalServerInfo> {
         Vec::new()
     }
@@ -664,10 +660,6 @@ impl PlatformHal for MultiServerHal<'_> {
 
     fn psram_mut(&mut self) -> &mut Self::Psram {
         &mut self.hw.psram
-    }
-
-    fn display_and_psram(&mut self) -> (&mut Self::Display, &mut Self::Psram) {
-        (&mut self.hw.display, &mut self.hw.psram)
     }
 
     fn servers(&self) -> Vec<HalServerInfo> {

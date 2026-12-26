@@ -1,7 +1,7 @@
 //! What comes from a `rex.data.terminal.v1` stream, on its way from the WebSocket to the app:
 //! decompresses it (RFC 7692), and drops the history right there. The history comes between the
 //! screen and the live output and cannot be left out, but it can be megabytes, and the app would
-//! only throw it away. The pixels of images come there too, and are kept.
+//! only throw it away.
 
 use alloc::alloc::alloc_zeroed;
 use alloc::boxed::Box;
@@ -13,7 +13,7 @@ use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::inflate_flags::TINFL_FLAG_HAS_MORE_INPUT;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress};
 
-use crate::snapshot_stream::{ENVELOPE, RECORD_HEADER_LEN, TAG_FINISH, TAG_IMAGE_PIXELS, TAG_READY};
+use crate::snapshot_stream::{ENVELOPE, RECORD_HEADER_LEN, TAG_FINISH, TAG_READY};
 
 /// The most that the app gets at a time, but for the header of a record.
 const MAX_CHUNK: usize = 2048;
@@ -107,8 +107,6 @@ struct HistoryDropper {
     header_len: usize,
     /// What is left of the record.
     body: usize,
-    /// It is history.
-    is_dropped: bool,
     dropped: usize,
 }
 
@@ -119,7 +117,6 @@ impl HistoryDropper {
             header: [0; RECORD_HEADER_LEN],
             header_len: 0,
             body: 0,
-            is_dropped: false,
             dropped: 0,
         }
     }
@@ -138,7 +135,7 @@ impl HistoryDropper {
             }
             if self.body > 0 {
                 let mut n = rest.len().min(self.body);
-                if self.is_dropped {
+                if matches!(self.stage, Stage::History) {
                     self.dropped += n;
                 } else {
                     n = n.min(room);
@@ -168,12 +165,10 @@ impl HistoryDropper {
                 Stage::Envelope => self.stage = Stage::Screen,
                 _ => {
                     self.body = u32::from_le_bytes([l0, l1, l2, l3]) as usize;
-                    self.is_dropped = matches!(self.stage, Stage::History)
-                        && !matches!(tag, TAG_FINISH | TAG_READY | TAG_IMAGE_PIXELS);
-                    match tag {
-                        TAG_FINISH => self.stage = Stage::Live,
-                        TAG_READY => self.stage = Stage::Ready,
-                        _ if self.is_dropped => {
+                    match (tag, &self.stage) {
+                        (TAG_FINISH, _) => self.stage = Stage::Live,
+                        (TAG_READY, _) => self.stage = Stage::Ready,
+                        (_, Stage::History) => {
                             self.dropped += RECORD_HEADER_LEN;
                             continue;
                         }
@@ -313,7 +308,6 @@ pub mod tests {
         compressed_messages_give_the_same_output,
         damaged_messages_end_the_stream,
         other_streams_pass_unchanged,
-        pixels_of_images_are_kept,
     ];
 
     const SNAPSHOT: &[u8] = include_bytes!("../assets/selftest/both-screens.snap");
@@ -447,31 +441,5 @@ pub mod tests {
         let text = b"This is not a snapshot, so the app has to say what is wrong.";
         let got = receive([frame(text)].iter(), 9, None, |at| text[at]);
         assert_eq!(got, Ok((text.len(), 0)));
-    }
-
-    fn pixels_of_images_are_kept() {
-        let mut stream = ENVELOPE.to_vec();
-        let mut expected = stream.clone();
-        let mut dropped = 0;
-        // The list of images comes before READY, and is kept like all that is there.
-        for (tag, len) in [(1_u16, 40), (3, 3000), (8, 150), (5, 0), (3, 500), (9, 5000), (4, 6), (9, 0), (10, 70), (6, 0)] {
-            let mut record = tag.to_le_bytes().to_vec();
-            record.extend_from_slice(&(len as u32).to_le_bytes());
-            record.resize(RECORD_HEADER_LEN, 0);
-            record.extend((0..len).map(|i| (i * 7 + usize::from(tag)) as u8));
-            stream.extend_from_slice(&record);
-            if matches!((tag, len), (3, 500) | (4 | 10, _)) {
-                dropped += record.len();
-            } else {
-                expected.extend_from_slice(&record);
-            }
-        }
-        for bytes in [&mut stream, &mut expected] {
-            bytes.extend_from_slice(LIVE);
-        }
-        for step in [1, 7, 1500, 10_000] {
-            let got = receive([frame(&stream)].iter(), step, None, |at| expected[at]);
-            assert_eq!(got, Ok((expected.len(), dropped)), "{step}");
-        }
     }
 }

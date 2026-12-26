@@ -15,8 +15,7 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
     - **10 px**: 25,142 characters, `5×10` cells, `10×10` CJK, **`64×31`** terminal
     - Both are built into the firmware (576 KB, made by `scripts/build-fonts.py`). The font has box drawing, blocks, arrows and other symbols only two cells wide, but programs give them one in a terminal: there they are drawn in full if a blank follows, and otherwise `font.rs` has its own for one cell, or a box if there is none. It also draws what the font lacks, such as Greek letters, Powerline and Nerd Font icons
   - Full-Pinyin (全拼) Chinese IME (`ime.rs`) powered by Rime `rime-ice` (`PRDB` v1): built-in ~967 KiB Flash dictionary (7,706 chars + 24,000 top words) + optional TF-card full `rime.bin` (888,253 words) cached in upper 4 MB PSRAM + persistent user frequency DB (`userdb.bin`), reusing the single bottom status bar
-  - Images of the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/) (`images.rs`, and the decoder in `crates/pico-term-image`, which is built for speed): decoded and made smaller while they arrive, so that a full HD PNG takes less than 60 KiB of heap, and kept in PSRAM as RGB565. Private characters stand for them in the cells, so that libghostty scrolls and erases them like text
-  - 8 MB PIO PSRAM block store abstraction (0–2 MB oversized snapshot pages while a pane opens, then images in the lower half, 2–3 MB live output held back during requests, 3–4 MB scrollback history, 4–8 MB IME dictionary page cache)
+  - 8 MB PIO PSRAM block store abstraction (0–2 MB oversized snapshot pages, 2–3 MB live output held back during requests, 3–4 MB scrollback history, 4–8 MB IME dictionary page cache)
 - **`crates/picocalc-chassis`**: The PicoCalc's case and clickable 67-key keyboard (sticky modifiers, highlighting of keys that are down), traced from the official product render. A static library with a C API, drawn around the emulator's LCD.
 - **Emulator**: [picocalc-sim](https://github.com/sg/picocalc-sim) (MIT), pinned by `flake.nix` and patched with `patches/picocalc-sim/`. It runs the real `pico-term.uf2` instruction by instruction on an emulated RP2350: both cores, 520 KB SRAM, PIO, DMA, PSRAM, TF card, keyboard controller, LCD, and CYW43439.
 - **`firmware/`**: Standalone RP2350 Embassy firmware (`embassy-rp`, `cyw43`, `embassy-net`, `sunset`, `embedded-sdmmc`):
@@ -88,11 +87,6 @@ Controls (`?` in the list of panes shows them on the device; the last line of ea
   | `Ctrl+Tab` | `Shift+Tab` for the program, as the keyboard has `Home` there |
   | `Shift+Enter`, `Alt+Enter` | New line in programs where `Enter` sends |
   | `Ctrl` or `Alt` with `←` `→` | Move by words |
-
-- **Images**: programs that use the Kitty graphics protocol, such as `yazi`, show them in the terminal, in PNG (not interlaced) or raw pixels. Those that are larger than the screen are made smaller.
-  - There is room for 1 MB of pixels, about five full screens. When it is full, the images that are not on the screen go first.
-  - Rex sends all pixels of a pane's images again when it opens, 6 MB for one in full HD, though compressed on the way. Until they are there, images are gray, or left out once you type.
-  - Not shown: images in the scrollback, animations, Sixel, and placements by Unicode placeholders or relative to others.
 
 - **All other pages**: `↑` `↓` move, `Enter` opens, goes to the next field or saves, `←` `→` change a value, `Ctrl+U` clears a field, `Esc` goes back
 - **Chinese IME (reuses bottom status bar)**: `a–z` / `'` type pinyin, `Space` / `1–5` commit candidate, `-`/`=` or `,`/`.` or `↑`/`↓` flip pages, `←`/`→` move highlight, `Enter` commit raw pinyin, `Esc` cancel

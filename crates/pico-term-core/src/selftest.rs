@@ -32,7 +32,6 @@ pub const BOARD_TESTS: &[&[BoardTest]] = &[
     crate::psram::tests::BOARD_TESTS,
     crate::ime::tests::BOARD_TESTS,
     crate::snapshot_stream::tests::BOARD_TESTS,
-    crate::images::tests::BOARD_TESTS,
     crate::app::tests::BOARD_TESTS,
     crate::update::tests::BOARD_TESTS,
 ];

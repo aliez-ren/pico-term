@@ -3,7 +3,6 @@ resolver = "2"
 members = [
     "crates/pico-term-vt",
     "crates/pico-term-core",
-    "crates/pico-term-image",
     "crates/picocalc-chassis",
 ]
 # The other crates are only for the RP2350.

@@ -23,7 +23,6 @@ pub enum Key {
     ShiftEnter,
     /// `Shift+Esc` on the PicoCalc.
     Break,
-    ShiftSpace,
     F(u8),
     /// Keys held together that only programs know, as what they send.
     Sequence(&'static str),
@@ -69,7 +68,7 @@ impl Key {
     pub const fn repeats(self) -> bool {
         !matches!(
             self,
-            Self::Enter | Self::Esc | Self::Break | Self::ShiftSpace | Self::ShiftEnter | Self::F(_)
+            Self::Enter | Self::Esc | Self::Break | Self::ShiftEnter | Self::F(_)
         )
     }
 
@@ -120,7 +119,6 @@ impl Key {
             Key::ShiftEnter => s.push_str("\x1b\r"),
             Key::Break => return None,
             Key::Sequence(sequence) => s.push_str(sequence),
-            Key::ShiftSpace => s.push(' '),
             Key::F(n) => s.push_str(function_key(n)?),
         }
         Some(s)

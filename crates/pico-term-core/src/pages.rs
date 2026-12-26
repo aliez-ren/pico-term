@@ -856,7 +856,7 @@ const KEYS: &[(&str, &str)] = &[
     ("F2-F10", "Switch to that pane"),
     ("Shift+Esc", "To the pane with news, or the one before"),
     ("Shift+↑", "Scroll back; Esc returns"),
-    ("Ctrl+Space", "Chinese input, also Shift+Space"),
+    ("Ctrl+Space", "Chinese input"),
     ("", "For the program in it"),
     ("Alt+F1-F10", "F1 to F10"),
     ("Ctrl+Tab", "Shift+Tab"),

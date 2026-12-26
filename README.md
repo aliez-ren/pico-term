@@ -82,7 +82,7 @@ Controls (`?` in the list of panes shows them on the device; the last line of ea
   | **`F2–F10`** | Switch to that pane |
   | **`Shift+Esc`** | To the pane with a notification, or the one before |
   | `PageUp` (`Shift+↑`) | Scroll back: `↑` `↓` `PgUp` `PgDn` `Home` `End`, `Esc` returns. Programs on the alternate screen, such as `vim` and `less`, get the key instead |
-  | **`Ctrl+Space`**, `Shift+Space` | Chinese Pinyin IME (全拼) |
+  | **`Ctrl+Space`** | Chinese Pinyin IME (全拼) |
   | `Alt+F1–F10` | `F1` to `F10` for the program |
   | `Ctrl+Tab` | `Shift+Tab` for the program, as the keyboard has `Home` there |
   | `Shift+Enter`, `Alt+Enter` | New line in programs where `Enter` sends |

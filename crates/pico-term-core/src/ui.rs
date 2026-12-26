@@ -195,7 +195,6 @@ impl TextInput {
         use crate::key::Key;
         match key {
             Key::Char(c) if !c.is_control() => self.insert(c),
-            Key::ShiftSpace => self.insert(' '),
             Key::Backspace => {
                 if let Some(c) = self.char_before() {
                     self.cursor -= c.len_utf8();

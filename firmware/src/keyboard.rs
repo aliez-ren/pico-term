@@ -303,9 +303,6 @@ impl<'a> PicoCalcKeyboard<'a> {
                 if self.alt {
                     return Some(Key::Alt(ch));
                 }
-                if self.shift && ch == ' ' {
-                    return Some(Key::ShiftSpace);
-                }
                 Some(Key::Char(ch))
             }
             _ => None,

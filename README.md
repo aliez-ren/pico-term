@@ -125,7 +125,7 @@ Hold **BOOTSEL** on the Pico 2 W, plug in USB, and copy `pico-rex.uf2` to the `R
 ### 4. Settings on the Device
 
 - **Wi-Fi (`W`)**: On the first start, and when the network cannot be joined, the PicoCalc shows the networks nearby. `Enter` on one asks for its password; those of networks that worked are remembered. `R` scans again. If the network was only out of reach, it tries again every 20 seconds.
-- **Servers (`C`)**: `Enter` connects, `N` adds, `E` edits, `D` deletes after a question, and `T` opens Tailscale. Without any server, the form for the first one opens by itself:
+- **Servers (`C`)**: `Enter` connects, `N` adds, `E` edits, and `D` deletes after a question. Without any server, the form for the first one opens by itself:
   - `Address`: `192.168.1.50` or `192.168.1.50:2222` for SSH, or `ws://192.168.1.50:7297` for Rex on the local network without it
   - `User` and `Password`: for SSH. Leave the password empty to use the key on the TF card
   - `Name`: what the list shows (`◆` connected, `◇` not)
@@ -134,7 +134,7 @@ Hold **BOOTSEL** on the Pico 2 W, plug in USB, and copy `pico-rex.uf2` to the `R
 - **herdr-core**: Set `Runs` to `herdr-core` to use the terminals of [herdr-core](https://github.com/herdrdev/herdr-core) instead of Rex. It needs SSH (`ws://` is for Rex only) and `hc` on the server, in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin` or the `PATH` of SSH commands. The tree groups the terminals by machine, `N` starts a shell, and a program that reports it is blocked, done or failed shows up as a notification.
   - When another client gives the open terminal its own size, the screen here is garbled until you press a key, which takes the size back.
   - `Home` goes back up to 4096 lines, fewer if they take more than 992 KiB.
-- **Tailscale (`C`, then `T`)**: Turn it on and scan the QR code with a phone to add the PicoCalc to your network. `Enter` on a device fills in a new server with its address; servers at `100.64.0.0/10` are reached through Tailscale, all others as before.
+- **Tailscale (`S`, then *Tailscale*)**: Turn it on and scan the QR code with a phone to add the PicoCalc to your network. `Enter` on a device fills in a new server with its address; servers at `100.64.0.0/10` are reached through Tailscale, all others as before.
   - The PicoCalc only makes connections. It asks for the list of devices when it starts, when you refresh, and when a server does not answer; in between, Tailscale shows it as offline.
   - After a start, the first connection takes about 12 seconds longer than on the local network.
   - The login is kept, unencrypted, in `/PICO-REX/TS0.KEY` and `TS1.KEY` on the TF card. Without a card it is gone when the power is.

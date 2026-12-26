@@ -264,7 +264,7 @@ card() { # SERVERS TAILSCALE
 }
 server() { echo '{"alias":"T'"$1"'","host":"'"$2"'","user":"'"$(id -un)"'"}'; }
 # From the list.
-tailscale_page() { say 'type c' 'wait 300' 'type t' 'wait 500'; }
+tailscale_page() { say 'type s' 'wait 300'; key end up enter; say 'wait 500'; }
 # From the first start, which asks for a server.
 open_page() { sleep 9; shot form; key esc; sleep 0.5; tailscale_page; sleep 0.5; shot page; }
 

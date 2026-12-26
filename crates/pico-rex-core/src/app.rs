@@ -1506,9 +1506,6 @@ impl<D: DictSource> PicoRexApp<D> {
                 self.open_page(Page::Server(form));
             }
             ServersAction::Edit(idx) => self.edit_server(hal, idx),
-            ServersAction::Tailscale => {
-                self.open_page(Page::Tailscale(TailscalePage::new(hal.load_config().tailscale)));
-            }
             ServersAction::Open(idx) => {
                 let mut cfg = hal.load_config();
                 cfg.active_server = idx;

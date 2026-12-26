@@ -418,7 +418,6 @@ pub enum ServersAction {
     Edit(usize),
     New,
     Delete(usize),
-    Tailscale,
 }
 
 pub struct ServersPage {
@@ -434,11 +433,6 @@ impl ServersPage {
         Self { cfg, selection: Selection::default(), deleting: false }
     }
 
-    /// After the servers: a new one, and Tailscale.
-    fn total(&self) -> usize {
-        self.cfg.servers.len() + 2
-    }
-
     pub fn handle_key(&mut self, key: Key) -> ServersAction {
         let at = self.selection.at;
         let count = self.cfg.servers.len();
@@ -448,15 +442,14 @@ impl ServersPage {
                 _ => ServersAction::Redraw,
             };
         }
-        if let Some(moved) = self.selection.handle_key(key, self.total()) {
+        // The last row is a new one.
+        if let Some(moved) = self.selection.handle_key(key, count + 1) {
             return if moved { ServersAction::Redraw } else { ServersAction::None };
         }
         match key {
             Key::Esc | Key::F(1) => ServersAction::Back,
             Key::Enter if at < count => ServersAction::Open(at),
-            Key::Enter if at == count => ServersAction::New,
-            Key::Enter | Key::Char('t' | 'T') => ServersAction::Tailscale,
-            Key::Char('n' | 'N') => ServersAction::New,
+            Key::Enter | Key::Char('n' | 'N') => ServersAction::New,
             Key::Char('e' | 'E') if at < count => ServersAction::Edit(at),
             Key::Char('d' | 'D' | 'x' | 'X') | Key::Delete if at < count => {
                 self.deleting = true;
@@ -488,14 +481,9 @@ impl ServersPage {
             );
         }
         rows.push(Row::new("Add a server").icon('＋', Tone::Good).tone(Tone::Good));
-        // In line with the others.
-        let tailscale = Row::new("Tailscale").icon(' ', Tone::Dim).tone(Tone::Session);
-        rows.push(tailscale.detail(on_off(self.cfg.tailscale)));
         if self.deleting {
             let name = self.cfg.servers.get(at).map_or("", RexServerProfile::display_name);
             info = (Cow::Owned(format!("Delete {name}? What runs there goes on")), Tone::Warn);
-        } else if at == count + 1 {
-            info.0 = Cow::Borrowed("Reaches your servers from anywhere");
         }
         View {
             title: Cow::Borrowed("Servers"),
@@ -513,11 +501,10 @@ impl ServersPage {
                     ("E", "Edit"),
                     ("D", "Delete"),
                     ("N", "Add"),
-                    ("T", "Tailscale"),
                     ("Esc", "Back"),
                 ]
             } else {
-                &[("Enter", "Open"), ("N", "Add"), ("T", "Tailscale"), ("Esc", "Back")]
+                &[("Enter", "Add"), ("Esc", "Back")]
             },
         }
     }
@@ -922,9 +909,7 @@ pub mod tests {
         page.handle_key(Key::Down);
         assert_eq!(page.handle_key(Key::Char('d')), ServersAction::None);
         assert_eq!(page.handle_key(Key::Enter), ServersAction::New);
-        page.handle_key(Key::Down);
-        assert_eq!(page.handle_key(Key::Enter), ServersAction::Tailscale);
-        assert_eq!(page.view(|_| None).rows.len(), 3);
+        assert_eq!(page.view(|_| None).rows.len(), 2);
     }
 
     fn settings_stay_in_range() {

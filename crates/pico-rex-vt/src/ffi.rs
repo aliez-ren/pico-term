@@ -15,6 +15,19 @@ pub const GHOSTTY_UNSUPPORTED: GhosttyResult = -5;
 pub type GhosttyTerminal = *mut c_void;
 pub type GhosttySnapshotDecoder = *mut c_void;
 
+/// Source of bytes. `read` reports the end with zero bytes, and an error with `false`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GhosttyReader {
+    pub read: unsafe extern "C" fn(
+        userdata: *mut c_void,
+        buffer: *mut u8,
+        capacity: usize,
+        out_read: *mut usize,
+    ) -> bool,
+    pub userdata: *mut c_void,
+}
+
 // Allocator interface (mirrors GhosttyAllocatorVtable / GhosttyAllocator)
 pub type GhosttyAllocatorAllocFn =
     unsafe extern "C" fn(ctx: *mut c_void, len: usize, alignment: u8, ret_addr: usize) -> *mut c_void;
@@ -275,6 +288,11 @@ unsafe extern "C" {
     ) -> GhosttyResult;
 
     // Snapshot decoder
+    pub fn ghostty_snapshot_decoder_new(
+        allocator: *const GhosttyAllocator,
+        decoder: *mut GhosttySnapshotDecoder,
+        reader: GhosttyReader,
+    ) -> GhosttyResult;
     pub fn ghostty_snapshot_decoder_new_buf(
         allocator: *const GhosttyAllocator,
         decoder: *mut GhosttySnapshotDecoder,

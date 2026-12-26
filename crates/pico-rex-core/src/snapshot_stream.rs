@@ -82,6 +82,46 @@ fn fill(buf: &mut Vec<u8>, target: usize, chunk: &mut &[u8]) -> Result<bool, Sna
     Ok(buf.len() >= target)
 }
 
+/// A trimmed PAGE record in PSRAM.
+struct StoredPage {
+    /// Where the snapshot has the record: before the byte at this offset in `buf`.
+    before: usize,
+    addr: usize,
+    len: usize,
+}
+
+/// Decodes the snapshot that consists of `buf` and `pages`.
+fn decode_viewport<P: PsramStore>(
+    psram: &mut P,
+    buf: &[u8],
+    pages: &[StoredPage],
+) -> Result<Terminal, VtError> {
+    let mut pages = pages.iter().peekable();
+    let (mut at, mut page_at) = (0, 0);
+    Terminal::from_snapshot_reader(|dst| {
+        if pages.next_if(|page| page_at == page.len).is_some() {
+            page_at = 0;
+        }
+        match pages.peek() {
+            Some(page) if at == page.before => {
+                let n = dst.len().min(page.len - page_at);
+                if !psram.read(page.addr + page_at, &mut dst[..n]) {
+                    return None;
+                }
+                page_at += n;
+                Some(n)
+            }
+            page => {
+                let end = page.map_or(buf.len(), |page| page.before);
+                let n = dst.len().min(end - at);
+                dst[..n].copy_from_slice(&buf[at..at + n]);
+                at += n;
+                Some(n)
+            }
+        }
+    })
+}
+
 enum Phase {
     /// Accumulating records up to `TAG_READY` (if `max_history_pages == Some(0)`)
     /// or `TAG_FINISH` (otherwise).
@@ -91,6 +131,8 @@ enum Phase {
         scan: usize,
         /// Set while that record goes to PSRAM instead of `buf`.
         spill: Option<PageSpill>,
+        /// Records that are in PSRAM.
+        pages: Vec<StoredPage>,
         /// Rows of the active area, from the TERMINAL record.
         rows: u16,
     },
@@ -109,7 +151,7 @@ pub struct SnapshotAssembler {
     phase: Phase,
     max_bytes: usize,
     max_history_pages: Option<usize>,
-    /// PSRAM address range that may hold one PAGE record in viewport-only mode.
+    /// PSRAM address range for large PAGE records in viewport-only mode.
     spill_area: core::ops::Range<usize>,
 }
 
@@ -124,6 +166,7 @@ impl SnapshotAssembler {
                 buf: Vec::new(),
                 scan: 0,
                 spill: None,
+                pages: Vec::new(),
                 rows: 0,
             },
             max_bytes,
@@ -135,8 +178,12 @@ impl SnapshotAssembler {
     /// Total snapshot bytes seen so far (useful for progress indication while skipping history).
     pub fn total_bytes(&self) -> usize {
         match &self.phase {
-            Phase::Buffering { buf, spill, .. } => {
-                buf.len() + spill.as_ref().map_or(0, PageSpill::written)
+            Phase::Buffering {
+                buf, spill, pages, ..
+            } => {
+                buf.len()
+                    + pages.iter().map(|page| page.len).sum::<usize>()
+                    + spill.as_ref().map_or(0, PageSpill::written)
             }
             Phase::SkippingToFinish { total_bytes, .. } => *total_bytes,
         }
@@ -157,6 +204,7 @@ impl SnapshotAssembler {
             buf,
             scan,
             spill,
+            pages,
             rows,
         } = &mut self.phase
         else {
@@ -164,6 +212,9 @@ impl SnapshotAssembler {
         };
 
         loop {
+            let spill_start = pages
+                .last()
+                .map_or(self.spill_area.start, |page| page.addr + page.len);
             if let Some(page) = spill {
                 let n = page.push(psram, chunk)?;
                 chunk = &chunk[n..];
@@ -171,12 +222,16 @@ impl SnapshotAssembler {
                     return Ok(None);
                 }
                 if let Some(page) = spill.take() {
-                    page.finish(psram, *rows, buf)?;
+                    pages
+                        .try_reserve_exact(1)
+                        .map_err(|_| SnapshotError::Vt(VtError::OutOfMemory))?;
+                    pages.push(StoredPage {
+                        before: *scan,
+                        addr: spill_start,
+                        len: page.finish(psram, *rows)?,
+                    });
                 }
-                if buf.len() > self.max_bytes {
-                    return Err(SnapshotError::TooLarge);
-                }
-                *scan = buf.len();
+                continue;
             }
 
             if *scan == 0 {
@@ -201,12 +256,12 @@ impl SnapshotAssembler {
             if viewport_only
                 && tag == TAG_PAGE
                 && len > SPILL_MIN_BYTES
-                && len <= self.spill_area.len()
+                && len <= self.spill_area.end.saturating_sub(spill_start + RECORD_HEADER_LEN)
                 && self.spill_area.end <= psram.capacity()
                 && *rows > 0
             {
                 buf.truncate(*scan);
-                *spill = Some(PageSpill::new(&hdr, self.spill_area.start));
+                *spill = Some(PageSpill::new(&hdr, spill_start));
                 continue;
             }
 
@@ -223,15 +278,15 @@ impl SnapshotAssembler {
             }
 
             if viewport_only && tag == TAG_READY {
-                let (terminal, _consumed) =
-                    Terminal::from_snapshot(buf, Some(0)).map_err(SnapshotError::Vt)?;
+                let terminal = decode_viewport(psram, buf, pages).map_err(SnapshotError::Vt)?;
+                let total_bytes = end + pages.iter().map(|page| page.len).sum::<usize>();
                 // Drops `buf` before skipping history records!
                 self.phase = Phase::SkippingToFinish {
                     hdr: [0u8; RECORD_HEADER_LEN],
                     hdr_len: 0,
                     skip_body: 0,
                     finish_seen: false,
-                    total_bytes: end,
+                    total_bytes,
                 };
                 let (tail_vt, history_pending) = match self.skip_to_finish(chunk)? {
                     Some(SnapshotEvent::Finished { tail_vt, .. }) => (tail_vt, false),

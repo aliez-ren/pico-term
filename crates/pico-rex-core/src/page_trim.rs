@@ -3,8 +3,8 @@
 //! Rex server sends the native page that holds the active area whole. That page also carries up
 //! to ~600 rows of older history and every style those rows use, so with colorful output a single
 //! record reaches 400 KiB: more than the RP2350's whole heap. [`PageSpill`] streams such a record
-//! into PSRAM instead, then [`PageSpill::finish`] builds an equivalent record in SRAM that keeps
-//! only the newest rows. The formats are documented in libghostty-vt's
+//! into PSRAM instead, then [`PageSpill::finish`] replaces it there with an equivalent record that
+//! keeps only the newest rows. The formats are documented in libghostty-vt's
 //! `src/terminal/snapshot/{record,page,grid}.zig`.
 
 use alloc::vec::Vec;
@@ -45,6 +45,15 @@ fn crc32c_update(mut crc: u32, bytes: &[u8]) -> u32 {
     crc
 }
 
+/// `crc32c_update` with `n` zeros. The checksum is linear: that of "ab" is the one of "a" over as
+/// many zeros as "b" has bytes, XOR the one of "b" for an initial value of 0.
+fn crc32c_over_zeros(mut crc: u32, n: usize) -> u32 {
+    for _ in 0..n {
+        crc = CRC32C[(crc & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc
+}
+
 fn u16_at(bytes: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([bytes[at], bytes[at + 1]])
 }
@@ -58,8 +67,37 @@ fn reserve(out: &mut Vec<u8>, additional: usize) -> Result<(), SnapshotError> {
         .map_err(|_| SnapshotError::Vt(VtError::OutOfMemory))
 }
 
+/// Writes a record to PSRAM.
+struct RecordWriter<'a, P> {
+    psram: &'a mut P,
+    at: usize,
+    /// Of what was written, for an initial value of 0.
+    crc: u32,
+}
+
+impl<P: PsramStore> RecordWriter<'_, P> {
+    fn write(&mut self, bytes: &[u8]) -> Result<(), SnapshotError> {
+        if !self.psram.write(self.at, bytes) {
+            return Err(SnapshotError::TooLarge);
+        }
+        self.crc = crc32c_update(self.crc, bytes);
+        self.at += bytes.len();
+        Ok(())
+    }
+
+    /// Fills in what was written as zeros at `at`.
+    fn replace_zeros(&mut self, at: usize, bytes: &[u8]) -> Result<(), SnapshotError> {
+        if !self.psram.write(at, bytes) {
+            return Err(SnapshotError::TooLarge);
+        }
+        self.crc ^= crc32c_over_zeros(crc32c_update(0, bytes), self.at - at - bytes.len());
+        Ok(())
+    }
+}
+
 /// One PAGE record on its way into PSRAM.
 pub struct PageSpill {
+    /// Where the payload starts, just past the room for a record header.
     addr: usize,
     len: usize,
     written: usize,
@@ -68,10 +106,10 @@ pub struct PageSpill {
 }
 
 impl PageSpill {
-    /// `header` is the record header that announced a payload to store at `addr`.
+    /// `header` is the record header that announced the payload. The record is stored at `addr`.
     pub fn new(header: &[u8; RECORD_HEADER_LEN], addr: usize) -> Self {
         Self {
-            addr,
+            addr: addr + RECORD_HEADER_LEN,
             len: u32_at(header, 2) as usize,
             written: 0,
             crc: crc32c_update(!0, &header[..6]),
@@ -155,15 +193,15 @@ impl PageSpill {
         Ok(at)
     }
 
-    /// Appends a complete PAGE record with only the last `keep_rows` rows to `out`.
+    /// Replaces the record in PSRAM with a complete one that has only the last `keep_rows` rows.
+    /// Returns its length.
     ///
     /// Hyperlinks are dropped, as the embedded libghostty-vt build has no room for them.
     pub fn finish<P: PsramStore>(
         self,
         psram: &mut P,
         keep_rows: u16,
-        out: &mut Vec<u8>,
-    ) -> Result<(), SnapshotError> {
+    ) -> Result<usize, SnapshotError> {
         if !self.is_complete() || !self.crc != self.expected_crc {
             return Err(SnapshotError::InvalidEnvelope);
         }
@@ -185,82 +223,85 @@ impl PageSpill {
         self.read(psram, kept_start, &mut grid)?;
         let used_styles = clean_grid(&mut grid, kept)?;
 
-        let record_start = out.len();
-        reserve(
-            out,
-            RECORD_HEADER_LEN + PAGE_HEADER_LEN + used_styles.len() * STYLE_LEN + grid.len() + 4,
-        )?;
-        out.extend_from_slice(&TAG_PAGE.to_le_bytes());
-        out.extend_from_slice(&[0u8; RECORD_HEADER_LEN - 2]);
-        out.extend_from_slice(&header);
-
+        // Everything moves towards the start of the record, so this never overwrites what is still
+        // to be read. The headers come last, as they have the counts and the checksum.
+        let body = self.addr + PAGE_HEADER_LEN;
+        let mut out = RecordWriter {
+            psram,
+            at: body,
+            crc: 0,
+        };
         let mut kept_styles = 0u16;
         let mut block = [0u8; STYLE_LEN * 16];
         let mut at = PAGE_HEADER_LEN;
         while at < styles_end {
             let n = block.len().min(styles_end - at);
-            self.read(psram, at, &mut block[..n])?;
-            for style in block[..n].chunks_exact(STYLE_LEN) {
-                if used_styles.binary_search(&u16_at(style, 0)).is_ok() {
-                    // Within the reservation unless the server repeats an ID.
-                    reserve(out, STYLE_LEN)?;
-                    out.extend_from_slice(style);
+            self.read(out.psram, at, &mut block[..n])?;
+            let mut kept_len = 0;
+            for style in (0..n).step_by(STYLE_LEN) {
+                if used_styles.binary_search(&u16_at(&block, style)).is_ok() {
+                    block.copy_within(style..style + STYLE_LEN, kept_len);
+                    kept_len += STYLE_LEN;
                     kept_styles += 1;
                 }
             }
+            out.write(&block[..kept_len])?;
             at += n;
         }
-        reserve(out, grid.len() + 4)?;
-        out.extend_from_slice(&grid);
+        out.write(&grid)?;
         drop(grid);
-        self.copy_graphemes(psram, kept_end, skipped, out)?;
+        self.copy_graphemes(&mut out, kept_end, skipped)?;
+        let (end, body_crc) = (out.at, out.crc);
 
-        let page = record_start + RECORD_HEADER_LEN;
-        out[page + 2..page + 4].copy_from_slice(&kept.to_le_bytes());
-        out[page + 4..page + 6].copy_from_slice(&kept_styles.to_le_bytes());
-        out[page + 6..page + 8].fill(0);
-
-        let len = (out.len() - page) as u32;
-        out[record_start + 2..record_start + 6].copy_from_slice(&len.to_le_bytes());
-        let crc = crc32c_update(!0, &out[record_start..record_start + 6]);
-        let crc = !crc32c_update(crc, &out[page..]);
-        out[record_start + 6..page].copy_from_slice(&crc.to_le_bytes());
-        Ok(())
+        header[2..4].copy_from_slice(&kept.to_le_bytes());
+        header[4..6].copy_from_slice(&kept_styles.to_le_bytes());
+        header[6..8].fill(0);
+        let mut record = [0u8; RECORD_HEADER_LEN];
+        record[..2].copy_from_slice(&TAG_PAGE.to_le_bytes());
+        record[2..6].copy_from_slice(&((end - self.addr) as u32).to_le_bytes());
+        let crc = crc32c_update(crc32c_update(!0, &record[..6]), &header);
+        let crc = !(crc32c_over_zeros(crc, end - body) ^ body_crc);
+        record[6..].copy_from_slice(&crc.to_le_bytes());
+        let start = self.addr - RECORD_HEADER_LEN;
+        if !psram.write(start, &record) || !psram.write(self.addr, &header) {
+            return Err(SnapshotError::TooLarge);
+        }
+        Ok(end - start)
     }
 
     /// Copies the grapheme suffixes of rows from `skipped` on, renumbered to the kept rows.
     fn copy_graphemes<P: PsramStore>(
         &self,
-        psram: &mut P,
+        out: &mut RecordWriter<P>,
         at: usize,
         skipped: u16,
-        out: &mut Vec<u8>,
     ) -> Result<(), SnapshotError> {
         let mut count = [0u8; 4];
-        self.read(psram, at, &mut count)?;
+        self.read(out.psram, at, &mut count)?;
         let mut at = at + 4;
-        let count_at = out.len();
-        out.extend_from_slice(&count);
+        let count_at = out.at;
+        out.write(&[0; 4])?;
         let mut kept = 0u32;
+        let mut block = [0u8; 64];
         for _ in 0..u32::from_le_bytes(count) {
             let mut head = [0u8; GRAPHEME_HEADER_LEN];
-            self.read(psram, at, &mut head)?;
+            self.read(out.psram, at, &mut head)?;
             at += GRAPHEME_HEADER_LEN;
-            let len = u16_at(&head, 4) as usize * 4;
+            let end = at + u16_at(&head, 4) as usize * 4;
             if let Some(row) = u16_at(&head, 0).checked_sub(skipped) {
-                out.try_reserve(GRAPHEME_HEADER_LEN + len)
-                    .map_err(|_| SnapshotError::Vt(VtError::OutOfMemory))?;
-                out.extend_from_slice(&row.to_le_bytes());
-                out.extend_from_slice(&head[2..]);
-                let text_at = out.len();
-                out.resize(text_at + len, 0);
-                self.read(psram, at, &mut out[text_at..])?;
+                head[..2].copy_from_slice(&row.to_le_bytes());
+                out.write(&head)?;
+                while at < end {
+                    let text = &mut block[..(end - at).min(64)];
+                    self.read(out.psram, at, text)?;
+                    out.write(text)?;
+                    at += text.len();
+                }
                 kept += 1;
             }
-            at += len;
+            at = end;
         }
-        out[count_at..count_at + 4].copy_from_slice(&kept.to_le_bytes());
-        Ok(())
+        out.replace_zeros(count_at, &kept.to_le_bytes())
     }
 }
 

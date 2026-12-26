@@ -167,8 +167,51 @@ impl Terminal {
                 bytes.len(),
             )
         })?;
+        Self::decode(DecoderGuard(decoder), max_history_pages)
+    }
 
-        let _guard = DecoderGuard(decoder);
+    /// Like [`Terminal::from_snapshot`] with `Some(0)`, for a snapshot that is not in SRAM.
+    ///
+    /// `read` fills the start of a buffer and returns that length: 0 at the end of the snapshot,
+    /// `None` if reading failed.
+    pub fn from_snapshot_reader<F>(mut read: F) -> Result<Self, VtError>
+    where
+        F: FnMut(&mut [u8]) -> Option<usize>,
+    {
+        unsafe extern "C" fn call<F: FnMut(&mut [u8]) -> Option<usize>>(
+            userdata: *mut c_void,
+            buffer: *mut u8,
+            capacity: usize,
+            out_read: *mut usize,
+        ) -> bool {
+            // `userdata` is the `read` below, which outlives the decoder.
+            let read = unsafe { &mut *userdata.cast::<F>() };
+            let buffer = unsafe { core::slice::from_raw_parts_mut(buffer, capacity) };
+            match read(buffer) {
+                Some(n) => {
+                    unsafe { *out_read = n.min(capacity) };
+                    true
+                }
+                None => false,
+            }
+        }
+
+        let reader = ffi::GhosttyReader {
+            read: call::<F>,
+            userdata: (&raw mut read).cast(),
+        };
+        let mut decoder: ffi::GhosttySnapshotDecoder = ptr::null_mut();
+        VtError::check(unsafe {
+            ffi::ghostty_snapshot_decoder_new(&allocator::RUST_ALLOCATOR, &mut decoder, reader)
+        })?;
+        Ok(Self::decode(DecoderGuard(decoder), Some(0))?.0)
+    }
+
+    fn decode(
+        guard: DecoderGuard,
+        max_history_pages: Option<usize>,
+    ) -> Result<(Self, usize), VtError> {
+        let decoder = guard.0;
 
         // Disable Kitty image storage on embedded targets.
         let zero_u64: u64 = 0;
@@ -642,6 +685,7 @@ pub mod tests {
         terminal_write_and_render,
         terminal_bell_triggers_on_bel_and_ignores_osc_terminator,
         viewport_only_snapshot_keeps_no_scrollback_for_live_output,
+        cut_snapshots_are_rejected,
         screen_resolves_colors_and_cursor,
         row_hash_changes_with_what_the_row_shows,
     ];
@@ -709,6 +753,33 @@ pub mod tests {
         // The visible screen still tracks the newest output.
         let line = row_text(&term, 37);
         assert!(line.starts_with("live output 4999"), "got: {line:?}");
+    }
+
+    /// The test runner checks that nothing stays allocated.
+    fn cut_snapshots_are_rejected() {
+        let mut server = Terminal::new(20, 4).expect("create terminal");
+        server.vt_write(b"primary\x1b[?1049halternate");
+        let snapshot = server.encode_snapshot(64 * 1024).expect("encode snapshot");
+        let restore = |mut rest: &[u8]| {
+            Terminal::from_snapshot_reader(|dst| {
+                let n = dst.len().min(rest.len()).min(100);
+                dst[..n].copy_from_slice(&rest[..n]);
+                rest = &rest[n..];
+                Some(n)
+            })
+        };
+        let term = restore(&snapshot).expect("restore viewport");
+        assert!(row_text(&term, 0).contains("alternate"));
+        // FINISH and the empty history come after what the viewport needs.
+        let mut rejected = 0;
+        for len in (0..snapshot.len()).step_by(7) {
+            match restore(&snapshot[..len]) {
+                Ok(_) => assert!(snapshot.len() - len < 200, "restored from {len} bytes"),
+                Err(_) => rejected += 1,
+            }
+        }
+        assert!(rejected > 20);
+        assert!(Terminal::from_snapshot_reader(|_| None).is_err());
     }
 
     fn row_hash_changes_with_what_the_row_shows() {

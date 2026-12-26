@@ -15,8 +15,8 @@ use crate::config::{
 };
 use crate::font::{
     FONT_CELL_W, FONT_KERN_MIN_ADV, FONT_LINE_H, FONT_MIN_SPACE_ADV, FONT_SPACE_ADV,
-    FONT_TERM_COLS, is_grid_graphic, is_wide_char, lookup_glyph, lookup_terminal_glyph,
-    measure_str_px,
+    FONT_TERM_COLS, is_grid_graphic, is_powerline_sep, is_wide_char, lookup_glyph,
+    lookup_terminal_glyph, measure_str_px,
 };
 use crate::ime::ImeBarView;
 use crate::protocol::{PickerRow, PickerRowKind, ServerConnState};
@@ -610,13 +610,17 @@ impl StripRenderer {
             let c = cells[i];
             let grid_x = TERM_ORIGIN_X + (c.col as usize) * CELL_W;
 
-            // 1. Grid-pinned graphic (Box Drawing, Block Elements, Braille, etc.)
+            // 1. Grid-pinned graphic (Box Drawing, Block Elements, Braille, Powerline separators, etc.)
             if is_grid_graphic(c.ch) {
                 preceded_by_gap = false;
                 let (fg, bg) = Self::resolve_cell_colors(&c, cursor_shape, cursor_color);
-                let bg_565 = c.bg.to_rgb565();
-                if prev_bg == c.bg && c.bg != default_bg && grid_x > pen_x {
-                    self.fill_rect_x(pen_x, grid_x.min(max_x), bg_565);
+                if grid_x > pen_x && prev_bg != default_bg {
+                    // Fill any proportional-text slack before a grid graphic:
+                    // - matching background (`prev_bg == c.bg`) for colored bars / left Powerline caps
+                    // - matching foreground (`prev_bg == c.fg`) for right Powerline separators (``/``/``/``)
+                    if prev_bg == c.bg || (is_powerline_sep(c.ch) && prev_bg == c.fg) {
+                        self.fill_rect_x(pen_x, grid_x.min(max_x), prev_bg.to_rgb565());
+                    }
                 }
                 pen_x = grid_x.min(max_x);
                 let w = CELL_W.min(max_x.saturating_sub(pen_x));
@@ -1210,7 +1214,10 @@ impl StripRenderer {
                 }
                 continue;
             }
-            if (ch as u32) < 0x20 || ch == '\x7F' {
+            if (ch as u32) < 0x20
+                || ch == '\x7F'
+                || matches!(ch, '\u{200B}'..='\u{200F}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}')
+            {
                 continue;
             }
             if col >= TERM_COLS as usize || n_cells >= MAX_ROW_CELLS {
@@ -1740,5 +1747,41 @@ mod tests {
             lit_cols >= 3,
             "expected final 'h' of right-aligned 'high' to render cleanly near x=310..320 (lit_cols={lit_cols})"
         );
+    }
+
+    #[test]
+    fn powerline_pill_has_no_black_gap_before_right_separator() {
+        let mut term = Terminal::new(TERM_COLS, TERM_ROWS).unwrap();
+        // Pill with narrow text ("hi") inside colored background followed by Powerline right cap ``
+        // (fg = pill blue, bg = default) and a Powerline right triangle `` transitioning to green.
+        let prompt = "\x1b[38;2;40;90;160m\u{E0B6}\x1b[48;2;40;90;160;38;2;255;255;255mhi\x1b[48;2;50;140;90;38;2;40;90;160m\u{E0B0}\x1b[48;2;50;140;90;38;2;255;255;255m!\x1b[0;38;2;50;140;90m\u{E0B4}\x1b[0m";
+        term.vt_write(prompt.as_bytes());
+        let mut rs = RenderState::new().unwrap();
+        let _ = rs.update(&term).unwrap();
+
+        let mut renderer = StripRenderer::new();
+        let mut sink = CaptureSink {
+            row0: [0u16; SCREEN_W * LINE_H],
+        };
+        renderer.draw_terminal(&mut sink, &mut rs, true).unwrap();
+
+        let (_, default_bg) = rs.default_colors();
+        let default_bg_565 = default_bg.to_rgb565();
+        let blue = Rgb { r: 40, g: 90, b: 160 }.to_rgb565();
+        let green = Rgb { r: 50, g: 140, b: 90 }.to_rgb565();
+
+        // Mid-scanline from col 1 (start of "hi") up to the tip of `` at col 3 must have zero default_bg gaps
+        let mid_y = LINE_H / 2;
+        for x in CELL_W..(CELL_W * 4) {
+            let px = sink.row0[mid_y * SCREEN_W + x];
+            assert_ne!(
+                px, default_bg_565,
+                "unexpected black gap in blue Powerline segment at x={x}"
+            );
+        }
+        // Check blue filled the slack right before `` (at x = CELL_W * 3 - 1) on bottom scanline
+        assert_eq!(sink.row0[(LINE_H - 1) * SCREEN_W + (CELL_W * 3 - 1)], blue);
+        // Check green filled the slack right before `` (at x = CELL_W * 5 - 1) on bottom scanline
+        assert_eq!(sink.row0[(LINE_H - 1) * SCREEN_W + (CELL_W * 5 - 1)], green);
     }
 }

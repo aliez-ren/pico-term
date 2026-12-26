@@ -5,6 +5,7 @@
 //! this single application core — guaranteeing 1:1 identical features, keybindings,
 //! tree picker, Chinese IME, status bar, and terminal lifecycle on both targets.
 
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -220,8 +221,10 @@ pub struct PsramScrollback {
     base_addr: usize,
     capacity: usize,
     written: usize,
-    /// `(byte_offset_in_psram, byte_len)` for each line (capped to newest `SCROLLBACK_MAX_LINES`).
-    lines: Vec<(u32, u16)>,
+    /// `(byte_offset_in_psram, byte_len)` ring of the newest `SCROLLBACK_MAX_LINES` lines.
+    /// Fully reserved up front: growing it while streaming would need old + new buffers at
+    /// once and exhaust the 384 KiB firmware heap (OOM panics halt the device).
+    lines: VecDeque<(u32, u16)>,
     /// Current line start offset while streaming chunks.
     cur_line_start: usize,
     /// Topmost visible line index (`0 ..= max_top`).
@@ -229,15 +232,28 @@ pub struct PsramScrollback {
 }
 
 impl PsramScrollback {
-    fn new(base_addr: usize, capacity: usize) -> Self {
-        Self {
+    /// Returns `Err` instead of panicking if the fixed-size line index cannot be allocated.
+    fn new(base_addr: usize, capacity: usize) -> Result<Self, ()> {
+        let mut lines = VecDeque::new();
+        lines
+            .try_reserve_exact(SCROLLBACK_MAX_LINES)
+            .map_err(|_| ())?;
+        Ok(Self {
             base_addr,
             capacity,
             written: 0,
-            lines: Vec::new(),
+            lines,
             cur_line_start: 0,
             top_line: 0,
+        })
+    }
+
+    /// Indexes the line starting at `cur_line_start`, evicting the oldest one when full.
+    fn push_line(&mut self, len: u16) {
+        if self.lines.len() >= SCROLLBACK_MAX_LINES {
+            self.lines.pop_front();
         }
+        self.lines.push_back((self.cur_line_start as u32, len));
     }
 
     fn push_chunk<P: PsramStore>(&mut self, psram: &mut P, chunk: &[u8]) {
@@ -260,7 +276,7 @@ impl PsramScrollback {
                     }
                 }
                 let len = line_end.saturating_sub(self.cur_line_start).min(u16::MAX as usize) as u16;
-                self.lines.push((self.cur_line_start as u32, len));
+                self.push_line(len);
                 self.cur_line_start = abs + 1;
             }
         }
@@ -270,19 +286,14 @@ impl PsramScrollback {
     fn finish(&mut self) {
         if self.written > self.cur_line_start {
             let len = (self.written - self.cur_line_start).min(u16::MAX as usize) as u16;
-            self.lines.push((self.cur_line_start as u32, len));
+            self.push_line(len);
             self.cur_line_start = self.written;
         }
         // Trim trailing empty lines beyond the bottom viewport
         while self.lines.len() > TERM_ROWS as usize
-            && self.lines.last().is_some_and(|&(_, len)| len == 0)
+            && self.lines.back().is_some_and(|&(_, len)| len == 0)
         {
-            self.lines.pop();
-        }
-        // Cap index size to bound SRAM (keep the newest `SCROLLBACK_MAX_LINES` lines)
-        if self.lines.len() > SCROLLBACK_MAX_LINES {
-            let drop_n = self.lines.len() - SCROLLBACK_MAX_LINES;
-            self.lines.drain(..drop_n);
+            self.lines.pop_back();
         }
         let max_top = self.max_top_line();
         self.top_line = max_top.saturating_sub(SCROLLBACK_PAGE_STEP);
@@ -306,7 +317,7 @@ impl PsramScrollback {
         let start = start.min(end);
         let mut out = Vec::with_capacity(end - start);
         let mut buf = Vec::new();
-        for &(off, len) in &self.lines[start..end] {
+        for &(off, len) in self.lines.range(start..end) {
             // Allow up to 4 KiB per line so TrueColor ANSI SGR rows render untruncated.
             let n = (len as usize).min(4096);
             buf.resize(n, 0);
@@ -329,6 +340,20 @@ impl PsramScrollback {
     fn read_visible_lines<P: PsramStore>(&self, psram: &mut P) -> Vec<String> {
         self.read_line_range(psram, self.top_line, self.top_line + TERM_ROWS as usize)
     }
+}
+
+/// Number of source blob bytes behind the first chunk read after jumping to an arbitrary offset.
+///
+/// If the jump lands inside a multi-byte UTF-8 character, the server replaces each leftover
+/// continuation byte (1 source byte, at most 3) with a 3-byte U+FFFD, so `chunk.len()` would
+/// overshoot and make the next read start mid-character as well.
+fn jumped_chunk_source_len(chunk: &str) -> usize {
+    let replaced = chunk
+        .chars()
+        .take(3)
+        .take_while(|&c| c == char::REPLACEMENT_CHARACTER)
+        .count();
+    chunk.len() - replaced * (char::REPLACEMENT_CHARACTER.len_utf8() - 1)
 }
 
 enum AppMode {
@@ -1665,7 +1690,7 @@ impl<D: DictSource> PicoRexApp<D> {
         if hal.psram_mut().capacity() < SCROLLBACK_PSRAM_BASE + SCROLLBACK_PSRAM_CAP {
             return Err(());
         }
-        let mut sb = PsramScrollback::new(SCROLLBACK_PSRAM_BASE, SCROLLBACK_PSRAM_CAP);
+        let mut sb = PsramScrollback::new(SCROLLBACK_PSRAM_BASE, SCROLLBACK_PSRAM_CAP)?;
 
         let total = fmt.total.unwrap_or(fmt.content.len());
         let mut offset = fmt.content.len();
@@ -1677,6 +1702,7 @@ impl<D: DictSource> PicoRexApp<D> {
                 offset = total - SCROLLBACK_PSRAM_CAP;
                 // Skip partial first line after jumping into the middle of the UTF-8 blob.
                 let mut skipped_first_nl = false;
+                let mut first_chunk = true;
                 while !done && sb.written < SCROLLBACK_PSRAM_CAP {
                     let bval = Self::rpc(
                         hal,
@@ -1699,7 +1725,12 @@ impl<D: DictSource> PicoRexApp<D> {
                     if raw.is_empty() {
                         break;
                     }
-                    offset += raw.len();
+                    offset += if first_chunk {
+                        jumped_chunk_source_len(&resp.data)
+                    } else {
+                        raw.len()
+                    };
+                    first_chunk = false;
                     if !skipped_first_nl {
                         if let Some(nl) = raw.iter().position(|&b| b == b'\n') {
                             sb.push_chunk(hal.psram_mut(), &raw[nl + 1..]);
@@ -2152,7 +2183,7 @@ mod tests {
     #[test]
     fn psram_scrollback_indexes_lines_and_caps_memory() {
         let mut psram = MockPsram::new(PICOCALC_PSRAM_BYTES);
-        let mut sb = PsramScrollback::new(SCROLLBACK_PSRAM_BASE, SCROLLBACK_PSRAM_CAP);
+        let mut sb = PsramScrollback::new(SCROLLBACK_PSRAM_BASE, SCROLLBACK_PSRAM_CAP).unwrap();
         for i in 0..120 {
             let line = format!("line-{i:03} 中文测试\r\n");
             sb.push_chunk(&mut psram, line.as_bytes());
@@ -2165,5 +2196,163 @@ mod tests {
         let visible = sb.read_visible_lines(&mut psram);
         assert_eq!(visible.len(), TERM_ROWS as usize);
         assert!(visible[0].starts_with(&format!("line-{:03} 中文测试", sb.top_line)));
+    }
+
+    #[test]
+    fn psram_scrollback_line_index_never_grows_while_streaming() {
+        let mut psram = MockPsram::new(PICOCALC_PSRAM_BYTES);
+        let mut sb = PsramScrollback::new(SCROLLBACK_PSRAM_BASE, SCROLLBACK_PSRAM_CAP).unwrap();
+        let reserved = sb.lines.capacity();
+
+        // 30k short lines stay below the 1 MiB byte cap but used to need a 256 KiB index.
+        const TOTAL: usize = 30_000;
+        for i in 1..=TOTAL {
+            sb.push_chunk(&mut psram, format!("build step {i}\r\n").as_bytes());
+            assert!(sb.lines.len() <= SCROLLBACK_MAX_LINES);
+        }
+        sb.finish();
+        assert_eq!(sb.lines.capacity(), reserved, "line index must not reallocate");
+        assert_eq!(sb.line_count(), SCROLLBACK_MAX_LINES);
+
+        // The newest lines are the ones kept.
+        sb.top_line = 0;
+        let first = TOTAL - SCROLLBACK_MAX_LINES + 1;
+        assert_eq!(sb.read_visible_lines(&mut psram)[0], format!("build step {first}"));
+        sb.top_line = sb.max_top_line();
+        let last = sb.read_visible_lines(&mut psram).pop().unwrap();
+        assert_eq!(last, format!("build step {TOTAL}"));
+    }
+
+    struct NullDisplay;
+    impl DisplaySink for NullDisplay {
+        fn push_strip(&mut self, _y: u16, _height: u16, _rgb565: &[u16]) {}
+    }
+
+    /// Serves `blob` like Rex server: reads end on a character boundary, but each stray
+    /// continuation byte at the start of a read is replaced with U+FFFD.
+    struct BlobHal {
+        blob: String,
+        psram: MockPsram,
+        display: NullDisplay,
+        /// `(requested offset, starts on a character boundary)` per `blob_read`.
+        reads: Vec<(usize, bool)>,
+    }
+
+    impl BlobHal {
+        fn read(&self, offset: usize, max_bytes: usize) -> (String, bool) {
+            let mut end = (offset + max_bytes).min(self.blob.len());
+            while !self.blob.is_char_boundary(end) {
+                end -= 1;
+            }
+            let data = String::from_utf8_lossy(&self.blob.as_bytes()[offset..end]).into_owned();
+            (data, end == self.blob.len())
+        }
+    }
+
+    impl PlatformHal for BlobHal {
+        type Display = NullDisplay;
+        type Psram = MockPsram;
+
+        fn display_mut(&mut self) -> &mut NullDisplay {
+            &mut self.display
+        }
+        fn psram_mut(&mut self) -> &mut MockPsram {
+            &mut self.psram
+        }
+        fn servers(&self) -> Vec<HalServerInfo> {
+            Vec::new()
+        }
+        async fn poll_key(&mut self) -> Option<Key> {
+            None
+        }
+        async fn control_rpc_raw(
+            &mut self,
+            _server_id: &str,
+            method: &str,
+            payload: &Value,
+        ) -> Result<Value, ()> {
+            let max_bytes = payload["args"]["max_bytes"].as_u64().unwrap_or(0) as usize;
+            match method {
+                "com.superlogical.terminal.modes" => Ok(serde_json::json!({"screen": "primary"})),
+                "com.superlogical.terminal.format" => {
+                    let (content, _) = self.read(0, max_bytes);
+                    let total = self.blob.len();
+                    Ok(serde_json::json!({"id": 1, "content": content, "total": total}))
+                }
+                "com.superlogical.terminal.blob_read" => {
+                    let offset = payload["args"]["offset"].as_u64().unwrap() as usize;
+                    self.reads.push((offset, self.blob.is_char_boundary(offset)));
+                    let (data, eof) = self.read(offset, max_bytes);
+                    Ok(serde_json::json!({"data": data, "eof": eof}))
+                }
+                _ => Err(()),
+            }
+        }
+        async fn poll_control_events(&mut self) -> Vec<String> {
+            Vec::new()
+        }
+        async fn open_data_stream(&mut self, _server_id: &str, _ticket: &str) -> Result<(), ()> {
+            Err(())
+        }
+        async fn close_data_stream(&mut self) {}
+        async fn poll_data_chunk(&mut self, _wait: bool) -> Result<DataPoll, ()> {
+            Ok(DataPoll::None)
+        }
+        fn save_userdb(&mut self, _bytes: &[u8]) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn scrollback_jump_into_multibyte_char_keeps_later_chunks_aligned() {
+        let pane = PaneEntry {
+            server_id: String::new(),
+            session_id: String::new(),
+            session_label: String::new(),
+            window_id: String::new(),
+            window_label: String::new(),
+            block_id: String::new(),
+            creator_name: String::new(),
+            title: String::new(),
+            focused: true,
+        };
+        let mut text = String::new();
+        for i in 1..=40_000 {
+            text.push_str(&format!("{i} 编译输出中文测试😀\r\n"));
+        }
+        // The jump is measured from the end of the blob, so grow the tail byte by byte across
+        // a whole line to make the jump and the next chunk boundary hit every alignment.
+        let mut saw_misaligned_jump = false;
+        for pad in 1..="40000 编译输出中文测试😀\r\n".len() {
+            let tail = "x".repeat(pad);
+            let mut hal = BlobHal {
+                blob: format!("{text}{tail}"),
+                psram: MockPsram::new(PICOCALC_PSRAM_BYTES),
+                display: NullDisplay,
+                reads: Vec::new(),
+            };
+            let ime = PinyinIme::new_builtin(crate::ime::UserDb::new(16));
+            let mut app = PicoRexApp::new(ime, AppConfig::default()).unwrap();
+
+            let res = {
+                let fut = core::pin::pin!(app.fetch_server_scrollback(&mut hal, &pane));
+                let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+                match core::future::Future::poll(fut, &mut cx) {
+                    core::task::Poll::Ready(res) => res,
+                    core::task::Poll::Pending => panic!("BlobHal never suspends"),
+                }
+            };
+            let mut sb = res.unwrap().expect("scrollback available");
+
+            assert_eq!(hal.reads[0].0, hal.blob.len() - SCROLLBACK_PSRAM_CAP);
+            saw_misaligned_jump |= !hal.reads[0].1;
+            assert!(hal.reads[1..].iter().all(|&(_, aligned)| aligned), "pad={pad}");
+
+            assert_eq!(sb.line_count(), SCROLLBACK_MAX_LINES);
+            sb.top_line = sb.max_top_line();
+            let last = sb.read_visible_lines(&mut hal.psram).pop().unwrap();
+            assert_eq!(last, tail);
+        }
+        assert!(saw_misaligned_jump, "test must cover a mid-character jump");
     }
 }

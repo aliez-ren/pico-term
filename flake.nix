@@ -102,7 +102,7 @@
           inherit libghostty-vt;
 
           # Tailscale for microcontrollers, with patches/tailfeather/*.patch. Only the sources:
-          # tailscale/build.sh links to them.
+          # scripts/link-tailfeather.sh links to them.
           tailfeather = pkgs.applyPatches {
             name = "tailfeather";
             src = pkgs.fetchFromGitHub {

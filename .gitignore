@@ -4,4 +4,4 @@ target/
 /dist/
 *.uf2
 .DS_Store
-/tailscale/tailfeather
+/firmware/vendor/tailfeather

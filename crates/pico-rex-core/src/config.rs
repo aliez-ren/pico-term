@@ -196,6 +196,9 @@ pub struct PicoConfig {
     pub active_server: usize,
     #[serde(default)]
     pub theme: ThemeMode,
+    /// Whether servers at Tailscale's addresses (100.64.0.0/10) are reached through Tailscale.
+    #[serde(default)]
+    pub tailscale: bool,
     // Legacy single-server fields (auto-migrated into `servers` on load).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ssh_host: String,
@@ -544,7 +547,8 @@ pub const SRV_FIELD_PASS: usize = 3;
 pub const SRV_FIELD_KIND: usize = 4;
 pub const SRV_ACTION_SAVE_CONNECT: usize = 5;
 pub const SRV_ACTION_NEW: usize = 6;
-pub const SRV_LIST_START: usize = 7;
+pub const SRV_ACTION_TAILSCALE: usize = 7;
+pub const SRV_LIST_START: usize = 8;
 
 pub const SRV_FIELD_LABELS: [&str; 5] = ["Alias", "Host", "SSH User", "SSH Pass", "Server"];
 
@@ -561,6 +565,7 @@ pub enum ServerConfigAction {
     DeleteSaved(usize),
     /// Jump to Wi-Fi configuration page (useful while offline).
     OpenWifi,
+    OpenTailscale,
 }
 
 /// Stateful controller for the 8px-aligned Rex Server configuration page (`C`).
@@ -744,6 +749,7 @@ impl ServerConfigState {
                     self.start_new_server();
                     ServerConfigAction::Redraw
                 }
+                SRV_ACTION_TAILSCALE => ServerConfigAction::OpenTailscale,
                 idx if idx >= SRV_LIST_START => {
                     let srv_idx = idx - SRV_LIST_START;
                     if srv_idx < self.cfg.servers.len() {

@@ -2,18 +2,16 @@
 //!
 //! Each worker task independently maintains one encrypted SSH (`sunset`) or plain TCP
 //! WebSocket tunnel + `/api/control` heartbeat & event stream, while sharing a single
-//! active `/api/data` terminal stream across the device. I/O buffers (~14.5 KiB per SSH
-//! server) are allocated fallibly on the heap only while a slot is active.
+//! active `/api/data` terminal stream across the device. State and I/O buffers (~24 KiB per
+//! SSH server) are allocated fallibly on the heap only while a slot is active.
 
-use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 
 use embassy_futures::select::{Either, Either3, select, select3};
-use embassy_net::tcp::TcpSocket;
-use embassy_net::{IpEndpoint, Stack};
+use embassy_net::IpEndpoint;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::channel::{Channel, TrySendError};
 use embassy_sync::signal::Signal;
@@ -32,6 +30,7 @@ use pico_rex_core::protocol::{
 use pico_rex_core::ws::WsMessage;
 
 use crate::herdr_client::serve_herdr_slot;
+use crate::net::{Dialer, Socket, alloc_zeroed_box, try_boxed};
 use crate::ssh::{
     DEFAULT_DIAL_STDIO_CMD, HC_CONNECT_CMD, SshConfig, SshFailReason, SshTunnel, run_ssh_tunnel,
 };
@@ -347,13 +346,6 @@ impl ServerPool {
     }
 }
 
-fn alloc_zeroed_box(len: usize) -> Result<Box<[u8]>, ()> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(len).map_err(|_| ())?;
-    v.resize(len, 0);
-    Ok(v.into_boxed_slice())
-}
-
 #[allow(async_fn_in_trait)]
 trait DataOpener {
     type Stream: Read + Write;
@@ -390,21 +382,20 @@ impl<'c, 'buf> DataOpener for SshDataOpener<'_, 'c, 'buf> {
     }
 }
 
-struct HeapTcpDataOpener {
-    stack: Stack<'static>,
+struct TcpDataOpener {
+    dialer: Dialer,
     endpoint: IpEndpoint,
     host_header: String,
 }
 
-impl DataOpener for HeapTcpDataOpener {
-    type Stream = OwnedTcpSocket;
+impl DataOpener for TcpDataOpener {
+    type Stream = Socket;
     const SHARES_TRANSPORT: bool = false;
 
     async fn open_data_ws(&mut self) -> Result<WsClient<Self::Stream>, NetError> {
-        let mut owned = OwnedTcpSocket::try_new(self.stack)?;
-        owned.connect(self.endpoint).await?;
+        let socket = self.dialer.dial(self.endpoint, STREAM_TCP_RX_BUF).await?;
         WsClient::connect_stream(
-            owned,
+            socket,
             &self.host_header,
             DATA_PATH,
             DATA_SUBPROTOCOL,
@@ -417,59 +408,6 @@ impl DataOpener for HeapTcpDataOpener {
 
     async fn close_data_ws(&mut self, ws: WsClient<Self::Stream>) {
         drop(ws);
-    }
-}
-
-struct OwnedTcpSocket {
-    sock: TcpSocket<'static>,
-    _rx: Box<[u8]>,
-    _tx: Box<[u8]>,
-}
-
-impl OwnedTcpSocket {
-    fn try_new(stack: Stack<'static>) -> Result<Self, NetError> {
-        let mut rx = alloc_zeroed_box(STREAM_TCP_RX_BUF).map_err(|_| NetError::Io)?;
-        let mut tx = alloc_zeroed_box(1024).map_err(|_| NetError::Io)?;
-        let rx_slice: &'static mut [u8] =
-            unsafe { core::slice::from_raw_parts_mut(rx.as_mut_ptr(), rx.len()) };
-        let tx_slice: &'static mut [u8] =
-            unsafe { core::slice::from_raw_parts_mut(tx.as_mut_ptr(), tx.len()) };
-        let sock = TcpSocket::new(stack, rx_slice, tx_slice);
-        Ok(Self {
-            sock,
-            _rx: rx,
-            _tx: tx,
-        })
-    }
-
-    async fn connect(&mut self, endpoint: IpEndpoint) -> Result<(), NetError> {
-        self.sock.set_keep_alive(Some(Duration::from_secs(15)));
-        self.sock.set_timeout(Some(Duration::from_secs(60)));
-        self.sock.set_nagle_enabled(false);
-        with_timeout(Duration::from_secs(8), self.sock.connect(endpoint))
-            .await
-            .map_err(|_| NetError::ConnectTimeout)?
-            .map_err(|_| NetError::Connect)
-    }
-}
-
-impl embedded_io_async::ErrorType for OwnedTcpSocket {
-    type Error = embassy_net::tcp::Error;
-}
-
-impl Read for OwnedTcpSocket {
-    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
-        self.sock.read(buf).await
-    }
-}
-
-impl Write for OwnedTcpSocket {
-    async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        self.sock.write(buf).await
-    }
-
-    async fn flush(&mut self) -> Result<(), Self::Error> {
-        self.sock.flush().await
     }
 }
 
@@ -902,13 +840,152 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
     }
 }
 
+/// Runs one server connection until it ends, or until a command arrives that ends it.
+async fn run_server(
+    pool: &'static ServerPool,
+    slot_idx: usize,
+    dialer: Dialer,
+    profile: RexServerProfile,
+    ssh_key: String,
+    sd_mounted: bool,
+) -> (Result<(), SshFailReason>, Option<WorkerCmd>) {
+    let slot = &pool.slots[slot_idx];
+    let mut next_cmd_slot: Option<WorkerCmd> = None;
+    let herdr_core = profile.kind == ServerKind::HerdrCore;
+    let run_res: Result<(), SshFailReason> = if herdr_core && profile.is_ws() {
+        Err(SshFailReason::Detail(String::from("herdr-core needs SSH, not ws://")))
+    } else if !profile.is_ws() && profile.user.trim().is_empty() {
+        Err(SshFailReason::MissingUser)
+    } else if let Some(ws_addr) = profile.ws_addr() {
+        let ws_target = String::from(ws_addr);
+        match parse_ipv4_endpoint_with_default_port(&ws_target, 7297) {
+            Err(_) => Err(SshFailReason::Detail(String::from(
+                "Bad WS Host (use ws://IP:port)",
+            ))),
+            Ok(endpoint) => {
+                let connect_fut = async {
+                    WsClient::connect_stream(
+                        dialer.dial(endpoint, 4096).await?,
+                        &ws_target,
+                        CONTROL_PATH,
+                        CONTROL_SUBPROTOCOL,
+                        64 * 1024,
+                        CTRL_READ_BUF,
+                        (Instant::now().as_ticks() as u32) ^ (slot_idx as u32 * 0x9E37),
+                    )
+                    .await
+                };
+                match select(connect_fut, slot.cmd_ch.receive()).await {
+                    Either::First(Ok(ctrl_ws)) => {
+                        let mut opener = TcpDataOpener {
+                            dialer,
+                            endpoint,
+                            host_header: ws_target,
+                        };
+                        match serve_connected_slot(slot, ctrl_ws, &mut opener).await {
+                            Ok(next) => {
+                                next_cmd_slot = next;
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                    Either::First(Err(err)) => {
+                        Err(SshFailReason::Detail(err.describe().to_string()))
+                    }
+                    Either::Second(interrupt) => {
+                        next_cmd_slot = Some(interrupt);
+                        Ok(())
+                    }
+                }
+            }
+        }
+    } else {
+        match parse_ipv4_endpoint_with_default_port(profile.host.trim(), 22) {
+            Err(_) => Err(SshFailReason::Detail(String::from(
+                "Bad SSH Host (use IP or IP:port)",
+            ))),
+            Ok(endpoint) => {
+                let dial = select(dialer.dial(endpoint, STREAM_TCP_RX_BUF), slot.cmd_ch.receive());
+                match (dial.await, alloc_zeroed_box(8192), alloc_zeroed_box(1536)) {
+                    (Either::Second(interrupt), ..) => {
+                        next_cmd_slot = Some(interrupt);
+                        Ok(())
+                    }
+                    (Either::First(Err(error)), ..) => Err(error.into()),
+                    (Either::First(Ok(sock)), Some(mut ssh_in), Some(mut ssh_out)) => {
+                        let ssh_cfg = SshConfig {
+                            user: profile.user.trim(),
+                            pass: &profile.pass,
+                            key: &ssh_key,
+                            sd_mounted,
+                            cmd: if herdr_core { HC_CONNECT_CMD } else { DEFAULT_DIAL_STDIO_CMD },
+                        };
+                        run_ssh_tunnel(
+                            sock,
+                            ssh_cfg,
+                            &mut ssh_in,
+                            &mut ssh_out,
+                            async |tunnel| {
+                                let ctrl_io = match tunnel.open_dial_stdio().await {
+                                    Ok(io) => io,
+                                    Err(NetError::Timeout) => {
+                                        return Err(SshFailReason::ChannelTimeout);
+                                    }
+                                    Err(_) => return Err(SshFailReason::ChannelFailed),
+                                };
+                                if herdr_core {
+                                    next_cmd_slot =
+                                        serve_herdr_slot(pool, slot, ctrl_io).await?;
+                                    return Ok(());
+                                }
+                                let ctrl_ws = match WsClient::connect_stream(
+                                    ctrl_io,
+                                    "localhost",
+                                    CONTROL_PATH,
+                                    CONTROL_SUBPROTOCOL,
+                                    64 * 1024,
+                                    CTRL_READ_BUF,
+                                    (Instant::now().as_ticks() as u32)
+                                        ^ (slot_idx as u32 * 0x517C),
+                                )
+                                .await
+                                {
+                                    Ok(ws) => ws,
+                                    Err(NetError::HandshakeTimeout | NetError::Timeout) => {
+                                        return Err(SshFailReason::WsHandshakeTimeout);
+                                    }
+                                    Err(_) => return Err(SshFailReason::WsHandshakeFailed),
+                                };
+                                let mut opener = SshDataOpener { tunnel: &tunnel };
+                                match serve_connected_slot(slot, ctrl_ws, &mut opener).await {
+                                    Ok(next) => {
+                                        next_cmd_slot = next;
+                                        Ok(())
+                                    }
+                                    Err(e) => Err(e),
+                                }
+                            },
+                        )
+                        .await
+                    }
+                    _ => Err(SshFailReason::Detail(String::from(
+                        "SSH: OOM alloc buffers",
+                    ))),
+                }
+            }
+        }
+    };
+    (run_res, next_cmd_slot)
+}
+
 /// Long-lived Embassy worker task (pool of [`MAX_CONCURRENT_SERVERS`] instances)
 /// managing one independent Rex server connection.
 #[embassy_executor::task(pool_size = MAX_CONCURRENT_SERVERS)]
 pub async fn server_worker_task(
     pool: &'static ServerPool,
     slot_idx: usize,
-    stack: Stack<'static>,
+    dialer: Dialer,
 ) -> ! {
     let slot = &pool.slots[slot_idx];
     let mut pending_cmd: Option<WorkerCmd> = None;
@@ -947,137 +1024,12 @@ pub async fn server_worker_task(
             }
         };
 
-        let mut next_cmd_slot: Option<WorkerCmd> = None;
-        let herdr_core = profile.kind == ServerKind::HerdrCore;
-        let run_res: Result<(), SshFailReason> = if herdr_core && profile.is_ws() {
-            Err(SshFailReason::Detail(String::from("herdr-core needs SSH, not ws://")))
-        } else if let Some(ws_addr) = profile.ws_addr() {
-            let ws_target = String::from(ws_addr);
-            match parse_ipv4_endpoint_with_default_port(&ws_target, 7297) {
-                Err(_) => Err(SshFailReason::Detail(String::from(
-                    "Bad WS Host (use ws://IP:port)",
-                ))),
-                Ok(endpoint) => {
-                    let bufs = (alloc_zeroed_box(4096), alloc_zeroed_box(1024));
-                    match bufs {
-                        (Ok(mut tcp_rx), Ok(mut tcp_tx)) => {
-                            let ctrl_sock = TcpSocket::new(stack, &mut tcp_rx, &mut tcp_tx);
-                            let connect_fut = WsClient::connect_tcp(
-                                ctrl_sock,
-                                endpoint,
-                                &ws_target,
-                                CONTROL_PATH,
-                                CONTROL_SUBPROTOCOL,
-                                64 * 1024,
-                                CTRL_READ_BUF,
-                                (Instant::now().as_ticks() as u32) ^ (slot_idx as u32 * 0x9E37),
-                            );
-                            match select(connect_fut, slot.cmd_ch.receive()).await {
-                                Either::First(Ok(ctrl_ws)) => {
-                                    let mut opener = HeapTcpDataOpener {
-                                        stack,
-                                        endpoint,
-                                        host_header: ws_target,
-                                    };
-                                    match serve_connected_slot(slot, ctrl_ws, &mut opener).await {
-                                        Ok(next) => {
-                                            next_cmd_slot = next;
-                                            Ok(())
-                                        }
-                                        Err(e) => Err(e),
-                                    }
-                                }
-                                Either::First(Err(err)) => {
-                                    Err(SshFailReason::Detail(err.describe().to_string()))
-                                }
-                                Either::Second(interrupt) => {
-                                    next_cmd_slot = Some(interrupt);
-                                    Ok(())
-                                }
-                            }
-                        }
-                        _ => Err(SshFailReason::Detail(String::from("WS: OOM alloc buffers"))),
-                    }
-                }
-            }
-        } else {
-            match parse_ipv4_endpoint_with_default_port(profile.host.trim(), 22) {
-                Err(_) => Err(SshFailReason::Detail(String::from(
-                    "Bad SSH Host (use IP or IP:port)",
-                ))),
-                Ok(endpoint) => {
-                    let bufs = (
-                        alloc_zeroed_box(STREAM_TCP_RX_BUF),
-                        alloc_zeroed_box(1024),
-                        alloc_zeroed_box(8192),
-                        alloc_zeroed_box(1536),
-                    );
-                    match bufs {
-                        (Ok(mut tcp_rx), Ok(mut tcp_tx), Ok(mut ssh_in), Ok(mut ssh_out)) => {
-                            let ssh_cfg = SshConfig {
-                                user: profile.user.trim(),
-                                pass: &profile.pass,
-                                key: &ssh_key,
-                                sd_mounted,
-                                cmd: if herdr_core { HC_CONNECT_CMD } else { DEFAULT_DIAL_STDIO_CMD },
-                            };
-                            run_ssh_tunnel(
-                                stack,
-                                endpoint,
-                                ssh_cfg,
-                                &mut tcp_rx,
-                                &mut tcp_tx,
-                                &mut ssh_in,
-                                &mut ssh_out,
-                                async |tunnel| {
-                                    let ctrl_io = match tunnel.open_dial_stdio().await {
-                                        Ok(io) => io,
-                                        Err(NetError::Timeout) => {
-                                            return Err(SshFailReason::ChannelTimeout);
-                                        }
-                                        Err(_) => return Err(SshFailReason::ChannelFailed),
-                                    };
-                                    if herdr_core {
-                                        next_cmd_slot =
-                                            serve_herdr_slot(pool, slot, ctrl_io).await?;
-                                        return Ok(());
-                                    }
-                                    let ctrl_ws = match WsClient::connect_stream(
-                                        ctrl_io,
-                                        "localhost",
-                                        CONTROL_PATH,
-                                        CONTROL_SUBPROTOCOL,
-                                        64 * 1024,
-                                        CTRL_READ_BUF,
-                                        (Instant::now().as_ticks() as u32)
-                                            ^ (slot_idx as u32 * 0x517C),
-                                    )
-                                    .await
-                                    {
-                                        Ok(ws) => ws,
-                                        Err(NetError::HandshakeTimeout | NetError::Timeout) => {
-                                            return Err(SshFailReason::WsHandshakeTimeout);
-                                        }
-                                        Err(_) => return Err(SshFailReason::WsHandshakeFailed),
-                                    };
-                                    let mut opener = SshDataOpener { tunnel: &tunnel };
-                                    match serve_connected_slot(slot, ctrl_ws, &mut opener).await {
-                                        Ok(next) => {
-                                            next_cmd_slot = next;
-                                            Ok(())
-                                        }
-                                        Err(e) => Err(e),
-                                    }
-                                },
-                            )
-                            .await
-                        }
-                        _ => Err(SshFailReason::Detail(String::from(
-                            "SSH: OOM alloc buffers",
-                        ))),
-                    }
-                }
-            }
+        // Large, and only needed for servers in use.
+        let connection =
+            try_boxed(|| run_server(pool, slot_idx, dialer, profile, ssh_key, sd_mounted));
+        let (run_res, next_cmd_slot) = match connection {
+            Some(connection) => connection.await,
+            None => (Err(SshFailReason::Detail(String::from("Not enough memory"))), None),
         };
 
         // Release any active data state & update slot connection status.

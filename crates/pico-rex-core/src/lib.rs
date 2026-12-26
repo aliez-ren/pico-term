@@ -20,4 +20,5 @@ mod scrollback;
 #[cfg(feature = "selftest")]
 pub mod selftest;
 pub mod snapshot_stream;
+pub mod tailscale;
 pub mod ws;

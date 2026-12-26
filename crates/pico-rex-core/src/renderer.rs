@@ -9,8 +9,9 @@
 use pico_rex_vt::{CursorShape, Rgb, Terminal, VtError};
 
 use crate::config::{
-    SRV_ACTION_NEW, SRV_ACTION_SAVE_CONNECT, SRV_FIELD_KIND, SRV_FIELD_LABELS, SRV_LIST_START,
-    ServerConfigState, ThemeMode, WIFI_ACTION_SAVE, WIFI_ACTION_SCAN, WIFI_AP_LIST_START,
+    SRV_ACTION_NEW, SRV_ACTION_SAVE_CONNECT, SRV_ACTION_TAILSCALE, SRV_FIELD_KIND,
+    SRV_FIELD_LABELS, SRV_LIST_START, ServerConfigState, ThemeMode, WIFI_ACTION_SAVE,
+    WIFI_ACTION_SCAN, WIFI_AP_LIST_START,
     WIFI_FIELD_LABELS, WIFI_FIELD_PASS, WifiConfigState,
 };
 use crate::font::{
@@ -20,6 +21,7 @@ use crate::font::{
 };
 use crate::ime::ImeBarView;
 use crate::protocol::{PickerRow, PickerRowKind, ServerConnState};
+use crate::tailscale::{TS_LIST_START, TailscalePage, TailscaleState};
 
 pub const SCREEN_W: usize = 320;
 pub const SCREEN_H: usize = 320;
@@ -1666,8 +1668,8 @@ impl StripRenderer {
 
     /// Renders the Rex Server Connection & Alias page (`C`):
     /// Row 0 header, Row 1 active server, Row 2 divider,
-    /// Rows 3..7 Alias/Host/SSH User/SSH Pass/Server, Rows 8..9 Save/New, Row 10 feedback,
-    /// Row 11 Saved Servers header, Rows 12..(SCREEN_ROWS - 1) saved servers, last row bottom bar.
+    /// Rows 3..7 Alias/Host/SSH User/SSH Pass/Server, Rows 8..10 Save/New/Tailscale, Row 11 feedback,
+    /// Row 12 Saved Servers header, Rows 13..(SCREEN_ROWS - 1) saved servers, last row bottom bar.
     pub fn draw_server_config<D: DisplaySink>(
         &mut self,
         sink: &mut D,
@@ -1785,14 +1787,31 @@ impl StripRenderer {
             sink.push_strip((9 * LINE_H) as u16, LINE_H as u16, &self.buf);
         }
 
-        // Row 10: Feedback / status message
+        // Row 10: [ Tailscale ]
+        {
+            let is_sel = state.selected == SRV_ACTION_TAILSCALE;
+            let rbg = if is_sel { sel_bg } else { bg };
+            let fg = if is_sel { sel_fg } else { scan_fg };
+            self.fill_strip(rbg);
+            let marker = if is_sel { ">" } else { " " };
+            self.draw_ui_str(marker, 2, 12, fg, rbg);
+            let label = if state.cfg.tailscale {
+                "[ Tailscale: On ]"
+            } else {
+                "[ Tailscale: Off ]"
+            };
+            self.draw_ui_str(label, 12, SCREEN_W - 2, fg, rbg);
+            sink.push_strip((10 * LINE_H) as u16, LINE_H as u16, &self.buf);
+        }
+
+        // Row 11: Feedback / status message
         self.fill_strip(bg);
         if !state.status_msg.is_empty() {
             self.draw_ui_str(&state.status_msg, 4, SCREEN_W - 2, warn_fg, bg);
         }
-        sink.push_strip((10 * LINE_H) as u16, LINE_H as u16, &self.buf);
+        sink.push_strip((11 * LINE_H) as u16, LINE_H as u16, &self.buf);
 
-        // Row 11: Saved Servers header
+        // Row 12: Saved Servers header
         self.fill_strip(bg);
         let list_hdr = if state.cfg.servers.is_empty() {
             "Saved Servers: (none yet — save above)"
@@ -1800,17 +1819,17 @@ impl StripRenderer {
             "Saved Servers (Ent:Connect  E:Edit  D:Del):"
         };
         self.draw_ui_str(list_hdr, 4, SCREEN_W - 2, dim_fg, bg);
-        sink.push_strip((11 * LINE_H) as u16, LINE_H as u16, &self.buf);
+        sink.push_strip((12 * LINE_H) as u16, LINE_H as u16, &self.buf);
 
-        // Rows 12..(SCREEN_ROWS - 1): scrollable saved server rows (27 on 8px, 19 on 10px)
-        let srv_visible = SCREEN_ROWS.saturating_sub(13);
+        // Rows 13..(SCREEN_ROWS - 1): scrollable saved server rows (26 on 8px, 18 on 10px)
+        let srv_visible = SCREEN_ROWS.saturating_sub(14);
         let srv_sel = state.selected.checked_sub(SRV_LIST_START);
         let srv_scroll = match srv_sel {
             Some(i) if i >= srv_visible => i - srv_visible + 1,
             _ => 0,
         };
         for r in 0..srv_visible {
-            let y = ((12 + r) * LINE_H) as u16;
+            let y = ((13 + r) * LINE_H) as u16;
             let srv_idx = srv_scroll + r;
             if let Some(srv) = state.cfg.servers.get(srv_idx) {
                 let is_sel = srv_sel == Some(srv_idx);
@@ -1861,6 +1880,162 @@ impl StripRenderer {
             "Ent:Edit/Run  Esc:Back  ↑↓:Move"
         };
         self.draw_status_bar(sink, left_hint, storage_tag);
+    }
+
+    /// Renders the Tailscale page: either the QR code to log in with, or
+    /// Row 0 header, Row 1 status, Row 2 divider, Rows 3..5 actions, Row 6 what went wrong,
+    /// Row 7 device list header, Rows 8..(SCREEN_ROWS - 1) devices, last row bottom bar.
+    pub fn draw_tailscale<D: DisplaySink>(
+        &mut self,
+        sink: &mut D,
+        page: &TailscalePage,
+        storage_tag: &str,
+    ) {
+        let p = self.palette();
+        let bg = p.bg;
+        let mut row = 0;
+        let mut push = |this: &mut Self| {
+            sink.push_strip((row * LINE_H) as u16, LINE_H as u16, &this.buf);
+            row += 1;
+        };
+
+        self.fill_strip(p.hdr_bg);
+        self.draw_ui_str("TAILSCALE", 3, SCREEN_W - 2, p.hdr_fg, p.hdr_bg);
+        push(self);
+
+        let (status, status_fg) = match &page.view.state {
+            _ if !page.is_on() => ("Off", p.dim_fg),
+            TailscaleState::Off => ("Starting...", p.sess_fg),
+            TailscaleState::Starting(doing) => (doing.as_str(), p.sess_fg),
+            TailscaleState::Login(_) => ("Scan this to approve the device", p.tab_fg),
+            TailscaleState::Approval => ("Logged in. An administrator has to approve it", p.tab_fg),
+            TailscaleState::Ready(address) => (address.as_str(), p.focus_fg),
+            TailscaleState::Failed(error) => (error.as_str(), p.tab_fg),
+        };
+        self.fill_strip(bg);
+        let x = self.draw_ui_str("Status:", 4, SCREEN_W - 2, p.label_fg, bg);
+        self.draw_ui_str(status, x + 4, SCREEN_W - 2, status_fg, bg);
+        push(self);
+
+        self.fill_strip(bg);
+        for px in 4..(SCREEN_W - 4) {
+            self.set_px(px, LINE_H / 2, p.divider);
+        }
+        push(self);
+
+        if let (true, Some(qr), TailscaleState::Login(url)) = (page.is_on(), &page.qr, &page.view.state) {
+            // Phones want four light modules on each side.
+            let modules = qr.size + 8;
+            let area = (SCREEN_ROWS - 7) * LINE_H;
+            let scale = area / modules;
+            let left = (SCREEN_W - modules * scale) / 2;
+            for strip in 0..SCREEN_ROWS - 7 {
+                self.fill_strip(bg);
+                for y in 0..LINE_H {
+                    let module_y = (strip * LINE_H + y) / scale;
+                    if module_y >= modules {
+                        break;
+                    }
+                    for x in 0..modules * scale {
+                        let dark = qr.dark((x / scale).wrapping_sub(4), module_y.wrapping_sub(4));
+                        self.set_px(left + x, y, if dark { 0x0000 } else { 0xFFFF });
+                    }
+                }
+                push(self);
+            }
+            // The link is longer than a line only for a control server of one's own.
+            let split = url
+                .char_indices()
+                .map(|(at, _)| at)
+                .take_while(|&at| measure_str_px(&url[..at]) <= SCREEN_W - 8)
+                .last()
+                .filter(|_| measure_str_px(url) > SCREEN_W - 8)
+                .unwrap_or(url.len());
+            for text in [&url[..split], &url[split..], ""] {
+                self.fill_strip(bg);
+                self.draw_ui_str(text, 4, SCREEN_W - 2, p.dim_fg, bg);
+                push(self);
+            }
+            self.draw_status_bar(sink, "Esc:Back (goes on)  X:Turn off", storage_tag);
+            return;
+        }
+
+        let actions = [
+            (
+                if page.is_on() { "[ Turn Off ]" } else { "[ Turn On ]" },
+                p.new_fg,
+            ),
+            (
+                if matches!(page.view.state, TailscaleState::Failed(_)) {
+                    "[ Try Again ]"
+                } else {
+                    "[ Refresh Devices ]"
+                },
+                p.sess_fg,
+            ),
+            (
+                if page.confirming {
+                    "[ Enter again: forget this login ]"
+                } else {
+                    "[ Log In as a New Device ]"
+                },
+                if page.confirming { p.tab_fg } else { p.sess_fg },
+            ),
+        ];
+        for (idx, (label, color)) in actions.into_iter().enumerate() {
+            let is_sel = page.selected == idx;
+            let rbg = if is_sel { p.sel_bg } else { bg };
+            let fg = if is_sel { p.sel_fg } else { color };
+            self.fill_strip(rbg);
+            if idx < page.total_items() {
+                self.draw_ui_str(if is_sel { ">" } else { " " }, 2, 12, fg, rbg);
+                self.draw_ui_str(label, 12, SCREEN_W - 2, fg, rbg);
+            }
+            push(self);
+        }
+
+        self.fill_strip(bg);
+        if page.is_on() {
+            self.draw_ui_str(&page.view.note, 4, SCREEN_W - 2, p.tab_fg, bg);
+        }
+        push(self);
+
+        self.fill_strip(bg);
+        let list_hdr = if !page.is_on() {
+            "Reach servers anywhere, as 100.x.y.z"
+        } else if page.view.devices.is_empty() {
+            "Devices: (none yet)"
+        } else {
+            "Devices (Enter to add a server):"
+        };
+        self.draw_ui_str(list_hdr, 4, SCREEN_W - 2, p.dim_fg, bg);
+        push(self);
+
+        let visible = SCREEN_ROWS - 9;
+        let selected = page.selected.checked_sub(TS_LIST_START);
+        let scroll = selected.map_or(0, |i| (i + 1).saturating_sub(visible));
+        for r in scroll..scroll + visible {
+            let is_sel = selected == Some(r);
+            let rbg = if is_sel { p.sel_bg } else { bg };
+            self.fill_strip(rbg);
+            if let Some(device) = page.view.devices.get(r).filter(|_| page.is_on()) {
+                let (fg, dot_fg) = match (is_sel, device.online) {
+                    (true, _) => (p.sel_fg, p.sel_fg),
+                    (_, true) => (p.pane_fg, p.focus_fg),
+                    (_, false) => (p.dim_fg, p.dim_fg),
+                };
+                let address = alloc::format!("{}", device.address);
+                let address_x = SCREEN_W.saturating_sub(measure_str_px(&address) + 3);
+                self.draw_ui_str(if is_sel { ">" } else { " " }, 2, 10, fg, rbg);
+                let icon = if device.online { "◆" } else { "◇" };
+                let x = self.draw_ui_str(icon, 10, 20, dot_fg, rbg);
+                self.draw_ui_str(&device.name, x + 2, address_x.saturating_sub(4), fg, rbg);
+                let address_fg = if is_sel { p.sel_dim_fg } else { p.dim_fg };
+                self.draw_ui_str(&address, address_x, SCREEN_W - 2, address_fg, rbg);
+            }
+            push(self);
+        }
+        self.draw_status_bar(sink, "Ent:Run/Use  Esc:Back  ↑↓:Move", storage_tag);
     }
 }
 

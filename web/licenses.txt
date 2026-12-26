@@ -11,6 +11,7 @@ rime-ice, the Pinyin dictionary     GPL-3.0, https://github.com/iDvel/rime-ice,
 ChillBitmap 7px, the font           Free to use and change, https://github.com/Warren2060/ChillBitmap
 Liberation Sans, on the keys        OFL-1.1, https://github.com/liberationfonts/liberation-fonts
 libghostty-vt                       MIT, https://ghostty.org, patched
+tailfeather, for Tailscale          MIT or Apache-2.0, https://github.com/no-std-rs/tailfeather, patched
 v86, the PC                         BSD-2-Clause, https://github.com/copy/v86
 SeaBIOS and its VGA BIOS, in v86    LGPL-3.0, https://www.seabios.org
 Linux, the PC's kernel              GPL-2.0

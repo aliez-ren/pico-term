@@ -10,8 +10,6 @@ use alloc::string::String;
 use core::cell::{Cell, RefCell};
 
 use embassy_futures::select::{Either3, select3};
-use embassy_net::tcp::TcpSocket;
-use embassy_net::{IpEndpoint, Stack};
 use embassy_rp::clocks::RoscRng;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::signal::Signal;
@@ -19,6 +17,7 @@ use embassy_time::{Duration, Timer, with_timeout};
 use sunset::{CliEvent, SignKey};
 use sunset_async::{ChanInOut, ProgressHolder, SSHClient};
 
+use crate::net::{DialError, Socket};
 use crate::ws_client::NetError;
 
 /// Exact connection stage failure reported back to the Server Config UI.
@@ -121,6 +120,17 @@ pub struct SshConfig<'a> {
     pub cmd: &'a str,
 }
 
+impl From<DialError> for SshFailReason {
+    fn from(error: DialError) -> Self {
+        match error {
+            DialError::NoMemory => Self::Detail(String::from("SSH: OOM alloc buffers")),
+            DialError::Timeout => Self::TcpTimeout,
+            DialError::Refused => Self::TcpRefused,
+            DialError::Tailscale(error) => Self::Detail(error),
+        }
+    }
+}
+
 /// Handle passed to the Rex session loop once SSH authentication succeeds.
 pub struct SshTunnel<'c, 'buf> {
     client: &'c SSHClient<'buf>,
@@ -143,15 +153,11 @@ impl<'c, 'buf> SshTunnel<'c, 'buf> {
     }
 }
 
-/// Connects to `endpoint` over TCP, performs SSH handshake & authentication via
-/// `sunset`, and runs `app(SshTunnel)` concurrently with the SSH transport pump
+/// Performs SSH handshake & authentication over `sock` via `sunset`, and runs `app(SshTunnel)` concurrently with the SSH transport pump
 /// and event loop until any of them finishes or fails.
 pub async fn run_ssh_tunnel<'buf, F>(
-    stack: Stack<'static>,
-    endpoint: IpEndpoint,
+    mut sock: Socket,
     cfg: SshConfig<'_>,
-    tcp_rx_buf: &mut [u8],
-    tcp_tx_buf: &mut [u8],
     ssh_in_buf: &'buf mut [u8],
     ssh_out_buf: &'buf mut [u8],
     app: F,
@@ -159,22 +165,6 @@ pub async fn run_ssh_tunnel<'buf, F>(
 where
     F: AsyncFnOnce(SshTunnel<'_, 'buf>) -> Result<(), SshFailReason>,
 {
-    if cfg.user.is_empty() {
-        return Err(SshFailReason::MissingUser);
-    }
-
-    let mut sock = TcpSocket::new(stack, tcp_rx_buf, tcp_tx_buf);
-    // Keep-alive MUST be set whenever `set_timeout` is enabled in smoltcp/embassy-net,
-    // otherwise idle SSH connections are forcibly closed after the timeout expires!
-    sock.set_keep_alive(Some(Duration::from_secs(15)));
-    sock.set_timeout(Some(Duration::from_secs(60)));
-    sock.set_nagle_enabled(false);
-    match with_timeout(Duration::from_secs(10), sock.connect(endpoint)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(_)) => return Err(SshFailReason::TcpRefused),
-        Err(_) => return Err(SshFailReason::TcpTimeout),
-    }
-
     let (mut tcp_rx, mut tcp_tx) = sock.split();
     let client = SSHClient::new(ssh_in_buf, ssh_out_buf);
     let auth_ready = Signal::<NoopRawMutex, ()>::new();

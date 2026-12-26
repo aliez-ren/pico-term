@@ -1,6 +1,6 @@
 # pico-rex
 
-A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc** powered by **Raspberry Pi Pico 2 W (RP2350)**, using **Wi-Fi only (no Tailscale)** and **`libghostty-vt`**.
+A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc** powered by **Raspberry Pi Pico 2 W (RP2350)**, using **Wi-Fi**, directly or through **Tailscale**, and **`libghostty-vt`**.
 
 ## Architecture
 
@@ -24,6 +24,7 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
   - SPI0 FAT32 TF-card driver (`GP16–GP19`, `GP22`) for `/PICO-REX/CONFIG.JSN`, optional `/PICO-REX/SSH.KEY`, `/PICO-REX/RIME.BIN`, and `/PICO-REX/USERDB.BIN`
   - CYW43439 Wi-Fi (`PIO0`, `GP23/GP24/GP25/GP29`) with live AP scanning + DHCPv4 + on-device runtime setup UI (no compile-time credentials)
   - Embedded `#![no_std]` SSH client (`sunset` 0.6.0, Curve25519 + Ed25519 / password) multiplexing `rex __internal dial-stdio` channels (no `--allow-anonymous` or plain HTTP port required), with plain TCP WebSocket fallback; for herdr-core, one `hc connect` channel
+  - Tailscale ([tailfeather](https://github.com/no-std-rs/tailfeather), pinned by `flake.nix` and patched with `patches/tailfeather/`): WireGuard directly to a device or over a relay, 85 KiB of heap while it is on
 
 ## Quick Start
 
@@ -58,7 +59,7 @@ nix develop   # the first time, this also builds libghostty-vt for the RP2350
 Controls:
 - **Picker screen (`Server -> Session -> Tab -> Split -> Pane`)**: `↑` / `↓` select row, `←` / `→` collapse/expand tree, `Enter` open pane / switch saved server / toggle fold, **`W`** open Wi-Fi config, **`C`** open Rex server config (with alias & saved server list), **`F2–F10`** jump directly to pane, `N` create new shell, `R` refresh tree
 - **Wi-Fi config screen (`W`)**: `↑` / `↓` navigate SSID/Pass, `[ Save & Connect Wi-Fi ]`, `[ Scan Wi-Fi Networks ]`, and scanned AP list; `Enter` edit / select AP / connect; `Ctrl+U` clear text; `Esc` cancel or return
-- **Rex server config screen (`C`)**: `↑` / `↓` navigate `Alias`, `Host` (`IP[:port]` / `ws://IP:port`), `SSH User`, `SSH Pass`, `Server` (`←` / `→` / `Enter` switch between `Rex` and `herdr-core`), `[ Save & Connect ]`, `[ + New Server ]`, and saved servers (`Enter` connect, `E` edit, `D` delete); `Esc` cancel or return
+- **Rex server config screen (`C`)**: `↑` / `↓` navigate `Alias`, `Host` (`IP[:port]` / `ws://IP:port`), `SSH User`, `SSH Pass`, `Server` (`←` / `→` / `Enter` switch between `Rex` and `herdr-core`), `[ Save & Connect ]`, `[ + New Server ]`, `[ Tailscale ]`, and saved servers (`Enter` connect, `E` edit, `D` delete); `Esc` cancel or return
 - **Terminal screen**: type normally, `F1` return to tree picker, **`F2–F10`** switch directly between panes, **`CapsLock` / `Ctrl+Space` / `Shift+Space`** toggle Chinese Pinyin IME (全拼), **`PageUp` (`Shift+↑`)** enter PSRAM scrollback history (`↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End`/`Esc`, automatically passes through to `vim`/`less` in alternate screen)
 - **Chinese IME (reuses bottom status bar)**: `a–z` / `'` type pinyin, `Space` / `1–5` commit candidate, `-`/`=` or `,`/`.` or `↑`/`↓` flip pages, `←`/`→` move highlight, `Enter` commit raw pinyin, `Esc` cancel
 
@@ -106,6 +107,11 @@ Hold **BOOTSEL** on the Pico 2 W, plug in USB, and copy `pico-rex.uf2` to the `R
 - **herdr-core**: Set `Server` to `herdr-core` to use the terminals of [herdr-core](https://github.com/herdrdev/herdr-core) instead of Rex. It needs SSH (`ws://` is for Rex only) and `hc` on the server, in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin` or the `PATH` of SSH commands. The tree groups the terminals by machine, `N` starts a shell, and a program that reports it is blocked, done or failed shows up as a notification.
   - When another client gives the open terminal its own size, the screen here is garbled until you press a key, which takes the size back.
   - `Home` goes back up to 4096 lines, fewer if they take more than 992 KiB.
+- **Tailscale (`C`, then `[ Tailscale ]`)**: Turn it on and scan the QR code with a phone to add the PicoCalc to your network. `Enter` on a device fills in a new server with its address; servers at `100.64.0.0/10` are reached through Tailscale, all others as before.
+  - The PicoCalc only makes connections. It asks for the list of devices when it starts, when you refresh, and when a server does not answer; in between, Tailscale shows it as offline.
+  - After a start, the first connection takes about 12 seconds longer than on the local network.
+  - The login is kept, unencrypted, in `/PICO-REX/TS0.KEY` and `TS1.KEY` on the TF card. Without a card it is gone when the power is.
+  - Devices need an IPv4 address, and names (MagicDNS) do not work as `Host`.
 - Settings are persisted on the FAT32 TF card at `/PICO-REX/CONFIG.JSN` (strict FAT 8.3 short filename), immediately after Wi-Fi connects and whenever a server profile is saved.
 - For key-based SSH authentication (instead of SSH password), copy your OpenSSH Ed25519 private key to `/PICO-REX/SSH.KEY` on the TF card.
 
@@ -119,16 +125,14 @@ cargo test                           # crates/picocalc-chassis, the only crate f
 
 Everything else is built only for the RP2350, so `test.sh` builds the tests as firmware (`firmware/src/bin/selftest.rs`) and runs them in the emulator, on the same libghostty-vt, heap and PSRAM driver as the real thing. Each `tests` module lists its tests in `TESTS` or `BOARD_TESTS`; one missing from the list does not compile.
 
-### 6. Tailscale (Not Part of pico-rex Yet)
-
-`tailscale/` is firmware of its own: it logs a PicoCalc in to Tailscale with a QR code, lists the devices, and tries the SSH port of one. It uses [tailfeather](https://github.com/no-std-rs/tailfeather), pinned by `flake.nix` and patched with `patches/tailfeather/`.
+### 6. Testing Tailscale
 
 ```sh
-./tailscale/build.sh                 # tslogin.uf2; takes the Wi-Fi settings of pico-rex from the TF card
-./tailscale/test/run.sh login        # in the emulator, with Headscale and an official client; no name lists them all
+./scripts/test-tailscale/run.sh                 # lists the scenarios
+./scripts/test-tailscale/run.sh login five      # results in poc/tailscale/
 ```
 
-The login is kept, unencrypted, in `/PICO-REX/TS0.KEY` and `TS1.KEY` on the TF card.
+Runs the firmware in the emulator against [Headscale](https://github.com/juanfont/headscale), two relays and an official Tailscale client with a Rex server behind it, all on this computer. It needs the `rex` command, reads the QR code from the screen, and measures the heap and the stack.
 
 ### 7. Changing the Patches
 
@@ -145,7 +149,7 @@ runPhase patchPhase && git add -A && git commit -qm patches
 
 For the emulator, `runPhase configurePhase` once and `runPhase buildPhase` after each edit build it in `build/`. From the root of this repository, `PICOCALC_SIM_BUILD=poc/edit/source/build ./scripts/sim.sh` runs that build.
 
-For tailfeather, `TAILFEATHER=poc/edit/source ./tailscale/build.sh` builds with those sources.
+For tailfeather, `TAILFEATHER=poc/edit/source ./scripts/build-uf2.sh` builds with those sources. The build scripts link them, or the pinned ones, to `firmware/vendor/tailfeather`; before the first `cargo build` of your own, run `./scripts/link-tailfeather.sh`.
 
 Nix sees only files that Git tracks, so `git add` a new patch before building.
 

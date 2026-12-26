@@ -12,6 +12,19 @@ pub fn main() {
     println!("cargo:rustc-link-search={}", out.display());
     println!("cargo:rerun-if-changed=memory.x");
 
+    // The time servers' answers cannot be from before this.
+    println!("cargo:rerun-if-env-changed=BUILD_EPOCH");
+    if env::var_os("BUILD_EPOCH").is_none() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        println!("cargo:rustc-env=BUILD_EPOCH={}", now.as_secs());
+    }
+    // A certificate authority to trust instead of the public ones, for scripts/test-tailscale.sh.
+    println!("cargo:rustc-check-cfg=cfg(test_ca)");
+    println!("cargo:rerun-if-env-changed=CA_DER");
+    if env::var_os("CA_DER").is_some() {
+        println!("cargo:rustc-cfg=test_ca");
+    }
+
     // Convert Broadcom text NVRAM (`nvram_rp2040.txt`) to 4-byte-aligned NUL-delimited binary blob.
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let nvram_txt_path = manifest_dir.join("../poc/cyw43-firmware/nvram_rp2040.txt");

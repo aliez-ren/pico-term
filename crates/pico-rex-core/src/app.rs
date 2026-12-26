@@ -25,6 +25,7 @@ use crate::psram::PsramStore;
 use crate::renderer::{CELL_H, CELL_W, DisplaySink, StripRenderer, TERM_COLS, TERM_ROWS};
 use crate::scrollback::{PsramScrollback, SCROLLBACK_PAGE_STEP};
 use crate::snapshot_stream::{SnapshotAssembler, SnapshotError, SnapshotEvent};
+use crate::tailscale::{TailscaleAction, TailscalePage, TailscaleRequest, TailscaleView};
 
 /// Result of a non-blocking (or short-timeout) poll on `/api/data`.
 pub enum DataPoll {
@@ -214,6 +215,17 @@ pub trait PlatformHal {
     async fn apply_server_config(&mut self, _cfg: &PicoConfig) -> Result<bool, String> {
         Ok(false)
     }
+
+    /// Changes whenever [`Self::tailscale_view`] does. `save_config` turns Tailscale on and off.
+    fn tailscale_revision(&self) -> u32 {
+        0
+    }
+
+    fn tailscale_view(&self) -> TailscaleView {
+        TailscaleView::default()
+    }
+
+    fn tailscale_request(&mut self, _request: TailscaleRequest) {}
 }
 
 /// Platform memory limits for `PicoRexApp` (defaults match PicoCalc hardware constraints).
@@ -265,6 +277,7 @@ enum AppMode {
     },
     WifiConfig(WifiConfigState),
     ServerConfig(ServerConfigState),
+    Tailscale(TailscalePage),
     Terminal {
         pane: PaneEntry,
         assembler: Option<SnapshotAssembler>,
@@ -872,6 +885,7 @@ impl<D: DictSource> PicoRexApp<D> {
             AppMode::Picker { .. } => self.step_picker(hal).await,
             AppMode::WifiConfig(_) => self.step_wifi_config(hal).await,
             AppMode::ServerConfig(_) => self.step_server_config(hal).await,
+            AppMode::Tailscale(_) => self.step_tailscale(hal).await,
             AppMode::Terminal { .. } => self.step_terminal(hal).await,
         }
     }
@@ -1000,6 +1014,16 @@ impl<D: DictSource> PicoRexApp<D> {
                 self.need_full_redraw = true;
                 return true;
             }
+            ServerConfigAction::OpenTailscale => {
+                // It keeps the server page, with what was typed there.
+                let picker = AppMode::Picker { status: String::new() };
+                self.mode = match core::mem::replace(&mut self.mode, picker) {
+                    AppMode::ServerConfig(st) => AppMode::Tailscale(TailscalePage::new(st)),
+                    other => other,
+                };
+                self.need_full_redraw = true;
+                return true;
+            }
             ServerConfigAction::DeleteSaved(idx) => {
                 let cfg_opt = if let AppMode::ServerConfig(st) = &mut self.mode {
                     st.cfg.remove_server(idx);
@@ -1097,6 +1121,48 @@ impl<D: DictSource> PicoRexApp<D> {
 
         if self.need_full_redraw {
             self.draw_server_config_screen(hal);
+            self.need_full_redraw = false;
+        }
+        true
+    }
+
+    async fn step_tailscale<H: PlatformHal>(&mut self, hal: &mut H) -> bool {
+        let AppMode::Tailscale(page) = &mut self.mode else {
+            return true;
+        };
+        let revision = hal.tailscale_revision();
+        if page.revision != Some(revision) {
+            page.update(hal.tailscale_view(), revision);
+            self.need_full_redraw = true;
+        }
+        let action = match hal.poll_key().await {
+            Some(key) => page.handle_key(key),
+            None => {
+                hal.idle().await;
+                TailscaleAction::None
+            }
+        };
+        match action {
+            TailscaleAction::None => {}
+            TailscaleAction::Redraw => self.need_full_redraw = true,
+            TailscaleAction::Back => {
+                let picker = AppMode::Picker { status: String::new() };
+                if let AppMode::Tailscale(page) = core::mem::replace(&mut self.mode, picker) {
+                    self.mode = AppMode::ServerConfig(page.back);
+                }
+                self.need_full_redraw = true;
+                return true;
+            }
+            TailscaleAction::Toggle => {
+                hal.save_config(&page.back.cfg);
+                self.need_full_redraw = true;
+            }
+            TailscaleAction::Request(request) => hal.tailscale_request(request),
+        }
+        if self.need_full_redraw {
+            let storage_tag = hal.storage_tag().to_string();
+            self.renderer
+                .draw_tailscale(hal.display_mut(), page, &storage_tag);
             self.need_full_redraw = false;
         }
         true
@@ -2295,7 +2361,7 @@ pub mod tests {
         assert_eq!(first_char(&app), 'X');
     }
 
-    /// Most of the firmware's 384 KiB heap that a pane may take. Each server connection needs
+    /// Most of the firmware's 412 KiB heap that a pane may take. Each server connection needs
     /// about 24 KiB of the rest.
     const PANE_HEAP_BUDGET: usize = 192 * 1024;
 

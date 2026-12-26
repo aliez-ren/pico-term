@@ -43,15 +43,15 @@ esac
 OUT_UF2="${OUT_UF2:-$ROOT_DIR/pico-rex.uf2}"
 
 # Memory budgets in bytes. The linker only fails once nothing is left, not even for the stack.
-FLASH_MAX=$((2752 * 1024))
-STATIC_MAX=$((80 * 1024)) # SRAM besides the heap and the Core 0 stack
-STACK_MIN=$((48 * 1024))  # Core 0; the deepest use measured is 36 KiB
+FLASH_MAX=$((3328 * 1024))
+STATIC_MAX=$((54 * 1024)) # SRAM besides the heap and the Core 0 stack
+STACK_MIN=$((48 * 1024)) # Core 0; see scripts/test-tailscale/run.sh for the deepest use
 
 # The stack has the SRAM below .data (see flip-link), and overflowing it is a fault.
 check_memory() {
   local flash heap stack static failed=0
   flash=$(llvm-size -A "$1" | awk '$3 >= 268435456 && $3 < 536870912 { n += $2 } END { print n + 0 }')
-  heap=$((16#$(llvm-nm -S "$1" | awk '$4 ~ /HEAP_MEM$/ { print $2 }')))
+  heap=$((16#$(llvm-nm -S "$1" | awk '$4 ~ /4heap6MEMORY$/ { print $2 }')))
   stack=$(($(llvm-size -A "$1" | awk '$1 == ".data" { print $3 }') - 0x20000000))
   static=$((512 * 1024 - heap - stack))
   echo "Memory: flash $flash (max $FLASH_MAX), heap $heap, static $static (max $STATIC_MAX), stack $stack (min $STACK_MIN)"
@@ -62,6 +62,7 @@ check_memory() {
 }
 
 "$ROOT_DIR/scripts/fetch-cyw43-firmware.sh"
+"$ROOT_DIR/scripts/link-tailfeather.sh"
 
 (
   cd "$ROOT_DIR/firmware"

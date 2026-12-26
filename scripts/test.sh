@@ -21,6 +21,7 @@ else
 fi
 
 "$ROOT_DIR/scripts/fetch-cyw43-firmware.sh"
+"$ROOT_DIR/scripts/link-tailfeather.sh"
 
 out="$(mktemp -d)"
 sim_pid=""

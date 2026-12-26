@@ -43,6 +43,10 @@ SECTIONS {
     {
         *(.sram8_stack .sram8_stack.*);
     } > SRAM8
+    .sram9 (NOLOAD) : ALIGN(32)
+    {
+        *(.sram9 .sram9.*);
+    } > SRAM9
 }
 
 PROVIDE(start_to_end = __end_block_addr - __start_block_addr);

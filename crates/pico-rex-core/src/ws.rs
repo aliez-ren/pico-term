@@ -169,7 +169,7 @@ impl WsDecoder {
     }
 
     fn maybe_shrink_buf(&mut self) {
-        if self.buf.is_empty() && self.buf.capacity() > 4096 {
+        if self.buf.is_empty() && self.buf.capacity() > 1024 {
             self.buf = Vec::new();
         }
     }

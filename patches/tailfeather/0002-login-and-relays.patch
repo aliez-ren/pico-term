@@ -13,10 +13,9 @@ Log in with a link, choose peers, and use relays elsewhere.
 - wirefeather: handshakes for a peer end once nothing is sent to it, or after 90 seconds
   without an answer. The rekey of an idle session trusts the path it was last heard on.
 - Tests that need the full capacity, or a session that stays open, are ignored.
-- With SIM set at build time, localhost is the computer that runs the emulator.
 
 diff --git a/crates/tailfeather-reactor/src/embassy.rs b/crates/tailfeather-reactor/src/embassy.rs
-index 1d200b1..6fea818 100644
+index 1d200b1..9f3582f 100644
 --- a/crates/tailfeather-reactor/src/embassy.rs
 +++ b/crates/tailfeather-reactor/src/embassy.rs
 @@ -16,6 +16,25 @@ use heapless::Vec;
@@ -45,16 +44,16 @@ index 1d200b1..6fea818 100644
  pub struct Random<G>(pub G);
  macro_rules! rng {
      ($trait:path) => {
-@@ -94,7 +113,7 @@ where
+@@ -93,8 +112,6 @@ where
+         tailfeather::control::tls::validate_trust_anchor(ca).map_err(|_| "invalid control CA")
      }
      async fn resolve(&self, host: &str) -> Result<Vec<Ipv4Addr, 16>, Error> {
-         // Test only: the emulator reaches this computer's loopback at 10.0.2.2.
+-        // Test only: the emulator reaches this computer's loopback at 10.0.2.2.
 -        let host = if host == "localhost" { "10.0.2.2" } else { host };
-+        let host = if option_env!("SIM").is_some() && host == "localhost" { "10.0.2.2" } else { host };
          if let Ok(address) = host.parse() {
              let mut result = Vec::new();
              let _ = result.push(address);
-@@ -139,6 +158,10 @@ where
+@@ -139,6 +156,10 @@ where
              rsa,
          } = buffers;
          let mut socket = TcpSocket::new(self.stack, tcp_rx, tcp_tx);
@@ -65,7 +64,7 @@ index 1d200b1..6fea818 100644
          with_timeout(Duration::from_secs(15), async {
              for address in self.resolve(host).await? {
                  match with_timeout(Duration::from_secs(3), socket.connect((address, port))).await {
-@@ -150,7 +173,8 @@ where
+@@ -150,7 +171,8 @@ where
          })
          .await
          .map_err(|_| "TCP connection deadline")??;
@@ -75,7 +74,7 @@ index 1d200b1..6fea818 100644
          let mut tls = TlsConnection::new(socket, tls_rx, tls_tx);
          with_timeout(
              Duration::from_secs(20),
-@@ -161,7 +185,8 @@ where
+@@ -161,7 +183,8 @@ where
          )
          .await
          .map_err(|_| "TLS deadline")?

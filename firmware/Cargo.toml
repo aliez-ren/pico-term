@@ -61,8 +61,18 @@ ssh-key = { version = "0.7", default-features = false, features = ["sha2"] }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 
+# The build scripts link this folder to the patched sources, `nix build .#tailfeather`.
+tailfeather = { path = "vendor/tailfeather/crates/tailfeather", default-features = false }
+tailfeather-reactor = { path = "vendor/tailfeather/crates/tailfeather-reactor", default-features = false, features = ["alloc", "embassy", "peer-names"] }
+# The same one as tailfeather's.
+embedded-tls = { git = "https://github.com/pawelchcki/embedded-tls", rev = "48fef49e6e7cbdaa44e9003a45078656f8955d3d", default-features = false }
+rand_core = { version = "0.6", default-features = false }
+
 pico-rex-vt = { path = "../crates/pico-rex-vt" }
 pico-rex-core = { path = "../crates/pico-rex-core" }
+
+[patch.crates-io]
+wirefeather = { path = "vendor/tailfeather/crates/wirefeather" }
 
 [profile.release]
 opt-level = "z"
@@ -88,3 +98,15 @@ smoltcp = { opt-level = 3 }
 embassy-net = { opt-level = 3 }
 cyw43 = { opt-level = 3 }
 cyw43-pio = { opt-level = 3 }
+# Tailscale: its handshakes, certificates and tunnel.
+p256 = { opt-level = 3 }
+p384 = { opt-level = 3 }
+primeorder = { opt-level = 3 }
+elliptic-curve = { opt-level = 3 }
+crypto-bigint = { opt-level = 3 }
+ecdsa = { opt-level = 3 }
+aes-gcm = { opt-level = 3 }
+ghash = { opt-level = 3 }
+polyval = { opt-level = 3 }
+salsa20 = { opt-level = 3 }
+crypto_box = { opt-level = 3 }

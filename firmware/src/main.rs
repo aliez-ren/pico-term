@@ -16,12 +16,15 @@ extern crate alloc;
 
 mod audio;
 mod display;
+mod heap;
 mod herdr_client;
 mod keyboard;
+mod net;
 mod psram;
 mod sdcard;
 mod server_pool;
 mod ssh;
+mod tailscale;
 mod ws_client;
 
 use alloc::format;
@@ -38,12 +41,11 @@ use embassy_net::{Config as NetConfig, Stack, StackResources};
 use embassy_rp::block::ImageDef;
 use embassy_rp::gpio::{Level, Output};
 use embassy_rp::i2c::I2c;
-use embassy_rp::peripherals::{DMA_CH0, I2C1, PIO0, PIO1};
+use embassy_rp::peripherals::{DMA_CH0, I2C1, PIO0, PIO1, TRNG};
 use embassy_rp::pio::{InterruptHandler as PioInterruptHandler, Pio};
 use embassy_rp::{bind_interrupts, dma};
 use embassy_futures::select::{Either3, select3};
 use embassy_time::{Duration, Instant, Timer, with_timeout};
-use embedded_alloc::LlffHeap as Heap;
 use panic_halt as _;
 use serde_json::Value;
 use static_cell::StaticCell;
@@ -59,14 +61,17 @@ use pico_rex_core::key::Key;
 use pico_rex_core::protocol::{RexNotification, ServerConnState};
 use pico_rex_core::psram::{PsramQueue, PsramStore};
 use pico_rex_core::renderer::StripRenderer;
+use pico_rex_core::tailscale::{TailscaleRequest, TailscaleView};
 
 use crate::display::{PicoCalcDisplay, PicoCalcDisplayHw};
 use crate::keyboard::PicoCalcKeyboard;
+use crate::net::Dialer;
 use crate::psram::PioPsram;
 use crate::sdcard::{SdCardStorage, SdRimeSource};
 use crate::server_pool::{
     HistoryItem, MAX_CONCURRENT_SERVERS, RpcReply, ServerPool, WorkerCmd, server_worker_task,
 };
+use crate::tailscale::{Tailscale, tailscale_task};
 
 #[unsafe(link_section = ".start_block")]
 #[used]
@@ -82,14 +87,6 @@ pub static PICOTOOL_ENTRIES: [embassy_rp::binary_info::EntryAddr; 4] = [
     embassy_rp::binary_info::rp_cargo_version!(),
     embassy_rp::binary_info::rp_program_build_attribute!(),
 ];
-
-#[global_allocator]
-static HEAP: Heap = Heap::empty();
-
-/// 384 KiB heap in on-chip SRAM for libghostty-vt (viewport-trimmed primary + alt screen),
-/// up to 5 concurrent SSH/WS server tunnels (14.5 KiB buffers each on demand), and IME/JSON.
-const HEAP_SIZE: usize = 384 * 1024;
-static mut HEAP_MEM: [MaybeUninit<u8>; HEAP_SIZE] = [MaybeUninit::uninit(); HEAP_SIZE];
 
 /// Shared handle to PicoCalc's 8 MB PIO PSRAM (see `pico_rex_core::app` for its layout).
 #[derive(Clone)]
@@ -136,6 +133,7 @@ bind_interrupts!(struct Irqs {
     PIO1_IRQ_0 => PioInterruptHandler<PIO1>;
     I2C1_IRQ => embassy_rp::i2c::InterruptHandler<I2C1>;
     DMA_IRQ_0 => dma::InterruptHandler<DMA_CH0>;
+    TRNG_IRQ => embassy_rp::trng::InterruptHandler<TRNG>;
 });
 
 #[embassy_executor::task]
@@ -193,6 +191,7 @@ struct HwCtx<'a> {
     wifi_ctrl: &'a mut cyw43::Control<'static>,
     cfg: &'a mut PicoConfig,
     net_status: &'a mut String,
+    tailscale: &'static Tailscale,
     wifi_reconnect_requested: bool,
     server_reconnect_requested: bool,
     last_activity: Instant,
@@ -200,6 +199,14 @@ struct HwCtx<'a> {
 }
 
 impl HwCtx<'_> {
+    fn save_config(&mut self, cfg: &PicoConfig) -> bool {
+        *self.cfg = cfg.clone();
+        self.tailscale.configure(cfg);
+        self.sd
+            .map(|sd| sd.borrow_mut().save_config(cfg))
+            .unwrap_or(false)
+    }
+
     fn load_ssh_key(&self) -> String {
         self.sd
             .map(|sd| sd.borrow_mut().load_ssh_key())
@@ -319,11 +326,7 @@ impl<'a, 'b> PlatformHal for OfflineConfigHal<'a, 'b> {
     }
 
     fn save_config(&mut self, cfg: &PicoConfig) -> bool {
-        *self.hw.cfg = cfg.clone();
-        self.hw
-            .sd
-            .map(|sd| sd.borrow_mut().save_config(cfg))
-            .unwrap_or(false)
+        self.hw.save_config(cfg)
     }
 
     fn net_status_label(&self) -> String {
@@ -355,6 +358,18 @@ impl<'a, 'b> PlatformHal for OfflineConfigHal<'a, 'b> {
         *self.hw.cfg = cfg.clone();
         self.hw.server_reconnect_requested = true;
         Ok(true)
+    }
+
+    fn tailscale_revision(&self) -> u32 {
+        self.hw.tailscale.revision()
+    }
+
+    fn tailscale_view(&self) -> TailscaleView {
+        self.hw.tailscale.view()
+    }
+
+    fn tailscale_request(&mut self, request: TailscaleRequest) {
+        self.hw.tailscale.request(request);
     }
 }
 
@@ -773,12 +788,8 @@ impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
     }
 
     fn save_config(&mut self, cfg: &PicoConfig) -> bool {
-        *self.hw.cfg = cfg.clone();
         self.sync_pool_with_config(cfg);
-        self.hw
-            .sd
-            .map(|sd| sd.borrow_mut().save_config(cfg))
-            .unwrap_or(false)
+        self.hw.save_config(cfg)
     }
 
     fn net_status_label(&self) -> String {
@@ -829,6 +840,18 @@ impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
         // Handled live in the multi-server pool without tearing down other servers!
         Ok(false)
     }
+
+    fn tailscale_revision(&self) -> u32 {
+        self.hw.tailscale.revision()
+    }
+
+    fn tailscale_view(&self) -> TailscaleView {
+        self.hw.tailscale.view()
+    }
+
+    fn tailscale_request(&mut self, request: TailscaleRequest) {
+        self.hw.tailscale.request(request);
+    }
 }
 
 /// Runs the shared `PicoRexApp` Wi-Fi configuration page (`W`) offline until saved.
@@ -873,9 +896,11 @@ fn init_cyw43_state() -> &'static mut cyw43::State {
     CYW43_STATE.init(cyw43::State::new())
 }
 
+/// Sockets: DNS, DHCP, one per server and one more for the terminal of a `ws://` server; for
+/// Tailscale also a UDP socket, its server and two relays.
 #[inline(never)]
-fn init_net_resources() -> &'static mut StackResources<8> {
-    static NET_RES: StaticCell<StackResources<8>> = StaticCell::new();
+fn init_net_resources() -> &'static mut StackResources<12> {
+    static NET_RES: StaticCell<StackResources<12>> = StaticCell::new();
     NET_RES.init(StackResources::new())
 }
 
@@ -883,6 +908,12 @@ fn init_net_resources() -> &'static mut StackResources<8> {
 fn init_server_pool() -> &'static ServerPool {
     static SERVER_POOL: StaticCell<ServerPool> = StaticCell::new();
     SERVER_POOL.init(ServerPool::new())
+}
+
+#[inline(never)]
+fn init_tailscale() -> &'static Tailscale {
+    static TAILSCALE: StaticCell<Tailscale> = StaticCell::new();
+    TAILSCALE.init_with(Tailscale::new)
 }
 
 /// Initializes the IME dictionary (TF-card + PSRAM cache or built-in ROM) and constructs
@@ -935,11 +966,7 @@ fn init_ime_and_app(
 
 #[embassy_executor::main(executor = "embassy_rp::executor::Executor", entry = "cortex_m_rt::entry")]
 async fn main(spawner: Spawner) {
-    unsafe {
-        let heap_ptr = core::ptr::addr_of_mut!(HEAP_MEM) as *mut MaybeUninit<u8>;
-        HEAP.init(heap_ptr as usize, HEAP_SIZE);
-    }
-
+    heap::init();
     let p = embassy_rp::init(Default::default());
 
     // 1. Initialize 320x320 SPI1 LCD and offload 75 MHz SPI1 blitting to RP2350 Core 1
@@ -1028,8 +1055,12 @@ async fn main(spawner: Spawner) {
 
     // Spawn the 5 persistent multi-server worker tasks once.
     let pool: &'static ServerPool = init_server_pool();
+    let tailscale = init_tailscale();
+    tailscale.configure(&cfg);
+    spawner.spawn(tailscale_task(tailscale, stack, sd_storage.clone(), p.TRNG).unwrap());
+    let dialer = Dialer { stack, tailscale };
     for slot_idx in 0..MAX_CONCURRENT_SERVERS {
-        spawner.spawn(server_worker_task(pool, slot_idx, stack).unwrap());
+        spawner.spawn(server_worker_task(pool, slot_idx, dialer).unwrap());
     }
     spawner.spawn(keyboard::kbd_task(kbd).unwrap());
 
@@ -1048,6 +1079,7 @@ async fn main(spawner: Spawner) {
                 wifi_ctrl: &mut control,
                 cfg: &mut cfg,
                 net_status: &mut net_status,
+                tailscale,
                 wifi_reconnect_requested: false,
                 server_reconnect_requested: false,
                 last_activity: Instant::now(),
@@ -1137,6 +1169,7 @@ async fn main(spawner: Spawner) {
                     wifi_ctrl: &mut control,
                     cfg: &mut cfg,
                     net_status: &mut net_status,
+                    tailscale,
                     wifi_reconnect_requested: false,
                     server_reconnect_requested: false,
                     last_activity: Instant::now(),
@@ -1162,6 +1195,7 @@ async fn main(spawner: Spawner) {
                     wifi_ctrl: &mut control,
                     cfg: &mut cfg,
                     net_status: &mut net_status,
+                    tailscale,
                     wifi_reconnect_requested: false,
                     server_reconnect_requested: false,
                     last_activity: Instant::now(),
@@ -1193,6 +1227,7 @@ async fn main(spawner: Spawner) {
                 wifi_ctrl: &mut control,
                 cfg: &mut cfg,
                 net_status: &mut net_status,
+                tailscale,
                 wifi_reconnect_requested: false,
                 server_reconnect_requested: false,
                 last_activity: Instant::now(),
@@ -1208,6 +1243,7 @@ async fn main(spawner: Spawner) {
         // 4. Connect primary server first (full CPU for fast SSH KEX), then launch other saved
         //    servers (up to MAX_CONCURRENT_SERVERS = 3) in the background as soon as it connects.
         let primary_label = primary_profile.tree_label();
+        let through_tailscale = cfg.tailscale && primary_profile.tailscale_address().is_some();
         let primary_sid = primary_profile.server_id();
         let ssh_key = sd_storage
             .as_ref()
@@ -1223,7 +1259,9 @@ async fn main(spawner: Spawner) {
         app.draw_status_bar(&mut display, &primary_label, "SSH/WS Handshake...");
 
         let primary_slot = pool.start_connect(primary_profile, ssh_key.clone(), sd_mounted);
-        let wait_deadline = Instant::now() + Duration::from_secs(25);
+        // Tailscale has to start first.
+        let wait = if through_tailscale { 60 } else { 25 };
+        let wait_deadline = Instant::now() + Duration::from_secs(wait);
         let mut primary_err: Option<String> = None;
 
         loop {
@@ -1257,6 +1295,7 @@ async fn main(spawner: Spawner) {
                 wifi_ctrl: &mut control,
                 cfg: &mut cfg,
                 net_status: &mut net_status,
+                tailscale,
                 wifi_reconnect_requested: false,
                 server_reconnect_requested: false,
                 last_activity: Instant::now(),
@@ -1290,6 +1329,7 @@ async fn main(spawner: Spawner) {
             wifi_ctrl: &mut control,
             cfg: &mut cfg,
             net_status: &mut net_status,
+            tailscale,
             wifi_reconnect_requested: false,
             server_reconnect_requested: false,
             last_activity: Instant::now(),

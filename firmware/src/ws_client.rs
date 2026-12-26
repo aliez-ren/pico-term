@@ -3,8 +3,8 @@
 //! exec channel running `rex __internal dial-stdio`).
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
-use embassy_net::tcp::TcpSocket;
 use embassy_net::{IpAddress, IpEndpoint, Ipv4Address};
 use embassy_time::{Duration, Instant, with_timeout};
 use embedded_io_async::{Read, Write};
@@ -13,7 +13,9 @@ use pico_rex_core::ws::{
     encode_text, parse_upgrade_response,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use crate::net::DialError;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetError {
     BadAddress,
     Connect,
@@ -23,10 +25,11 @@ pub enum NetError {
     Io,
     Protocol,
     Timeout,
+    Tailscale(String),
 }
 
 impl NetError {
-    pub fn describe(self) -> &'static str {
+    pub fn describe(&self) -> &str {
         match self {
             Self::BadAddress => "WS: bad IPv4/port",
             Self::Connect => "WS: TCP connect refused",
@@ -36,6 +39,18 @@ impl NetError {
             Self::Io => "WS: network I/O error",
             Self::Protocol => "WS: frame protocol error",
             Self::Timeout => "WS: read/write timeout",
+            Self::Tailscale(error) => error,
+        }
+    }
+}
+
+impl From<DialError> for NetError {
+    fn from(error: DialError) -> Self {
+        match error {
+            DialError::NoMemory => Self::Io,
+            DialError::Timeout => Self::ConnectTimeout,
+            DialError::Refused => Self::Connect,
+            DialError::Tailscale(error) => Self::Tailscale(error),
         }
     }
 }
@@ -69,37 +84,6 @@ pub struct WsClient<S> {
     decoder: WsDecoder,
     read_buf: Box<[u8]>,
     mask_state: u32,
-}
-
-impl<'a> WsClient<TcpSocket<'a>> {
-    pub async fn connect_tcp(
-        mut sock: TcpSocket<'a>,
-        endpoint: IpEndpoint,
-        host_header: &str,
-        path: &str,
-        subprotocol: &str,
-        max_frame_bytes: usize,
-        read_buf_bytes: usize,
-        seed: u32,
-    ) -> Result<Self, NetError> {
-        sock.set_keep_alive(Some(Duration::from_secs(15)));
-        sock.set_timeout(Some(Duration::from_secs(60)));
-        sock.set_nagle_enabled(false);
-        with_timeout(Duration::from_secs(8), sock.connect(endpoint))
-            .await
-            .map_err(|_| NetError::ConnectTimeout)?
-            .map_err(|_| NetError::Connect)?;
-        Self::connect_stream(
-            sock,
-            host_header,
-            path,
-            subprotocol,
-            max_frame_bytes,
-            read_buf_bytes,
-            seed,
-        )
-        .await
-    }
 }
 
 impl<S: Read + Write> WsClient<S> {

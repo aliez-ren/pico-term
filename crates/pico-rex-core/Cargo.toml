@@ -14,6 +14,7 @@ selftest = ["pico-rex-vt/selftest"]
 
 [dependencies]
 pico-rex-vt = { path = "../pico-rex-vt" }
+qrcodegen-no-heap = "1.8"
 base64 = { version = "0.22", default-features = false, features = ["alloc"] }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }

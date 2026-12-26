@@ -1,1 +1,0 @@
-../firmware/memory.x

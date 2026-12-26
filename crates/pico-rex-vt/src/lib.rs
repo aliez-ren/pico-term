@@ -145,7 +145,8 @@ impl Terminal {
     /// Restores a terminal from a `GHOSTSNP` binary snapshot.
     ///
     /// `max_history_pages`:
-    /// - `0`: decode ONLY the active viewport via `ready()` (minimum SRAM usage for RP2350!).
+    /// - `Some(0)`: decode ONLY the active viewport via `ready()` (minimum SRAM usage for RP2350!)
+    ///   and keep no local scrollback for later output either.
     /// - `Some(n)`: decode up to `n` scrollback history pages after `ready()`.
     /// - `None`: decode all history pages through FINISH.
     pub fn from_snapshot(
@@ -180,6 +181,19 @@ impl Terminal {
             raw: term_raw,
             bell_pending: Box::new(AtomicBool::new(false)),
         };
+
+        // The snapshot also restores the server's scrollback limit (~64 MiB). Left in place,
+        // live output adds a ~32 KiB page every ~40 rows until the RP2350 heap is exhausted.
+        if max_history_pages == Some(0) {
+            let zero: usize = 0;
+            VtError::check(unsafe {
+                ffi::ghostty_terminal_set(
+                    terminal.raw,
+                    ffi::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
+                    (&zero as *const usize).cast(),
+                )
+            })?;
+        }
 
         let mut pages_decoded = 0usize;
         loop {
@@ -627,10 +641,20 @@ impl RowCells<'_> {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    /// `memory_stats()` is process-global, so tests that allocate terminals must not overlap.
+    fn serial() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     #[test]
     fn terminal_write_and_render() {
+        let _serial = serial();
         reset_peak_memory();
         let mut term = Terminal::new(53, 25).expect("create terminal");
         term.vt_write(b"Hello \x1b[1;32mPicoCalc\x1b[0m!");
@@ -670,6 +694,7 @@ mod tests {
 
     #[test]
     fn terminal_bell_triggers_on_bel_and_ignores_osc_terminator() {
+        let _serial = serial();
         let mut term = Terminal::new(80, 24).expect("create terminal");
         term.enable_bell();
         assert!(!term.take_bell());
@@ -682,5 +707,80 @@ mod tests {
         term.vt_write(b"ping\x07");
         assert!(term.take_bell(), "standalone BEL should ring bell");
         assert!(!term.take_bell(), "bell flag should reset after take_bell");
+    }
+
+    unsafe extern "C" {
+        fn ghostty_snapshot_encode_buf(
+            terminal: ffi::GhosttyTerminal,
+            buf: *mut u8,
+            buf_len: usize,
+            out_written: *mut usize,
+        ) -> ffi::GhosttyResult;
+        fn ghostty_terminal_get(
+            terminal: ffi::GhosttyTerminal,
+            data: core::ffi::c_int,
+            out: *mut c_void,
+        ) -> ffi::GhosttyResult;
+    }
+
+    fn scrollback_rows(term: &Terminal) -> usize {
+        const GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS: core::ffi::c_int = 15;
+        let mut rows = 0usize;
+        let res = unsafe {
+            ghostty_terminal_get(
+                term.raw,
+                GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS,
+                (&mut rows as *mut usize).cast(),
+            )
+        };
+        assert_eq!(res, ffi::GHOSTTY_SUCCESS);
+        rows
+    }
+
+    #[test]
+    fn viewport_only_snapshot_keeps_no_scrollback_for_live_output() {
+        let _serial = serial();
+        // Like Rex server: the source terminal advertises a huge scrollback limit.
+        let mut server = Terminal::new(80, 39).expect("create terminal");
+        let limit: usize = 64 * 1024 * 1024;
+        assert_eq!(
+            unsafe {
+                ffi::ghostty_terminal_set(
+                    server.raw,
+                    ffi::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
+                    (&limit as *const usize).cast(),
+                )
+            },
+            ffi::GHOSTTY_SUCCESS
+        );
+        server.vt_write(b"server prompt\r\n");
+
+        let mut snapshot = alloc::vec![0u8; 4 * 1024 * 1024];
+        let mut len = 0usize;
+        let res = unsafe {
+            ghostty_snapshot_encode_buf(server.raw, snapshot.as_mut_ptr(), snapshot.len(), &mut len)
+        };
+        assert_eq!(res, ffi::GHOSTTY_SUCCESS);
+
+        let (mut term, _) =
+            Terminal::from_snapshot(&snapshot[..len], Some(0)).expect("restore viewport");
+        for i in 0..5000 {
+            term.vt_write(alloc::format!("live output {i}\r\n").as_bytes());
+        }
+        assert_eq!(scrollback_rows(&term), 0, "live output must not accumulate history");
+
+        // The visible screen still tracks the newest output.
+        let mut rs = RenderState::new().expect("create render state");
+        rs.update(&term).expect("update render state");
+        let mut line = alloc::string::String::new();
+        rs.visit_rows(false, |y, cells| {
+            if y == 37 {
+                while let Some(cell) = cells.next_cell() {
+                    line.push(cell.ch);
+                }
+            }
+        })
+        .expect("visit rows");
+        assert!(line.starts_with("live output 4999"), "got: {line:?}");
     }
 }

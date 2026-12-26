@@ -143,6 +143,7 @@ pub const GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW: GhosttyCursorStyle = 3;
 pub type GhosttyTerminalOption = c_int;
 pub const GHOSTTY_TERMINAL_OPT_USERDATA: GhosttyTerminalOption = 1;
 pub const GHOSTTY_TERMINAL_OPT_BELL: GhosttyTerminalOption = 3;
+pub const GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES: GhosttyTerminalOption = 28;
 
 pub type GhosttyTerminalBellFn =
     unsafe extern "C" fn(terminal: GhosttyTerminal, userdata: *mut c_void);

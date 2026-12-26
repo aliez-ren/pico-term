@@ -1,0 +1,39 @@
+# Runs on ttyS0, where the page's server asks for shells on hvc0 to hvc3:
+#   open N COLS ROWS   ->  @exit N        once the shell there has exited
+#   size N COLS ROWS
+#   info N             ->  @info N PID COMMAND DIRECTORY
+exec 2>/dev/null
+stty -echo
+# Without job control, what runs in the background ignores Ctrl+C, and so would the shells.
+set -m
+
+# The processes of session $1 other than its leader.
+others() {
+  for stat in /proc/[0-9]*/stat; do
+    pid=${stat#/proc/}
+    pid=${pid%/stat}
+    set -- "$1" $(sed 's/^.*) //' "$stat")
+    [ "$5" = "$1" ] && [ "$pid" != "$1" ] && echo "$pid"
+  done
+}
+
+echo "@ready"
+while read -r cmd n cols rows; do
+  case $cmd in
+  open)
+    (
+      setsid sh /lib/session.sh "$n" "$cols" "$rows"
+      kill -9 $(others "$(cat /run/shell$n)")
+      echo "@exit $n"
+    ) &
+    ;;
+  size) stty -F /dev/hvc$n cols "$cols" rows "$rows" ;;
+  info)
+    pid=$(cat /run/shell$n)
+    set -- $(sed 's/^.*) //' /proc/$pid/stat)
+    fg=$6
+    [ -d "/proc/$fg" ] || fg=$pid
+    echo "@info $n $fg $(cat /proc/$fg/comm) $(readlink /proc/$fg/cwd)"
+    ;;
+  esac
+done

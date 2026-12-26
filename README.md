@@ -62,6 +62,17 @@ Controls:
 - **Terminal screen**: type normally, `F1` return to tree picker, **`F2–F10`** switch directly between panes, **`CapsLock` / `Ctrl+Space` / `Shift+Space`** toggle Chinese Pinyin IME (全拼), **`PageUp` (`Shift+↑`)** enter PSRAM scrollback history (`↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End`/`Esc`, automatically passes through to `vim`/`less` in alternate screen)
 - **Chinese IME (reuses bottom status bar)**: `a–z` / `'` type pinyin, `Space` / `1–5` commit candidate, `-`/`=` or `,`/`.` or `↑`/`↓` flip pages, `←`/`→` move highlight, `Enter` commit raw pinyin, `Esc` cancel
 
+### 2a. Run the Firmware on a Web Page
+
+```sh
+nix develop -c ./scripts/build-web.sh      # x86_64 Linux only; makes dist/
+python3 -m http.server -d dist 8000
+```
+
+`dist/` is static files, for any web server and any folder on it. The emulator runs in a Web Worker, and so does the server that the firmware connects to: `web/demo-server.js` speaks the Rex protocol for the shells of a small Linux (`web/linux/`) on the PC emulator [v86](https://github.com/copy/v86). Nothing leaves the browser, and that Linux has no network.
+
+`.github/workflows/pages.yml` puts the page on GitHub Pages on each push to `main`, after *Settings → Pages → Source* is set to *GitHub Actions*.
+
 ### 2b. Full Rime `rime-ice` Dictionary on 32 GB TF Card (Optional)
 
 The firmware embeds a 967 KiB built-in dictionary (~31k words, works with no TF card). To unlock the complete 888,253-word `rime-ice` dictionary + persistent user frequency learning on PicoCalc:
@@ -124,3 +135,7 @@ runPhase patchPhase && git add -A && git commit -qm patches
 For the emulator, `runPhase configurePhase` once and `runPhase buildPhase` after each edit build it in `build/`. From the root of this repository, `PICOCALC_SIM_BUILD=poc/edit/source/build ./scripts/sim.sh` runs that build.
 
 Nix sees only files that Git tracks, so `git add` a new patch before building.
+
+## License
+
+GPL-3.0-only (`LICENSE`), as the built-in Pinyin dictionary is made from [rime-ice](https://github.com/iDvel/rime-ice), which is GPL-3.0. The files in `firmware/vendor/`, the fonts in `crates/pico-rex-core/assets/` and the CYW43439 firmware have licenses of their own; `web/licenses.txt` lists what the demo page is made of.

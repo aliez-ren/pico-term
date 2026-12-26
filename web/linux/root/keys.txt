@@ -1,0 +1,5 @@
+F1            back to the list of terminals
+F2 - F10      switch between terminals
+Ctrl+Space    Chinese Pinyin input (Shift+Space and Caps Lock too)
+Shift+Up      scroll back, Esc to return
+Ctrl+D        close the terminal; N in the list starts a new one

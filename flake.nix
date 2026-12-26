@@ -87,8 +87,18 @@
             postPatch = "install -m644 ${./Cargo.lock} Cargo.lock";
             postInstall = ''cp -r include "$out/"'';
           };
+
+          # Rust for web pages; the devShell's builds for the RP2350.
+          wasmRust = pkgs.rust-bin.stable.latest.minimal.override { targets = [ "wasm32-unknown-unknown" ]; };
         in
-        {
+        lib.optionalAttrs (stdenv.hostPlatform.system == "x86_64-linux") {
+          # The demo page without the firmware, which scripts/build-web.sh adds.
+          web = pkgs.callPackage ./web/package.nix {
+            inherit (self.packages.x86_64-linux) libghostty-vt picocalc-sim;
+            rustPlatform = pkgs.makeRustPlatform { cargo = wasmRust; rustc = wasmRust; };
+          };
+          web-linux = pkgs.callPackage ./web/linux/image.nix { };
+        } // {
           inherit libghostty-vt;
 
           # An instruction-level RP2350 and PicoCalc emulator, with patches/picocalc-sim/*.patch.

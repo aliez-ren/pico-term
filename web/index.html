@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pico-rex in the browser</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { height: 100%; margin: 0; }
+  /* The colour around the shell: COL_DESK in crates/picocalc-chassis. */
+  body { background: #1b1e20; color: #c9d1dc; font: 14px/1.5 system-ui, sans-serif;
+         display: flex; flex-direction: column; align-items: center; }
+  #device { position: relative; margin: 12px auto 0; --ratio: 0.6;
+            width: min(calc(100vw - 16px), calc((100vh - 112px) * var(--ratio))); }
+  #shell { width: 100%; height: 100%; display: block; touch-action: none; }
+  #lcd { position: absolute; image-rendering: pixelated; background: #000; pointer-events: none; }
+  p { margin: 8px 12px 0; text-align: center; }
+  #status { color: #8b95a5; font-variant-numeric: tabular-nums; margin-top: 0; }
+  a { color: #8cb4ff; }
+  kbd { background: #33383b; border-radius: 4px; padding: 1px 5px; font: inherit; }
+</style>
+</head>
+<body>
+<div id="device"><canvas id="shell"></canvas><canvas id="lcd" width="320" height="320"></canvas></div>
+<p><kbd>Enter</kbd> opens a terminal, <kbd>F1</kbd> goes back, <kbd>Ctrl</kbd>+<kbd>Space</kbd> types Chinese. Then try <kbd>help</kbd>.</p>
+<p id="status">Loading, about 13 MB</p>
+<p><a href="https://github.com/aliez-ren/pico-rex">Source code</a> · <a href="licenses.txt">Licenses</a></p>
+<script type="module" src="main.js"></script>
+</body>
+</html>

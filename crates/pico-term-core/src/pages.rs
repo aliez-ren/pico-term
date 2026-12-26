@@ -99,22 +99,22 @@ impl SettingsPage {
         if let Some(moved) = self.selection.handle_key(key, Self::TOTAL) {
             return if moved { SettingsAction::Redraw } else { SettingsAction::None };
         }
-        // From one end, `Enter` goes on at the other. The screen has to stay readable.
-        let step = |value: u8, min: u8| match key {
-            Key::Left => value.saturating_sub(10).max(min),
-            Key::Enter if value >= 100 => min,
-            _ => (value + 10).min(100),
+        // From one end, `Enter` goes on at the other.
+        let step = |value: u8| match key {
+            Key::Left => value.saturating_sub(5),
+            Key::Enter if value >= 100 => 0,
+            _ => (value + 5).min(100),
         };
         match (key, self.selection.at) {
             (Key::Esc | Key::F(1), _) => SettingsAction::Back,
             (Key::Enter | Key::Left | Key::Right, Self::THEME) => SettingsAction::Theme,
             (Key::Enter | Key::Left | Key::Right, Self::FONT) => SettingsAction::Font,
             (Key::Enter | Key::Left | Key::Right, Self::SCREEN_LIGHT) => {
-                self.cfg.screen_light = step(self.cfg.screen_light, 10);
+                self.cfg.screen_light = step(self.cfg.screen_light);
                 SettingsAction::Changed
             }
             (Key::Enter | Key::Left | Key::Right, Self::KEY_LIGHT) => {
-                self.cfg.key_light = step(self.cfg.key_light, 0);
+                self.cfg.key_light = step(self.cfg.key_light);
                 SettingsAction::Changed
             }
             (Key::Enter | Key::Left | Key::Right, Self::SOUND) => {
@@ -918,13 +918,13 @@ pub mod tests {
         for _ in 0..20 {
             assert_eq!(page.handle_key(Key::Left), SettingsAction::Changed);
         }
-        assert_eq!(page.cfg.screen_light, 10);
+        assert_eq!(page.cfg.screen_light, 0);
         for _ in 0..20 {
             page.handle_key(Key::Right);
         }
         assert_eq!(page.cfg.screen_light, 100);
         page.handle_key(Key::Enter);
-        assert_eq!(page.cfg.screen_light, 10);
+        assert_eq!(page.cfg.screen_light, 0);
         // Each thing to select has its row.
         for (at, label) in [(0, "Theme"), (4, "Sound"), (5, "Wi-Fi"), (7, "Tailscale"), (8, "Keys")] {
             page.selection.at = at;

@@ -356,6 +356,7 @@ impl<'a> Picker<'a> {
             PickerRowKind::Session => out.tone(Tone::Session).badge(row.badge.as_str(), Tone::Dim),
             PickerRowKind::Tab => out.tone(Tone::Tab).badge(row.badge.as_str(), Tone::Dim),
             PickerRowKind::Pane(pane) => {
+                out.logo = pane.agent;
                 let is_it = |n: &&RexNotification| {
                     n.server_id == pane.server_id && n.block_id == pane.block_id
                 };
@@ -862,6 +863,7 @@ impl<D: DictSource> PicoTermApp<D> {
                 block_id: notice.block_id.clone(),
                 creator_name: String::new(),
                 title: notice.summary.clone(),
+                agent: None,
                 focused: true,
             }))
         } else {
@@ -2076,6 +2078,7 @@ impl<D: DictSource> PicoTermApp<D> {
 #[cfg(feature = "selftest")]
 pub mod tests {
     use super::*;
+    use crate::agent::Agent;
     use crate::psram::PICOCALC_PSRAM_BYTES;
     use crate::scrollback::{
         SCROLLBACK_MAX_LINES, SCROLLBACK_PSRAM_BASE, SCROLLBACK_PSRAM_CAP, SCROLLBACK_SEGMENT_BYTES,
@@ -2458,6 +2461,7 @@ pub mod tests {
             block_id: String::new(),
             creator_name: String::new(),
             title: String::new(),
+            agent: None,
             focused: true,
         }
     }
@@ -2923,7 +2927,7 @@ pub mod tests {
         hal.herdr.terminals = r#"{"hidden_finished":2,"machines":[{"name":"rohan"}],"terminals":[
             {"address":"t1","name":"build","title":"","cwd":"/","state":"live","foreground":null},
             {"address":"t2","name":null,"title":"","cwd":"/","foreground":{"pid":1,"name":"zsh","argv":[],"cwd":"/Users/me/src"}},
-            {"address":"rohan/t1","title":"Fix it","cwd":"/home/me","foreground":{"name":"claude","cwd":"/home/me"}}
+            {"address":"rohan/t1","title":"Fix it","cwd":"/home/me","foreground":{"name":"node","argv":["node","/usr/bin/claude"],"cwd":"/home/me"}}
         ]}"#;
         let mut app = test_app();
         let server = (String::from(HERDR), String::from("T"), Some(0), ServerConnState::Connected);
@@ -2948,6 +2952,8 @@ pub mod tests {
             ]
         );
         assert_eq!(app.tree.pane_for_hotkey(4).unwrap().block_id, "rohan/t1");
+        let agents = app.tree.ordered_panes.iter().map(|pane| pane.agent);
+        assert!(agents.eq([None, None, Some(Agent::Claude)]));
     }
 
     fn herdr_core_pane_shows_output_and_takes_input(board: &Board) {

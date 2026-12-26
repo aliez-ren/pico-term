@@ -9,6 +9,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::agent::{Agent, program_name};
 use crate::config::ThemeMode;
 
 pub const CONTROL_PATH: &str = "/api/control";
@@ -531,8 +532,21 @@ pub struct TerminalBlockMeta {
     pub osc_title: String,
     pub title_owner_pid: Option<u32>,
     pub fg_name: String,
+    pub agent: Option<Agent>,
     pub fg_pid: Option<u32>,
     pub cwd: String,
+}
+
+impl TerminalBlockMeta {
+    /// Sets what runs in the foreground from the names it has, the best one first.
+    pub fn set_program<'a>(&mut self, names: impl IntoIterator<Item = Option<&'a str>>) {
+        for name in names.into_iter().flatten().map(program_name).filter(|name| !name.is_empty()) {
+            if self.fg_name.is_empty() {
+                self.fg_name = name.to_string();
+            }
+            self.agent = self.agent.or_else(|| Agent::of(name));
+        }
+    }
 }
 
 pub fn parse_terminal_title_resp(val: &Value, meta: &mut TerminalBlockMeta) {
@@ -549,9 +563,8 @@ pub fn parse_terminal_title_resp(val: &Value, meta: &mut TerminalBlockMeta) {
 pub fn parse_terminal_process_resp(val: &Value, meta: &mut TerminalBlockMeta) {
     let home = val.get("home").and_then(|v| v.as_str()).unwrap_or("");
     if let Some(fg) = val.get("foreground") {
-        if let Some(name) = fg.get("name").and_then(|v| v.as_str()) {
-            meta.fg_name = name.trim().to_string();
-        }
+        // The script that an interpreter runs says the most.
+        meta.set_program(["script", "argv0", "name"].map(|key| fg.get(key).and_then(Value::as_str)));
         meta.fg_pid = fg
             .get("pid")
             .and_then(serde_json::Value::as_u64)
@@ -728,6 +741,8 @@ pub struct PaneEntry {
     pub block_id: String,
     pub creator_name: String,
     pub title: String,
+    /// The coding agent that runs in it.
+    pub agent: Option<Agent>,
     pub focused: bool,
 }
 
@@ -781,6 +796,7 @@ pub struct BlockNode {
     pub title: String,
     pub creator_name: String,
     pub flavor: String,
+    pub agent: Option<Agent>,
     pub focused: bool,
     pub is_terminal: bool,
 }
@@ -970,6 +986,7 @@ pub fn parse_session_view(value: &Value) -> Option<SessionNode> {
                                 is_terminal: creator_name == TERMINAL_CREATOR,
                                 creator_name,
                                 flavor,
+                                agent: None,
                                 focused: focused_block_id.as_deref() == Some(block_id),
                             });
                         }
@@ -1046,6 +1063,7 @@ fn pane_entry(server_id: &str, session: &SessionNode, win: &WindowNode, block: &
         block_id: block.block_id.clone(),
         creator_name: block.creator_name.clone(),
         title: block.title.clone(),
+        agent: block.agent,
         focused: block.focused,
     }
 }
@@ -1506,6 +1524,7 @@ impl TreePickerState {
                     title: pane.title.clone(),
                     creator_name: pane.creator_name.clone(),
                     flavor: String::new(),
+                    agent: pane.agent,
                     focused: pane.focused,
                     is_terminal: true,
                 }],
@@ -1741,6 +1760,7 @@ pub fn extract_panes_from_view(server_id: &str, value: &Value, out: &mut Vec<Pan
                     block_id: block_id.to_string(),
                     creator_name: creator_name.to_string(),
                     title: title.to_string(),
+                    agent: None,
                     focused: focused_block_id == Some(block_id),
                 });
             }
@@ -1813,6 +1833,7 @@ pub mod tests {
     pub const TESTS: &[Test] = &test_list![
         data_hello_and_welcome_roundtrip,
         control_hello_is_compact,
+        foreground_process_names_the_agent,
         parse_session_view_and_build_tree_rows,
         theme_payload_and_app_client_filter,
         parse_rex_notifications_for_desktop_and_program_status,
@@ -1839,6 +1860,22 @@ pub mod tests {
         let h = encode_control_hello("other", Some("picocalc"), None);
         assert!(h.len() < 512);
         assert!(h.contains("\"type\":\"hello\""));
+    }
+
+    fn foreground_process_names_the_agent() {
+        let parse = |foreground: Value| {
+            let mut meta = TerminalBlockMeta::default();
+            let resp = serde_json::json!({ "home": "/home/me", "foreground": foreground });
+            parse_terminal_process_resp(&resp, &mut meta);
+            (meta.fg_name, meta.agent)
+        };
+        let wrapped = serde_json::json!({ "pid": 1, "name": ".claude-wrapped", "argv0": "claude" });
+        assert_eq!(parse(wrapped), (String::from("claude"), Some(Agent::Claude)));
+        let script = serde_json::json!({ "name": "node", "argv0": "node", "script": "/usr/bin/gemini" });
+        assert_eq!(parse(script), (String::from("gemini"), Some(Agent::Gemini)));
+        let shell = serde_json::json!({ "name": "zsh", "argv0": "-zsh" });
+        assert_eq!(parse(shell), (String::from("zsh"), None));
+        assert_eq!(parse(Value::Null), (String::new(), None));
     }
 
     fn parse_session_view_and_build_tree_rows() {

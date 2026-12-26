@@ -5,6 +5,7 @@ use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::agent::Agent;
 use crate::font::FontSize;
 
 /// What a text is, which decides its color.
@@ -41,6 +42,8 @@ pub struct Row<'a> {
     /// Whether what belongs to the row is hidden, if there is anything.
     pub collapsed: Option<bool>,
     pub icon: Option<(char, Tone)>,
+    /// Before the label.
+    pub logo: Option<Agent>,
     pub label: Cow<'a, str>,
     pub tone: Tone,
     /// Follows the label, if there is room.

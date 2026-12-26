@@ -1209,6 +1209,12 @@ impl StripRenderer {
         if x > cell_w {
             x += cell_w;
         }
+        if let Some(agent) = row.logo {
+            let own = agent.color().filter(|_| !selected).map(Rgb::to_rgb565);
+            let fg = own.unwrap_or_else(|| color(Tone::Text));
+            self.draw_bitmap(&agent.logo(self.font), x, 2 * cell_w, fg, bg, false);
+            x += 3 * cell_w;
+        }
         x = self.draw_fitted(&row.label, x, limit, color(row.tone), bg);
         if let Some(field) = &row.field {
             self.draw_field(field, selected, field_x, limit);

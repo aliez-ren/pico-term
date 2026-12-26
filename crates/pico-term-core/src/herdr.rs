@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 
+use crate::agent::program_name;
 use crate::font::FontSize;
 use crate::app::{HistoryPoll, PlatformHal};
 use crate::config::ThemeMode;
@@ -386,6 +387,8 @@ pub(crate) async fn fetch_sessions<H: PlatformHal>(
         #[serde(default)]
         name: String,
         #[serde(default)]
+        argv: Vec<String>,
+        #[serde(default)]
         cwd: String,
     }
 
@@ -394,14 +397,19 @@ pub(crate) async fn fetch_sessions<H: PlatformHal>(
     for info in list.terminals {
         let foreground = info.foreground.unwrap_or(Foreground {
             name: String::new(),
+            argv: Vec::new(),
             cwd: info.cwd,
         });
-        let meta = TerminalBlockMeta {
+        let mut meta = TerminalBlockMeta {
             osc_title: info.title,
-            fg_name: foreground.name,
             cwd: shorten_home(&foreground.cwd),
             ..Default::default()
         };
+        let argv = |at: usize| foreground.argv.get(at).map(String::as_str);
+        // What an interpreter runs is its first argument.
+        let is_interpreter = matches!(program_name(&foreground.name), "node" | "bun");
+        let script = argv(1).filter(|arg| is_interpreter && !arg.starts_with('-'));
+        meta.set_program([script, argv(0), Some(&foreground.name)]);
         let title = format_pane_display_title(info.name.as_deref().unwrap_or(""), &meta);
         let machine = machine(&info.address);
         let id = session_id(machine);
@@ -433,6 +441,7 @@ pub(crate) async fn fetch_sessions<H: PlatformHal>(
             title,
             creator_name: String::new(),
             flavor: String::new(),
+            agent: meta.agent,
             focused: false,
             is_terminal: true,
         });
@@ -477,6 +486,7 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
         block_id: created.address,
         creator_name: String::new(),
         title: String::from("shell"),
+        agent: None,
         focused: true,
     })
 }

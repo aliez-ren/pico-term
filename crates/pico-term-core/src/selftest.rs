@@ -9,6 +9,7 @@ use crate::psram::PsramStore;
 
 pub const TESTS: &[&[Test]] = &[
     pico_term_vt::tests::TESTS,
+    crate::agent::tests::TESTS,
     crate::config::tests::TESTS,
     crate::font::tests::TESTS,
     crate::herdr::tests::TESTS,

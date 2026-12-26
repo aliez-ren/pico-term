@@ -118,6 +118,7 @@ async fn enrich_session_titles<H: PlatformHal>(
                     parse_terminal_process_resp(&val, &mut meta);
                 }
                 block.title = format_pane_display_title(&block.title, &meta);
+                block.agent = meta.agent;
             }
         }
     }

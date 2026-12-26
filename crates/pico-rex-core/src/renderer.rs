@@ -124,6 +124,19 @@ impl UiPalette {
     }
 }
 
+/// Takes the text up to the next newline off the front, or as much of it as fits in `width`
+/// pixels.
+fn take_line<'a>(text: &mut &'a str, width: usize, font: FontSize) -> &'a str {
+    let mut px = 0;
+    let end = text.char_indices().find(|&(_, ch)| {
+        px += font.char_w(ch);
+        ch == '\n' || px > width
+    });
+    let (line, rest) = text.split_at(end.map_or(text.len(), |(at, _)| at));
+    *text = rest.strip_prefix('\n').unwrap_or(rest);
+    line
+}
+
 #[inline]
 fn is_light_rgb(c: Rgb) -> bool {
     let luma = u16::from(c.r) * 3 + u16::from(c.g) * 6 + u16::from(c.b);
@@ -480,12 +493,14 @@ impl StripRenderer {
         self.draw_ui_str(header, 3, SCREEN_W - 2, hdr_fg, hdr_bg);
         self.push_row(sink, 0);
 
-        // Rows 1..(screen_rows - 1): clean background with centered-top status message at row 2
+        // Rows 1..(screen_rows - 1): clean background with the message from row 2
+        let mut message = message;
         let visible_rows = self.font.screen_rows() - 2;
         for row in 0..visible_rows {
             self.fill_strip(bg);
-            if row == 1 && !message.is_empty() {
-                self.draw_ui_str(message, 6, SCREEN_W - 4, msg_fg, bg);
+            if row >= 1 {
+                let line = take_line(&mut message, SCREEN_W - 4 - 6, self.font);
+                self.draw_ui_str(line, 6, SCREEN_W - 4, msg_fg, bg);
             }
             self.push_row(sink, 1 + row);
         }
@@ -1801,6 +1816,7 @@ impl StripRenderer {
 #[cfg(feature = "selftest")]
 pub mod tests {
     use super::*;
+    use alloc::vec::Vec;
     use pico_rex_vt::Terminal;
     use pico_rex_vt::{Test, test_list};
 
@@ -1813,7 +1829,21 @@ pub mod tests {
         symbols_are_full_width_before_a_blank,
         widths_are_those_of_the_terminal,
         theme_mode_switches_picker_and_status_bar_palette,
+        message_breaks_at_newlines_and_the_edge,
     ];
+
+    fn message_breaks_at_newlines_and_the_edge() {
+        for font in FontSize::ALL {
+            let width = 10 * font.cell_w();
+            let mut text = "short\n\n0123456789\n01234567890测";
+            let mut lines = Vec::new();
+            while !text.is_empty() {
+                lines.push(take_line(&mut text, width, font));
+            }
+            assert_eq!(lines, ["short", "", "0123456789", "0123456789", "0测"]);
+            assert_eq!(take_line(&mut text, width, font), "");
+        }
+    }
 
     /// The pixels of the first line.
     struct CaptureSink {

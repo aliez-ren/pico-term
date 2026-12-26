@@ -111,6 +111,16 @@ Hold **BOOTSEL** on the Pico 2 W, plug in USB, and copy `pico-rex.uf2` to the `R
 - Settings are persisted on the FAT32 TF card at `/PICO-REX/CONFIG.JSN` (strict FAT 8.3 short filename), immediately after Wi-Fi connects and whenever a server profile is saved.
 - For key-based SSH authentication (instead of SSH password), copy your OpenSSH Ed25519 private key to `/PICO-REX/SSH.KEY` on the TF card.
 
+### 4a. After a Crash
+
+After a panic, a memory fault or a stack overflow, the PicoCalc starts again and shows what happened until you press a key. A panic comes with its place in the source. For a fault, look its addresses up in the ELF file of the same build:
+
+```sh
+llvm-addr2line -fiCe firmware/target/thumbv8m.main-none-eabihf/release/pico-rex-fw 0x10012345
+```
+
+The report is only in memory, so take a picture of it before you switch the power off. If it crashes again before you have pressed a key, it stops there.
+
 ### 5. Running the Tests
 
 ```sh

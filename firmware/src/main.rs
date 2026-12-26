@@ -16,6 +16,7 @@ extern crate alloc;
 
 mod audio;
 mod display;
+mod crash;
 mod heap;
 mod herdr_client;
 mod keyboard;
@@ -46,7 +47,6 @@ use embassy_rp::pio::{InterruptHandler as PioInterruptHandler, Pio};
 use embassy_rp::{bind_interrupts, dma};
 use embassy_futures::select::{Either3, select3};
 use embassy_time::{Duration, Instant, Timer, with_timeout};
-use panic_halt as _;
 use serde_json::Value;
 use static_cell::StaticCell;
 
@@ -886,6 +886,28 @@ fn draw_boot_splash(display: &mut PicoCalcDisplay) {
     boot_renderer.draw_status_bar(display, "Init I2C + PSRAM + SD...", "Core1 SPI");
 }
 
+/// Shows why the last run ended, if it crashed, until a key is pressed.
+async fn show_crash(display: &mut PicoCalcDisplay, kbd: &mut PicoCalcKeyboard<'_>) {
+    let Some(report) = crash::unread() else {
+        return;
+    };
+    draw_crash(display, report);
+    // Keys from before the restart do not count.
+    let start = Instant::now();
+    while kbd.poll_key().await.is_none() || start.elapsed() < Duration::from_secs(1) {
+        Timer::after(Duration::from_millis(10)).await;
+    }
+    crash::mark_read();
+    draw_boot_splash(display);
+}
+
+#[inline(never)]
+fn draw_crash(display: &mut PicoCalcDisplay, report: &str) {
+    let mut renderer = StripRenderer::new();
+    renderer.draw_status_screen(display, "PICO-REX crashed and started again", report);
+    renderer.draw_status_bar(display, "Any key: go on", "");
+}
+
 #[inline(never)]
 fn init_cyw43_state() -> &'static mut cyw43::State {
     static CYW43_STATE: StaticCell<cyw43::State> = StaticCell::new();
@@ -964,6 +986,7 @@ fn init_ime_and_app(
 
 #[embassy_executor::main(executor = "embassy_rp::executor::Executor", entry = "cortex_m_rt::entry")]
 async fn main(spawner: Spawner) {
+    crash::guard_stack();
     heap::init();
     let p = embassy_rp::init(embassy_rp::config::Config::default());
 
@@ -982,6 +1005,7 @@ async fn main(spawner: Spawner) {
     let mut kbd = PicoCalcKeyboard::new(i2c);
     kbd.set_lcd_backlight(180).await;
     kbd.set_kbd_backlight(40).await;
+    show_crash(&mut display, &mut kbd).await;
     spawner
         .spawn(audio::audio_task(p.PWM_SLICE5, p.PIN_26, p.PIN_27).unwrap());
 

@@ -42,15 +42,18 @@ patch_freestanding() {
   #    - Call decoder.setMaxRows(options.rows) on freestanding so each screen's page only
   #      allocates the tail rows needed to cover the active viewport, and clamp over-
   #      provisioned desktop capacity hints (styles/hyperlinks/graphemes/strings).
+  # 5. render.zig: size each row's cells exactly. `resize` over-allocates by half for growth
+  #    that never comes: ~50 KiB of the render state's ~150 KiB at 80x39.
   python3 - \
     "$SRC_DIR/src/terminal/PageList.zig" \
     "$SRC_DIR/src/terminal/page.zig" \
     "$SRC_DIR/src/terminal/snapshot/grid.zig" \
     "$SRC_DIR/src/terminal/snapshot/page.zig" \
-    "$SRC_DIR/src/terminal/snapshot/screen.zig" <<'PY'
+    "$SRC_DIR/src/terminal/snapshot/screen.zig" \
+    "$SRC_DIR/src/terminal/render.zig" <<'PY'
 import sys
 
-pl_path, pg_path, grid_path, spg_path, scr_path = sys.argv[1:6]
+pl_path, pg_path, grid_path, spg_path, scr_path, rnd_path = sys.argv[1:7]
 
 with open(pl_path, "r", encoding="utf-8") as f:
     pl = f.read()
@@ -536,6 +539,18 @@ if "decoder.setMaxRows(options.rows);" not in scr:
     scr = scr.replace(old_scr, new_scr, 1)
     with open(scr_path, "w", encoding="utf-8") as f:
         f.write(scr)
+
+with open(rnd_path, "r", encoding="utf-8") as f:
+    rnd = f.read()
+old_rnd = "            try cells.resize(b.alloc, b.cols);"
+new_rnd = """            if (cells.capacity < b.cols) try cells.setCapacity(b.alloc, b.cols);
+            try cells.resize(b.alloc, b.cols);"""
+if new_rnd not in rnd:
+    if rnd.count(old_rnd) != 1:
+        raise SystemExit(f"Expected one row cells.resize call in {rnd_path}")
+    rnd = rnd.replace(old_rnd, new_rnd, 1)
+    with open(rnd_path, "w", encoding="utf-8") as f:
+        f.write(rnd)
 PY
 }
 

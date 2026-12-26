@@ -4,7 +4,6 @@
 //! this application core, which keeps the features, keybindings, tree picker, Chinese IME,
 //! status bar, and terminal lifecycle testable on the host.
 
-use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -204,55 +203,80 @@ impl AppConfig {
     }
 }
 
-/// Dedicated 1 MiB scrollback text buffer in PicoCalc's 8 MiB PSRAM:
+/// Dedicated 1 MiB scrollback region in PicoCalc's 8 MiB PSRAM:
 /// - `0x000000 .. 0x300000` (3 MiB): `PsramSnapshotCache` (12 x 256 KiB)
-/// - `0x300000 .. 0x400000` (1 MiB): `PsramScrollback` (server history text)
+/// - `0x300000 .. 0x400000` (1 MiB): `PsramScrollback` (992 KiB server history text + 32 KiB line index)
 /// - `0x400000 .. 0x800000` (4 MiB): `PsramCachedDict` (TF-card Rime dictionary cache)
 const SCROLLBACK_PSRAM_BASE: usize = 3 * 1024 * 1024;
-const SCROLLBACK_PSRAM_CAP: usize = 1024 * 1024;
+const SCROLLBACK_PSRAM_CAP: usize = 1024 * 1024 - SCROLLBACK_INDEX_BYTES;
 const SCROLLBACK_MAX_LINES: usize = 4096;
-const SCROLLBACK_CHUNK_BYTES: u32 = 16 * 1024;
+/// One line index entry: little-endian `u32` text offset + `u32` byte length.
+const SCROLLBACK_INDEX_ENTRY: usize = 8;
+const SCROLLBACK_INDEX_BYTES: usize = SCROLLBACK_MAX_LINES * SCROLLBACK_INDEX_ENTRY;
+/// Decoding one response briefly needs ~3.5x this much heap.
+const SCROLLBACK_CHUNK_BYTES: u32 = 8 * 1024;
 const SCROLLBACK_PAGE_STEP: usize = (TERM_ROWS as usize) / 2;
 
-/// PSRAM-backed scrollback text index fetched on demand from Rex server
-/// (`com.superlogical.terminal.format` + `com.superlogical.terminal.blob_read`).
+/// Scrollback text fetched on demand from Rex server (`com.superlogical.terminal.format` +
+/// `com.superlogical.terminal.blob_read`). Both the text and its line index live in PSRAM,
+/// so browsing history costs no heap beyond the lines on screen.
 pub struct PsramScrollback {
     base_addr: usize,
+    /// Text bytes that fit at `base_addr`; the line index ring follows them.
     capacity: usize,
     written: usize,
-    /// `(byte_offset_in_psram, byte_len)` ring of the newest `SCROLLBACK_MAX_LINES` lines.
-    /// Fully reserved up front: growing it while streaming would need old + new buffers at
-    /// once and exhaust the 384 KiB firmware heap (OOM panics halt the device).
-    lines: VecDeque<(u32, u16)>,
+    /// Ring slot of the oldest indexed line.
+    first_line: usize,
+    /// Indexed lines (at most the newest `SCROLLBACK_MAX_LINES`).
+    line_count: usize,
     /// Current line start offset while streaming chunks.
     cur_line_start: usize,
     /// Topmost visible line index (`0 ..= max_top`).
     pub top_line: usize,
+    /// Default `(fg, bg)` of the live terminal, whose `RenderState` is freed while browsing.
+    default_colors: (Rgb, Rgb),
 }
 
 impl PsramScrollback {
-    /// Returns `Err` instead of panicking if the fixed-size line index cannot be allocated.
-    fn new(base_addr: usize, capacity: usize) -> Result<Self, ()> {
-        let mut lines = VecDeque::new();
-        lines
-            .try_reserve_exact(SCROLLBACK_MAX_LINES)
-            .map_err(|_| ())?;
-        Ok(Self {
+    fn new(base_addr: usize, capacity: usize, default_colors: (Rgb, Rgb)) -> Self {
+        Self {
             base_addr,
             capacity,
             written: 0,
-            lines,
+            first_line: 0,
+            line_count: 0,
             cur_line_start: 0,
             top_line: 0,
-        })
+            default_colors,
+        }
+    }
+
+    fn index_addr(&self, line: usize) -> usize {
+        let slot = (self.first_line + line) % SCROLLBACK_MAX_LINES;
+        self.base_addr + self.capacity + slot * SCROLLBACK_INDEX_ENTRY
     }
 
     /// Indexes the line starting at `cur_line_start`, evicting the oldest one when full.
-    fn push_line(&mut self, len: u16) {
-        if self.lines.len() >= SCROLLBACK_MAX_LINES {
-            self.lines.pop_front();
+    fn push_line<P: PsramStore>(&mut self, psram: &mut P, len: usize) {
+        if self.line_count == SCROLLBACK_MAX_LINES {
+            self.first_line = (self.first_line + 1) % SCROLLBACK_MAX_LINES;
+            self.line_count -= 1;
         }
-        self.lines.push_back((self.cur_line_start as u32, len));
+        let mut entry = [0u8; SCROLLBACK_INDEX_ENTRY];
+        entry[..4].copy_from_slice(&(self.cur_line_start as u32).to_le_bytes());
+        entry[4..].copy_from_slice(&(len as u32).to_le_bytes());
+        psram.write(self.index_addr(self.line_count), &entry);
+        self.line_count += 1;
+    }
+
+    /// Returns `(text offset, byte length)` of an indexed line.
+    fn line<P: PsramStore>(&self, psram: &mut P, line: usize) -> (usize, usize) {
+        let mut e = [0u8; SCROLLBACK_INDEX_ENTRY];
+        psram.read(self.index_addr(line), &mut e);
+        (
+            u32::from_le_bytes([e[0], e[1], e[2], e[3]]) as usize,
+            u32::from_le_bytes([e[4], e[5], e[6], e[7]]) as usize,
+        )
     }
 
     fn push_chunk<P: PsramStore>(&mut self, psram: &mut P, chunk: &[u8]) {
@@ -274,36 +298,32 @@ impl PsramScrollback {
                         line_end -= 1;
                     }
                 }
-                let len = line_end.saturating_sub(self.cur_line_start).min(u16::MAX as usize) as u16;
-                self.push_line(len);
+                self.push_line(psram, line_end.saturating_sub(self.cur_line_start));
                 self.cur_line_start = abs + 1;
             }
         }
         self.written += slice.len();
     }
 
-    fn finish(&mut self) {
+    fn finish<P: PsramStore>(&mut self, psram: &mut P) {
         if self.written > self.cur_line_start {
-            let len = (self.written - self.cur_line_start).min(u16::MAX as usize) as u16;
-            self.push_line(len);
+            self.push_line(psram, self.written - self.cur_line_start);
             self.cur_line_start = self.written;
         }
         // Trim trailing empty lines beyond the bottom viewport
-        while self.lines.len() > TERM_ROWS as usize
-            && self.lines.back().is_some_and(|&(_, len)| len == 0)
-        {
-            self.lines.pop_back();
+        while self.line_count > TERM_ROWS as usize && self.line(psram, self.line_count - 1).1 == 0 {
+            self.line_count -= 1;
         }
         let max_top = self.max_top_line();
         self.top_line = max_top.saturating_sub(SCROLLBACK_PAGE_STEP);
     }
 
     pub fn line_count(&self) -> usize {
-        self.lines.len()
+        self.line_count
     }
 
     pub fn max_top_line(&self) -> usize {
-        self.lines.len().saturating_sub(TERM_ROWS as usize)
+        self.line_count.saturating_sub(TERM_ROWS as usize)
     }
 
     fn read_line_range<P: PsramStore>(
@@ -312,16 +332,17 @@ impl PsramScrollback {
         start: usize,
         end: usize,
     ) -> Vec<String> {
-        let end = end.min(self.lines.len());
+        let end = end.min(self.line_count);
         let start = start.min(end);
         let mut out = Vec::with_capacity(end - start);
         let mut buf = Vec::new();
-        for &(off, len) in self.lines.range(start..end) {
+        for line in start..end {
+            let (off, len) = self.line(psram, line);
             // Allow up to 4 KiB per line so TrueColor ANSI SGR rows render untruncated.
-            let n = (len as usize).min(4096);
+            let n = len.min(4096);
             buf.resize(n, 0);
             if n > 0 {
-                psram.read(self.base_addr + off as usize, &mut buf);
+                psram.read(self.base_addr + off, &mut buf);
                 out.push(String::from_utf8_lossy(&buf).into_owned());
             } else {
                 out.push(String::new());
@@ -1644,7 +1665,7 @@ impl<D: DictSource> PicoRexApp<D> {
     }
 
     /// Fetches the pane's screen + scrollback from Rex server via `terminal.format`
-    /// + `terminal.blob_read` in 16 KiB chunks directly into PicoCalc's PSRAM.
+    /// + `terminal.blob_read` in 8 KiB chunks directly into PicoCalc's PSRAM.
     /// Returns `Ok(None)` if the terminal is in alternate screen (e.g. `vim`/`less`),
     /// signaling that `PageUp` should pass through to the remote TUI instead.
     async fn fetch_server_scrollback<H: PlatformHal>(
@@ -1669,6 +1690,14 @@ impl<D: DictSource> PicoRexApp<D> {
             }
         }
 
+        // The live screen stays hidden while browsing history. Free its render cache (~100 KiB)
+        // before the fetch; `step_terminal` rebuilds it when the live screen is drawn again.
+        let default_colors = self
+            .rs
+            .take()
+            .map(|rs| rs.default_colors())
+            .unwrap_or((Rgb::WHITE, Rgb::BLACK));
+
         let fmt_val = Self::rpc(
             hal,
             &pane.server_id,
@@ -1686,17 +1715,20 @@ impl<D: DictSource> PicoRexApp<D> {
         .await?;
         let fmt: TerminalFormatResponse = serde_json::from_value(fmt_val).map_err(|_| ())?;
 
-        if hal.psram_mut().capacity() < SCROLLBACK_PSRAM_BASE + SCROLLBACK_PSRAM_CAP {
+        if hal.psram_mut().capacity()
+            < SCROLLBACK_PSRAM_BASE + SCROLLBACK_PSRAM_CAP + SCROLLBACK_INDEX_BYTES
+        {
             return Err(());
         }
-        let mut sb = PsramScrollback::new(SCROLLBACK_PSRAM_BASE, SCROLLBACK_PSRAM_CAP)?;
+        let mut sb =
+            PsramScrollback::new(SCROLLBACK_PSRAM_BASE, SCROLLBACK_PSRAM_CAP, default_colors);
 
         let total = fmt.total.unwrap_or(fmt.content.len());
         let mut offset = fmt.content.len();
         let mut done = fmt.eof.unwrap_or(fmt.id.is_none());
 
         if let Some(blob_id) = fmt.id {
-            // If server scrollback exceeds 1 MiB, skip directly to the newest 1 MiB!
+            // If server scrollback exceeds the PSRAM text area, skip directly to its newest part!
             if total > SCROLLBACK_PSRAM_CAP && offset < total - SCROLLBACK_PSRAM_CAP {
                 offset = total - SCROLLBACK_PSRAM_CAP;
                 // Skip partial first line after jumping into the middle of the UTF-8 blob.
@@ -1772,7 +1804,7 @@ impl<D: DictSource> PicoRexApp<D> {
             sb.push_chunk(hal.psram_mut(), fmt.content.as_bytes());
         }
 
-        sb.finish();
+        sb.finish(hal.psram_mut());
         if sb.line_count() <= TERM_ROWS as usize {
             return Ok(None);
         }
@@ -1780,7 +1812,7 @@ impl<D: DictSource> PicoRexApp<D> {
     }
 
     fn draw_scrollback_screen<H: PlatformHal>(&mut self, hal: &mut H) {
-        let (ctx_lines, lines, top, total) = match &self.mode {
+        let (ctx_lines, lines, top, total, (default_fg, default_bg)) = match &self.mode {
             AppMode::Terminal {
                 scrollback: Some(sb),
                 ..
@@ -1789,14 +1821,10 @@ impl<D: DictSource> PicoRexApp<D> {
                 sb.read_visible_lines(hal.psram_mut()),
                 sb.top_line,
                 sb.line_count(),
+                sb.default_colors,
             ),
             _ => return,
         };
-        let (default_fg, default_bg) = self
-            .rs
-            .as_ref()
-            .map(|r| r.default_colors())
-            .unwrap_or((Rgb::WHITE, Rgb::BLACK));
         self.renderer.draw_scrollback(
             hal.display_mut(),
             &ctx_lines,
@@ -2179,15 +2207,23 @@ mod tests {
     use super::*;
     use crate::psram::{MockPsram, PICOCALC_PSRAM_BYTES};
 
+    fn test_scrollback() -> PsramScrollback {
+        PsramScrollback::new(
+            SCROLLBACK_PSRAM_BASE,
+            SCROLLBACK_PSRAM_CAP,
+            (Rgb::WHITE, Rgb::BLACK),
+        )
+    }
+
     #[test]
     fn psram_scrollback_indexes_lines_and_caps_memory() {
         let mut psram = MockPsram::new(PICOCALC_PSRAM_BYTES);
-        let mut sb = PsramScrollback::new(SCROLLBACK_PSRAM_BASE, SCROLLBACK_PSRAM_CAP).unwrap();
+        let mut sb = test_scrollback();
         for i in 0..120 {
             let line = format!("line-{i:03} 中文测试\r\n");
             sb.push_chunk(&mut psram, line.as_bytes());
         }
-        sb.finish();
+        sb.finish(&mut psram);
         assert_eq!(sb.line_count(), 120);
         assert_eq!(sb.max_top_line(), 120 - TERM_ROWS as usize);
         assert_eq!(sb.top_line, sb.max_top_line() - SCROLLBACK_PAGE_STEP);
@@ -2198,28 +2234,52 @@ mod tests {
     }
 
     #[test]
-    fn psram_scrollback_line_index_never_grows_while_streaming() {
+    fn psram_scrollback_keeps_newest_lines_of_long_history() {
         let mut psram = MockPsram::new(PICOCALC_PSRAM_BYTES);
-        let mut sb = PsramScrollback::new(SCROLLBACK_PSRAM_BASE, SCROLLBACK_PSRAM_CAP).unwrap();
-        let reserved = sb.lines.capacity();
+        let mut sb = test_scrollback();
 
-        // 30k short lines stay below the 1 MiB byte cap but used to need a 256 KiB index.
+        // 30k short lines fit the text area but wrap the line index ring several times.
         const TOTAL: usize = 30_000;
         for i in 1..=TOTAL {
             sb.push_chunk(&mut psram, format!("build step {i}\r\n").as_bytes());
-            assert!(sb.lines.len() <= SCROLLBACK_MAX_LINES);
         }
-        sb.finish();
-        assert_eq!(sb.lines.capacity(), reserved, "line index must not reallocate");
+        sb.finish(&mut psram);
         assert_eq!(sb.line_count(), SCROLLBACK_MAX_LINES);
 
-        // The newest lines are the ones kept.
         sb.top_line = 0;
         let first = TOTAL - SCROLLBACK_MAX_LINES + 1;
         assert_eq!(sb.read_visible_lines(&mut psram)[0], format!("build step {first}"));
         sb.top_line = sb.max_top_line();
         let last = sb.read_visible_lines(&mut psram).pop().unwrap();
         assert_eq!(last, format!("build step {TOTAL}"));
+    }
+
+    #[test]
+    fn psram_scrollback_text_and_index_stay_in_their_own_areas() {
+        let mut psram = MockPsram::new(PICOCALC_PSRAM_BYTES);
+        let region_end = SCROLLBACK_PSRAM_BASE + 1024 * 1024;
+        psram.write(SCROLLBACK_PSRAM_BASE - 4, b"SNAP");
+        psram.write(region_end, b"DICT");
+
+        // More text than fits, in lines long enough that the index does not wrap first.
+        let mut sb = test_scrollback();
+        let line = "y".repeat(398) + "\r\n";
+        while sb.written < SCROLLBACK_PSRAM_CAP {
+            sb.push_chunk(&mut psram, line.as_bytes());
+        }
+        sb.push_chunk(&mut psram, b"dropped\r\n");
+        sb.finish(&mut psram);
+
+        let full = SCROLLBACK_PSRAM_CAP / line.len();
+        assert_eq!(sb.line_count(), full + 1);
+        for i in 0..full {
+            assert_eq!(sb.line(&mut psram, i), (i * line.len(), 398));
+        }
+        let mut guard = [0u8; 4];
+        psram.read(SCROLLBACK_PSRAM_BASE - 4, &mut guard);
+        assert_eq!(&guard, b"SNAP");
+        psram.read(region_end, &mut guard);
+        assert_eq!(&guard, b"DICT");
     }
 
     struct NullDisplay;

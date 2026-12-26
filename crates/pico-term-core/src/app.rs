@@ -875,17 +875,6 @@ impl<D: DictSource> PicoTermApp<D> {
         self.enter_pane(hal, pane).await;
     }
 
-    /// Opens the pane after the open one in the list, or the one before.
-    async fn open_neighbor<H: PlatformHal>(&mut self, hal: &mut H, forward: bool) {
-        let AppMode::Terminal { pane, .. } = &self.mode else {
-            return;
-        };
-        match self.tree.neighbor(&pane.server_id, &pane.block_id, forward).cloned() {
-            Some(pane) => self.enter_pane(hal, pane).await,
-            None => self.say(hal, "There is no other pane", Tone::Dim),
-        }
-    }
-
     /// Opens the pane that has something new, or else goes back and forth between the last two.
     async fn open_next<H: PlatformHal>(&mut self, hal: &mut H) {
         let pane = if let Some(notice) = self.notices.last() {
@@ -1214,7 +1203,7 @@ impl<D: DictSource> PicoTermApp<D> {
             self.last_key_us = hal.now_us();
             self.resume = None;
             // On the heap, as the memory for these is only needed now and then.
-            Box::pin(self.picker_key(hal, key.without_shift())).await;
+            Box::pin(self.picker_key(hal, key)).await;
             if !matches!(self.mode, AppMode::Picker) {
                 return;
             }
@@ -1421,7 +1410,7 @@ impl<D: DictSource> PicoTermApp<D> {
         while let Some(key) = hal.poll_key().await {
             self.last_key_us = hal.now_us();
             self.need_full_redraw |= self.toast.take().is_some();
-            if !Box::pin(self.page_key(hal, key.without_shift())).await {
+            if !Box::pin(self.page_key(hal, key)).await {
                 return false;
             }
             if !matches!(self.mode, AppMode::Pages(_)) {
@@ -1790,15 +1779,13 @@ impl<D: DictSource> PicoTermApp<D> {
             _ => return true,
         };
 
-        // 1. Drain keyboard events (F1: picker; F2..F10, Break, Shift+Left/Right: switch pane;
-        //    Ctrl+Space: IME; PageUp: scrollback)
+        // 1. Drain keyboard events (F1: picker; F2..F10, Break: switch pane; Ctrl+Space: IME;
+        //    PageUp: scrollback)
         let mut typed = String::new();
         while let Some(key) = hal.poll_key().await {
             self.last_key_us = hal.now_us();
-            if matches!(
-                key,
-                Key::F(_) | Key::Break | Key::ShiftLeft | Key::ShiftRight | Key::PageUp
-            ) && !self.send_typed(hal, &pane_clone, &mut typed).await
+            if matches!(key, Key::F(_) | Key::Break | Key::PageUp)
+                && !self.send_typed(hal, &pane_clone, &mut typed).await
             {
                 return true;
             }
@@ -1813,10 +1800,6 @@ impl<D: DictSource> PicoTermApp<D> {
                 }
                 Key::Break => {
                     Box::pin(self.open_next(hal)).await;
-                    return true;
-                }
-                Key::ShiftLeft | Key::ShiftRight => {
-                    Box::pin(self.open_neighbor(hal, key == Key::ShiftRight)).await;
                     return true;
                 }
                 _ => {}
@@ -3107,22 +3090,6 @@ pub mod tests {
             press(&mut app, &mut hal, [Key::Break]);
             assert_eq!(open_block(&app), Some(block));
         }
-        // Shift with an arrow goes through the list, and around its ends.
-        for (key, block) in [
-            (Key::ShiftRight, "three"),
-            (Key::ShiftRight, "one"),
-            (Key::ShiftLeft, "three"),
-            (Key::ShiftLeft, "two"),
-        ] {
-            press(&mut app, &mut hal, [key]);
-            assert_eq!(open_block(&app), Some(block));
-        }
-        // What was typed before still goes to the pane it was typed in.
-        hal.typed.clear();
-        press(&mut app, &mut hal, [Key::Char('a'), Key::ShiftRight]);
-        assert_eq!((hal.typed.as_str(), open_block(&app)), ("a", Some("three")));
-        press(&mut app, &mut hal, [Key::ShiftLeft]);
-        assert_eq!((hal.typed.as_str(), open_block(&app)), ("a", Some("two")));
         let news = |block: &str| RexNotification {
             server_id: String::from(REX),
             session_id: String::from("s"),

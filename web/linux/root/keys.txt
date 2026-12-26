@@ -1,6 +1,5 @@
 F1            back to the list of terminals, and from there to the last one
 F2 - F10      switch between terminals
-Shift+Left    to the terminal before in the list, Shift+Right to the next
 Shift+Esc     to the terminal with a notification, or the one before
 Ctrl+Space    Chinese Pinyin input (Shift+Space too)
 Shift+Up      scroll back, Esc to return

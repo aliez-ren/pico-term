@@ -154,14 +154,19 @@ pub struct CharGlyph {
 /// The character for a terminal, which gives it two cells if it `is_wide`, and one otherwise.
 #[must_use]
 pub fn glyph(ch: char, is_wide: bool, size: FontSize) -> CharGlyph {
+    if let Some(&rows) = ASCII_GLYPHS[size as usize].get((ch as usize).wrapping_sub(ASCII_FIRST)) {
+        return CharGlyph { rows, spread: None };
+    }
     let font = font_glyph(ch, size);
     if let Some((rows, is_full_width)) = font
         && (is_wide || !is_full_width)
     {
         return CharGlyph { rows, spread: None };
     }
-    let rows = drawn_glyph(ch, size)
-        .or_else(|| left_half(ch, font?.0, size))
+    // Borders are common, and `drawn_glyph` looks through all of its symbols first.
+    let rows = font
+        .and_then(|(full, _)| left_half(ch, full, size))
+        .or_else(|| drawn_glyph(ch, size))
         .unwrap_or_else(|| missing_glyph(is_wide, size));
     let spread = match font {
         Some((full, _)) => Some(full),
@@ -202,32 +207,66 @@ fn left_half(ch: char, full: Glyph, size: FontSize) -> Option<Glyph> {
     Some(rows)
 }
 
+const ASCII_FIRST: usize = 0x20;
+
+/// Printable ASCII, which makes up most terminal output, ready to use. Unpacking a character takes
+/// longer than drawing it.
+static ASCII_GLYPHS: [[Glyph; 0x7F - ASCII_FIRST]; 2] =
+    [ascii_glyphs(FontSize::Px8), ascii_glyphs(FontSize::Px10)];
+
+const fn ascii_glyphs(size: FontSize) -> [Glyph; 0x7F - ASCII_FIRST] {
+    let mut glyphs = [[0; MAX_LINE_H]; 0x7F - ASCII_FIRST];
+    let mut i = 0;
+    while i < glyphs.len() {
+        match font_glyph((ASCII_FIRST + i) as u8 as char, size) {
+            Some((rows, false)) => glyphs[i] = rows,
+            _ => panic!("the font has no half-width glyph"),
+        }
+        i += 1;
+    }
+    glyphs
+}
+
 /// Reads the character from the font, and whether it is full-width.
-fn font_glyph(ch: char, size: FontSize) -> Option<(Glyph, bool)> {
+const fn font_glyph(ch: char, size: FontSize) -> Option<(Glyph, bool)> {
+    const fn u32_at(data: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]])
+    }
+
     let data = size.data();
     let cp = ch as usize;
-    let number = usize::from(*data[..PAGE_TABLE_LEN].get(cp >> 8)?).checked_sub(1)?;
-    let page = &data[PAGE_TABLE_LEN + number * PAGE_LEN..][..PAGE_LEN];
-    let (present, full_width) = page[2..].split_at(PAGE_BITS);
-    let (byte, bit) = ((cp & 0xFF) / 8, cp % 8);
-    if present[byte] >> bit & 1 == 0 {
+    if cp >> 8 >= PAGE_TABLE_LEN || data[cp >> 8] == 0 {
         return None;
     }
-    let before = present[..byte].iter().map(|b| b.count_ones()).sum::<u32>()
-        + (present[byte] & ((1 << bit) - 1)).count_ones();
-    let index = usize::from(u16::from_le_bytes([page[0], page[1]])) + before as usize;
+    let page = PAGE_TABLE_LEN + (data[cp >> 8] as usize - 1) * PAGE_LEN;
+    let present = page + 2;
+    let (word, bit) = ((cp & 0xFF) / 32 * 4, 1 << (cp % 32));
+    let here = u32_at(data, present + word);
+    if here & bit == 0 {
+        return None;
+    }
+    let mut index = u16::from_le_bytes([data[page], data[page + 1]]) as usize;
+    index += (here & (bit - 1)).count_ones() as usize;
+    let mut before = 0;
+    while before < word {
+        index += u32_at(data, present + before).count_ones() as usize;
+        before += 4;
+    }
 
     let px = size.line_h();
     let len = (px * px).div_ceil(8);
-    let mut packed = [0; 16];
-    packed[..len].copy_from_slice(&data[size.glyphs_at() + index * len..][..len]);
-    let mut bits = u128::from_be_bytes(packed);
+    let packed = size.glyphs_at() + index * len;
     let mut glyph = [0; MAX_LINE_H];
-    for row in &mut glyph[..px] {
-        *row = (bits >> 112) as u16 & (0xFFFF << (16 - px));
-        bits <<= px;
+    let mut y = 0;
+    while y < px {
+        // No row is spread over more than two bytes.
+        let (byte, shift) = (y * px / 8, y * px % 8);
+        let next = if byte + 1 < len { data[packed + byte + 1] } else { 0 };
+        let bits = u16::from_be_bytes([data[packed + byte], next]) << shift;
+        glyph[y] = bits & (0xFFFF << (16 - px));
+        y += 1;
     }
-    Some((glyph, full_width[byte] >> bit & 1 != 0))
+    Some((glyph, u32_at(data, present + PAGE_BITS + word) & bit != 0))
 }
 
 /// A box as wide as the character.
@@ -1273,6 +1312,7 @@ pub mod tests {
             for size in FontSize::ALL {
                 if let Some(drawn) = drawn_glyph(ch, size) {
                     assert_ne!(drawn, [0; MAX_LINE_H], "U+{:04X}", ch as u32);
+                    assert_eq!(left_half(ch, drawn, size), None, "U+{:04X}", ch as u32);
                     assert!(!FontSize::ALL.into_iter().all(fits), "{ch:?} U+{:04X}", ch as u32);
                 }
             }

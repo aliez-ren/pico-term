@@ -114,3 +114,6 @@ ghash = { opt-level = 3 }
 polyval = { opt-level = 3 }
 salsa20 = { opt-level = 3 }
 crypto_box = { opt-level = 3 }
+# Drawing the screen.
+pico-rex-core = { opt-level = 2 }
+pico-rex-vt = { opt-level = 2 }

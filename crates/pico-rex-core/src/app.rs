@@ -20,7 +20,7 @@ use crate::ime::{DictSource, ImeAction, PinyinIme};
 use crate::key::Key;
 use crate::protocol::{
     BootstrapPayload, ClientPerformPayload, DATA_SUBPROTOCOL, DataConnectPayload,
-    DataConnectResponse, EmptyPayload, PaneEntry, PickerRowKind, ServerConnState,
+    DataConnectResponse, EmptyPayload, PaneEntry, PickerRowKind, RexNotification, ServerConnState,
     SessionAttachPayload, SessionDisownBlockPayload, SessionNode, SessionOwnBlockPayload,
     SwitchAppearanceArgs, TERMINAL_DATA_REF, TerminalBlobReadArgs, TerminalBlobReadPayload,
     TerminalBlobReadResponse, TerminalBlockMeta, TerminalFormatArgs, TerminalFormatPayload,
@@ -88,6 +88,14 @@ pub trait PlatformHal {
 
     /// Plays a short, non-blocking terminal BEL (`0x07`) audio beep (PicoCalc PWM speaker / host alert).
     fn beep(&mut self) {}
+
+    /// Plays a distinct non-blocking chime for Rex server task/desktop notifications.
+    fn notify_sound(&mut self) {}
+
+    /// Drains any newly arrived Rex server notifications across all connected servers (non-blocking).
+    fn poll_notifications(&mut self) -> Vec<RexNotification> {
+        Vec::new()
+    }
 
     /// Calls a `rex.control.v1` JSON RPC method on `server_id` and awaits its response payload.
     async fn control_rpc_raw(
@@ -341,6 +349,8 @@ enum AppMode {
 pub struct PicoRexApp<D: DictSource> {
     renderer: StripRenderer,
     theme: ThemeMode,
+    muted: bool,
+    active_notice: Option<RexNotification>,
     rs: Option<RenderState>,
     snap_cache: PsramSnapshotCache,
     ime: PinyinIme<D>,
@@ -358,6 +368,8 @@ impl<D: DictSource> PicoRexApp<D> {
         Ok(Self {
             renderer: StripRenderer::new(),
             theme: ThemeMode::Dark,
+            muted: false,
+            active_notice: None,
             rs: None,
             // Lower 3 MiB of PSRAM (`0..3 MiB`): terminal snapshot LRU cache (12 x 256 KiB);
             // `3 MiB..4 MiB`: on-demand Rex server scrollback text buffer;
@@ -395,6 +407,14 @@ impl<D: DictSource> PicoRexApp<D> {
 
     pub const fn theme(&self) -> ThemeMode {
         self.theme
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+    }
+
+    pub const fn is_muted(&self) -> bool {
+        self.muted
     }
 
     /// Reuses the app's single `StripRenderer` for boot / Wi-Fi / SSH splash screens
@@ -551,6 +571,7 @@ impl<D: DictSource> PicoRexApp<D> {
         self.ime_bar_dirty = false;
         let cfg = hal.load_config();
         self.set_theme(cfg.theme);
+        self.muted = cfg.muted;
         self.mode = AppMode::WifiConfig(WifiConfigState::new(cfg, status_msg, mandatory));
         self.need_full_redraw = true;
     }
@@ -567,6 +588,7 @@ impl<D: DictSource> PicoRexApp<D> {
         self.ime_bar_dirty = false;
         let cfg = hal.load_config();
         self.set_theme(cfg.theme);
+        self.muted = cfg.muted;
         self.mode = AppMode::ServerConfig(ServerConfigState::new(cfg, status_msg, mandatory));
         self.need_full_redraw = true;
     }
@@ -669,8 +691,10 @@ impl<D: DictSource> PicoRexApp<D> {
         self.bootstrapped_servers.clear();
         self.ime.clear();
         self.ime_bar_dirty = false;
-        let saved_theme = hal.load_config().theme;
-        self.set_theme(saved_theme);
+        let saved_cfg = hal.load_config();
+        self.set_theme(saved_cfg.theme);
+        self.muted = saved_cfg.muted;
+        self.active_notice = None;
         self.mode = AppMode::Picker {
             status: String::from("Press Enter to create shell"),
         };
@@ -716,6 +740,7 @@ impl<D: DictSource> PicoRexApp<D> {
     async fn open_pane<H: PlatformHal>(&mut self, hal: &mut H, pane: PaneEntry) -> Result<(), ()> {
         // Free any previous RenderState / Terminal BEFORE allocating RPC JSON or snapshots.
         self.release_terminal_resources();
+        self.clear_notice_if_matches(&pane.server_id, &pane.block_id);
 
         let open_msg = format!("Opening {}/{}...", pane.session_label, pane.title);
         self.renderer
@@ -840,17 +865,92 @@ impl<D: DictSource> PicoRexApp<D> {
         true
     }
 
+    fn clear_notice_if_matches(&mut self, server_id: &str, block_id: &str) -> bool {
+        if self
+            .active_notice
+            .as_ref()
+            .is_some_and(|n| n.server_id == server_id && n.block_id == block_id)
+        {
+            self.active_notice = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn prune_stale_notice(&mut self) {
+        if let Some(n) = &self.active_notice {
+            let srv_connected = self
+                .tree
+                .servers
+                .iter()
+                .any(|s| s.server_id == n.server_id && s.state == ServerConnState::Connected);
+            if !srv_connected || !self.tree.has_pane(&n.server_id, &n.block_id) {
+                self.active_notice = None;
+            }
+        }
+    }
+
+    /// Records newly arrived Rex server notifications into the status bar banner and plays
+    /// the notification chime (unless muted).
+    fn ingest_notifications<H: PlatformHal>(&mut self, hal: &mut H, notifs: Vec<RexNotification>) {
+        if notifs.is_empty() {
+            return;
+        }
+        for n in notifs {
+            self.active_notice = Some(n);
+        }
+        if !self.muted {
+            hal.notify_sound();
+        }
+        match self.mode {
+            AppMode::Picker { .. } => self.need_full_redraw = true,
+            AppMode::Terminal { .. } => self.ime_bar_dirty = true,
+            _ => {}
+        }
+    }
+
+    fn draw_active_notice_bar<H: PlatformHal>(&mut self, hal: &mut H) -> bool {
+        let Some(notice) = self.active_notice.clone() else {
+            return false;
+        };
+        let hotkey = self.tree.hotkey_for_pane(&notice.server_id, &notice.block_id);
+        let pane_name = self
+            .tree
+            .pane_title(&notice.server_id, &notice.block_id)
+            .unwrap_or("pane");
+        let badge = match hotkey {
+            Some(f) => format!("★F{f}"),
+            None => String::from("★"),
+        };
+        let msg = if notice.summary.is_empty() {
+            pane_name.to_string()
+        } else {
+            format!("{pane_name}: {}", notice.summary)
+        };
+        let right = match (hotkey, self.muted) {
+            (Some(f), true) => format!("M →F{f}"),
+            (Some(f), false) => format!("→F{f}"),
+            (None, true) => String::from("MUTE"),
+            (None, false) => String::new(),
+        };
+        self.renderer
+            .draw_notice_status_bar(hal.display_mut(), &badge, &msg, &right);
+        true
+    }
+
     fn draw_picker_screen<H: PlatformHal>(&mut self, hal: &mut H, status: &str) {
         let header = format!("PICO-REX  {}", hal.net_status_label());
+        let mute_prefix = if self.muted { "M " } else { "" };
         let right = match self.last_battery {
             Some(bat) => format!(
-                "{}s {}p {}%",
+                "{mute_prefix}{}s {}p {}%",
                 self.tree.total_sessions(),
                 self.tree.total_panes(),
                 bat
             ),
             None => format!(
-                "{}s {}p",
+                "{mute_prefix}{}s {}p",
                 self.tree.total_sessions(),
                 self.tree.total_panes()
             ),
@@ -862,8 +962,11 @@ impl<D: DictSource> PicoRexApp<D> {
             &self.tree.rows,
             self.tree.selected,
         );
+        if self.draw_active_notice_bar(hal) {
+            return;
+        }
         let left = if status.is_empty() || status == "Press Enter to create shell" {
-            "W:WiFi C:Srv T:Theme F2-10"
+            "W:WiFi C:Srv T:Thm M:Mute"
         } else {
             status
         };
@@ -987,22 +1090,25 @@ impl<D: DictSource> PicoRexApp<D> {
             } => Some(*sync_skipped_bytes / 1024),
             _ => None,
         };
+        let mute_prefix = if self.muted { "M " } else { "" };
         if let Some(view) = self.ime.bar_view() {
             self.renderer.draw_ime_status_bar(hal.display_mut(), &view);
+        } else if self.draw_active_notice_bar(hal) {
+            // Highlighted Rex notification with quick-jump F-key badge.
         } else if let Some(kb) = sync_kb {
             self.renderer
-                .draw_status_bar(hal.display_mut(), &left, &format!("Sync {kb}K"));
+                .draw_status_bar(hal.display_mut(), &left, &format!("{mute_prefix}Sync {kb}K"));
         } else if self.ime.is_enabled() {
             self.renderer.draw_status_bar(
                 hal.display_mut(),
                 &left,
-                &format!("中[{}] {}K", self.ime.dict_tag(), live / 1024),
+                &format!("{mute_prefix}中[{}] {}K", self.ime.dict_tag(), live / 1024),
             );
         } else {
             self.renderer.draw_status_bar(
                 hal.display_mut(),
                 &left,
-                &format!("VT {}KB", live / 1024),
+                &format!("{mute_prefix}VT {}KB", live / 1024),
             );
         }
     }
@@ -1033,7 +1139,10 @@ impl<D: DictSource> PicoRexApp<D> {
             return true;
         };
         if target.server_id == current_pane.server_id && target.block_id == current_pane.block_id {
-            // Already on this pane: if in scrollback, exit back to live view.
+            // Already on this pane: dismiss its notification and exit scrollback if active.
+            if self.clear_notice_if_matches(&current_pane.server_id, &current_pane.block_id) {
+                self.ime_bar_dirty = true;
+            }
             if let AppMode::Terminal { scrollback, .. } = &mut self.mode {
                 if scrollback.take().is_some() {
                     self.need_full_redraw = true;
@@ -1380,6 +1489,20 @@ impl<D: DictSource> PicoRexApp<D> {
                     self.toggle_theme_and_sync(hal).await;
                     break;
                 }
+                Key::Char('m') | Key::Char('M') => {
+                    self.muted = !self.muted;
+                    let mut cfg = hal.load_config();
+                    cfg.muted = self.muted;
+                    let _ = hal.save_config(&cfg);
+                    if let AppMode::Picker { status } = &mut self.mode {
+                        *status = if self.muted {
+                            String::from("Audio: Muted")
+                        } else {
+                            String::from("Audio: On")
+                        };
+                    }
+                    self.need_full_redraw = true;
+                }
                 Key::Char('n') | Key::Char('N') => {
                     if let Some(sid) = self.tree.selected_server_id().map(ToString::to_string) {
                         if let Ok(pane) = Self::create_shell_pane(hal, &sid).await {
@@ -1495,10 +1618,13 @@ impl<D: DictSource> PicoRexApp<D> {
             }
         }
 
-        // 2. Poll live control events & background server connect/disconnect transitions
+        // 2. Poll live control events, notifications & background server transitions
+        let notifs = hal.poll_notifications();
+        self.ingest_notifications(hal, notifs);
         let event_servers = hal.poll_control_events().await;
         if self.sync_servers_and_bootstrap(hal, None).await {
             self.last_battery = hal.battery_pct().await;
+            self.prune_stale_notice();
             self.need_full_redraw = true;
         }
         for sid in event_servers {
@@ -1506,6 +1632,7 @@ impl<D: DictSource> PicoRexApp<D> {
                 if let Ok(sessions) = Self::fetch_sessions(hal, &sid).await {
                     self.tree.set_server_sessions(&sid, sessions, None);
                     self.last_battery = hal.battery_pct().await;
+                    self.prune_stale_notice();
                     self.need_full_redraw = true;
                 }
             }
@@ -1701,6 +1828,9 @@ impl<D: DictSource> PicoRexApp<D> {
             }
             if let Key::F(f @ 2..=10) = key {
                 return self.switch_pane_by_hotkey(hal, &pane_clone, f).await;
+            }
+            if self.clear_notice_if_matches(&pane_clone.server_id, &pane_clone.block_id) {
+                self.ime_bar_dirty = true;
             }
 
             // If currently browsing PSRAM scrollback history, handle navigation locally
@@ -1954,9 +2084,13 @@ impl<D: DictSource> PicoRexApp<D> {
             }
         }
 
-        if bell_rang {
+        if bell_rang && !self.muted {
             hal.beep();
         }
+
+        // Poll background Rex server notifications across all connected servers (non-blocking).
+        let notifs = hal.poll_notifications();
+        self.ingest_notifications(hal, notifs);
 
         // Watchdog: if `/api/data` stays completely silent while waiting for `TAG_READY`,
         // abort back to the picker instead of hanging on "Loading snap..." forever.

@@ -41,10 +41,10 @@ use pico_rex_core::key::Key;
 use pico_rex_core::protocol::{
     BootstrapPayload, CONTROL_PATH, CONTROL_SUBPROTOCOL, ControlIncoming, DATA_PATH,
     DATA_SUBPROTOCOL, DataConnectPayload, DataConnectResponse, EmptyPayload, PaneEntry,
-    ServerConnState, SessionAttachPayload, TERMINAL_DATA_REF, TerminalWriteArgs,
+    RexNotification, ServerConnState, SessionAttachPayload, TERMINAL_DATA_REF, TerminalWriteArgs,
     TerminalWritePayload, decode_control_incoming, decode_data_welcome, encode_control_hello,
-    encode_control_request, encode_data_hello, extract_panes_from_view, parse_session_list,
-    session_create_shell_payload,
+    encode_control_request, encode_data_hello, extract_panes_from_view, parse_rex_notification,
+    parse_session_list, session_create_shell_payload,
 };
 use pico_rex_core::psram::{MockPsram, PICOCALC_PSRAM_BYTES, PsramSnapshotCache, PsramStore};
 use pico_rex_core::renderer::{
@@ -469,6 +469,8 @@ struct ControlClient {
     ws: SimWs,
     next_id: u64,
     pending_events: VecDeque<Value>,
+    has_tree_event: bool,
+    pending_notifications: Vec<RexNotification>,
 }
 
 impl ControlClient {
@@ -487,6 +489,8 @@ impl ControlClient {
                             ws,
                             next_id: 1,
                             pending_events: VecDeque::new(),
+                            has_tree_event: false,
+                            pending_notifications: Vec::new(),
                         });
                     }
                     other => return Err(format!("expected welcome, got {other:?}")),
@@ -539,17 +543,33 @@ impl ControlClient {
         }
     }
 
-    fn poll_has_events(&mut self) -> bool {
-        let mut saw = !self.pending_events.is_empty();
-        self.pending_events.clear();
+    fn drain_incoming(&mut self, server_id: &str) {
+        while let Some(payload) = self.pending_events.pop_front() {
+            self.has_tree_event = true;
+            if let Some(n) = parse_rex_notification(server_id, &payload) {
+                self.pending_notifications.push(n);
+            }
+        }
         while let Some(res) = self.ws.try_recv() {
             if let Ok(WsMessage::Text(txt)) = res {
-                if let Ok(ControlIncoming::Event { .. }) = decode_control_incoming(&txt) {
-                    saw = true;
+                if let Ok(ControlIncoming::Event { payload, .. }) = decode_control_incoming(&txt) {
+                    self.has_tree_event = true;
+                    if let Some(n) = parse_rex_notification(server_id, &payload) {
+                        self.pending_notifications.push(n);
+                    }
                 }
             }
         }
-        saw
+    }
+
+    fn poll_has_events(&mut self, server_id: &str) -> bool {
+        self.drain_incoming(server_id);
+        core::mem::take(&mut self.has_tree_event)
+    }
+
+    fn take_notifications(&mut self, server_id: &str) -> Vec<RexNotification> {
+        self.drain_incoming(server_id);
+        core::mem::take(&mut self.pending_notifications)
     }
 
     fn list_all_panes(&mut self) -> Result<Vec<PaneEntry>, String> {
@@ -1198,6 +1218,19 @@ impl PlatformHal for SimHal {
         }
     }
 
+    fn notify_sound(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            // Distinct non-blocking macOS chime (different from NSBeep).
+            let _ = Command::new("afplay")
+                .arg("/System/Library/Sounds/Glass.aiff")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+    }
+
     fn display_mut(&mut self) -> &mut Self::Display {
         &mut self.display
     }
@@ -1309,7 +1342,7 @@ impl PlatformHal for SimHal {
                 }
             }
             let has_ev = match &mut slot.state {
-                SimConnState::Connected(ctrl) => ctrl.poll_has_events(),
+                SimConnState::Connected(ctrl) => ctrl.poll_has_events(&slot.server_id),
                 _ => false,
             };
             if slot.state_changed || has_ev {
@@ -1318,6 +1351,16 @@ impl PlatformHal for SimHal {
             }
         }
         changed
+    }
+
+    fn poll_notifications(&mut self) -> Vec<RexNotification> {
+        let mut out = Vec::new();
+        for slot in &mut self.slots {
+            if let SimConnState::Connected(ctrl) = &mut slot.state {
+                out.extend(ctrl.take_notifications(&slot.server_id));
+            }
+        }
+        out
     }
 
     async fn open_data_stream(&mut self, server_id: &str, ticket: &str) -> Result<(), ()> {

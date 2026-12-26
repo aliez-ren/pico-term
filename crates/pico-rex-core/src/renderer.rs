@@ -76,6 +76,9 @@ struct UiPalette {
     ime_pre_fg: u16,
     ime_sep_fg: u16,
     ime_num_fg: u16,
+    notice_bg: u16,
+    notice_fg: u16,
+    notice_accent: u16,
     scroll_track: u16,
     scroll_thumb: u16,
 }
@@ -108,6 +111,9 @@ impl UiPalette {
                 ime_pre_fg: c(120, 225, 255),
                 ime_sep_fg: c(95, 112, 140),
                 ime_num_fg: c(140, 205, 255),
+                notice_bg: c(230, 168, 46),
+                notice_fg: c(14, 17, 24),
+                notice_accent: c(255, 214, 102),
                 scroll_track: c(28, 36, 52),
                 scroll_thumb: c(100, 185, 255),
             },
@@ -135,6 +141,9 @@ impl UiPalette {
                 ime_pre_fg: c(18, 86, 178),
                 ime_sep_fg: c(148, 163, 184),
                 ime_num_fg: c(29, 78, 216),
+                notice_bg: c(217, 119, 6),
+                notice_fg: c(255, 255, 255),
+                notice_accent: c(180, 83, 9),
                 scroll_track: c(226, 232, 240),
                 scroll_thumb: c(59, 130, 246),
             },
@@ -340,6 +349,46 @@ impl StripRenderer {
         self.draw_ui_str(left, 3, left_limit, fg, bg);
         if right_w + 6 < SCREEN_W {
             self.draw_ui_str(right, right_x, SCREEN_W - 2, accent, bg);
+        }
+
+        sink.push_strip(STATUS_BAR_Y as u16, STATUS_BAR_H as u16, &self.buf);
+    }
+
+    /// Reuses the bottom status bar (`y = STATUS_BAR_Y..SCREEN_H`) to highlight a Rex server
+    /// notification with its quick-jump `F2..F10` badge (always visible even when audio is muted).
+    pub fn draw_notice_status_bar<D: DisplaySink>(
+        &mut self,
+        sink: &mut D,
+        badge: &str,
+        message: &str,
+        right: &str,
+    ) {
+        let p = self.palette();
+        self.fill_strip(p.bar_bg);
+
+        let right_w = if right.is_empty() {
+            0
+        } else {
+            measure_str_px(right)
+        };
+        let right_x = SCREEN_W.saturating_sub(right_w + 3);
+        let msg_limit = if right_w > 0 {
+            right_x.saturating_sub(4)
+        } else {
+            SCREEN_W - 2
+        };
+
+        let badge_w = measure_str_px(badge);
+        let pill_end = (badge_w + 5).min(msg_limit);
+        self.fill_rect_x(1, pill_end, p.notice_bg);
+        let _ = self.draw_ui_str(badge, 3, pill_end, p.notice_fg, p.notice_bg);
+
+        let msg_x = pill_end + 4;
+        if msg_x < msg_limit {
+            self.draw_ui_str(message, msg_x, msg_limit, p.bar_fg, p.bar_bg);
+        }
+        if right_w > 0 && right_w + 6 < SCREEN_W {
+            self.draw_ui_str(right, right_x, SCREEN_W - 2, p.notice_accent, p.bar_bg);
         }
 
         sink.push_strip(STATUS_BAR_Y as u16, STATUS_BAR_H as u16, &self.buf);

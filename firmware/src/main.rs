@@ -52,7 +52,7 @@ use pico_rex_core::ime::{
     BUILTIN_DICT_BYTES, DictSource, PinyinIme, PrdbDict, PsramCachedDict, SliceDictSource, UserDb,
 };
 use pico_rex_core::key::Key;
-use pico_rex_core::protocol::ServerConnState;
+use pico_rex_core::protocol::{RexNotification, ServerConnState};
 use pico_rex_core::psram::PsramStore;
 use pico_rex_core::renderer::StripRenderer;
 
@@ -236,6 +236,10 @@ impl<'a, 'b> PlatformHal for OfflineConfigHal<'a, 'b> {
         audio::trigger_beep();
     }
 
+    fn notify_sound(&mut self) {
+        audio::trigger_notify();
+    }
+
     async fn control_rpc_raw(
         &mut self,
         _server_id: &str,
@@ -384,6 +388,10 @@ impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
         audio::trigger_beep();
     }
 
+    fn notify_sound(&mut self) {
+        audio::trigger_notify();
+    }
+
     async fn control_rpc_raw(
         &mut self,
         server_id: &str,
@@ -434,6 +442,14 @@ impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
         }
         Timer::after(Duration::from_millis(4)).await;
         collect()
+    }
+
+    fn poll_notifications(&mut self) -> Vec<RexNotification> {
+        let mut out = Vec::new();
+        for slot in &self.pool.slots {
+            out.extend(slot.take_notifications());
+        }
+        out
     }
 
     async fn open_data_stream(&mut self, server_id: &str, ticket: &str) -> Result<(), ()> {
@@ -688,6 +704,7 @@ async fn main(spawner: Spawner) {
     let dict_tag = ime.dict_tag();
     let mut app = PicoRexApp::new(ime, AppConfig::rp2350()).unwrap();
     app.set_theme(cfg.theme);
+    app.set_muted(cfg.muted);
 
     app.draw_status_screen(
         &mut display,

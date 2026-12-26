@@ -340,6 +340,127 @@ pub struct ClientPerformPayload<'a, A: Serialize> {
     pub timeout_ms: u32,
 }
 
+/// Notification emitted by a Rex terminal block (`desktop_notification` via OSC 9/777/99,
+/// or `program_status_changed` via OSC 7501 reaching `done` / `blocked` / `error`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RexNotification {
+    pub server_id: String,
+    pub session_id: String,
+    pub block_id: String,
+    pub summary: String,
+}
+
+fn truncate_summary(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i >= max_chars {
+            out.push('…');
+            break;
+        }
+        if ch == '\r' || ch == '\n' || ch == '\t' {
+            out.push(' ');
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Parses a `rex.control.v1` `ControlIncoming::Event.payload` for terminal completion /
+/// attention notifications (`desktop_notification` or `program_status_changed` with
+/// state `done`, `blocked`, or `error`).
+pub fn parse_rex_notification(server_id: &str, event_payload: &Value) -> Option<RexNotification> {
+    let ev_type = event_payload.get("type").and_then(|v| v.as_str())?;
+    let (session_id, block_ev) = if ev_type == "session_event" {
+        let sp = event_payload.get("payload")?;
+        let sid = sp.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
+        (sid, sp.get("event")?)
+    } else if ev_type == "block_event" {
+        ("", event_payload)
+    } else {
+        return None;
+    };
+
+    if block_ev.get("type").and_then(|v| v.as_str()) != Some("block_event") {
+        return None;
+    }
+    let bp = block_ev.get("payload")?;
+    let block_id = bp.get("block_id").and_then(|v| v.as_str())?;
+    let name = bp.get("name").and_then(|v| v.as_str())?;
+    let inner = bp.get("payload");
+
+    let summary = match name {
+        "desktop_notification" => {
+            let title = inner
+                .and_then(|p| p.get("title"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let body = inner
+                .and_then(|p| p.get("body"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if !body.is_empty() {
+                truncate_summary(body, 40)
+            } else if !title.is_empty() {
+                truncate_summary(title, 40)
+            } else {
+                String::from("Done")
+            }
+        }
+        "program_status_changed" => {
+            let inner = inner?;
+            if inner.get("reason").and_then(|v| v.as_str()) == Some("clear") {
+                return None;
+            }
+            let rec = inner.get("record")?;
+            let state = rec.get("state").and_then(|v| v.as_str())?;
+            if !matches!(state, "done" | "blocked" | "error") {
+                return None;
+            }
+            let msg = rec
+                .get("msg")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let title = rec
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let kind = rec
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if !msg.is_empty() {
+                truncate_summary(msg, 40)
+            } else if !title.is_empty() {
+                truncate_summary(title, 40)
+            } else {
+                String::from(match (state, kind) {
+                    ("done", _) => "Done",
+                    ("blocked", "permission") => "Permission",
+                    ("blocked", "question") => "Question",
+                    ("blocked", "auth") => "Auth",
+                    ("blocked", _) => "Waiting",
+                    ("error", _) => "Error",
+                    _ => "Done",
+                })
+            }
+        }
+        _ => return None,
+    };
+
+    Some(RexNotification {
+        server_id: server_id.to_string(),
+        session_id: session_id.to_string(),
+        block_id: block_id.to_string(),
+        summary,
+    })
+}
+
 /// Extracts connected non-`pico-rex` Rex app client IDs from a `client.list` response
 /// so appearance changes (`client.appearance.switch_mode`) can be synced to desktop/mobile Rex apps.
 pub fn parse_other_app_client_ids(val: &Value) -> Vec<String> {
@@ -1531,6 +1652,18 @@ impl TreePickerState {
         self.ordered_panes.get((f_num - 2) as usize).cloned()
     }
 
+    /// Returns the display title of a known terminal pane, if present in the tree.
+    pub fn pane_title(&self, server_id: &str, block_id: &str) -> Option<&str> {
+        self.ordered_panes
+            .iter()
+            .find(|p| p.server_id == server_id && p.block_id == block_id)
+            .map(|p| p.title.as_str())
+    }
+
+    pub fn has_pane(&self, server_id: &str, block_id: &str) -> bool {
+        self.pane_title(server_id, block_id).is_some()
+    }
+
     /// Returns the dynamic hotkey number (`2..=10`) for a given `(server_id, block_id)`.
     pub fn hotkey_for_pane(&self, server_id: &str, block_id: &str) -> Option<u8> {
         let idx = self
@@ -2021,5 +2154,70 @@ mod tests {
             parse_other_app_client_ids(&list),
             alloc::vec![String::from("client:rex-mac")]
         );
+    }
+
+    #[test]
+    fn parse_rex_notifications_for_desktop_and_program_status() {
+        let desk = serde_json::json!({
+            "type": "session_event",
+            "payload": {
+                "session_id": "session:1",
+                "event": {
+                    "type": "block_event",
+                    "payload": {
+                        "block_id": "block:abc",
+                        "creator_name": "com.superlogical.terminal",
+                        "name": "desktop_notification",
+                        "payload": { "title": "Claude", "body": "Build succeeded" }
+                    }
+                }
+            }
+        });
+        let n = parse_rex_notification("srv:0", &desk).expect("desktop notification");
+        assert_eq!(n.server_id, "srv:0");
+        assert_eq!(n.session_id, "session:1");
+        assert_eq!(n.block_id, "block:abc");
+        assert_eq!(n.summary, "Build succeeded");
+
+        let done = serde_json::json!({
+            "type": "session_event",
+            "payload": {
+                "session_id": "session:1",
+                "event": {
+                    "type": "block_event",
+                    "payload": {
+                        "block_id": "block:def",
+                        "creator_name": "com.superlogical.terminal",
+                        "name": "program_status_changed",
+                        "payload": {
+                            "reason": "report",
+                            "record": { "state": "blocked", "kind": "permission" }
+                        }
+                    }
+                }
+            }
+        });
+        let n2 = parse_rex_notification("srv:0", &done).expect("blocked status");
+        assert_eq!(n2.summary, "Permission");
+
+        let working = serde_json::json!({
+            "type": "session_event",
+            "payload": {
+                "session_id": "session:1",
+                "event": {
+                    "type": "block_event",
+                    "payload": {
+                        "block_id": "block:def",
+                        "creator_name": "com.superlogical.terminal",
+                        "name": "program_status_changed",
+                        "payload": {
+                            "reason": "report",
+                            "record": { "state": "working", "msg": "Compiling" }
+                        }
+                    }
+                }
+            }
+        });
+        assert!(parse_rex_notification("srv:0", &working).is_none());
     }
 }

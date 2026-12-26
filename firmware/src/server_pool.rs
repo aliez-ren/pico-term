@@ -27,8 +27,8 @@ use pico_rex_core::app::DataPoll;
 use pico_rex_core::config::RexServerProfile;
 use pico_rex_core::protocol::{
     CONTROL_PATH, CONTROL_SUBPROTOCOL, ControlIncoming, DATA_PATH, DATA_SUBPROTOCOL,
-    ServerConnState, decode_control_incoming, decode_data_welcome, encode_control_hello,
-    encode_control_request, encode_data_hello,
+    RexNotification, ServerConnState, decode_control_incoming, decode_data_welcome,
+    encode_control_hello, encode_control_request, encode_data_hello, parse_rex_notification,
 };
 use pico_rex_core::ws::WsMessage;
 
@@ -72,6 +72,7 @@ pub struct SlotStatus {
     pub label: String,
     pub conn_state: ServerConnState,
     pub has_event: bool,
+    pub notifications: Vec<RexNotification>,
     pub last_error: Option<String>,
     pub last_used: u64,
     pub data_open: bool,
@@ -84,6 +85,7 @@ impl SlotStatus {
             label: String::new(),
             conn_state: ServerConnState::Disconnected,
             has_event: false,
+            notifications: Vec::new(),
             last_error: None,
             last_used: 0,
             data_open: false,
@@ -121,6 +123,21 @@ impl ServerSlot {
         let ev = st.has_event;
         st.has_event = false;
         ev
+    }
+
+    pub fn record_control_event(&self, payload: &Value) {
+        let mut st = self.status.borrow_mut();
+        st.has_event = true;
+        if let Some(notif) = parse_rex_notification(&st.server_id, payload) {
+            if st.notifications.len() >= 4 {
+                st.notifications.remove(0);
+            }
+            st.notifications.push(notif);
+        }
+    }
+
+    pub fn take_notifications(&self) -> Vec<RexNotification> {
+        core::mem::take(&mut self.status.borrow_mut().notifications)
     }
 
     pub fn drain_data_channel(&self) {
@@ -398,7 +415,7 @@ async fn exec_control_rpc<C: Read + Write, D: DataOpener>(
     next_id: &mut u64,
     method: &str,
     payload: &Value,
-    has_event_out: &mut bool,
+    slot: &ServerSlot,
 ) -> Result<Value, ()> {
     let id = *next_id;
     *next_id += 1;
@@ -430,8 +447,8 @@ async fn exec_control_rpc<C: Read + Write, D: DataOpener>(
                         }
                         return Ok(payload.unwrap_or(Value::Null));
                     }
-                    Ok(ControlIncoming::Event { .. }) => {
-                        *has_event_out = true;
+                    Ok(ControlIncoming::Event { payload, .. }) => {
+                        slot.record_control_event(&payload);
                     }
                     _ => {}
                 },
@@ -497,7 +514,7 @@ async fn open_data_stream_pumped<C: Read + Write, D: DataOpener>(
     opener: &mut D,
     ctrl_ws: &mut WsClient<C>,
     ticket: &str,
-    has_event_out: &mut bool,
+    slot: &ServerSlot,
 ) -> Result<WsClient<D::Stream>, ()> {
     let open_fut = async {
         let mut ws = opener.open_data_ws().await.map_err(|_| ())?;
@@ -525,11 +542,10 @@ async fn open_data_stream_pumped<C: Read + Write, D: DataOpener>(
                         match msg {
                             WsMessage::Ping(p) => ctrl_ws.send_pong(&p).await,
                             WsMessage::Text(txt) => {
-                                if matches!(
-                                    decode_control_incoming(&txt),
-                                    Ok(ControlIncoming::Event { .. })
-                                ) {
-                                    *has_event_out = true;
+                                if let Ok(ControlIncoming::Event { payload, .. }) =
+                                    decode_control_incoming(&txt)
+                                {
+                                    slot.record_control_event(&payload);
                                 }
                             }
                             WsMessage::Close(_) => return,
@@ -677,11 +693,10 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
                     match msg {
                         WsMessage::Ping(p) => ctrl_ws.send_pong(&p).await,
                         WsMessage::Text(txt) => {
-                            if matches!(
-                                decode_control_incoming(&txt),
-                                Ok(ControlIncoming::Event { .. })
-                            ) {
-                                slot.status.borrow_mut().has_event = true;
+                            if let Ok(ControlIncoming::Event { payload, .. }) =
+                                decode_control_incoming(&txt)
+                            {
+                                slot.record_control_event(&payload);
                             }
                         }
                         WsMessage::Close(_) => {
@@ -736,7 +751,6 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
                 return Ok(Some(cmd));
             }
             Step::Cmd(WorkerCmd::Rpc { method, payload }) => {
-                let mut got_ev = false;
                 let res = exec_control_rpc::<C, D>(
                     &mut ctrl_ws,
                     &mut data_ws,
@@ -744,12 +758,9 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
                     &mut next_id,
                     &method,
                     &payload,
-                    &mut got_ev,
+                    slot,
                 )
                 .await;
-                if got_ev {
-                    slot.status.borrow_mut().has_event = true;
-                }
                 let failed = res.is_err();
                 slot.rpc_resp.signal(res);
                 if failed {
@@ -759,11 +770,7 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
             }
             Step::Cmd(WorkerCmd::OpenData { ticket }) => {
                 close_active_data(&mut data_ws, opener, &mut pending_data).await;
-                let mut got_ev = false;
-                let res = open_data_stream_pumped(opener, &mut ctrl_ws, &ticket, &mut got_ev).await;
-                if got_ev {
-                    slot.status.borrow_mut().has_event = true;
-                }
+                let res = open_data_stream_pumped(opener, &mut ctrl_ws, &ticket, slot).await;
                 match res {
                     Ok(ws) => {
                         data_ws = Some(ws);

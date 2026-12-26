@@ -12,11 +12,19 @@ pub enum Agent {
     Copilot,
     OpenCode,
     Cursor,
+    Pi,
 }
 
 impl Agent {
-    pub const ALL: [Self; 6] =
-        [Self::Claude, Self::Codex, Self::Gemini, Self::Copilot, Self::OpenCode, Self::Cursor];
+    pub const ALL: [Self; 7] = [
+        Self::Claude,
+        Self::Codex,
+        Self::Gemini,
+        Self::Copilot,
+        Self::OpenCode,
+        Self::Cursor,
+        Self::Pi,
+    ];
 
     /// The agent that a program is, by its name as [`program_name`] returns it.
     #[must_use]
@@ -29,6 +37,7 @@ impl Agent {
             "copilot" => Self::Copilot,
             "opencode" => Self::OpenCode,
             "cursor-agent" => Self::Cursor,
+            "pi" => Self::Pi,
             _ => return None,
         })
     }
@@ -41,6 +50,8 @@ impl Agent {
             Self::Codex => (110, 140, 250),
             Self::Gemini => (66, 133, 244),
             Self::Copilot => (163, 113, 247),
+            // One of its three. The coral is too close to Claude, the yellow too light on white.
+            Self::Pi => (77, 154, 191),
             Self::OpenCode | Self::Cursor => return None,
         };
         Some(Rgb { r, g, b })
@@ -125,6 +136,16 @@ impl Agent {
                 0b0110_1110,
                 0b0001_1000,
             ],
+            // A P and an i, of square blocks.
+            Self::Pi => [
+                0b1111_1100,
+                0b1111_1100,
+                0b1100_1100,
+                0b1111_0011,
+                0b1111_0011,
+                0b1100_0011,
+                0b1100_0011,
+            ],
         }
     }
 
@@ -196,6 +217,17 @@ impl Agent {
                 0b00_1101_1100,
                 0b00_0011_0000,
             ],
+            Self::Pi => [
+                0b00_0000_0000,
+                0b01_1111_1000,
+                0b01_1111_1000,
+                0b01_1001_1000,
+                0b01_1001_1000,
+                0b01_1110_0110,
+                0b01_1110_0110,
+                0b01_1000_0110,
+                0b01_1000_0110,
+            ],
         }
     }
 }
@@ -236,7 +268,8 @@ pub mod tests {
     fn agents_are_known_by_name() {
         assert_eq!(Agent::of("claude"), Some(Agent::Claude));
         assert_eq!(Agent::of("codex.js"), Some(Agent::Codex));
-        for other in ["zsh", "node", "claude-monitor", ""] {
+        assert_eq!(Agent::of("pi"), Some(Agent::Pi));
+        for other in ["zsh", "node", "claude-monitor", "pip", ""] {
             assert_eq!(Agent::of(other), None);
         }
     }

@@ -14,7 +14,7 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
     - **Optional (`font-boutique9`)**: **BoutiqueBitmap 9x9** (13,037 glyphs, `5×10` grid, `10×10` CJK, **`64×31`** terminal with two-pass proportional line fitting, 6.25 KiB strip buffer)
   - Full-Pinyin (全拼) Chinese IME (`ime.rs`) powered by Rime `rime-ice` (`PRDB` v1): built-in ~967 KiB Flash dictionary (7,706 chars + 24,000 top words) + optional TF-card full `rime.bin` (888,253 words) cached in upper 4 MB PSRAM + persistent user frequency DB (`userdb.bin`), reusing the single bottom status bar
   - 8 MB PIO PSRAM block store abstraction (lower 4 MB snapshot LRU cache, upper 4 MB IME dictionary page cache)
-- **`crates/pico-rex-sim`**: Native macOS ClockworkPi PicoCalc simulator with matte gunmetal chassis, clickable 67-key keyboard (with sticky modifiers & real-time physical keyboard press highlight), `--bare` raw screen mode, `--smoke-test`, and `--demo`.
+- **`crates/pico-rex-sim`**: Native macOS ClockworkPi PicoCalc simulator with a true-to-proportion chassis traced from the official product render, clickable 67-key keyboard (with sticky modifiers & real-time physical keyboard press highlight), `--scale N` (physical pixels per LCD pixel; defaults to the largest that fits the display), `--bare` raw screen mode, `--smoke-test`, and `--demo`.
 - **`firmware/`**: Standalone RP2350 Embassy firmware (`embassy-rp`, `cyw43`, `embassy-net`, `sunset`, `embedded-sdmmc`):
   - SPI1 320×320 ILI9488/ST7365P LCD driver (`GP10–GP15`)
   - STM32F103 I2C1 keyboard & backlight driver (`GP6/GP7`, `0x1F`)

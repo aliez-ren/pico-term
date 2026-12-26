@@ -5,6 +5,9 @@
 //!   --url ssh://[user@]host[:port]  connect via SSH exec `rex __internal dial-stdio` (no --allow-anonymous!)
 //!   --url ws://127.0.0.1:7297       connect directly via plain TCP WebSocket
 //!   --demo                          offline 320x320 ChillBitmap 7x7 + libghostty-vt demo
+//!
+//! Window: `--scale N` draws each LCD pixel as NxN physical pixels (default: largest that
+//! fits the display); `--bare` shows only the LCD.
 
 mod chassis;
 
@@ -26,7 +29,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use minifb::{Key as FbKey, KeyRepeat, Scale, Window, WindowOptions};
-use crate::chassis::{PicoCalcChassis, WIN_H, WIN_W};
+use crate::chassis::{PicoCalcChassis, fit_lcd_scale};
 use pico_rex_core::app::{AppConfig, DataPoll, HalServerInfo, PicoRexApp, PlatformHal};
 use pico_rex_core::config::{PicoConfig, RexServerProfile, WifiAp};
 use pico_rex_core::font::{FONT_LINE_H, FONT_NAME, FONT_WIDE_W};
@@ -1602,6 +1605,35 @@ fn macos_capslock_flag() -> bool {
     false
 }
 
+/// Main display `(height in points, physical pixels per point)`.
+#[cfg(target_os = "macos")]
+fn main_display_metrics() -> (usize, usize) {
+    use std::ffi::c_void;
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayCopyDisplayMode(display: u32) -> *mut c_void;
+        fn CGDisplayModeGetHeight(mode: *mut c_void) -> usize;
+        fn CGDisplayModeGetPixelHeight(mode: *mut c_void) -> usize;
+        fn CGDisplayModeRelease(mode: *mut c_void);
+    }
+    unsafe {
+        let mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
+        if mode.is_null() {
+            return (900, 1);
+        }
+        let points = CGDisplayModeGetHeight(mode).max(1);
+        let backing = (CGDisplayModeGetPixelHeight(mode) / points).max(1);
+        CGDisplayModeRelease(mode);
+        (points, backing)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main_display_metrics() -> (usize, usize) {
+    (1080, 1)
+}
+
 fn collect_input_keys(
     window: &mut Window,
     chassis: Option<&mut PicoCalcChassis>,
@@ -1661,11 +1693,18 @@ fn run_gui(
     ime_dict: Option<&str>,
     ime_userdb: Option<PathBuf>,
     bare: bool,
+    lcd_scale: Option<usize>,
 ) -> Result<(), String> {
-    let (win_w, win_h, scale) = if bare {
-        (SCREEN_W, SCREEN_H, Scale::X2)
-    } else {
-        (WIN_W, WIN_H, Scale::X1)
+    // The chassis buffer is in physical pixels, so on Retina the window is half its size.
+    let (display_h, backing) = main_display_metrics();
+    let mut chassis = (!bare).then(|| {
+        const MENU_AND_TITLE_BAR: usize = 72;
+        let avail = display_h.saturating_sub(MENU_AND_TITLE_BAR) * backing;
+        PicoCalcChassis::new(lcd_scale.unwrap_or_else(|| fit_lcd_scale(avail)))
+    });
+    let (win_w, win_h, scale) = match &chassis {
+        Some(ch) => (ch.size().0 / backing, ch.size().1 / backing, Scale::X1),
+        None => (SCREEN_W, SCREEN_H, Scale::X2),
     };
     let mut window = Window::new(
         "pico-rex simulator (ClockworkPi PicoCalc)",
@@ -1679,7 +1718,6 @@ fn run_gui(
     .map_err(|e| format!("create window: {e}"))?;
     window.set_target_fps(30);
 
-    let mut chassis = if bare { None } else { Some(PicoCalcChassis::new()) };
     let psram = SharedMockPsram(Rc::new(RefCell::new(MockPsram::new(PICOCALC_PSRAM_BYTES))));
     let ime = load_sim_ime(psram.clone(), ime_dict, ime_userdb.as_ref());
     let mut last_os_caps = macos_capslock_flag();
@@ -1711,9 +1749,10 @@ fn run_gui(
 
             if let Some(ch) = chassis.as_mut() {
                 ch.ime_active = app.is_ime_enabled();
+                let (w, h) = ch.size();
                 let frame = ch.compose(&hal.display.argb, now);
                 window
-                    .update_with_buffer(frame, WIN_W, WIN_H)
+                    .update_with_buffer(frame, w, h)
                     .map_err(|e| format!("window update: {e}"))?;
             } else {
                 window
@@ -1801,9 +1840,10 @@ fn run_gui(
             }
             if let Some(ch) = chassis.as_mut() {
                 ch.ime_active = ime.is_enabled();
+                let (w, h) = ch.size();
                 let frame = ch.compose(&display.argb, now);
                 window
-                    .update_with_buffer(frame, WIN_W, WIN_H)
+                    .update_with_buffer(frame, w, h)
                     .map_err(|e| format!("window update: {e}"))?;
             } else {
                 window
@@ -1816,7 +1856,11 @@ fn run_gui(
     Ok(())
 }
 
-fn render_demo_chassis_ppm(path: &str, ime_dict: Option<&str>) -> Result<(), String> {
+fn render_demo_chassis_ppm(
+    path: &str,
+    ime_dict: Option<&str>,
+    lcd_scale: usize,
+) -> Result<(), String> {
     let mut display = SimDisplay::new();
     let mut renderer = StripRenderer::new();
     let mut rs = RenderState::new().map_err(|e| format!("render state: {e:?}"))?;
@@ -1844,13 +1888,14 @@ fn render_demo_chassis_ppm(path: &str, ime_dict: Option<&str>) -> Result<(), Str
     let (live, _) = memory_stats();
     draw_term_status_bar(&mut renderer, &mut display, &ime, "F1:List | demo", live);
 
-    let mut ch = PicoCalcChassis::new();
+    let mut ch = PicoCalcChassis::new(lcd_scale);
     let now = Instant::now();
     ch.latched_shift = true;
     ch.flash_key(FbKey::N, now);
     ch.compose(&display.argb, now);
     ch.save_ppm(path).map_err(|e| format!("save {path}: {e}"))?;
-    println!("[demo-ppm] saved {WIN_W}x{WIN_H} PicoCalc chassis preview to {path}");
+    let (w, h) = ch.size();
+    println!("[demo-ppm] saved {w}x{h} PicoCalc chassis preview to {path}");
     Ok(())
 }
 
@@ -1882,6 +1927,7 @@ fn render_chassis_ppm(
     url: Option<&str>,
     path: &str,
     ime_dict: Option<&str>,
+    lcd_scale: usize,
 ) -> Result<(), String> {
     let resolved = match target {
         PpmTarget::Auto => {
@@ -1895,7 +1941,7 @@ fn render_chassis_ppm(
     };
 
     match resolved {
-        PpmTarget::Demo => render_demo_chassis_ppm(path, ime_dict),
+        PpmTarget::Demo => render_demo_chassis_ppm(path, ime_dict, lcd_scale),
         PpmTarget::Tree | PpmTarget::Wifi | PpmTarget::Server => {
             let ep = EndpointSpec::parse(url.unwrap_or("local"))?;
             let psram = SharedMockPsram(Rc::new(RefCell::new(MockPsram::new(PICOCALC_PSRAM_BYTES))));
@@ -1905,7 +1951,7 @@ fn render_chassis_ppm(
                 .map_err(|_| String::from("init app"))?;
             block_on_ready(app.init(&mut hal)).map_err(|_| String::from("bootstrap Rex"))?;
 
-            let mut ch = PicoCalcChassis::new();
+            let mut ch = PicoCalcChassis::new(lcd_scale);
             let now = Instant::now();
             match resolved {
                 PpmTarget::Wifi => {
@@ -1924,7 +1970,8 @@ fn render_chassis_ppm(
 
             ch.compose(&hal.display.argb, now);
             ch.save_ppm(path).map_err(|e| format!("save {path}: {e}"))?;
-            println!("[ppm] saved {WIN_W}x{WIN_H} {resolved:?} preview to {path}");
+            let (w, h) = ch.size();
+            println!("[ppm] saved {w}x{h} {resolved:?} preview to {path}");
             Ok(())
         }
         PpmTarget::Auto => unreachable!(),
@@ -1939,6 +1986,7 @@ fn main() {
     let mut ime_dict: Option<String> = None;
     let mut ime_userdb: Option<PathBuf> = default_userdb_path();
     let mut bare = false;
+    let mut lcd_scale: Option<usize> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -1950,6 +1998,14 @@ fn main() {
             "--local" => url = Some("local".into()),
             "--smoke-test" => smoke_test = true,
             "--bare" => bare = true,
+            "--scale" => {
+                i += 1;
+                lcd_scale = args.get(i).and_then(|s| s.parse().ok()).filter(|s| (1..=6).contains(s));
+                if lcd_scale.is_none() {
+                    eprintln!("pico-rex-sim error: --scale expects an integer from 1 to 6");
+                    std::process::exit(2);
+                }
+            }
             "--ppm" => {
                 i += 1;
                 ppm_spec = args.get(i).cloned();
@@ -1974,12 +2030,18 @@ fn main() {
         EndpointSpec::parse(&raw).and_then(|ep| run_smoke_test(&ep, ppm_path))
     } else if let Some(spec) = ppm_spec.as_deref() {
         let (target, path) = parse_ppm_spec(spec);
-        render_chassis_ppm(target, url.as_deref(), path, ime_dict.as_deref())
+        render_chassis_ppm(
+            target,
+            url.as_deref(),
+            path,
+            ime_dict.as_deref(),
+            lcd_scale.unwrap_or(2),
+        )
     } else {
         match url {
             Some(raw) => EndpointSpec::parse(&raw)
-                .and_then(|ep| run_gui(Some(ep), ime_dict.as_deref(), ime_userdb, bare)),
-            None => run_gui(None, ime_dict.as_deref(), ime_userdb, bare),
+                .and_then(|ep| run_gui(Some(ep), ime_dict.as_deref(), ime_userdb, bare, lcd_scale)),
+            None => run_gui(None, ime_dict.as_deref(), ime_userdb, bare, lcd_scale),
         }
     };
 

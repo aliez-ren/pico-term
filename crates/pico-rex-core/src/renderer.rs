@@ -9,7 +9,7 @@
 use pico_rex_vt::{CursorShape, Rgb, Terminal, VtError};
 
 use crate::config::{
-    SRV_ACTION_NEW, SRV_ACTION_SAVE_CONNECT, SRV_FIELD_LABELS, SRV_FIELD_PASS, SRV_LIST_START,
+    SRV_ACTION_NEW, SRV_ACTION_SAVE_CONNECT, SRV_FIELD_KIND, SRV_FIELD_LABELS, SRV_LIST_START,
     ServerConfigState, ThemeMode, WIFI_ACTION_SAVE, WIFI_ACTION_SCAN, WIFI_AP_LIST_START,
     WIFI_FIELD_LABELS, WIFI_FIELD_PASS, WifiConfigState,
 };
@@ -1666,8 +1666,8 @@ impl StripRenderer {
 
     /// Renders the Rex Server Connection & Alias page (`C`):
     /// Row 0 header, Row 1 active server, Row 2 divider,
-    /// Rows 3..6 Alias/Host/SSH User/SSH Pass, Rows 7..8 Save/New, Row 9 feedback,
-    /// Row 10 Saved Servers header, Rows 11..(SCREEN_ROWS - 1) saved servers, last row bottom bar.
+    /// Rows 3..7 Alias/Host/SSH User/SSH Pass/Server, Rows 8..9 Save/New, Row 10 feedback,
+    /// Row 11 Saved Servers header, Rows 12..(SCREEN_ROWS - 1) saved servers, last row bottom bar.
     pub fn draw_server_config<D: DisplaySink>(
         &mut self,
         sink: &mut D,
@@ -1714,10 +1714,10 @@ impl StripRenderer {
         }
         sink.push_strip((2 * LINE_H) as u16, LINE_H as u16, &self.buf);
 
-        // Rows 3..6: Alias, Host, SSH User, SSH Pass
+        // Rows 3..7: Alias, Host, SSH User, SSH Pass, Server
         let colon_x = if LINE_H >= 10 { 80 } else { 74 };
         let val_x = colon_x + 8;
-        for idx in 0..=SRV_FIELD_PASS {
+        for idx in 0..=SRV_FIELD_KIND {
             let y = ((3 + idx) * LINE_H) as u16;
             let is_sel = state.selected == idx;
             let is_edit = is_sel && state.editing;
@@ -1761,7 +1761,7 @@ impl StripRenderer {
             sink.push_strip(y, LINE_H as u16, &self.buf);
         }
 
-        // Row 7: [ Save & Connect ]
+        // Row 8: [ Save & Connect ]
         {
             let is_sel = state.selected == SRV_ACTION_SAVE_CONNECT;
             let rbg = if is_sel { sel_bg } else { bg };
@@ -1770,10 +1770,10 @@ impl StripRenderer {
             let marker = if is_sel { ">" } else { " " };
             self.draw_ui_str(marker, 2, 12, fg, rbg);
             self.draw_ui_str("[ Save & Connect ]", 12, SCREEN_W - 2, fg, rbg);
-            sink.push_strip((7 * LINE_H) as u16, LINE_H as u16, &self.buf);
+            sink.push_strip((8 * LINE_H) as u16, LINE_H as u16, &self.buf);
         }
 
-        // Row 8: [ + New Server ]
+        // Row 9: [ + New Server ]
         {
             let is_sel = state.selected == SRV_ACTION_NEW;
             let rbg = if is_sel { sel_bg } else { bg };
@@ -1782,17 +1782,17 @@ impl StripRenderer {
             let marker = if is_sel { ">" } else { " " };
             self.draw_ui_str(marker, 2, 12, fg, rbg);
             self.draw_ui_str("[ + New Server ]", 12, SCREEN_W - 2, fg, rbg);
-            sink.push_strip((8 * LINE_H) as u16, LINE_H as u16, &self.buf);
+            sink.push_strip((9 * LINE_H) as u16, LINE_H as u16, &self.buf);
         }
 
-        // Row 9: Feedback / status message
+        // Row 10: Feedback / status message
         self.fill_strip(bg);
         if !state.status_msg.is_empty() {
             self.draw_ui_str(&state.status_msg, 4, SCREEN_W - 2, warn_fg, bg);
         }
-        sink.push_strip((9 * LINE_H) as u16, LINE_H as u16, &self.buf);
+        sink.push_strip((10 * LINE_H) as u16, LINE_H as u16, &self.buf);
 
-        // Row 10: Saved Servers header
+        // Row 11: Saved Servers header
         self.fill_strip(bg);
         let list_hdr = if state.cfg.servers.is_empty() {
             "Saved Servers: (none yet — save above)"
@@ -1800,17 +1800,17 @@ impl StripRenderer {
             "Saved Servers (Ent:Connect  E:Edit  D:Del):"
         };
         self.draw_ui_str(list_hdr, 4, SCREEN_W - 2, dim_fg, bg);
-        sink.push_strip((10 * LINE_H) as u16, LINE_H as u16, &self.buf);
+        sink.push_strip((11 * LINE_H) as u16, LINE_H as u16, &self.buf);
 
-        // Rows 11..(SCREEN_ROWS - 1): scrollable saved server rows (28 on 8px, 20 on 10px)
-        let srv_visible = SCREEN_ROWS.saturating_sub(12);
+        // Rows 12..(SCREEN_ROWS - 1): scrollable saved server rows (27 on 8px, 19 on 10px)
+        let srv_visible = SCREEN_ROWS.saturating_sub(13);
         let srv_sel = state.selected.checked_sub(SRV_LIST_START);
         let srv_scroll = match srv_sel {
             Some(i) if i >= srv_visible => i - srv_visible + 1,
             _ => 0,
         };
         for r in 0..srv_visible {
-            let y = ((11 + r) * LINE_H) as u16;
+            let y = ((12 + r) * LINE_H) as u16;
             let srv_idx = srv_scroll + r;
             if let Some(srv) = state.cfg.servers.get(srv_idx) {
                 let is_sel = srv_sel == Some(srv_idx);
@@ -1847,6 +1847,8 @@ impl StripRenderer {
         // Last row: Bottom status bar
         let left_hint = if state.editing {
             "Type text  Ent:Next  Ctrl+U:Clr  Esc:Done"
+        } else if state.selected == SRV_FIELD_KIND {
+            "Ent:Rex / herdr-core  ↑↓:Move"
         } else if state.selected >= SRV_LIST_START {
             if state.mandatory {
                 "Ent:Conn  E:Edit  D:Del  W:WiFi"

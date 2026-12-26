@@ -11,6 +11,7 @@ pub const TESTS: &[&[Test]] = &[
     pico_rex_vt::tests::TESTS,
     crate::config::tests::TESTS,
     crate::font::tests::TESTS,
+    crate::herdr::tests::TESTS,
     crate::ime::tests::TESTS,
     crate::page_trim::tests::TESTS,
     crate::protocol::tests::TESTS,

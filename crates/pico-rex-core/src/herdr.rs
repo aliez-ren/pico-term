@@ -1,0 +1,804 @@
+//! What the app asks of herdr-core, and the codec of its connection (`hc connect` over SSH).
+//!
+//! The connection starts with a line of JSON each way (`hello`), then carries frames:
+//! `[channel u32 LE][kind u8][len u32 LE][payload]`. Channel 0 has JSON-RPC, the others streams.
+
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use alloc::{format, vec};
+
+use pico_rex_vt::{Rgb, Terminal};
+use serde::Deserialize;
+use serde::de::IgnoredAny;
+use serde_json::{Value, json};
+
+use crate::app::{HistoryPoll, PlatformHal};
+use crate::config::ThemeMode;
+use crate::protocol::{
+    BlockNode, LayerNode, PaneEntry, RexNotification, SessionNode, TerminalBlockMeta,
+    TerminalSetThemeArgs, WindowNode, format_pane_display_title, status_summary,
+};
+use crate::psram::PsramStore;
+use crate::renderer::{CELL_H, CELL_W, TERM_COLS, TERM_ROWS};
+use crate::scrollback::{
+    PsramScrollback, SCROLLBACK_INDEX_BYTES, SCROLLBACK_MAX_LINES, SCROLLBACK_PAGE_STEP,
+    SCROLLBACK_PSRAM_BASE, SCROLLBACK_PSRAM_CAP,
+};
+
+/// The first line to send. Frames follow the line that answers it.
+pub const HELLO: &str =
+    "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"hello\",\"params\":{\"framed\":true,\"generation\":1}}\n";
+
+/// Frame kinds.
+pub const DATA: u8 = 0;
+pub const CREDIT: u8 = 1;
+pub const CLOSE: u8 = 2;
+
+/// Longest JSON message to receive.
+pub const MAX_MESSAGE: usize = 96 * 1024;
+
+const HEADER: usize = 9;
+
+/// Returns whether herdr-core accepted [`HELLO`], or `None` if `line` is something else, such as
+/// what a login script printed.
+pub fn hello_accepted(line: &[u8]) -> Option<bool> {
+    #[derive(Deserialize)]
+    struct Hello {
+        #[serde(rename = "jsonrpc")]
+        _jsonrpc: IgnoredAny,
+        result: Option<Framed>,
+    }
+    #[derive(Deserialize)]
+    struct Framed {
+        #[serde(default)]
+        framed: bool,
+    }
+    let hello: Hello = serde_json::from_slice(line).ok()?;
+    Some(hello.result.is_some_and(|result| result.framed))
+}
+
+pub fn encode_frame(channel: u32, kind: u8, payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(HEADER + payload.len());
+    frame.extend_from_slice(&channel.to_le_bytes());
+    frame.push(kind);
+    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(payload);
+    frame
+}
+
+/// `params` is JSON.
+pub fn encode_request(id: u32, method: &str, params: &str) -> Vec<u8> {
+    let request =
+        format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"{method}\",\"params\":{params}}}");
+    encode_frame(0, DATA, request.as_bytes())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Incoming<'a> {
+    /// A whole message on channel 0.
+    Message(Vec<u8>),
+    /// A message on channel 0 that was too long to keep.
+    TooLong,
+    /// The next bytes of a stream.
+    Stream { channel: u32, bytes: &'a [u8] },
+    Close { channel: u32 },
+}
+
+/// Takes the connection apart as it arrives, without keeping stream bytes.
+#[derive(Default)]
+pub struct FrameDecoder {
+    header: [u8; HEADER],
+    header_len: usize,
+    /// Bytes of the payload still to come.
+    left: usize,
+    message: Vec<u8>,
+    skip: bool,
+}
+
+impl FrameDecoder {
+    /// Takes the next part off the front of `input`, or returns `None` once it needs more.
+    pub fn next<'a>(&mut self, input: &mut &'a [u8]) -> Option<Incoming<'a>> {
+        loop {
+            if self.header_len < HEADER {
+                let n = input.len().min(HEADER - self.header_len);
+                self.header[self.header_len..][..n].copy_from_slice(take(input, n));
+                self.header_len += n;
+                if self.header_len < HEADER {
+                    return None;
+                }
+                self.left = u32::from_le_bytes(self.header[5..].try_into().unwrap()) as usize;
+                self.message = Vec::new();
+                self.skip = self.left > MAX_MESSAGE
+                    || self.is_message() && self.message.try_reserve_exact(self.left).is_err();
+            }
+            let channel = u32::from_le_bytes(self.header[..4].try_into().unwrap());
+            let bytes = take(input, input.len().min(self.left));
+            self.left -= bytes.len();
+            if self.left == 0 {
+                self.header_len = 0;
+            }
+            if self.is_message() {
+                if !self.skip {
+                    self.message.extend_from_slice(bytes);
+                }
+                if self.left > 0 {
+                    return None;
+                }
+                return Some(if self.skip {
+                    Incoming::TooLong
+                } else {
+                    Incoming::Message(core::mem::take(&mut self.message))
+                });
+            }
+            match self.header[4] {
+                DATA if !bytes.is_empty() => return Some(Incoming::Stream { channel, bytes }),
+                CLOSE if self.left == 0 => return Some(Incoming::Close { channel }),
+                _ if self.left > 0 => return None,
+                _ => {}
+            }
+        }
+    }
+
+    fn is_message(&self) -> bool {
+        self.header[..5] == [0, 0, 0, 0, DATA]
+    }
+}
+
+fn take<'a>(input: &mut &'a [u8], n: usize) -> &'a [u8] {
+    let (taken, rest) = input.split_at(n);
+    *input = rest;
+    taken
+}
+
+/// What the connection has to know of a response.
+#[derive(Default, Deserialize)]
+pub struct ResponseHead {
+    pub id: Option<u32>,
+    #[serde(default)]
+    result: Option<OpenedChannel>,
+    #[serde(default)]
+    error: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct OpenedChannel {
+    channel: Option<u32>,
+}
+
+impl ResponseHead {
+    pub fn parse(message: &[u8]) -> Self {
+        serde_json::from_slice(message).unwrap_or_default()
+    }
+
+    pub fn is_ok(&self) -> bool {
+        self.result.is_some() && self.error.is_none()
+    }
+
+    /// The stream that the call opened.
+    pub fn channel(&self) -> Option<u32> {
+        self.result.as_ref()?.channel
+    }
+}
+
+/// When to list the terminals again after an event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refresh {
+    No,
+    /// Not urgent: some programs change their title many times a minute.
+    Soon,
+    Now,
+}
+
+/// What an event means to this client.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Event {
+    pub refresh: Refresh,
+    pub notification: Option<RexNotification>,
+    /// `(terminal, cols, rows)` of a terminal that changed size.
+    pub size: Option<(String, u16, u16)>,
+}
+
+/// Parses a line of the stream that `events.subscribe` opens.
+pub fn parse_event(server_id: &str, line: &[u8]) -> Event {
+    #[derive(Deserialize)]
+    struct Line {
+        method: String,
+        #[serde(default)]
+        params: Option<Params>,
+    }
+    #[derive(Deserialize)]
+    struct Params {
+        #[serde(rename = "type", default)]
+        kind: String,
+        #[serde(default)]
+        terminal: String,
+        #[serde(default)]
+        data: Option<Data>,
+    }
+    #[derive(Deserialize)]
+    struct Data {
+        #[serde(default)]
+        cols: u16,
+        #[serde(default)]
+        rows: u16,
+        #[serde(default)]
+        status: Option<Status>,
+    }
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct Status {
+        state: String,
+        kind: String,
+        title: String,
+        msg: String,
+    }
+
+    let mut event = Event {
+        refresh: Refresh::No,
+        notification: None,
+        size: None,
+    };
+    let Ok(line) = serde_json::from_slice::<Line>(line) else {
+        return event;
+    };
+    if line.method == "missed" {
+        event.refresh = Refresh::Now;
+    }
+    let Some(params) = line.params.filter(|_| line.method == "event") else {
+        return event;
+    };
+    match params.kind.as_str() {
+        "created" | "restarted" | "finished" | "removed" => event.refresh = Refresh::Now,
+        "title" | "foreground" | "labels" => event.refresh = Refresh::Soon,
+        "size" => {
+            event.size = params.data.map(|data| (params.terminal, data.cols, data.rows));
+        }
+        "status" => {
+            let status = params.data.and_then(|data| data.status).unwrap_or_default();
+            let summary = status_summary(&status.state, &status.kind, &status.title, &status.msg);
+            event.notification = summary.map(|summary| RexNotification {
+                server_id: server_id.to_string(),
+                session_id: session_id(machine(&params.terminal)),
+                block_id: params.terminal,
+                summary,
+            });
+        }
+        _ => {}
+    }
+    event
+}
+
+/// Reduces the first paint of a stream to text for [`PsramScrollback`], and finds its end.
+#[derive(Default)]
+pub struct HistoryFilter {
+    last: u8,
+    matched: usize,
+}
+
+impl HistoryFilter {
+    /// The paint ends by saying whether the program wants key events like those of Windows.
+    const END: &'static [u8] = b"\x1b[?9001";
+
+    /// Returns the text in `bytes`, and whether the paint ends there.
+    pub fn push(&mut self, bytes: &[u8]) -> (Vec<u8>, bool) {
+        let mut text = Vec::with_capacity(bytes.len());
+        for &byte in bytes {
+            // Line feeds in a row scroll the history off the screen. Empty lines end in CR LF.
+            if byte != b'\n' || self.last != b'\n' {
+                text.push(byte);
+            }
+            self.last = byte;
+            if byte != Self::END[self.matched] {
+                self.matched = 0;
+            }
+            if byte == Self::END[self.matched] {
+                self.matched += 1;
+                if self.matched == Self::END.len() {
+                    self.matched = 0;
+                    return (text, true);
+                }
+            }
+        }
+        (text, false)
+    }
+}
+
+/// The screen starts with this where the history ends.
+const SCREEN_START: &[u8] = b"\x1b[H\x1b[2J";
+
+async fn call<H: PlatformHal, T: for<'de> Deserialize<'de>>(
+    hal: &mut H,
+    server_id: &str,
+    method: &str,
+    params: &Value,
+) -> Result<T, ()> {
+    #[derive(Deserialize)]
+    struct Response<T> {
+        result: T,
+    }
+    let response = hal.json_rpc(server_id, method, params).await?;
+    let response: Response<T> = serde_json::from_slice(&response).map_err(|_| ())?;
+    Ok(response.result)
+}
+
+/// The machine in `machine/t7`, or nothing for a terminal of the server itself.
+fn machine(address: &str) -> &str {
+    address.rsplit_once('/').map_or("", |(machine, _)| machine)
+}
+
+fn session_id(machine: &str) -> String {
+    format!("machine:{machine}")
+}
+
+fn session_label(machine: &str) -> String {
+    String::from(if machine.is_empty() { "local" } else { machine })
+}
+
+/// `/home/me/src` as `~/src`. Other users' folders look the same, but they are rare.
+fn shorten_home(path: &str) -> String {
+    let below_home = ["/home/", "/Users/"].into_iter().find_map(|homes| {
+        let user = path.strip_prefix(homes)?;
+        Some(user.find('/').map_or("", |end| &user[end..]))
+    });
+    below_home.map_or_else(|| path.to_string(), |rest| format!("~{rest}"))
+}
+
+/// Lists the terminals, in a session per machine.
+pub(crate) async fn fetch_sessions<H: PlatformHal>(
+    hal: &mut H,
+    server_id: &str,
+) -> Result<Vec<SessionNode>, ()> {
+    #[derive(Deserialize)]
+    struct List {
+        terminals: Vec<Info>,
+    }
+    #[derive(Deserialize)]
+    struct Info {
+        address: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        cwd: String,
+        #[serde(default)]
+        foreground: Option<Foreground>,
+    }
+    #[derive(Deserialize)]
+    struct Foreground {
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        cwd: String,
+    }
+
+    let list: List = call(hal, server_id, "terminal.list", &json!({})).await?;
+    let mut sessions: Vec<SessionNode> = Vec::new();
+    for info in list.terminals {
+        let foreground = info.foreground.unwrap_or(Foreground {
+            name: String::new(),
+            cwd: info.cwd,
+        });
+        let meta = TerminalBlockMeta {
+            osc_title: info.title,
+            fg_name: foreground.name,
+            cwd: shorten_home(&foreground.cwd),
+            ..Default::default()
+        };
+        let title = format_pane_display_title(info.name.as_deref().unwrap_or(""), &meta);
+        let machine = machine(&info.address);
+        let id = session_id(machine);
+        let session = match sessions.iter().position(|s| s.session_id == id) {
+            Some(i) => &mut sessions[i],
+            None => {
+                sessions.push(SessionNode {
+                    session_id: id,
+                    label: session_label(machine),
+                    active_window_id: None,
+                    // There are no tabs.
+                    windows: vec![WindowNode {
+                        window_id: String::new(),
+                        label: String::new(),
+                        active: false,
+                        focused_block_id: None,
+                        layers: vec![LayerNode {
+                            layer_id: String::new(),
+                            kind: String::from("tiled"),
+                            layout: None,
+                            blocks: Vec::new(),
+                        }],
+                    }],
+                });
+                sessions.last_mut().unwrap()
+            }
+        };
+        session.windows[0].layers[0].blocks.push(BlockNode {
+            block_id: info.address,
+            title,
+            creator_name: String::new(),
+            flavor: String::new(),
+            focused: false,
+            is_terminal: true,
+        });
+    }
+    Ok(sessions)
+}
+
+/// Our colors and cell size, which answer the queries of programs.
+fn display(theme: ThemeMode) -> Value {
+    let colors = TerminalSetThemeArgs::for_mode(theme);
+    json!({
+        "fg": colors.foreground,
+        "bg": colors.background,
+        "cursor": colors.cursor,
+        "cell": [CELL_W, CELL_H],
+    })
+}
+
+/// Starts a shell on the server's own machine.
+pub(crate) async fn create_shell_pane<H: PlatformHal>(
+    hal: &mut H,
+    server_id: &str,
+    theme: ThemeMode,
+) -> Result<PaneEntry, ()> {
+    #[derive(Deserialize)]
+    struct Created {
+        address: String,
+    }
+    let params = json!({
+        "size": {"cols": TERM_COLS, "rows": TERM_ROWS},
+        "display": display(theme),
+    });
+    let created: Created = call(hal, server_id, "terminal.run", &params).await?;
+    let machine = machine(&created.address);
+    Ok(PaneEntry {
+        server_id: server_id.to_string(),
+        session_id: session_id(machine),
+        session_label: session_label(machine),
+        window_id: String::new(),
+        window_label: String::new(),
+        block_id: created.address,
+        creator_name: String::new(),
+        title: String::from("shell"),
+        focused: true,
+    })
+}
+
+/// Attaches to a terminal, which takes our size. Returns the terminal to write the stream to: it
+/// starts with what paints the screen.
+pub(crate) async fn open_stream<H: PlatformHal>(
+    hal: &mut H,
+    pane: &PaneEntry,
+    theme: ThemeMode,
+) -> Result<Terminal, ()> {
+    let term = new_terminal(theme).ok_or(())?;
+    let params = json!({
+        "terminal": pane.block_id,
+        "cols": TERM_COLS,
+        "rows": TERM_ROWS,
+        "display": display(theme),
+        // Asks for in-band size reports to come from the core, as we send none.
+        "size_control": true,
+    });
+    hal.open_data_stream(&pane.server_id, &params.to_string()).await?;
+    Ok(term)
+}
+
+fn new_terminal(theme: ThemeMode) -> Option<Terminal> {
+    let rgb = |hex: &str| {
+        let n = u32::from_str_radix(hex.rsplit('#').next()?, 16).ok()?;
+        Some(Rgb {
+            r: (n >> 16) as u8,
+            g: (n >> 8) as u8,
+            b: n as u8,
+        })
+    };
+    let colors = TerminalSetThemeArgs::for_mode(theme);
+    let mut palette = [Rgb::BLACK; 16];
+    for (to, hex) in palette.iter_mut().zip(colors.palette) {
+        *to = rgb(hex)?;
+    }
+    let mut term = Terminal::new(TERM_COLS, TERM_ROWS).ok()?;
+    term.set_scrollback_limit(0).ok()?;
+    term.set_default_colors(
+        rgb(colors.foreground)?,
+        rgb(colors.background)?,
+        rgb(colors.cursor)?,
+        &palette,
+    )
+    .ok()?;
+    term.enable_bell();
+    Some(term)
+}
+
+/// Lines of history to ask for first, enough to show and scroll a little, and then.
+const FIRST_LINES: usize = 150;
+const MORE_LINES: usize = 1000;
+
+/// Older history can only be had together with all that is newer, so it replaces what is shown.
+pub(crate) struct Growth {
+    /// Lines of history asked for.
+    lines: usize,
+    /// Lines being fetched now, if any.
+    fetching: Option<usize>,
+}
+
+/// History being fetched must not touch what is shown, so this area is used in turns. The other
+/// use of it is for snapshots, which herdr-core does not send.
+const SECOND_PSRAM_BASE: usize = 1024 * 1024;
+
+async fn start_history<H: PlatformHal>(
+    hal: &mut H,
+    pane: &PaneEntry,
+    lines: usize,
+    base: usize,
+) -> Result<(), ()> {
+    // Only another stream has the history in color.
+    let params = json!({
+        "terminal": pane.block_id,
+        "cols": TERM_COLS,
+        "rows": TERM_ROWS,
+        "observe": true,
+        "history": lines,
+    });
+    let area = base..base + SCROLLBACK_PSRAM_CAP;
+    hal.start_history(&pane.server_id, &params.to_string(), area).await
+}
+
+/// Indexes the text of a first paint with up to `lines` of history. Returns `None` if there is
+/// no history.
+fn index_history<P: PsramStore>(
+    psram: &mut P,
+    base: usize,
+    len: usize,
+    lines: usize,
+    default_colors: (Rgb, Rgb),
+) -> Option<PsramScrollback> {
+    let mut sb = PsramScrollback::new(base, len, None, default_colors);
+    sb.index_loaded(psram, 0, true);
+    let mut start = [0; SCREEN_START.len()];
+    let history = (0..sb.line_count).rev().find(|&line| {
+        let (offset, len) = sb.line(psram, line);
+        len >= start.len() && psram.read(base + offset, &mut start) && start == SCREEN_START
+    })?;
+    sb.complete = history < lines || sb.line_count == SCROLLBACK_MAX_LINES;
+    sb.growth = Some(Growth {
+        lines,
+        fetching: None,
+    });
+    Some(sb)
+}
+
+/// Returns `Ok(None)` if there is no history, or a full-screen program that has its own.
+pub(crate) async fn open_scrollback<H: PlatformHal>(
+    hal: &mut H,
+    pane: &PaneEntry,
+    default_colors: (Rgb, Rgb),
+    on_alternate_screen: bool,
+) -> Result<Option<PsramScrollback>, ()> {
+    if on_alternate_screen {
+        return Ok(None);
+    }
+    if hal.psram_mut().capacity()
+        < SCROLLBACK_PSRAM_BASE + SCROLLBACK_PSRAM_CAP + SCROLLBACK_INDEX_BYTES
+    {
+        return Err(());
+    }
+    start_history(hal, pane, FIRST_LINES, SCROLLBACK_PSRAM_BASE).await?;
+    let deadline = hal.now_us() + 10_000_000;
+    let len = loop {
+        match hal.poll_history(true).await {
+            HistoryPoll::Done(len) => break len,
+            HistoryPoll::Failed => return Err(()),
+            HistoryPoll::Pending if hal.now_us() >= deadline => return Err(()),
+            HistoryPoll::Pending => {}
+        }
+    };
+    let psram = hal.psram_mut();
+    let sb = index_history(psram, SCROLLBACK_PSRAM_BASE, len, FIRST_LINES, default_colors);
+    Ok(sb.filter(|sb| sb.line_count > TERM_ROWS as usize).map(|mut sb| {
+        sb.top_line = sb.max_top_line().saturating_sub(SCROLLBACK_PAGE_STEP);
+        sb
+    }))
+}
+
+/// Fetches more history while the user goes on browsing. Returns whether `sb` changed.
+pub(crate) async fn load_older_scrollback<H: PlatformHal>(
+    hal: &mut H,
+    pane: &PaneEntry,
+    sb: &mut PsramScrollback,
+) -> Result<bool, ()> {
+    let base = if sb.base_addr == SCROLLBACK_PSRAM_BASE {
+        SECOND_PSRAM_BASE
+    } else {
+        SCROLLBACK_PSRAM_BASE
+    };
+    let to_oldest = sb.to_oldest;
+    let growth = sb.growth.as_mut().ok_or(())?;
+    let Some(lines) = growth.fetching else {
+        let lines = if to_oldest || growth.lines >= MORE_LINES {
+            SCROLLBACK_MAX_LINES
+        } else {
+            MORE_LINES
+        };
+        start_history(hal, pane, lines, base).await?;
+        growth.fetching = Some(lines);
+        return Ok(false);
+    };
+    let len = match hal.poll_history(false).await {
+        HistoryPoll::Pending => return Ok(false),
+        HistoryPoll::Failed => return Err(()),
+        HistoryPoll::Done(len) => len,
+    };
+    let psram = hal.psram_mut();
+    let mut longer = index_history(psram, base, len, lines, sb.default_colors).ok_or(())?;
+    longer.top_line = same_place(psram, sb, &longer);
+    longer.to_oldest = to_oldest;
+    *sb = longer;
+    Ok(true)
+}
+
+/// The line of `new` that shows what `old` shows at its top. It is as far from the end, unless
+/// output arrived between the two.
+fn same_place<P: PsramStore>(
+    psram: &mut P,
+    old: &PsramScrollback,
+    new: &PsramScrollback,
+) -> usize {
+    const COMPARED_LINES: usize = 6;
+    const MAX_NEW_OUTPUT: usize = 500;
+    let from_end = old.line_count - old.top_line;
+    let expected = new.line_count.saturating_sub(from_end).min(new.max_top_line());
+    let shown = old.read_line_range(psram, old.top_line, old.top_line + COMPARED_LINES);
+    (expected.saturating_sub(MAX_NEW_OUTPUT)..=expected)
+        .rev()
+        .find(|&top| new.read_line_range(psram, top, top + COMPARED_LINES) == shown)
+        .unwrap_or(expected)
+}
+
+/// Runs on the board. See `scripts/test.sh`.
+#[cfg(feature = "selftest")]
+pub mod tests {
+    use super::*;
+    use pico_rex_vt::{Test, test_list};
+
+    pub const TESTS: &[Test] = &test_list![
+        hello_is_told_from_other_lines,
+        frames_may_arrive_in_any_pieces,
+        messages_too_long_to_keep_are_skipped,
+        responses_say_which_stream_they_opened,
+        events_tell_what_changed,
+        history_filter_drops_what_scrolls_the_history_away,
+    ];
+
+    fn hello_is_told_from_other_lines() {
+        let yes = br#"{"id":0,"jsonrpc":"2.0","result":{"framed":true,"generation":1}}"#;
+        let no = br#"{"id":0,"jsonrpc":"2.0","error":{"code":-32000,"message":"no"}}"#;
+        assert_eq!(hello_accepted(yes), Some(true));
+        assert_eq!(hello_accepted(no), Some(false));
+        for other in ["Welcome {to} this box", "", "{}", "[1]"] {
+            assert_eq!(hello_accepted(other.as_bytes()), None, "{other}");
+        }
+    }
+
+    /// Messages and closed channels in order, and the bytes of channel 7.
+    fn decode(input: &[u8], piece: usize) -> (Vec<Vec<u8>>, Vec<u8>) {
+        let mut decoder = FrameDecoder::default();
+        let (mut events, mut stream) = (Vec::new(), Vec::new());
+        for mut piece in input.chunks(piece) {
+            while let Some(incoming) = decoder.next(&mut piece) {
+                match incoming {
+                    Incoming::Message(message) => events.push(message),
+                    Incoming::TooLong => events.push(b"too long".to_vec()),
+                    Incoming::Stream { channel, bytes } => {
+                        assert_eq!(channel, 7);
+                        assert!(!bytes.is_empty());
+                        stream.extend_from_slice(bytes);
+                    }
+                    Incoming::Close { channel } => events.push(format!("close {channel}").into_bytes()),
+                }
+            }
+            assert!(piece.is_empty());
+        }
+        (events, stream)
+    }
+
+    fn frames_may_arrive_in_any_pieces() {
+        let input = [
+            encode_frame(0, DATA, b"{\"id\":1}"),
+            encode_frame(7, DATA, b"first "),
+            encode_frame(7, DATA, b""),
+            encode_frame(7, 3, &[53, 0, 39, 0]),
+            encode_frame(0, DATA, b""),
+            encode_frame(7, DATA, b"second"),
+            encode_frame(9, CLOSE, b"{\"reason\":\"exited\"}"),
+            encode_frame(7, CLOSE, b""),
+            encode_request(5, "terminal.list", "{}"),
+        ]
+        .concat();
+        let want = [
+            &b"{\"id\":1}"[..],
+            b"",
+            b"close 9",
+            b"close 7",
+            b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"terminal.list\",\"params\":{}}",
+        ];
+        for piece in 1..=input.len() {
+            let (events, stream) = decode(&input, piece);
+            assert!(events == want, "pieces of {piece}");
+            assert!(stream == b"first second", "pieces of {piece}");
+        }
+    }
+
+    fn messages_too_long_to_keep_are_skipped() {
+        let mut input = encode_frame(0, DATA, &[]);
+        input[5..].copy_from_slice(&(MAX_MESSAGE as u32 + 1).to_le_bytes());
+        input.resize(HEADER + MAX_MESSAGE + 1, b'x');
+        input.extend(encode_frame(7, DATA, b"next"));
+        let (events, stream) = decode(&input, 2048);
+        assert!(events == [b"too long"]);
+        assert_eq!(stream, b"next");
+    }
+
+    fn responses_say_which_stream_they_opened() {
+        let attached = ResponseHead::parse(br#"{"id":3,"result":{"channel":2,"terminal":{}}}"#);
+        assert!(attached.is_ok());
+        assert_eq!((attached.id, attached.channel()), (Some(3), Some(2)));
+        let listed = ResponseHead::parse(br#"{"id":4,"result":{"terminals":[]}}"#);
+        assert!(listed.is_ok());
+        assert_eq!(listed.channel(), None);
+        let failed = ResponseHead::parse(br#"{"id":5,"error":{"code":-32000,"message":"no"}}"#);
+        assert!(!failed.is_ok());
+        assert_eq!((failed.id, failed.channel()), (Some(5), None));
+        assert_eq!(ResponseHead::parse(b"{").id, None);
+    }
+
+    fn events_tell_what_changed() {
+        let event = |kind: &str, data: &str| {
+            let line = format!(
+                r#"{{"jsonrpc":"2.0","method":"event","params":{{"seq":4,"type":"{kind}","terminal":"rohan/t7","data":{data}}}}}"#
+            );
+            parse_event("srv", line.as_bytes())
+        };
+        assert_eq!(event("created", r#"{"address":"rohan/t7","status":null}"#).refresh, Refresh::Now);
+        assert_eq!(event("title", r#"{"title":"x"}"#).refresh, Refresh::Soon);
+        assert_eq!(event("foreground", "null").refresh, Refresh::Soon);
+        let resized = event("size", r#"{"cols":120,"rows":40}"#);
+        assert_eq!(resized.size, Some((String::from("rohan/t7"), 120, 40)));
+        assert_eq!(resized.refresh, Refresh::No);
+
+        let status = |status: &str| event("status", &format!(r#"{{"records":{{}},"status":{status}}}"#));
+        let blocked = status(r#"{"state":"blocked","kind":"question","msg":"Go on?"}"#);
+        let want = RexNotification {
+            server_id: String::from("srv"),
+            session_id: String::from("machine:rohan"),
+            block_id: String::from("rohan/t7"),
+            summary: String::from("Go on?"),
+        };
+        assert_eq!(blocked.notification, Some(want));
+        assert_eq!(status(r#"{"state":"working"}"#).notification, None);
+        assert_eq!(status("null").notification, None);
+
+        let heartbeat = br#"{"jsonrpc":"2.0","method":"heartbeat","params":{"seq":42}}"#;
+        assert_eq!(parse_event("srv", heartbeat).refresh, Refresh::No);
+        let missed = br#"{"jsonrpc":"2.0","method":"missed","params":{"seq":57,"terminals":[{"address":"t1"}]}}"#;
+        assert_eq!(parse_event("srv", missed).refresh, Refresh::Now);
+    }
+
+    fn history_filter_drops_what_scrolls_the_history_away() {
+        let paint = b"\x18\x1b[?47l\x1b[H\x1b[2Jold\r\n\r\nolder\x1b[0m\r\n\n\n\n\x1b[H\x1b[2Jnew\x1b[?90\x1b[?9001l\rlive\n\n";
+        let want = b"\x18\x1b[?47l\x1b[H\x1b[2Jold\r\n\r\nolder\x1b[0m\r\n\x1b[H\x1b[2Jnew\x1b[?90\x1b[?9001";
+        for piece in 1..=paint.len() {
+            let mut filter = HistoryFilter::default();
+            let mut text = Vec::new();
+            for piece in paint.chunks(piece) {
+                let (more, ended) = filter.push(piece);
+                text.extend(more);
+                if ended {
+                    break;
+                }
+            }
+            assert!(text == want, "pieces of {piece}");
+        }
+    }
+}

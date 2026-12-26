@@ -72,6 +72,13 @@ impl Rgb {
     }
 }
 
+impl From<Rgb> for ffi::GhosttyColorRgb {
+    fn from(color: Rgb) -> Self {
+        let Rgb { r, g, b } = color;
+        Self { r, g, b }
+    }
+}
+
 impl From<ffi::GhosttyColorRgb> for Rgb {
     #[inline]
     fn from(c: ffi::GhosttyColorRgb) -> Self {
@@ -223,6 +230,44 @@ impl Terminal {
                 (&max_bytes as *const usize).cast(),
             )
         })
+    }
+
+    /// Sets the colors that programs get unless they choose others. `palette` has the first ones.
+    pub fn set_default_colors(
+        &mut self,
+        foreground: Rgb,
+        background: Rgb,
+        cursor: Rgb,
+        palette: &[Rgb],
+    ) -> Result<(), VtError> {
+        self.changed = true;
+        let mut all = [ffi::GhosttyColorRgb::default(); 256];
+        self.get_into(ffi::GHOSTTY_TERMINAL_DATA_COLOR_PALETTE, &mut all);
+        for (to, from) in all.iter_mut().zip(palette) {
+            *to = (*from).into();
+        }
+        for (option, color) in [
+            (ffi::GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, foreground),
+            (ffi::GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, background),
+            (ffi::GHOSTTY_TERMINAL_OPT_COLOR_CURSOR, cursor),
+        ] {
+            let color: ffi::GhosttyColorRgb = color.into();
+            VtError::check(unsafe {
+                ffi::ghostty_terminal_set(self.raw, option, (&raw const color).cast())
+            })?;
+        }
+        VtError::check(unsafe {
+            ffi::ghostty_terminal_set(
+                self.raw,
+                ffi::GHOSTTY_TERMINAL_OPT_COLOR_PALETTE,
+                (&raw const all).cast(),
+            )
+        })
+    }
+
+    /// Whether a full-screen program shows its alternate screen.
+    pub fn on_alternate_screen(&self) -> bool {
+        self.get(ffi::GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, 0i32) != 0
     }
 
     /// Encodes this terminal like Rex server does for `/api/data`. Fails with

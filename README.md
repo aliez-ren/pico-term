@@ -9,6 +9,7 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
   - `rex.control.v1` JSON RPC & `rex.data.terminal.v1` binary handshake codecs
   - Streaming `GHOSTSNP\x01\x00` snapshot assembler
   - Minimal RFC 6455 WebSocket client framing (`ws.rs`)
+  - One interface (`backend.rs`) to two kinds of server: Rex (`rex.rs`) and herdr-core (`herdr.rs`)
   - 320×320 zero-framebuffer RGB565 strip renderer with compile-time selectable bitmap fonts (adaptive grid & row alignment):
     - **Default (`font-chill7`)**: **ChillBitmap 7x7** (13,507 glyphs, `4×8` grid, `8×8` CJK, **`80×39`** terminal, 5.0 KiB strip buffer)
     - **Optional (`font-boutique9`)**: **BoutiqueBitmap 9x9** (13,037 glyphs, `5×10` grid, `10×10` CJK, **`64×31`** terminal with two-pass proportional line fitting, 6.25 KiB strip buffer)
@@ -22,7 +23,7 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
   - PIO1 8 MB APS6404L external PSRAM driver (`GP2/GP3/GP20/GP21`)
   - SPI0 FAT32 TF-card driver (`GP16–GP19`, `GP22`) for `/PICO-REX/CONFIG.JSN`, optional `/PICO-REX/SSH.KEY`, `/PICO-REX/RIME.BIN`, and `/PICO-REX/USERDB.BIN`
   - CYW43439 Wi-Fi (`PIO0`, `GP23/GP24/GP25/GP29`) with live AP scanning + DHCPv4 + on-device runtime setup UI (no compile-time credentials)
-  - Embedded `#![no_std]` SSH client (`sunset` 0.6.0, Curve25519 + Ed25519 / password) multiplexing `rex __internal dial-stdio` channels (no `--allow-anonymous` or plain HTTP port required), with plain TCP WebSocket fallback
+  - Embedded `#![no_std]` SSH client (`sunset` 0.6.0, Curve25519 + Ed25519 / password) multiplexing `rex __internal dial-stdio` channels (no `--allow-anonymous` or plain HTTP port required), with plain TCP WebSocket fallback; for herdr-core, one `hc connect` channel
 
 ## Quick Start
 
@@ -57,7 +58,7 @@ nix develop   # the first time, this also builds libghostty-vt for the RP2350
 Controls:
 - **Picker screen (`Server -> Session -> Tab -> Split -> Pane`)**: `↑` / `↓` select row, `←` / `→` collapse/expand tree, `Enter` open pane / switch saved server / toggle fold, **`W`** open Wi-Fi config, **`C`** open Rex server config (with alias & saved server list), **`F2–F10`** jump directly to pane, `N` create new shell, `R` refresh tree
 - **Wi-Fi config screen (`W`)**: `↑` / `↓` navigate SSID/Pass, `[ Save & Connect Wi-Fi ]`, `[ Scan Wi-Fi Networks ]`, and scanned AP list; `Enter` edit / select AP / connect; `Ctrl+U` clear text; `Esc` cancel or return
-- **Rex server config screen (`C`)**: `↑` / `↓` navigate `Alias`, `Host` (`IP[:port]` / `ws://IP:port`), `SSH User`, `SSH Pass`, `[ Save & Connect ]`, `[ + New Server ]`, and saved servers (`Enter` connect, `E` edit, `D` delete); `Esc` cancel or return
+- **Rex server config screen (`C`)**: `↑` / `↓` navigate `Alias`, `Host` (`IP[:port]` / `ws://IP:port`), `SSH User`, `SSH Pass`, `Server` (`←` / `→` / `Enter` switch between `Rex` and `herdr-core`), `[ Save & Connect ]`, `[ + New Server ]`, and saved servers (`Enter` connect, `E` edit, `D` delete); `Esc` cancel or return
 - **Terminal screen**: type normally, `F1` return to tree picker, **`F2–F10`** switch directly between panes, **`CapsLock` / `Ctrl+Space` / `Shift+Space`** toggle Chinese Pinyin IME (全拼), **`PageUp` (`Shift+↑`)** enter PSRAM scrollback history (`↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End`/`Esc`, automatically passes through to `vim`/`less` in alternate screen)
 - **Chinese IME (reuses bottom status bar)**: `a–z` / `'` type pinyin, `Space` / `1–5` commit candidate, `-`/`=` or `,`/`.` or `↑`/`↓` flip pages, `←`/`→` move highlight, `Enter` commit raw pinyin, `Esc` cancel
 
@@ -91,6 +92,9 @@ Hold **BOOTSEL** on the Pico 2 W, plug in USB, and copy `pico-rex.uf2` to the `R
 
 - **Wi-Fi (`W`)**: On first boot (or if Wi-Fi fails), PicoCalc opens the **Wi-Fi Configuration** screen. Press **`W`** on the homepage tree at any time to scan nearby APs (`[ Scan Wi-Fi Networks ]`) and join another network.
 - **Rex Server (`C`)**: Press **`C`** on the homepage tree (or automatically when no server is configured yet) to add/edit Rex servers with a custom **Alias**, `Host` (`192.168.1.50` / `192.168.1.50:2222` for SSH, or `ws://192.168.1.50:7297` for plain LAN WebSocket), `SSH User`, and `SSH Pass`. Saved servers appear as top-level nodes (`◆` / `◇`) in the homepage tree.
+- **herdr-core**: Set `Server` to `herdr-core` to use the terminals of [herdr-core](https://github.com/herdrdev/herdr-core) instead of Rex. It needs SSH (`ws://` is for Rex only) and `hc` on the server, in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin` or the `PATH` of SSH commands. The tree groups the terminals by machine, `N` starts a shell, and a program that reports it is blocked, done or failed shows up as a notification.
+  - When another client gives the open terminal its own size, the screen here is garbled until you press a key, which takes the size back.
+  - `Home` goes back up to 4096 lines, fewer if they take more than 992 KiB.
 - Settings are persisted on the FAT32 TF card at `/PICO-REX/CONFIG.JSN` (strict FAT 8.3 short filename), immediately after Wi-Fi connects and whenever a server profile is saved.
 - For key-based SSH authentication (instead of SSH password), copy your OpenSSH Ed25519 private key to `/PICO-REX/SSH.KEY` on the TF card.
 

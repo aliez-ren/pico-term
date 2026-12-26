@@ -16,6 +16,7 @@ extern crate alloc;
 
 mod audio;
 mod display;
+mod herdr_client;
 mod keyboard;
 mod psram;
 mod sdcard;
@@ -40,15 +41,15 @@ use embassy_rp::i2c::I2c;
 use embassy_rp::peripherals::{DMA_CH0, I2C1, PIO0, PIO1};
 use embassy_rp::pio::{InterruptHandler as PioInterruptHandler, Pio};
 use embassy_rp::{bind_interrupts, dma};
-use embassy_futures::select::{Either, select};
-use embassy_time::{Duration, Instant, Timer, with_deadline, with_timeout};
+use embassy_futures::select::{Either3, select3};
+use embassy_time::{Duration, Instant, Timer, with_timeout};
 use embedded_alloc::LlffHeap as Heap;
 use panic_halt as _;
 use serde_json::Value;
 use static_cell::StaticCell;
 
 use pico_rex_core::app::{
-    AppConfig, DataPoll, HalServerInfo, LIVE_DATA_PSRAM_AREA, PicoRexApp, PlatformHal,
+    AppConfig, DataPoll, HalServerInfo, HistoryPoll, LIVE_DATA_PSRAM_AREA, PicoRexApp, PlatformHal,
 };
 use pico_rex_core::config::{PicoConfig, WifiAp};
 use pico_rex_core::ime::{
@@ -64,7 +65,7 @@ use crate::keyboard::PicoCalcKeyboard;
 use crate::psram::PioPsram;
 use crate::sdcard::{SdCardStorage, SdRimeSource};
 use crate::server_pool::{
-    MAX_CONCURRENT_SERVERS, ServerPool, WorkerCmd, profile_server_id, server_worker_task,
+    HistoryItem, MAX_CONCURRENT_SERVERS, RpcReply, ServerPool, WorkerCmd, server_worker_task,
 };
 
 #[unsafe(link_section = ".start_block")]
@@ -205,6 +206,14 @@ impl HwCtx<'_> {
             .unwrap_or_default()
     }
 
+    async fn poll_key(&mut self) -> Option<Key> {
+        let key = keyboard::try_poll_key();
+        if key.is_some() {
+            self.mark_active().await;
+        }
+        key
+    }
+
     /// Marks user/network activity and wakes CYW43439 back to `Performance` if sleeping.
     async fn mark_active(&mut self) {
         self.last_activity = Instant::now();
@@ -256,13 +265,11 @@ impl<'a, 'b> PlatformHal for OfflineConfigHal<'a, 'b> {
     }
 
     async fn poll_key(&mut self) -> Option<Key> {
-        if let Some(k) = keyboard::try_poll_key() {
-            self.hw.mark_active().await;
-            Some(k)
-        } else {
-            Timer::after(Duration::from_millis(10)).await;
-            None
-        }
+        self.hw.poll_key().await
+    }
+
+    async fn idle(&mut self) {
+        Timer::after(Duration::from_millis(10)).await;
     }
 
     async fn battery_pct(&mut self) -> Option<u8> {
@@ -354,6 +361,16 @@ impl<'a, 'b> PlatformHal for OfflineConfigHal<'a, 'b> {
 /// Room kept in the PSRAM queue for the next chunk, which is at most one WebSocket read.
 const LIVE_QUEUE_MIN_FREE: usize = 8 * 1024;
 
+/// History on its way from `ServerPool::history_ch` to PSRAM.
+#[derive(Default)]
+struct HistoryDownload {
+    generation: u8,
+    area: core::ops::Range<usize>,
+    len: usize,
+    /// Whether all of it came, once no more is coming.
+    ended: Option<bool>,
+}
+
 /// Multi-server RP2350 Embassy HAL routing `PicoRexApp` across up to 5 live worker slots.
 struct MultiServerHal<'a, 'b> {
     hw: &'a mut HwCtx<'b>,
@@ -364,6 +381,7 @@ struct MultiServerHal<'a, 'b> {
     live_queue: PsramQueue,
     /// The data stream closed after what is in `live_queue`.
     live_queue_closed: bool,
+    history: HistoryDownload,
     link_down_since: Option<Instant>,
 }
 
@@ -378,7 +396,7 @@ impl<'a, 'b> MultiServerHal<'a, 'b> {
             if let Some(prof) = cfg
                 .servers
                 .iter()
-                .find(|p| p.is_valid() && profile_server_id(p) == sid)
+                .find(|p| p.is_valid() && p.server_id() == sid)
             {
                 self.pool.update_label(&sid, prof.tree_label());
             } else {
@@ -386,95 +404,39 @@ impl<'a, 'b> MultiServerHal<'a, 'b> {
             }
         }
     }
-}
 
-impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
-    type Display = PicoCalcDisplay;
-    type Psram = SharedPsram;
-
-    fn display_mut(&mut self) -> &mut Self::Display {
-        self.hw.display
+    async fn rpc(&mut self, server_id: &str, method: &str, params: &Value) -> Result<RpcReply, ()> {
+        let cmd = WorkerCmd::Rpc {
+            method: method.to_string(),
+            payload: params.clone(),
+        };
+        self.call(server_id, cmd).await
     }
 
-    fn psram_mut(&mut self) -> &mut Self::Psram {
-        self.hw.psram
-    }
-
-    fn servers(&self) -> Vec<HalServerInfo> {
-        let mut out = Vec::new();
-        for (i, prof) in self.hw.cfg.servers.iter().enumerate() {
-            if !prof.is_valid() {
-                continue;
-            }
-            let sid = profile_server_id(prof);
-            let state = match self.pool.find_slot_by_id(&sid) {
-                Some(idx) => self.pool.slots[idx].status.borrow().conn_state.clone(),
-                None => ServerConnState::Disconnected,
-            };
-            out.push(HalServerInfo {
-                server_id: sid,
-                label: prof.tree_label(),
-                config_idx: Some(i),
-                state,
-            });
-        }
-        out
-    }
-
-    fn now_us(&self) -> u64 {
-        Instant::now().as_micros()
-    }
-
-    async fn poll_key(&mut self) -> Option<Key> {
-        let key = keyboard::try_poll_key();
-        if key.is_some() {
-            self.hw.mark_active().await;
-        }
-        key
-    }
-
-    async fn battery_pct(&mut self) -> Option<u8> {
-        keyboard::cached_battery_pct()
-    }
-
-    fn beep(&mut self) {
-        audio::trigger_beep();
-    }
-
-    fn notify_sound(&mut self) {
-        audio::trigger_notify();
-    }
-
-    async fn control_rpc_raw(
-        &mut self,
-        server_id: &str,
-        method: &str,
-        payload: &Value,
-    ) -> Result<Value, ()> {
+    /// Has the worker of `server_id` carry out `cmd`, which it answers on `rpc_resp`.
+    async fn call(&mut self, server_id: &str, cmd: WorkerCmd) -> Result<RpcReply, ()> {
         self.hw.mark_active().await;
-        let idx = self.pool.find_slot_by_id(server_id).ok_or(())?;
-        self.pool.touch_slot(idx);
-        let slot = &self.pool.slots[idx];
+        let pool = self.pool;
+        let idx = pool.find_slot_by_id(server_id).ok_or(())?;
+        pool.touch_slot(idx);
+        let slot = &pool.slots[idx];
         if slot.status.borrow().conn_state != ServerConnState::Connected {
             return Err(());
         }
         slot.rpc_resp.reset();
-        if with_timeout(
-            Duration::from_secs(2),
-            slot.cmd_ch.send(WorkerCmd::Rpc {
-                method: method.to_string(),
-                payload: payload.clone(),
-            }),
-        )
-        .await
-        .is_err()
-        {
+        if with_timeout(Duration::from_secs(2), slot.cmd_ch.send(cmd)).await.is_err() {
             return Err(());
         }
-        let deadline = Instant::now() + Duration::from_secs(14);
+        with_timeout(Duration::from_secs(14), self.store_output_until(slot.rpc_resp.wait()))
+            .await
+            .map_err(|_| ())?
+    }
+
+    /// Waits for `done` and keeps the terminal's output flowing meanwhile: over SSH it shares the
+    /// connection with what the app waits for, and the worker has little room for it.
+    async fn store_output_until<T>(&mut self, done: impl Future<Output = T>) -> T {
+        let mut done = core::pin::pin!(done);
         loop {
-            // Keep the terminal's output flowing meanwhile: over SSH it shares the connection
-            // with the response, and the worker has little room for it.
             let output = async {
                 match self.active_data_slot {
                     Some(data_idx)
@@ -486,102 +448,39 @@ impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
                     _ => core::future::pending().await,
                 }
             };
-            match with_deadline(deadline, select(slot.rpc_resp.wait(), output))
-                .await
-                .map_err(|_| ())?
-            {
-                Either::First(res) => return res,
-                Either::Second(DataPoll::Chunk(bytes)) => {
+            let history = self.pool.history_ch.receive();
+            match select3(done.as_mut(), output, history).await {
+                Either3::First(res) => return res,
+                Either3::Second(DataPoll::Chunk(bytes)) => {
                     self.live_queue.push(self.hw.psram, &bytes);
                 }
-                Either::Second(DataPoll::Closed) => self.live_queue_closed = true,
-                Either::Second(DataPoll::None | DataPoll::Lost) => {}
+                Either3::Second(DataPoll::Closed) => self.live_queue_closed = true,
+                Either3::Second(DataPoll::None | DataPoll::Lost) => {}
+                Either3::Third(item) => self.store_history(item),
             }
         }
     }
 
-    async fn poll_control_events(&mut self) -> Vec<String> {
-        let collect = || {
-            let mut out = Vec::new();
-            for slot in &self.pool.slots {
-                if slot.take_event_flag() {
-                    let sid = slot.status.borrow().server_id.clone();
-                    if !sid.is_empty() {
-                        out.push(sid);
-                    }
+    fn store_history(&mut self, item: HistoryItem) {
+        let download = &mut self.history;
+        match item {
+            _ if download.ended.is_some() => {}
+            HistoryItem::Text(generation, text) if generation == download.generation => {
+                let at = download.area.start + download.len;
+                if at + text.len() <= download.area.end && self.hw.psram.write(at, &text) {
+                    download.len += text.len();
+                } else {
+                    download.ended = Some(false);
                 }
             }
-            out
-        };
-
-        let first = collect();
-        if !first.is_empty() {
-            self.hw.mark_active().await;
-            return first;
-        }
-        Timer::after(Duration::from_millis(4)).await;
-        let second = collect();
-        if !second.is_empty() {
-            self.hw.mark_active().await;
-        } else {
-            self.hw.maybe_enter_power_save().await;
-        }
-        second
-    }
-
-    fn poll_notifications(&mut self) -> Vec<RexNotification> {
-        let mut out = Vec::new();
-        for slot in &self.pool.slots {
-            out.extend(slot.take_notifications());
-        }
-        out
-    }
-
-    async fn open_data_stream(&mut self, server_id: &str, ticket: &str) -> Result<(), ()> {
-        self.hw.mark_active().await;
-        self.close_data_stream().await;
-        let idx = self.pool.find_slot_by_id(server_id).ok_or(())?;
-        self.pool.touch_slot(idx);
-        let slot = &self.pool.slots[idx];
-        if slot.status.borrow().conn_state != ServerConnState::Connected {
-            return Err(());
-        }
-        slot.open_data_resp.reset();
-        slot.drain_data_channel();
-        if with_timeout(
-            Duration::from_secs(2),
-            slot.cmd_ch.send(WorkerCmd::OpenData {
-                ticket: ticket.to_string(),
-            }),
-        )
-        .await
-        .is_err()
-        {
-            return Err(());
-        }
-        let res = with_timeout(Duration::from_secs(20), slot.open_data_resp.wait())
-            .await
-            .map_err(|_| ())?;
-        if res.is_ok() {
-            self.active_data_slot = Some(idx);
-        }
-        res
-    }
-
-    async fn close_data_stream(&mut self) {
-        self.live_queue.clear();
-        self.live_queue_closed = false;
-        if let Some(idx) = self.active_data_slot.take() {
-            let slot = &self.pool.slots[idx];
-            slot.close_data_done.reset();
-            let _ = with_timeout(Duration::from_secs(1), slot.cmd_ch.send(WorkerCmd::CloseData))
-                .await;
-            let _ = with_timeout(Duration::from_secs(3), slot.close_data_done.wait()).await;
-            slot.drain_data_channel();
+            HistoryItem::End(generation, complete) if generation == download.generation => {
+                download.ended = Some(complete);
+            }
+            _ => {}
         }
     }
 
-    async fn poll_data_chunk(&mut self, wait: bool) -> Result<DataPoll, ()> {
+    async fn next_data_chunk(&mut self, wait: bool) -> Result<DataPoll, ()> {
         let Some(idx) = self.active_data_slot else {
             if wait {
                 Timer::after(Duration::from_millis(4)).await;
@@ -634,6 +533,218 @@ impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
             }
             Err(_) => Ok(DataPoll::None),
         }
+    }
+}
+
+impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
+    type Display = PicoCalcDisplay;
+    type Psram = SharedPsram;
+
+    fn display_mut(&mut self) -> &mut Self::Display {
+        self.hw.display
+    }
+
+    fn psram_mut(&mut self) -> &mut Self::Psram {
+        self.hw.psram
+    }
+
+    fn servers(&self) -> Vec<HalServerInfo> {
+        let mut out = Vec::new();
+        for (i, prof) in self.hw.cfg.servers.iter().enumerate() {
+            if !prof.is_valid() {
+                continue;
+            }
+            let sid = prof.server_id();
+            let state = match self.pool.find_slot_by_id(&sid) {
+                Some(idx) => self.pool.slots[idx].status.borrow().conn_state.clone(),
+                None => ServerConnState::Disconnected,
+            };
+            out.push(HalServerInfo {
+                server_id: sid,
+                label: prof.tree_label(),
+                config_idx: Some(i),
+                state,
+            });
+        }
+        out
+    }
+
+    fn now_us(&self) -> u64 {
+        Instant::now().as_micros()
+    }
+
+    async fn poll_key(&mut self) -> Option<Key> {
+        self.hw.poll_key().await
+    }
+
+    async fn idle(&mut self) {
+        Timer::after(Duration::from_millis(10)).await;
+    }
+
+    async fn battery_pct(&mut self) -> Option<u8> {
+        keyboard::cached_battery_pct()
+    }
+
+    fn beep(&mut self) {
+        audio::trigger_beep();
+    }
+
+    fn notify_sound(&mut self) {
+        audio::trigger_notify();
+    }
+
+    async fn control_rpc_raw(
+        &mut self,
+        server_id: &str,
+        method: &str,
+        payload: &Value,
+    ) -> Result<Value, ()> {
+        match self.rpc(server_id, method, payload).await? {
+            RpcReply::Value(value) => Ok(value),
+            RpcReply::Json(_) => Err(()),
+        }
+    }
+
+    async fn json_rpc(
+        &mut self,
+        server_id: &str,
+        method: &str,
+        params: &Value,
+    ) -> Result<Vec<u8>, ()> {
+        match self.rpc(server_id, method, params).await? {
+            RpcReply::Json(message) => Ok(message),
+            RpcReply::Value(_) => Err(()),
+        }
+    }
+
+    async fn poll_control_events(&mut self) -> Vec<String> {
+        let collect = || {
+            let mut out = Vec::new();
+            for slot in &self.pool.slots {
+                if slot.take_event_flag() {
+                    let sid = slot.status.borrow().server_id.clone();
+                    if !sid.is_empty() {
+                        out.push(sid);
+                    }
+                }
+            }
+            out
+        };
+
+        let first = collect();
+        if !first.is_empty() {
+            self.hw.mark_active().await;
+            return first;
+        }
+        Timer::after(Duration::from_millis(4)).await;
+        let second = collect();
+        if !second.is_empty() {
+            self.hw.mark_active().await;
+        } else {
+            self.hw.maybe_enter_power_save().await;
+        }
+        second
+    }
+
+    fn poll_notifications(&mut self) -> Vec<RexNotification> {
+        let mut out = Vec::new();
+        for slot in &self.pool.slots {
+            out.extend(slot.take_notifications());
+        }
+        out
+    }
+
+    async fn open_data_stream(&mut self, server_id: &str, request: &str) -> Result<(), ()> {
+        self.hw.mark_active().await;
+        self.close_data_stream().await;
+        let idx = self.pool.find_slot_by_id(server_id).ok_or(())?;
+        self.pool.touch_slot(idx);
+        let slot = &self.pool.slots[idx];
+        if slot.status.borrow().conn_state != ServerConnState::Connected {
+            return Err(());
+        }
+        slot.open_data_resp.reset();
+        slot.drain_data_channel();
+        if with_timeout(
+            Duration::from_secs(2),
+            slot.cmd_ch.send(WorkerCmd::OpenData {
+                request: request.to_string(),
+            }),
+        )
+        .await
+        .is_err()
+        {
+            return Err(());
+        }
+        let res = with_timeout(Duration::from_secs(20), slot.open_data_resp.wait())
+            .await
+            .map_err(|_| ())?;
+        if res.is_ok() {
+            self.active_data_slot = Some(idx);
+        }
+        res
+    }
+
+    async fn close_data_stream(&mut self) {
+        self.live_queue.clear();
+        self.live_queue_closed = false;
+        if let Some(idx) = self.active_data_slot.take() {
+            let slot = &self.pool.slots[idx];
+            slot.close_data_done.reset();
+            let _ = with_timeout(Duration::from_secs(1), slot.cmd_ch.send(WorkerCmd::CloseData))
+                .await;
+            let _ = with_timeout(Duration::from_secs(3), slot.close_data_done.wait()).await;
+            slot.drain_data_channel();
+        }
+    }
+
+    async fn write_data_stream(&mut self, input: &[u8]) -> Result<(), ()> {
+        self.hw.mark_active().await;
+        let slot = &self.pool.slots[self.active_data_slot.ok_or(())?];
+        let cmd = WorkerCmd::Write(input.to_vec());
+        with_timeout(Duration::from_secs(2), slot.cmd_ch.send(cmd)).await.map_err(|_| ())
+    }
+
+    async fn start_history(
+        &mut self,
+        server_id: &str,
+        request: &str,
+        area: core::ops::Range<usize>,
+    ) -> Result<(), ()> {
+        let generation = self.history.generation.wrapping_add(1);
+        self.history = HistoryDownload {
+            generation,
+            area,
+            len: 0,
+            ended: None,
+        };
+        let cmd = WorkerCmd::OpenHistory {
+            request: request.to_string(),
+            generation,
+        };
+        self.call(server_id, cmd).await.map(|_| ())
+    }
+
+    async fn poll_history(&mut self, wait: bool) -> HistoryPoll {
+        if wait && self.history.ended.is_none() {
+            self.store_output_until(Timer::after(Duration::from_millis(5))).await;
+        }
+        match self.history.ended {
+            None => HistoryPoll::Pending,
+            Some(true) => HistoryPoll::Done(self.history.len),
+            Some(false) => HistoryPoll::Failed,
+        }
+    }
+
+    async fn poll_data_chunk(&mut self, wait: bool) -> Result<DataPoll, ()> {
+        while let Ok(item) = self.pool.history_ch.try_receive() {
+            self.store_history(item);
+        }
+        let polled = self.next_data_chunk(wait).await;
+        if let Ok(DataPoll::Chunk(chunk)) = &polled {
+            self.pool.consume_live(chunk.len());
+        }
+        polled
     }
 
     async fn connect_server(&mut self, config_idx: usize) -> Result<(), String> {
@@ -1097,7 +1208,7 @@ async fn main(spawner: Spawner) {
         // 4. Connect primary server first (full CPU for fast SSH KEX), then launch other saved
         //    servers (up to MAX_CONCURRENT_SERVERS = 3) in the background as soon as it connects.
         let primary_label = primary_profile.tree_label();
-        let primary_sid = profile_server_id(&primary_profile);
+        let primary_sid = primary_profile.server_id();
         let ssh_key = sd_storage
             .as_ref()
             .map(|sd| sd.borrow_mut().load_ssh_key())
@@ -1164,7 +1275,7 @@ async fn main(spawner: Spawner) {
             if started >= MAX_CONCURRENT_SERVERS {
                 break;
             }
-            if !prof.is_valid() || profile_server_id(prof) == primary_sid {
+            if !prof.is_valid() || prof.server_id() == primary_sid {
                 continue;
             }
             pool.start_connect(prof.clone(), ssh_key.clone(), sd_mounted);
@@ -1191,6 +1302,7 @@ async fn main(spawner: Spawner) {
             active_data_slot: None,
             live_queue: PsramQueue::new(LIVE_DATA_PSRAM_AREA),
             live_queue_closed: false,
+            history: HistoryDownload::default(),
             link_down_since: None,
         };
 

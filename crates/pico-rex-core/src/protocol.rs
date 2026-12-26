@@ -366,6 +366,30 @@ fn truncate_summary(s: &str, max_chars: usize) -> String {
     out.trim().to_string()
 }
 
+/// What to tell the user about a program that reported its status with OSC 7501. Nothing unless
+/// it is done or needs them.
+pub fn status_summary(state: &str, kind: &str, title: &str, msg: &str) -> Option<String> {
+    if !matches!(state, "done" | "blocked" | "error") {
+        return None;
+    }
+    let (kind, title, msg) = (kind.trim(), title.trim(), msg.trim());
+    Some(if !msg.is_empty() {
+        truncate_summary(msg, 40)
+    } else if !title.is_empty() {
+        truncate_summary(title, 40)
+    } else {
+        String::from(match (state, kind) {
+            ("done", _) => "Done",
+            ("blocked", "permission") => "Permission",
+            ("blocked", "question") => "Question",
+            ("blocked", "auth") => "Auth",
+            ("blocked", _) => "Waiting",
+            ("error", _) => "Error",
+            _ => "Done",
+        })
+    })
+}
+
 /// Parses a `rex.control.v1` `ControlIncoming::Event.payload` for terminal completion /
 /// attention notifications (`desktop_notification` or `program_status_changed` with
 /// state `done`, `blocked`, or `error`).
@@ -415,40 +439,8 @@ pub fn parse_rex_notification(server_id: &str, event_payload: &Value) -> Option<
                 return None;
             }
             let rec = inner.get("record")?;
-            let state = rec.get("state").and_then(|v| v.as_str())?;
-            if !matches!(state, "done" | "blocked" | "error") {
-                return None;
-            }
-            let msg = rec
-                .get("msg")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            let title = rec
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            let kind = rec
-                .get("kind")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            if !msg.is_empty() {
-                truncate_summary(msg, 40)
-            } else if !title.is_empty() {
-                truncate_summary(title, 40)
-            } else {
-                String::from(match (state, kind) {
-                    ("done", _) => "Done",
-                    ("blocked", "permission") => "Permission",
-                    ("blocked", "question") => "Question",
-                    ("blocked", "auth") => "Auth",
-                    ("blocked", _) => "Waiting",
-                    ("error", _) => "Error",
-                    _ => "Done",
-                })
-            }
+            let text = |key| rec.get(key).and_then(|v| v.as_str()).unwrap_or("");
+            status_summary(text("state"), text("kind"), text("title"), text("msg"))?
         }
         _ => return None,
     };
@@ -729,6 +721,7 @@ pub struct SessionNode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowNode {
+    /// Empty where the server has no tabs: the panes then come right below the session.
     pub window_id: String,
     pub label: String,
     pub active: bool,
@@ -1333,7 +1326,11 @@ pub fn build_picker_rows(servers: &[ServerNode], collapsed_ids: &[String]) -> Ve
                 has_children: !session.windows.is_empty(),
                 collapsed: s_collapsed,
                 label: session.label.clone(),
-                badge: format!("{tab_count}t {pane_count}p"),
+                badge: if session.windows.iter().all(|w| w.window_id.is_empty()) {
+                    format!("{pane_count}p")
+                } else {
+                    format!("{tab_count}t {pane_count}p")
+                },
                 kind: PickerRowKind::Session {
                     server_id: srv.server_id.clone(),
                     session_id: session.session_id.clone(),
@@ -1350,7 +1347,7 @@ pub fn build_picker_rows(servers: &[ServerNode], collapsed_ids: &[String]) -> Ve
             for (wi, win) in session.windows.iter().enumerate() {
                 let w_last = wi + 1 == win_total;
                 let w_row_id = scoped_row_id(sid_prefix, &win.window_id);
-                let w_collapsed = collapsed_ids.iter().any(|c| c == &w_row_id);
+                let w_collapsed = collapsed_ids.contains(&w_row_id);
                 let w_has_children = win.layers.iter().any(|l| !l.blocks.is_empty());
                 let w_panes = win.pane_count();
                 let w_idx = out.len();
@@ -1359,22 +1356,25 @@ pub fn build_picker_rows(servers: &[ServerNode], collapsed_ids: &[String]) -> Ve
                 } else {
                     format!("{w_panes}p")
                 };
-                out.push(PickerRow {
-                    id: w_row_id,
-                    parent_idx: Some(s_idx),
-                    ancestor_cont: s_child_cont.clone(),
-                    depth: 2,
-                    is_last: w_last,
-                    has_children: w_has_children,
-                    collapsed: w_collapsed,
-                    label: win.label.clone(),
-                    badge: w_badge,
-                    kind: PickerRowKind::Tab {
-                        window_id: win.window_id.clone(),
-                        active: win.active,
-                        pane_count: w_panes,
-                    },
-                });
+                let has_tab_row = !win.window_id.is_empty();
+                if has_tab_row {
+                    out.push(PickerRow {
+                        id: w_row_id,
+                        parent_idx: Some(s_idx),
+                        ancestor_cont: s_child_cont.clone(),
+                        depth: 2,
+                        is_last: w_last,
+                        has_children: w_has_children,
+                        collapsed: w_collapsed,
+                        label: win.label.clone(),
+                        badge: w_badge,
+                        kind: PickerRowKind::Tab {
+                            window_id: win.window_id.clone(),
+                            active: win.active,
+                            pane_count: w_panes,
+                        },
+                    });
+                }
                 if w_collapsed {
                     continue;
                 }
@@ -1382,7 +1382,9 @@ pub fn build_picker_rows(servers: &[ServerNode], collapsed_ids: &[String]) -> Ve
                 let show_layer_nodes =
                     win.layers.len() > 1 || win.layers.iter().any(|l| l.kind != "tiled");
                 let mut w_child_cont = s_child_cont.clone();
-                w_child_cont.push(!w_last);
+                if has_tab_row {
+                    w_child_cont.push(!w_last);
+                }
                 let layer_total = win.layers.len();
 
                 for (li, layer) in win.layers.iter().enumerate() {
@@ -1412,8 +1414,10 @@ pub fn build_picker_rows(servers: &[ServerNode], collapsed_ids: &[String]) -> Ve
                         let mut next_cont = w_child_cont.clone();
                         next_cont.push(!l_last);
                         (l_idx, next_cont, 4usize)
-                    } else {
+                    } else if has_tab_row {
                         (w_idx, w_child_cont.clone(), 3usize)
+                    } else {
+                        (s_idx, w_child_cont.clone(), 2usize)
                     };
 
                     let mut visited = Vec::new();

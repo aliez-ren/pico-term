@@ -7,7 +7,6 @@
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
-use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
@@ -24,7 +23,7 @@ use serde_json::Value;
 use sunset_async::ChanInOut;
 
 use pico_rex_core::app::DataPoll;
-use pico_rex_core::config::RexServerProfile;
+use pico_rex_core::config::{RexServerProfile, ServerKind};
 use pico_rex_core::protocol::{
     CONTROL_PATH, CONTROL_SUBPROTOCOL, ControlIncoming, DATA_PATH, DATA_SUBPROTOCOL,
     RexNotification, ServerConnState, decode_control_incoming, decode_data_welcome,
@@ -32,7 +31,10 @@ use pico_rex_core::protocol::{
 };
 use pico_rex_core::ws::WsMessage;
 
-use crate::ssh::{DEFAULT_DIAL_STDIO_CMD, SshConfig, SshFailReason, SshTunnel, run_ssh_tunnel};
+use crate::herdr_client::serve_herdr_slot;
+use crate::ssh::{
+    DEFAULT_DIAL_STDIO_CMD, HC_CONNECT_CMD, SshConfig, SshFailReason, SshTunnel, run_ssh_tunnel,
+};
 use crate::ws_client::{NetError, WsClient, parse_ipv4_endpoint_with_default_port};
 
 /// Maximum simultaneous Rex server connections kept alive in RP2350 SRAM.
@@ -50,15 +52,9 @@ const STREAM_TCP_RX_BUF: usize = 8 * 1024;
 /// full: the app empties `data_ch` into it faster than output arrives.
 const MAX_PENDING_DATA: usize = 8 * 1024;
 
-/// Stable key identifying a server endpoint (preserved across alias edits & list reorders).
-pub fn profile_server_id(prof: &RexServerProfile) -> String {
-    format!(
-        "{}|{}|{}",
-        prof.host.trim(),
-        prof.user.trim(),
-        prof.pass
-    )
-}
+/// herdr-core sends at most 256 KiB of a stream that we did not say to have consumed. It hears of
+/// it in steps of this size.
+pub const LIVE_CREDIT_STEP: u32 = 32 * 1024;
 
 #[derive(Debug)]
 pub enum WorkerCmd {
@@ -72,10 +68,33 @@ pub enum WorkerCmd {
         method: String,
         payload: Value,
     },
+    /// See `PlatformHal::open_data_stream`.
     OpenData {
-        ticket: String,
+        request: String,
     },
     CloseData,
+    /// Input for the terminal stream (herdr-core only, like the next one).
+    Write(Vec<u8>),
+    /// Fetches history into `ServerPool::history_ch`, and answers on `rpc_resp`.
+    OpenHistory {
+        request: String,
+        generation: u8,
+    },
+}
+
+#[derive(Debug)]
+pub enum RpcReply {
+    Value(Value),
+    /// The whole message from herdr-core.
+    Json(Vec<u8>),
+}
+
+/// Part of the history that `WorkerCmd::OpenHistory` with this generation asked for.
+#[derive(Debug)]
+pub enum HistoryItem {
+    Text(u8, Vec<u8>),
+    /// Whether all of it came.
+    End(u8, bool),
 }
 
 #[derive(Clone)]
@@ -107,7 +126,7 @@ impl SlotStatus {
 
 pub struct ServerSlot {
     pub cmd_ch: Channel<NoopRawMutex, WorkerCmd, 4>,
-    pub rpc_resp: Signal<NoopRawMutex, Result<Value, ()>>,
+    pub rpc_resp: Signal<NoopRawMutex, Result<RpcReply, ()>>,
     pub open_data_resp: Signal<NoopRawMutex, Result<(), ()>>,
     pub close_data_done: Signal<NoopRawMutex, ()>,
     pub data_ch: Channel<NoopRawMutex, DataPoll, 6>,
@@ -144,12 +163,19 @@ impl ServerSlot {
     pub fn record_control_event(&self, payload: &Value) {
         let mut st = self.status.borrow_mut();
         st.has_event = true;
-        if let Some(notif) = parse_rex_notification(&st.server_id, payload) {
-            if st.notifications.len() >= 4 {
-                st.notifications.remove(0);
-            }
-            st.notifications.push(notif);
+        let notif = parse_rex_notification(&st.server_id, payload);
+        drop(st);
+        if let Some(notif) = notif {
+            self.push_notification(notif);
         }
+    }
+
+    pub fn push_notification(&self, notif: RexNotification) {
+        let mut st = self.status.borrow_mut();
+        if st.notifications.len() >= 4 {
+            st.notifications.remove(0);
+        }
+        st.notifications.push(notif);
     }
 
     pub fn take_notifications(&self) -> Vec<RexNotification> {
@@ -163,6 +189,11 @@ impl ServerSlot {
 
 pub struct ServerPool {
     pub slots: [ServerSlot; MAX_CONCURRENT_SERVERS],
+    pub history_ch: Channel<NoopRawMutex, HistoryItem, 4>,
+    /// Bytes of the open terminal stream that the app took and herdr-core does not know of yet.
+    pub live_consumed: Cell<u32>,
+    /// Set when they reach [`LIVE_CREDIT_STEP`].
+    pub live_credit: Signal<NoopRawMutex, ()>,
     use_counter: RefCell<u64>,
 }
 
@@ -170,7 +201,19 @@ impl ServerPool {
     pub const fn new() -> Self {
         Self {
             slots: [const { ServerSlot::new() }; MAX_CONCURRENT_SERVERS],
+            history_ch: Channel::new(),
+            live_consumed: Cell::new(0),
+            live_credit: Signal::new(),
             use_counter: RefCell::new(0),
+        }
+    }
+
+    /// Notes that the app took `bytes` of the open terminal stream.
+    pub fn consume_live(&self, bytes: usize) {
+        let consumed = self.live_consumed.get().saturating_add(bytes as u32);
+        self.live_consumed.set(consumed);
+        if consumed >= LIVE_CREDIT_STEP {
+            self.live_credit.signal(());
         }
     }
 
@@ -194,7 +237,7 @@ impl ServerPool {
         ssh_key: String,
         sd_mounted: bool,
     ) -> usize {
-        let sid = profile_server_id(&profile);
+        let sid = profile.server_id();
         let label = profile.tree_label();
         let seq = self.next_use_seq();
 
@@ -431,7 +474,7 @@ impl Write for OwnedTcpSocket {
 }
 
 /// Moves queued terminal output to the app while it has room.
-fn flush_pending_data(slot: &ServerSlot, pending_data: &mut VecDeque<DataPoll>) {
+pub fn flush_pending_data(slot: &ServerSlot, pending_data: &mut VecDeque<DataPoll>) {
     while let Some(item) = pending_data.pop_front() {
         if let Err(TrySendError::Full(item)) = slot.data_ch.try_send(item) {
             pending_data.push_front(item);
@@ -442,7 +485,7 @@ fn flush_pending_data(slot: &ServerSlot, pending_data: &mut VecDeque<DataPoll>) 
 
 /// Waits until [`flush_pending_data`] can move something. Unlike `data_ch.send(item)`, dropping
 /// this future in a `select` loses nothing.
-async fn pending_data_can_move(slot: &ServerSlot, pending_data: &VecDeque<DataPoll>) {
+pub async fn pending_data_can_move(slot: &ServerSlot, pending_data: &VecDeque<DataPoll>) {
     if pending_data.is_empty() {
         core::future::pending::<()>().await;
     }
@@ -829,13 +872,13 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
                 )
                 .await;
                 let lost = matches!(res, Err(RpcError::ControlLost));
-                slot.rpc_resp.signal(res.map_err(|_| ()));
+                slot.rpc_resp.signal(res.map(RpcReply::Value).map_err(|_| ()));
                 if lost {
                     close_active_data(&mut data_ws, opener, &mut pending_data).await;
                     return Err(SshFailReason::Detail(String::from("Control stream lost")));
                 }
             }
-            Step::Cmd(WorkerCmd::OpenData { ticket }) => {
+            Step::Cmd(WorkerCmd::OpenData { request: ticket }) => {
                 close_active_data(&mut data_ws, opener, &mut pending_data).await;
                 let res = open_data_stream_pumped(opener, &mut ctrl_ws, &ticket, slot).await;
                 match res {
@@ -853,6 +896,8 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
                 close_active_data(&mut data_ws, opener, &mut pending_data).await;
                 slot.close_data_done.signal(());
             }
+            Step::Cmd(WorkerCmd::Write(_)) => {}
+            Step::Cmd(WorkerCmd::OpenHistory { .. }) => slot.rpc_resp.signal(Err(())),
         }
     }
 }
@@ -887,10 +932,11 @@ pub async fn server_worker_task(
                 st.has_event = true;
                 continue;
             }
-            WorkerCmd::Rpc { .. } => {
+            WorkerCmd::Rpc { .. } | WorkerCmd::OpenHistory { .. } => {
                 slot.rpc_resp.signal(Err(()));
                 continue;
             }
+            WorkerCmd::Write(_) => continue,
             WorkerCmd::OpenData { .. } => {
                 slot.open_data_resp.signal(Err(()));
                 continue;
@@ -902,7 +948,10 @@ pub async fn server_worker_task(
         };
 
         let mut next_cmd_slot: Option<WorkerCmd> = None;
-        let run_res: Result<(), SshFailReason> = if let Some(ws_addr) = profile.ws_addr() {
+        let herdr_core = profile.kind == ServerKind::HerdrCore;
+        let run_res: Result<(), SshFailReason> = if herdr_core && profile.is_ws() {
+            Err(SshFailReason::Detail(String::from("herdr-core needs SSH, not ws://")))
+        } else if let Some(ws_addr) = profile.ws_addr() {
             let ws_target = String::from(ws_addr);
             match parse_ipv4_endpoint_with_default_port(&ws_target, 7297) {
                 Err(_) => Err(SshFailReason::Detail(String::from(
@@ -970,7 +1019,7 @@ pub async fn server_worker_task(
                                 pass: &profile.pass,
                                 key: &ssh_key,
                                 sd_mounted,
-                                cmd: DEFAULT_DIAL_STDIO_CMD,
+                                cmd: if herdr_core { HC_CONNECT_CMD } else { DEFAULT_DIAL_STDIO_CMD },
                             };
                             run_ssh_tunnel(
                                 stack,
@@ -988,6 +1037,11 @@ pub async fn server_worker_task(
                                         }
                                         Err(_) => return Err(SshFailReason::ChannelFailed),
                                     };
+                                    if herdr_core {
+                                        next_cmd_slot =
+                                            serve_herdr_slot(pool, slot, ctrl_io).await?;
+                                        return Ok(());
+                                    }
                                     let ctrl_ws = match WsClient::connect_stream(
                                         ctrl_io,
                                         "localhost",

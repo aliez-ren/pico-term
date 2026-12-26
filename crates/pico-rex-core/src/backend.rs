@@ -1,0 +1,140 @@
+//! What the app asks of a server, whichever kind it is.
+
+use alloc::vec::Vec;
+
+use pico_rex_vt::{Rgb, Terminal};
+
+use crate::app::PlatformHal;
+use crate::config::{ServerKind, ThemeMode};
+use crate::protocol::{PaneEntry, SessionNode};
+use crate::scrollback::PsramScrollback;
+use crate::{herdr, rex};
+
+/// Asks a server that just connected to report events.
+pub(crate) async fn bootstrap<H: PlatformHal>(hal: &mut H, server_id: &str) -> Result<(), ()> {
+    match ServerKind::of_server_id(server_id) {
+        ServerKind::Rex => rex::bootstrap(hal, server_id).await,
+        // The connection does that by itself.
+        ServerKind::HerdrCore => Ok(()),
+    }
+}
+
+/// Lists the server's sessions, down to their panes.
+pub(crate) async fn fetch_sessions<H: PlatformHal>(
+    hal: &mut H,
+    server_id: &str,
+) -> Result<Vec<SessionNode>, ()> {
+    match ServerKind::of_server_id(server_id) {
+        ServerKind::Rex => rex::fetch_sessions(hal, server_id).await,
+        ServerKind::HerdrCore => herdr::fetch_sessions(hal, server_id).await,
+    }
+}
+
+pub(crate) async fn create_shell_pane<H: PlatformHal>(
+    hal: &mut H,
+    server_id: &str,
+    theme: ThemeMode,
+) -> Result<PaneEntry, ()> {
+    match ServerKind::of_server_id(server_id) {
+        ServerKind::Rex => rex::create_shell_pane(hal, server_id).await,
+        ServerKind::HerdrCore => herdr::create_shell_pane(hal, server_id, theme).await,
+    }
+}
+
+/// Takes the pane over at our screen size and colors.
+pub(crate) async fn claim_pane<H: PlatformHal>(hal: &mut H, pane: &PaneEntry, theme: ThemeMode) {
+    match ServerKind::of_server_id(&pane.server_id) {
+        ServerKind::Rex => rex::claim_pane(hal, pane, theme).await,
+        // Opening the stream does.
+        ServerKind::HerdrCore => {}
+    }
+}
+
+/// Gives the pane back.
+pub(crate) async fn release_pane<H: PlatformHal>(hal: &mut H, pane: &PaneEntry) {
+    match ServerKind::of_server_id(&pane.server_id) {
+        ServerKind::Rex => rex::release_pane(hal, pane).await,
+        // Closing the stream did.
+        ServerKind::HerdrCore => {}
+    }
+}
+
+/// Opens the pane's output. Returns the terminal to write it to, or `None` if it starts with a
+/// snapshot to make one from.
+pub(crate) async fn open_stream<H: PlatformHal>(
+    hal: &mut H,
+    pane: &PaneEntry,
+    theme: ThemeMode,
+) -> Result<Option<Terminal>, ()> {
+    match ServerKind::of_server_id(&pane.server_id) {
+        ServerKind::Rex => rex::open_stream(hal, pane).await.map(|()| None),
+        ServerKind::HerdrCore => herdr::open_stream(hal, pane, theme).await.map(Some),
+    }
+}
+
+pub(crate) async fn write_input<H: PlatformHal>(
+    hal: &mut H,
+    pane: &PaneEntry,
+    input: &str,
+) -> Result<(), ()> {
+    match ServerKind::of_server_id(&pane.server_id) {
+        ServerKind::Rex => rex::write_input(hal, pane, input).await,
+        ServerKind::HerdrCore => hal.write_data_stream(input.as_bytes()).await,
+    }
+}
+
+/// Switches the other apps connected to the server to `theme`. Returns how many did.
+pub(crate) async fn switch_app_themes<H: PlatformHal>(
+    hal: &mut H,
+    server_id: &str,
+    theme: ThemeMode,
+) -> usize {
+    match ServerKind::of_server_id(server_id) {
+        ServerKind::Rex => rex::switch_app_themes(hal, server_id, theme).await,
+        ServerKind::HerdrCore => 0,
+    }
+}
+
+/// Returns whether the pane took the colors of `theme`.
+pub(crate) async fn set_pane_theme<H: PlatformHal>(
+    hal: &mut H,
+    server_id: &str,
+    session_id: &str,
+    block_id: &str,
+    theme: ThemeMode,
+) -> bool {
+    match ServerKind::of_server_id(server_id) {
+        ServerKind::Rex => rex::set_pane_theme(hal, server_id, session_id, block_id, theme).await,
+        // It takes them from whoever opens it.
+        ServerKind::HerdrCore => false,
+    }
+}
+
+/// Opens the pane's screen and history for browsing, at first with only the newest part.
+/// Returns `Ok(None)` if the program should get `PageUp` instead: it has the alternate screen
+/// (e.g. `vim`/`less`), or there is no history.
+pub(crate) async fn open_scrollback<H: PlatformHal>(
+    hal: &mut H,
+    pane: &PaneEntry,
+    default_colors: (Rgb, Rgb),
+    on_alternate_screen: bool,
+) -> Result<Option<PsramScrollback>, ()> {
+    match ServerKind::of_server_id(&pane.server_id) {
+        ServerKind::Rex => rex::open_scrollback(hal, pane, default_colors).await,
+        ServerKind::HerdrCore => {
+            herdr::open_scrollback(hal, pane, default_colors, on_alternate_screen).await
+        }
+    }
+}
+
+/// Fetches older history. Returns whether `sb` changed.
+pub(crate) async fn load_older_scrollback<H: PlatformHal>(
+    hal: &mut H,
+    pane: &PaneEntry,
+    sb: &mut PsramScrollback,
+) -> Result<bool, ()> {
+    match ServerKind::of_server_id(&pane.server_id) {
+        ServerKind::Rex => rex::load_older_scrollback(hal, pane, sb).await.map(|()| true),
+        ServerKind::HerdrCore => herdr::load_older_scrollback(hal, pane, sb).await,
+    }
+}

@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use pico_rex_vt::{Rgb, Terminal, VtError, memory_stats};
 use serde_json::Value;
 
+use crate::backend;
 use crate::config::{
     PicoConfig, ServerConfigAction, ServerConfigState, ThemeMode, WifiAp, WifiConfigAction,
     WifiConfigState,
@@ -18,20 +19,11 @@ use crate::config::{
 use crate::ime::{DictSource, ImeAction, PinyinIme};
 use crate::key::Key;
 use crate::protocol::{
-    BootstrapPayload, ClientPerformPayload, DATA_SUBPROTOCOL, DataConnectPayload,
-    DataConnectResponse, EmptyPayload, PaneEntry, PickerRowKind, RexNotification, ServerConnState,
-    SessionAttachPayload, SessionDisownBlockPayload, SessionNode, SessionOwnBlockPayload,
-    SwitchAppearanceArgs, TERMINAL_DATA_REF, TerminalBlobReadArgs, TerminalBlobReadPayload,
-    TerminalBlobReadResponse, TerminalBlockMeta, TerminalFormatArgs, TerminalFormatPayload,
-    TerminalFormatResponse, TerminalModesPayload, TerminalProcessPayload, TerminalResizeArgs,
-    TerminalResizePayload, TerminalSetThemeArgs, TerminalSetThemePayload, TerminalTitlePayload,
-    TerminalWriteArgs, TerminalWritePayload, TreePickerState, extract_panes_from_view,
-    format_pane_display_title, is_alternate_screen, parse_other_app_client_ids, parse_session_list,
-    parse_session_view, parse_terminal_process_resp, parse_terminal_title_resp,
-    refresh_window_titles, session_create_shell_payload,
+    PaneEntry, PickerRowKind, RexNotification, ServerConnState, TreePickerState,
 };
 use crate::psram::PsramStore;
 use crate::renderer::{CELL_H, CELL_W, DisplaySink, StripRenderer, TERM_COLS, TERM_ROWS};
+use crate::scrollback::{PsramScrollback, SCROLLBACK_PAGE_STEP};
 use crate::snapshot_stream::{SnapshotAssembler, SnapshotError, SnapshotEvent};
 
 /// Result of a non-blocking (or short-timeout) poll on `/api/data`.
@@ -41,6 +33,14 @@ pub enum DataPoll {
     /// There was no room for some output, so nothing more comes until the stream is opened again.
     Lost,
     Closed,
+}
+
+/// State of the history that [`PlatformHal::start_history`] asked for.
+pub enum HistoryPoll {
+    Pending,
+    /// This many bytes of text are in PSRAM.
+    Done(usize),
+    Failed,
 }
 
 /// Snapshot of one managed Rex server slot reported by the HAL to `PicoRexApp`.
@@ -85,6 +85,10 @@ pub trait PlatformHal {
     /// Polls the next keyboard input event (non-blocking).
     async fn poll_key(&mut self) -> Option<Key>;
 
+    /// Lets the keyboard and the network work while there is nothing to do on a page that does
+    /// not wait for anything else.
+    async fn idle(&mut self) {}
+
     /// Optional hardware battery percentage (RP2350 I2C returns `Some(pct)`).
     async fn battery_pct(&mut self) -> Option<u8> {
         None
@@ -114,8 +118,41 @@ pub trait PlatformHal {
     /// Returns the list of `server_id`s that need tree/session refresh.
     async fn poll_control_events(&mut self) -> Vec<String>;
 
-    /// Opens the `/api/data` binary stream on `server_id` using a single-use ticket and completes HELLO/WELCOME.
-    async fn open_data_stream(&mut self, server_id: &str, ticket: &str) -> Result<(), ()>;
+    /// Calls a JSON-RPC method of herdr-core and returns the message that answers it.
+    async fn json_rpc(
+        &mut self,
+        _server_id: &str,
+        _method: &str,
+        _params: &Value,
+    ) -> Result<Vec<u8>, ()> {
+        Err(())
+    }
+
+    /// Opens the terminal stream on `server_id`. `request` is the single-use ticket for the
+    /// `/api/data` stream of Rex, or the JSON parameters of herdr-core's `terminal.attach`.
+    async fn open_data_stream(&mut self, server_id: &str, request: &str) -> Result<(), ()>;
+
+    /// Sends input to the program on the terminal stream (herdr-core only).
+    async fn write_data_stream(&mut self, _input: &[u8]) -> Result<(), ()> {
+        Err(())
+    }
+
+    /// Starts to fetch history into `area` of the PSRAM, instead of any that was still coming.
+    /// `request` has the parameters of herdr-core's `terminal.attach`. The text is what
+    /// [`HistoryFilter`](crate::herdr::HistoryFilter) makes of the first paint.
+    async fn start_history(
+        &mut self,
+        _server_id: &str,
+        _request: &str,
+        _area: core::ops::Range<usize>,
+    ) -> Result<(), ()> {
+        Err(())
+    }
+
+    /// Returns whether all the history arrived, after a few milliseconds if `wait` is set.
+    async fn poll_history(&mut self, _wait: bool) -> HistoryPoll {
+        HistoryPoll::Failed
+    }
 
     /// Immediately closes the active `/api/data` stream (WS Close + socket/channel teardown).
     async fn close_data_stream(&mut self);
@@ -209,253 +246,18 @@ impl AppConfig {
 }
 
 /// Layout of PicoCalc's 8 MiB PSRAM:
-/// - `0x000000 .. 0x200000` (2 MiB): one oversized snapshot PAGE record while a pane opens
+/// - `0x000000 .. 0x200000` (2 MiB): one oversized snapshot PAGE record while a pane opens; for
+///   herdr-core, the upper half takes turns with the area for `PsramScrollback`
 /// - `0x200000 .. 0x300000` (1 MiB): live terminal output that arrives while an RPC is pending
 /// - `0x300000 .. 0x400000` (1 MiB): `PsramScrollback` (992 KiB server history text + 32 KiB line index)
 /// - `0x400000 .. 0x800000` (4 MiB): `PsramCachedDict` (TF-card Rime dictionary cache)
 const SNAPSHOT_PSRAM_AREA: core::ops::Range<usize> = 0..2 * 1024 * 1024;
 /// Queue area for [`PlatformHal`] implementations (see the layout above).
 pub const LIVE_DATA_PSRAM_AREA: core::ops::Range<usize> = 2 * 1024 * 1024..3 * 1024 * 1024;
-const SCROLLBACK_PSRAM_BASE: usize = 3 * 1024 * 1024;
-const SCROLLBACK_PSRAM_CAP: usize = 1024 * 1024 - SCROLLBACK_INDEX_BYTES;
-const SCROLLBACK_MAX_LINES: usize = 4096;
-/// One line index entry: little-endian `u32` text offset + `u32` byte length.
-const SCROLLBACK_INDEX_ENTRY: usize = 8;
-const SCROLLBACK_INDEX_BYTES: usize = SCROLLBACK_MAX_LINES * SCROLLBACK_INDEX_ENTRY;
-/// History text fetched at a time, going back from the newest line.
-const SCROLLBACK_SEGMENT_BYTES: usize = 8 * 1024;
-/// Limit for one response, measured as JSON: dense SGR text grows by ~1.4x.
-/// Decoding a response briefly needs ~3.5x this much heap.
-const SCROLLBACK_MAX_RESPONSE: usize = 12 * 1024;
 /// Longest pause between two frames of the live screen (usually as long as drawing took).
 const LIVE_DRAW_PAUSE_MAX_US: u64 = 100_000;
 
-const SCROLLBACK_PAGE_STEP: usize = (TERM_ROWS as usize) / 2;
-/// Lines above the visible ones that carry multi-line ANSI styles into the view.
-const SCROLLBACK_CONTEXT_LINES: usize = 4;
-/// Older lines are fetched in the background while fewer than this many remain above the view.
-const SCROLLBACK_LOOKAHEAD_LINES: usize = 4 * SCROLLBACK_PAGE_STEP;
-
 const SCROLLBACK_HINT: &str = "SCROLL ↑↓ PgUp/Dn Esc:Live";
-
-/// Scrollback text fetched on demand from Rex server (`com.superlogical.terminal.format` +
-/// `com.superlogical.terminal.blob_read`), newest part first: PageUp shows a screen after a few
-/// KiB however long the history is, and older text follows as the user scrolls towards it. Both
-/// the text and its line index live in PSRAM, so browsing costs no heap beyond the lines on screen.
-pub struct PsramScrollback {
-    base_addr: usize,
-    /// Server result to read older text from (`None` if the whole history came at once).
-    blob_id: Option<u64>,
-    /// Length of the history text on the server.
-    total: usize,
-    /// Text offset stored at `base_addr`. Older text does not fit and is never fetched.
-    window_start: usize,
-    /// Text from here to `total` is in PSRAM.
-    loaded_from: usize,
-    /// End of the newest line that is not indexed yet.
-    line_end: usize,
-    /// `scan_from .. line_end` holds no line break.
-    scan_from: usize,
-    /// Ring slot of the oldest indexed line.
-    first_line: usize,
-    /// Indexed lines (at most the newest `SCROLLBACK_MAX_LINES`).
-    line_count: usize,
-    /// All the lines that fit are indexed.
-    complete: bool,
-    /// The server stopped answering, so older text stays unavailable.
-    stalled: bool,
-    /// Home was pressed: keep loading, then show the oldest line.
-    to_oldest: bool,
-    /// Topmost visible line index (`0 ..= max_top`).
-    pub top_line: usize,
-    /// Default `(fg, bg)` of the live terminal.
-    default_colors: (Rgb, Rgb),
-}
-
-impl PsramScrollback {
-    fn new(base_addr: usize, total: usize, blob_id: Option<u64>, default_colors: (Rgb, Rgb)) -> Self {
-        Self {
-            base_addr,
-            blob_id,
-            total,
-            window_start: total.saturating_sub(SCROLLBACK_PSRAM_CAP),
-            loaded_from: total,
-            line_end: total,
-            scan_from: total,
-            first_line: 0,
-            line_count: 0,
-            complete: false,
-            stalled: false,
-            to_oldest: false,
-            top_line: 0,
-            default_colors,
-        }
-    }
-
-    fn text_addr(&self, offset: usize) -> usize {
-        self.base_addr + (offset - self.window_start)
-    }
-
-    fn index_addr(&self, line: usize) -> usize {
-        let slot = (self.first_line + line) % SCROLLBACK_MAX_LINES;
-        self.base_addr + SCROLLBACK_PSRAM_CAP + slot * SCROLLBACK_INDEX_ENTRY
-    }
-
-    /// Stores text that starts at `offset`, dropping what lies outside the window.
-    fn store_text<P: PsramStore>(&self, psram: &mut P, offset: usize, text: &[u8]) {
-        let n = text.len().min(self.total.saturating_sub(offset));
-        psram.write(self.text_addr(offset), &text[..n]);
-    }
-
-    /// Indexes the line `start .. end` in front of the others.
-    fn push_older_line<P: PsramStore>(&mut self, psram: &mut P, start: usize, mut end: usize) {
-        if end > start {
-            let mut last = [0u8; 1];
-            psram.read(self.text_addr(end - 1), &mut last);
-            if last[0] == b'\r' {
-                end -= 1;
-            }
-        }
-        // Skip the empty lines after the newest text.
-        if self.line_count == 0 && end == start {
-            return;
-        }
-        if self.line_count == SCROLLBACK_MAX_LINES {
-            self.complete = true;
-            return;
-        }
-        self.first_line = (self.first_line + SCROLLBACK_MAX_LINES - 1) % SCROLLBACK_MAX_LINES;
-        let mut entry = [0u8; SCROLLBACK_INDEX_ENTRY];
-        entry[..4].copy_from_slice(&((start - self.window_start) as u32).to_le_bytes());
-        entry[4..].copy_from_slice(&((end - start) as u32).to_le_bytes());
-        psram.write(self.index_addr(0), &entry);
-        self.line_count += 1;
-        // Keep showing the same text.
-        self.top_line += 1;
-    }
-
-    /// Indexes the lines in text just stored from `from` up to the previous `loaded_from`.
-    /// `oldest` tells that no older text will follow.
-    fn index_loaded<P: PsramStore>(&mut self, psram: &mut P, from: usize, oldest: bool) {
-        self.loaded_from = from;
-        let mut block = [0u8; 256];
-        while self.scan_from > from && !self.complete {
-            let n = block.len().min(self.scan_from - from);
-            let start = self.scan_from - n;
-            psram.read(self.text_addr(start), &mut block[..n]);
-            for i in (0..n).rev().filter(|&i| block[i] == b'\n') {
-                self.push_older_line(psram, start + i + 1, self.line_end);
-                self.line_end = start + i;
-            }
-            self.scan_from = start;
-        }
-        if oldest && !self.complete {
-            // A window that starts inside the text starts inside a line, too: leave that one out.
-            if self.window_start == 0 {
-                self.push_older_line(psram, 0, self.line_end);
-            }
-            self.complete = true;
-        }
-    }
-
-    /// Returns `(text offset, byte length)` of an indexed line.
-    fn line<P: PsramStore>(&self, psram: &mut P, line: usize) -> (usize, usize) {
-        let mut e = [0u8; SCROLLBACK_INDEX_ENTRY];
-        psram.read(self.index_addr(line), &mut e);
-        (
-            u32::from_le_bytes([e[0], e[1], e[2], e[3]]) as usize,
-            u32::from_le_bytes([e[4], e[5], e[6], e[7]]) as usize,
-        )
-    }
-
-    pub fn line_count(&self) -> usize {
-        self.line_count
-    }
-
-    pub fn max_top_line(&self) -> usize {
-        self.line_count.saturating_sub(TERM_ROWS as usize)
-    }
-
-    /// Whether older text should be fetched now.
-    fn wants_older(&self) -> bool {
-        !self.complete
-            && !self.stalled
-            && (self.to_oldest || self.top_line < SCROLLBACK_LOOKAHEAD_LINES)
-    }
-
-    /// Lines that will be available once everything is loaded, judging by the text so far.
-    fn estimated_line_count(&self) -> usize {
-        let loaded = self.total - self.loaded_from;
-        if self.complete || loaded == 0 {
-            return self.line_count;
-        }
-        let window = (self.total - self.window_start) as u64;
-        let lines = self.line_count as u64 * window / loaded as u64;
-        (lines as usize).clamp(self.line_count, SCROLLBACK_MAX_LINES)
-    }
-
-    fn position_label(&self) -> String {
-        let last = (self.top_line + TERM_ROWS as usize).min(self.line_count);
-        if self.complete {
-            format!("L{}-{}/{}", self.top_line + 1, last, self.line_count)
-        } else if self.to_oldest {
-            // Loading ends when either the line index or the text area is full.
-            let text = (self.total - self.loaded_from) * 100 / (self.total - self.window_start);
-            let lines = self.line_count * 100 / SCROLLBACK_MAX_LINES;
-            format!("Loading {}%", text.max(lines))
-        } else {
-            // Line numbers count from the oldest line, which is not known yet.
-            format!("-{}/{}+", self.line_count - last, self.line_count)
-        }
-    }
-
-    fn read_line_range<P: PsramStore>(
-        &self,
-        psram: &mut P,
-        start: usize,
-        end: usize,
-    ) -> Vec<String> {
-        let end = end.min(self.line_count);
-        let start = start.min(end);
-        let mut out = Vec::with_capacity(end - start);
-        let mut buf = Vec::new();
-        for line in start..end {
-            let (off, len) = self.line(psram, line);
-            // Allow up to 4 KiB per line so TrueColor ANSI SGR rows render untruncated.
-            let n = len.min(4096);
-            buf.resize(n, 0);
-            if n > 0 {
-                psram.read(self.base_addr + off, &mut buf);
-                out.push(String::from_utf8_lossy(&buf).into_owned());
-            } else {
-                out.push(String::new());
-            }
-        }
-        out
-    }
-
-    /// Reads the lines immediately preceding `top_line` to carry multi-line ANSI styles.
-    fn read_context_lines<P: PsramStore>(&self, psram: &mut P) -> Vec<String> {
-        let start = self.top_line.saturating_sub(SCROLLBACK_CONTEXT_LINES);
-        self.read_line_range(psram, start, self.top_line)
-    }
-
-    fn read_visible_lines<P: PsramStore>(&self, psram: &mut P) -> Vec<String> {
-        self.read_line_range(psram, self.top_line, self.top_line + TERM_ROWS as usize)
-    }
-}
-
-/// Counts the bytes of a cut-off character at the start of a server read.
-///
-/// If a read starts inside a multi-byte UTF-8 character, the server replaces each leftover
-/// continuation byte (1 source byte, at most 3) with a 3-byte U+FFFD.
-fn stray_utf8_bytes(chunk: &str) -> usize {
-    chunk
-        .chars()
-        .take(3)
-        .take_while(|&c| c == char::REPLACEMENT_CHARACTER)
-        .count()
-}
 
 enum AppMode {
     Picker {
@@ -545,120 +347,6 @@ impl<D: DictSource> PicoRexApp<D> {
     /// Reuses the app's single `StripRenderer` to draw the bottom status bar.
     pub fn draw_status_bar<S: DisplaySink>(&mut self, display: &mut S, left: &str, right: &str) {
         self.renderer.draw_status_bar(display, left, right);
-    }
-
-    async fn rpc<H: PlatformHal, P: serde::Serialize>(
-        hal: &mut H,
-        server_id: &str,
-        method: &str,
-        payload: &P,
-    ) -> Result<Value, ()> {
-        let val = serde_json::to_value(payload).map_err(|_| ())?;
-        hal.control_rpc_raw(server_id, method, &val).await
-    }
-
-    async fn fetch_sessions<H: PlatformHal>(
-        hal: &mut H,
-        server_id: &str,
-    ) -> Result<Vec<SessionNode>, ()> {
-        let resp = Self::rpc(hal, server_id, "session.list", &EmptyPayload {}).await?;
-        let summaries = parse_session_list(&resp);
-        let mut nodes = Vec::new();
-        for s in summaries {
-            if let Ok(view) = Self::rpc(
-                hal,
-                server_id,
-                "session.attach",
-                &SessionAttachPayload {
-                    session_id: &s.session_id,
-                },
-            )
-            .await
-            {
-                if let Some(mut node) = parse_session_view(&view) {
-                    Self::enrich_session_titles(hal, server_id, &mut node).await;
-                    nodes.push(node);
-                }
-            }
-        }
-        Ok(nodes)
-    }
-
-    /// Queries `com.superlogical.terminal.title` and `com.superlogical.terminal.process`
-    /// for each terminal block so Window/Tab and Pane rows display real titles (matching desktop Rex).
-    async fn enrich_session_titles<H: PlatformHal>(
-        hal: &mut H,
-        server_id: &str,
-        session: &mut SessionNode,
-    ) {
-        let sid = session.session_id.clone();
-        for win in &mut session.windows {
-            for layer in &mut win.layers {
-                for block in &mut layer.blocks {
-                    if !block.is_terminal {
-                        continue;
-                    }
-                    let mut meta = TerminalBlockMeta::default();
-                    if let Ok(val) = Self::rpc(
-                        hal,
-                        server_id,
-                        "com.superlogical.terminal.title",
-                        &TerminalTitlePayload {
-                            session_id: &sid,
-                            block_id: &block.block_id,
-                            args: EmptyPayload {},
-                        },
-                    )
-                    .await
-                    {
-                        parse_terminal_title_resp(&val, &mut meta);
-                    }
-                    if let Ok(val) = Self::rpc(
-                        hal,
-                        server_id,
-                        "com.superlogical.terminal.process",
-                        &TerminalProcessPayload {
-                            session_id: &sid,
-                            block_id: &block.block_id,
-                            args: EmptyPayload {},
-                        },
-                    )
-                    .await
-                    {
-                        parse_terminal_process_resp(&val, &mut meta);
-                    }
-                    block.title = format_pane_display_title(&block.title, &meta);
-                }
-            }
-        }
-        refresh_window_titles(session);
-    }
-
-    async fn create_shell_pane<H: PlatformHal>(
-        hal: &mut H,
-        server_id: &str,
-    ) -> Result<PaneEntry, ()> {
-        let created = Self::rpc(
-            hal,
-            server_id,
-            "session.create",
-            &session_create_shell_payload(),
-        )
-        .await?;
-        let session_id = created
-            .get("session_id")
-            .and_then(|v| v.as_str())
-            .ok_or(())?;
-        let view = Self::rpc(
-            hal,
-            server_id,
-            "session.attach",
-            &SessionAttachPayload { session_id },
-        )
-        .await?;
-        let mut new_panes = Vec::new();
-        extract_panes_from_view(server_id, &view, &mut new_panes);
-        new_panes.into_iter().next().ok_or(())
     }
 
     /// Immediately drops any active `Terminal`, `SnapshotAssembler`,
@@ -755,19 +443,8 @@ impl<D: DictSource> PicoRexApp<D> {
             {
                 continue;
             }
-            if Self::rpc(
-                hal,
-                &info.server_id,
-                "session.bootstrap",
-                &BootstrapPayload {
-                    event_scope: "session",
-                    attach_session_ids: None,
-                },
-            )
-            .await
-            .is_ok()
-            {
-                if let Ok(sessions) = Self::fetch_sessions(hal, &info.server_id).await {
+            if backend::bootstrap(hal, &info.server_id).await.is_ok() {
+                if let Ok(sessions) = backend::fetch_sessions(hal, &info.server_id).await {
                     self.bootstrapped_servers.push(info.server_id.clone());
                     self.tree.set_server_sessions(&info.server_id, sessions, None);
                     changed = true;
@@ -789,7 +466,7 @@ impl<D: DictSource> PicoRexApp<D> {
             .map(|s| s.server_id.clone())
             .collect();
         for sid in connected_ids {
-            if let Ok(sessions) = Self::fetch_sessions(hal, &sid).await {
+            if let Ok(sessions) = backend::fetch_sessions(hal, &sid).await {
                 self.tree.set_server_sessions(&sid, sessions, None);
             }
         }
@@ -834,16 +511,7 @@ impl<D: DictSource> PicoRexApp<D> {
         self.tree = TreePickerState::new();
         if let Some(leaving) = leaving {
             hal.close_data_stream().await;
-            let _ = Self::rpc(
-                hal,
-                &leaving.server_id,
-                "session.disown_block",
-                &SessionDisownBlockPayload {
-                    session_id: &leaving.session_id,
-                    block_ids: [&leaving.block_id],
-                },
-            )
-            .await;
+            backend::release_pane(hal, &leaving).await;
         }
     }
 
@@ -856,84 +524,31 @@ impl<D: DictSource> PicoRexApp<D> {
         self.renderer
             .draw_status_bar(hal.display_mut(), &open_msg, "Resize + Ticket");
 
-        // 1. Claim ownership first so Rex applies our resize immediately on the PTY.
-        let _ = Self::rpc(
-            hal,
-            &pane.server_id,
-            "session.own_block",
-            &SessionOwnBlockPayload {
-                session_id: &pane.session_id,
-                block_ids: [&pane.block_id],
-                mode: "take",
-            },
-        )
-        .await;
-
-        let _ = Self::rpc(
-            hal,
-            &pane.server_id,
-            "com.superlogical.terminal.resize",
-            &TerminalResizePayload {
-                session_id: &pane.session_id,
-                block_id: &pane.block_id,
-                args: TerminalResizeArgs {
-                    columns: TERM_COLS,
-                    rows: TERM_ROWS,
-                    cell_width_px: CELL_W as u16,
-                    cell_height_px: CELL_H as u16,
-                },
-            },
-        )
-        .await;
-
-        let _ = Self::rpc(
-            hal,
-            &pane.server_id,
-            "com.superlogical.terminal.set_theme",
-            &TerminalSetThemePayload {
-                session_id: &pane.session_id,
-                block_id: &pane.block_id,
-                args: TerminalSetThemeArgs::for_mode(self.theme),
-            },
-        )
-        .await;
-
+        backend::claim_pane(hal, &pane, self.theme).await;
         self.open_stream(hal, pane).await?;
         self.ime.clear();
         self.ime_bar_dirty = false;
         Ok(())
     }
 
-    /// Requests a one-time `/api/data` ticket and opens the binary stream, which starts with a
-    /// snapshot of the pane's screen.
+    /// Opens the pane's output, which starts with what is on its screen.
     async fn open_stream<H: PlatformHal>(&mut self, hal: &mut H, pane: PaneEntry) -> Result<(), ()> {
         self.release_terminal_resources();
-        let ticket_resp = Self::rpc(
-            hal,
-            &pane.server_id,
-            "data.connect",
-            &DataConnectPayload {
-                session_id: &pane.session_id,
-                block_id: &pane.block_id,
-                data_ref_id: TERMINAL_DATA_REF,
-                subprotocol: DATA_SUBPROTOCOL,
-            },
-        )
-        .await?;
-        let parsed: DataConnectResponse = serde_json::from_value(ticket_resp).map_err(|_| ())?;
-        hal.open_data_stream(&pane.server_id, &parsed.ticket).await?;
+        let term = backend::open_stream(hal, &pane, self.theme).await?;
 
         let open_msg = format!("Opening {}/{}...", pane.session_label, pane.title);
         self.renderer
             .draw_status_bar(hal.display_mut(), &open_msg, "Loading snap...");
         self.mode = AppMode::Terminal {
             pane,
-            assembler: Some(SnapshotAssembler::new(
-                self.cfg.max_snapshot_bytes,
-                self.cfg.max_history_pages,
-                SNAPSHOT_PSRAM_AREA,
-            )),
-            term: None,
+            assembler: term.is_none().then(|| {
+                SnapshotAssembler::new(
+                    self.cfg.max_snapshot_bytes,
+                    self.cfg.max_history_pages,
+                    SNAPSHOT_PSRAM_AREA,
+                )
+            }),
+            term,
             scrollback: None,
             loading_idle_ticks: 0,
             sync_skipped_bytes: 0,
@@ -954,16 +569,7 @@ impl<D: DictSource> PicoRexApp<D> {
         self.ime.clear();
         self.ime_bar_dirty = false;
         hal.close_data_stream().await;
-        let _ = Self::rpc(
-            hal,
-            &leaving_pane.server_id,
-            "session.disown_block",
-            &SessionDisownBlockPayload {
-                session_id: &leaving_pane.session_id,
-                block_ids: [&leaving_pane.block_id],
-            },
-        )
-        .await;
+        backend::release_pane(hal, &leaving_pane).await;
 
         self.mode = AppMode::Picker {
             status: status.to_string(),
@@ -974,7 +580,7 @@ impl<D: DictSource> PicoRexApp<D> {
             None
         };
         let _ = self.sync_servers_and_bootstrap(hal, None).await;
-        if let Ok(sessions) = Self::fetch_sessions(hal, &leaving_pane.server_id).await {
+        if let Ok(sessions) = backend::fetch_sessions(hal, &leaving_pane.server_id).await {
             self.tree
                 .set_server_sessions(&leaving_pane.server_id, sessions, prefer);
         }
@@ -1128,51 +734,16 @@ impl<D: DictSource> PicoRexApp<D> {
             }
         }
 
-        let theme_args = TerminalSetThemeArgs::for_mode(next);
         let mut synced_apps = 0usize;
         let mut synced_panes = 0usize;
 
         for sid in &server_ids {
-            if let Ok(clients_val) = Self::rpc(hal, sid, "client.list", &EmptyPayload {}).await {
-                for cid in parse_other_app_client_ids(&clients_val) {
-                    if Self::rpc(
-                        hal,
-                        sid,
-                        "client.perform",
-                        &ClientPerformPayload {
-                            client_id: &cid,
-                            action: "client.appearance.switch_mode",
-                            args: SwitchAppearanceArgs {
-                                mode: next.as_scheme(),
-                            },
-                            timeout_ms: 1500,
-                        },
-                    )
-                    .await
-                    .is_ok()
-                    {
-                        synced_apps += 1;
-                    }
-                }
-            }
+            synced_apps += backend::switch_app_themes(hal, sid, next).await;
         }
 
         for (sid, sess_id, block_id) in &blocks {
-            if Self::rpc(
-                hal,
-                sid,
-                "com.superlogical.terminal.set_theme",
-                &TerminalSetThemePayload {
-                    session_id: sess_id,
-                    block_id,
-                    args: theme_args,
-                },
-            )
-            .await
-            .is_ok()
-            {
-                synced_panes += 1;
-            }
+            synced_panes +=
+                backend::set_pane_theme(hal, sid, sess_id, block_id, next).await as usize;
         }
 
         let done_msg = if synced_apps > 0 {
@@ -1238,7 +809,7 @@ impl<D: DictSource> PicoRexApp<D> {
         if !events.is_empty() || self.tree.pane_for_hotkey(f_num).is_none() {
             let _ = self.sync_servers_and_bootstrap(hal, None).await;
             for sid in events {
-                if let Ok(sessions) = Self::fetch_sessions(hal, &sid).await {
+                if let Ok(sessions) = backend::fetch_sessions(hal, &sid).await {
                     self.tree.set_server_sessions(
                         &sid,
                         sessions,
@@ -1268,16 +839,7 @@ impl<D: DictSource> PicoRexApp<D> {
         self.ime.clear();
         self.ime_bar_dirty = false;
         hal.close_data_stream().await;
-        let _ = Self::rpc(
-            hal,
-            &current_pane.server_id,
-            "session.disown_block",
-            &SessionDisownBlockPayload {
-                session_id: &current_pane.session_id,
-                block_ids: [&current_pane.block_id],
-            },
-        )
-        .await;
+        backend::release_pane(hal, current_pane).await;
 
         let target_row_id = TreePickerState::pane_row_id(&target.server_id, &target.block_id);
         self.tree.rebuild_rows(Some(&target_row_id));
@@ -1288,7 +850,7 @@ impl<D: DictSource> PicoRexApp<D> {
             self.mode = AppMode::Picker {
                 status: String::from("Target pane closed"),
             };
-            if let Ok(sessions) = Self::fetch_sessions(hal, &target.server_id).await {
+            if let Ok(sessions) = backend::fetch_sessions(hal, &target.server_id).await {
                 self.tree
                     .set_server_sessions(&target.server_id, sessions, None);
             }
@@ -1384,7 +946,7 @@ impl<D: DictSource> PicoRexApp<D> {
                     }
                 }
             }
-            WifiConfigAction::None | WifiConfigAction::Redraw => {}
+            WifiConfigAction::None | WifiConfigAction::Redraw => hal.idle().await,
         }
 
         if self.need_full_redraw {
@@ -1530,7 +1092,7 @@ impl<D: DictSource> PicoRexApp<D> {
                     }
                 }
             }
-            ServerConfigAction::None | ServerConfigAction::Redraw => {}
+            ServerConfigAction::None | ServerConfigAction::Redraw => hal.idle().await,
         }
 
         if self.need_full_redraw {
@@ -1603,8 +1165,8 @@ impl<D: DictSource> PicoRexApp<D> {
                 }
                 Key::Char('n') | Key::Char('N') => {
                     if let Some(sid) = self.tree.selected_server_id().map(ToString::to_string) {
-                        if let Ok(pane) = Self::create_shell_pane(hal, &sid).await {
-                            if let Ok(sessions) = Self::fetch_sessions(hal, &sid).await {
+                        if let Ok(pane) = backend::create_shell_pane(hal, &sid, self.theme).await {
+                            if let Ok(sessions) = backend::fetch_sessions(hal, &sid).await {
                                 self.tree.set_server_sessions(
                                     &sid,
                                     sessions,
@@ -1648,8 +1210,8 @@ impl<D: DictSource> PicoRexApp<D> {
                         self.need_full_redraw = true;
                     }
                     Some(PickerRowKind::NewShell { server_id }) => {
-                        if let Ok(pane) = Self::create_shell_pane(hal, &server_id).await {
-                            if let Ok(sessions) = Self::fetch_sessions(hal, &server_id).await {
+                        if let Ok(pane) = backend::create_shell_pane(hal, &server_id, self.theme).await {
+                            if let Ok(sessions) = backend::fetch_sessions(hal, &server_id).await {
                                 self.tree.set_server_sessions(
                                     &server_id,
                                     sessions,
@@ -1727,7 +1289,7 @@ impl<D: DictSource> PicoRexApp<D> {
         }
         for sid in event_servers {
             if self.bootstrapped_servers.iter().any(|b| b == &sid) {
-                if let Ok(sessions) = Self::fetch_sessions(hal, &sid).await {
+                if let Ok(sessions) = backend::fetch_sessions(hal, &sid).await {
                     self.tree.set_server_sessions(&sid, sessions, None);
                     self.last_battery = hal.battery_pct().await;
                     self.prune_stale_notice();
@@ -1748,131 +1310,15 @@ impl<D: DictSource> PicoRexApp<D> {
         true
     }
 
-    /// Opens the pane's screen + scrollback for browsing: asks Rex server to format it, then
-    /// fetches only the newest part (see [`PsramScrollback`]).
-    /// Returns `Ok(None)` if the terminal is in alternate screen (e.g. `vim`/`less`) or has no
-    /// history, signaling that `PageUp` should pass through to the remote program instead.
-    async fn open_scrollback<H: PlatformHal>(
-        &mut self,
-        hal: &mut H,
-        pane: &PaneEntry,
-    ) -> Result<Option<PsramScrollback>, ()> {
-        if let Ok(modes) = Self::rpc(
-            hal,
-            &pane.server_id,
-            "com.superlogical.terminal.modes",
-            &TerminalModesPayload {
-                session_id: &pane.session_id,
-                block_id: &pane.block_id,
-                args: EmptyPayload {},
-            },
-        )
-        .await
-        {
-            if is_alternate_screen(&modes) {
-                return Ok(None);
+    /// Default `(foreground, background)` of the pane's terminal, and whether it shows the
+    /// alternate screen.
+    fn live_screen(&self) -> ((Rgb, Rgb), bool) {
+        match &self.mode {
+            AppMode::Terminal { term: Some(term), .. } => {
+                (term.default_colors(), term.on_alternate_screen())
             }
+            _ => ((Rgb::WHITE, Rgb::BLACK), false),
         }
-        if hal.psram_mut().capacity()
-            < SCROLLBACK_PSRAM_BASE + SCROLLBACK_PSRAM_CAP + SCROLLBACK_INDEX_BYTES
-        {
-            return Err(());
-        }
-
-        let default_colors = match &self.mode {
-            AppMode::Terminal { term: Some(term), .. } => term.default_colors(),
-            _ => (Rgb::WHITE, Rgb::BLACK),
-        };
-
-        // Reads go back from the end, so ask for little of the beginning.
-        let fmt_val = Self::rpc(
-            hal,
-            &pane.server_id,
-            "com.superlogical.terminal.format",
-            &TerminalFormatPayload {
-                session_id: &pane.session_id,
-                block_id: &pane.block_id,
-                args: TerminalFormatArgs {
-                    format: "vt",
-                    max_bytes: 512,
-                    trim: true,
-                },
-            },
-        )
-        .await?;
-        let fmt: TerminalFormatResponse = serde_json::from_value(fmt_val).map_err(|_| ())?;
-
-        let mut sb;
-        if fmt.id.is_some() {
-            let total = fmt.total.ok_or(())?;
-            sb = PsramScrollback::new(SCROLLBACK_PSRAM_BASE, total, fmt.id, default_colors);
-            let first_view = TERM_ROWS as usize + SCROLLBACK_PAGE_STEP + SCROLLBACK_CONTEXT_LINES;
-            while !sb.complete && sb.line_count() < first_view {
-                Self::load_older_scrollback(hal, pane, &mut sb).await?;
-            }
-        } else {
-            let text = fmt.content.as_bytes();
-            sb = PsramScrollback::new(SCROLLBACK_PSRAM_BASE, text.len(), None, default_colors);
-            sb.store_text(hal.psram_mut(), 0, text);
-            sb.index_loaded(hal.psram_mut(), 0, true);
-        }
-        if sb.line_count() <= TERM_ROWS as usize {
-            return Ok(None);
-        }
-        sb.top_line = sb.max_top_line().saturating_sub(SCROLLBACK_PAGE_STEP);
-        Ok(Some(sb))
-    }
-
-    /// Fetches the segment of history text just before what `sb` already holds.
-    async fn load_older_scrollback<H: PlatformHal>(
-        hal: &mut H,
-        pane: &PaneEntry,
-        sb: &mut PsramScrollback,
-    ) -> Result<(), ()> {
-        let id = sb.blob_id.ok_or(())?;
-        let end = sb.loaded_from;
-        let mut from = end
-            .saturating_sub(SCROLLBACK_SEGMENT_BYTES)
-            .max(sb.window_start);
-        let oldest = from == sb.window_start;
-        let mut offset = from;
-        let mut first_read = true;
-        while offset < end {
-            let val = Self::rpc(
-                hal,
-                &pane.server_id,
-                "com.superlogical.terminal.blob_read",
-                &TerminalBlobReadPayload {
-                    session_id: &pane.session_id,
-                    block_id: &pane.block_id,
-                    args: TerminalBlobReadArgs {
-                        id,
-                        offset,
-                        // Enough for the rest of the segment in one read unless it is mostly
-                        // control characters. Reading past `end` only repeats known text.
-                        max_bytes: ((end - offset) * 2).clamp(256, SCROLLBACK_MAX_RESPONSE) as u32,
-                    },
-                },
-            )
-            .await?;
-            let resp: TerminalBlobReadResponse = serde_json::from_value(val).map_err(|_| ())?;
-            if resp.data.is_empty() {
-                return Err(());
-            }
-            let mut text = resp.data.as_str();
-            if first_read && from > 0 {
-                // Leave a character that starts before `from` to the next, older segment.
-                let stray = stray_utf8_bytes(text);
-                text = &text[stray * char::REPLACEMENT_CHARACTER.len_utf8()..];
-                from += stray;
-                offset += stray;
-            }
-            first_read = false;
-            sb.store_text(hal.psram_mut(), offset, text.as_bytes());
-            offset += text.len();
-        }
-        sb.index_loaded(hal.psram_mut(), from, oldest);
-        Ok(())
     }
 
     /// Fetches one more segment of older history if the user is getting close to it.
@@ -1887,8 +1333,10 @@ impl<D: DictSource> PicoRexApp<D> {
         if !sb.wants_older() {
             return;
         }
-        if Self::load_older_scrollback(hal, pane, sb).await.is_err() {
-            sb.stalled = true;
+        match backend::load_older_scrollback(hal, pane, sb).await {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(()) => sb.stalled = true,
         }
         if sb.to_oldest {
             sb.top_line = 0;
@@ -2014,7 +1462,8 @@ impl<D: DictSource> PicoRexApp<D> {
 
             // PageUp outside IME composition enters PSRAM scrollback (primary screen only)
             if key == Key::PageUp && !self.ime.is_composing() {
-                match self.open_scrollback(hal, &pane_clone).await {
+                let (colors, alternate) = self.live_screen();
+                match backend::open_scrollback(hal, &pane_clone, colors, alternate).await {
                     Ok(Some(sb)) => {
                         if let AppMode::Terminal { scrollback, .. } = &mut self.mode {
                             *scrollback = Some(sb);
@@ -2049,18 +1498,7 @@ impl<D: DictSource> PicoRexApp<D> {
                 }
             };
             if let Some(seq) = to_send {
-                if Self::rpc(
-                    hal,
-                    &pane_clone.server_id,
-                    "com.superlogical.terminal.write",
-                    &TerminalWritePayload {
-                        session_id: &pane_clone.session_id,
-                        block_id: &pane_clone.block_id,
-                        args: TerminalWriteArgs { data: &seq },
-                    },
-                )
-                .await
-                .is_err()
+                if backend::write_input(hal, &pane_clone, &seq).await.is_err()
                 {
                     return self
                         .leave_pane(hal, pane_clone, "Server disconnected", false)
@@ -2299,6 +1737,9 @@ pub mod tests {
     use super::*;
     use crate::psram::PICOCALC_PSRAM_BYTES;
     use crate::renderer::STATUS_BAR_Y;
+    use crate::scrollback::{
+        SCROLLBACK_MAX_LINES, SCROLLBACK_PSRAM_BASE, SCROLLBACK_PSRAM_CAP, SCROLLBACK_SEGMENT_BYTES,
+    };
     use crate::selftest::{Board, BoardPsram};
     use alloc::collections::VecDeque;
     use core::fmt::Write;
@@ -2311,6 +1752,11 @@ pub mod tests {
         output_bursts_are_drawn_in_few_frames_and_up_to_the_end,
         lost_output_is_replaced_by_a_snapshot,
         heap_stays_within_budget,
+        config_pages_let_other_tasks_run,
+        herdr_core_terminals_are_listed_by_machine,
+        herdr_core_pane_shows_output_and_takes_input,
+        herdr_core_history_grows_behind_the_view,
+        herdr_core_pane_stays_within_heap_budget,
     ];
 
     /// Keeps a hash of each strip's pixels, at its `y`. Each strip takes 1 ms.
@@ -2423,6 +1869,23 @@ pub mod tests {
         snapshot_after_loss: Option<Vec<u8>>,
         /// `(requested offset, starts on a character boundary)` per `blob_read`.
         reads: Vec<(usize, bool)>,
+        keys: VecDeque<Key>,
+        idles: usize,
+        herdr: FakeHerdr,
+    }
+
+    #[derive(Default)]
+    struct FakeHerdr {
+        terminals: &'static str,
+        /// Parameters of the streams opened.
+        attached: Vec<Value>,
+        input: Vec<u8>,
+        /// Lines of the history and the screen together.
+        lines: usize,
+        /// Lines of history in each paint asked for.
+        history_reads: Vec<u64>,
+        /// Length of the last one in PSRAM, and how often to ask before it is there.
+        history: (usize, usize),
     }
 
     impl BlobHal {
@@ -2453,7 +1916,67 @@ pub mod tests {
             self.display.clock_us
         }
         async fn poll_key(&mut self) -> Option<Key> {
-            None
+            self.keys.pop_front()
+        }
+        async fn idle(&mut self) {
+            self.idles += 1;
+        }
+        async fn json_rpc(
+            &mut self,
+            _server_id: &str,
+            method: &str,
+            _params: &Value,
+        ) -> Result<Vec<u8>, ()> {
+            assert_eq!(method, "terminal.list");
+            Ok(format!(r#"{{"id":1,"result":{}}}"#, self.herdr.terminals).into_bytes())
+        }
+        async fn write_data_stream(&mut self, input: &[u8]) -> Result<(), ()> {
+            self.herdr.input.extend_from_slice(input);
+            Ok(())
+        }
+        async fn start_history(
+            &mut self,
+            _server_id: &str,
+            request: &str,
+            area: core::ops::Range<usize>,
+        ) -> Result<(), ()> {
+            let request: Value = serde_json::from_str(request).unwrap();
+            assert_eq!(request["observe"], true);
+            let wanted = request["history"].as_u64().unwrap();
+            self.herdr.history_reads.push(wanted);
+            let screen = self.herdr.lines.saturating_sub(TERM_ROWS as usize);
+            let first = screen.saturating_sub(wanted as usize);
+            let mut filter = crate::herdr::HistoryFilter::default();
+            let mut len = 0;
+            let mut send = |piece: &str| {
+                let (text, ended) = filter.push(piece.as_bytes());
+                assert!(len + text.len() <= area.len());
+                assert!(self.psram.write(area.start + len, &text));
+                len += text.len();
+                ended
+            };
+            send("\x18\x1b[!p\x1b[H\x1b[2J");
+            for i in first..self.herdr.lines {
+                if i == screen && first < screen {
+                    send("\x1b[0m\r");
+                    send(&"\n".repeat(TERM_ROWS as usize + 1));
+                    send("\x1b[H\x1b[2J");
+                } else if i > first {
+                    send("\r\n");
+                }
+                send(&herdr_line(i));
+            }
+            assert!(send("\x1b[39;9H\x1b[?9001l"));
+            self.herdr.history = (len, 3);
+            Ok(())
+        }
+        async fn poll_history(&mut self, _wait: bool) -> HistoryPoll {
+            let (len, pending) = &mut self.herdr.history;
+            if *pending > 0 {
+                *pending -= 1;
+                return HistoryPoll::Pending;
+            }
+            HistoryPoll::Done(*len)
         }
         async fn control_rpc_raw(
             &mut self,
@@ -2482,7 +2005,11 @@ pub mod tests {
         async fn poll_control_events(&mut self) -> Vec<String> {
             Vec::new()
         }
-        async fn open_data_stream(&mut self, _server_id: &str, _ticket: &str) -> Result<(), ()> {
+        async fn open_data_stream(&mut self, server_id: &str, request: &str) -> Result<(), ()> {
+            if server_id == HERDR {
+                self.herdr.attached.push(serde_json::from_str(request).unwrap());
+                return Ok(());
+            }
             self.output = [self.snapshot_after_loss.take().ok_or(())?].into();
             Ok(())
         }
@@ -2527,6 +2054,32 @@ pub mod tests {
         }
     }
 
+    /// Id of a herdr-core server.
+    const HERDR: &str = "herdr-core|10.0.0.5|me|";
+
+    /// Line `i` of what the program on a herdr-core server wrote.
+    fn herdr_line(i: usize) -> String {
+        format!("\x1b[38;5;{}mline {i}\x1b[0m", i % 256)
+    }
+
+    fn herdr_pane() -> PaneEntry {
+        PaneEntry {
+            server_id: String::from(HERDR),
+            block_id: String::from("t7"),
+            ..test_pane()
+        }
+    }
+
+    fn row_text(app: &TestApp, y: u16) -> String {
+        let AppMode::Terminal { term: Some(term), .. } = &app.mode else {
+            panic!("no terminal");
+        };
+        let screen = term.screen();
+        let mut row = screen.row(y).unwrap();
+        let text: String = core::iter::from_fn(|| row.next_cell()).map(|cell| cell.ch).collect();
+        String::from(text.trim_end())
+    }
+
     fn test_app() -> TestApp {
         let ime = PinyinIme::new_builtin(crate::ime::UserDb::new(16));
         PicoRexApp::new(ime, AppConfig::default()).unwrap()
@@ -2544,21 +2097,29 @@ pub mod tests {
             output: VecDeque::new(),
             snapshot_after_loss: None,
             reads: Vec::new(),
+            keys: VecDeque::new(),
+            idles: 0,
+            herdr: FakeHerdr::default(),
         }
+    }
+
+    async fn open_history(hal: &mut BlobHal, app: &TestApp) -> Result<Option<PsramScrollback>, ()> {
+        let (colors, alternate) = app.live_screen();
+        backend::open_scrollback(hal, &test_pane(), colors, alternate).await
     }
 
     fn open(blob: Blob) -> (BlobHal, Option<PsramScrollback>) {
         let mut hal = test_hal(blob);
         hal.psram.write(SCROLLBACK_PSRAM_BASE - 4, b"LIVE");
         hal.psram.write(SCROLLBACK_PSRAM_BASE + 1024 * 1024, b"DICT");
-        let mut app = test_app();
-        let sb = block_on(app.open_scrollback(&mut hal, &test_pane())).unwrap();
+        let app = test_app();
+        let sb = block_on(open_history(&mut hal, &app)).unwrap();
         (hal, sb)
     }
 
     fn load_all(hal: &mut BlobHal, sb: &mut PsramScrollback) {
         while !sb.complete {
-            block_on(TestApp::load_older_scrollback(hal, &test_pane(), sb)).unwrap();
+            block_on(backend::load_older_scrollback(hal, &test_pane(), sb)).unwrap();
         }
         let mut guard = [0u8; 4];
         hal.psram.read(SCROLLBACK_PSRAM_BASE - 4, &mut guard);
@@ -2701,7 +2262,7 @@ pub mod tests {
         let history = || (0..200).map(|i| format!("line {i}\r\n"));
         let mut app = test_app();
         let mut hal = test_hal(blob(board, history()));
-        let sb = block_on(app.open_scrollback(&mut hal, &test_pane())).unwrap();
+        let sb = block_on(open_history(&mut hal, &app)).unwrap();
         assert!(sb.is_some());
         app.mode = AppMode::Terminal {
             pane: test_pane(),
@@ -2779,9 +2340,9 @@ pub mod tests {
         feed(&mut app, b"\x1b[?1049l");
         (0..60).for_each(|y| feed(&mut app, line(y).as_bytes()));
         let live = used();
-        let mut sb = block_on(app.open_scrollback(&mut hal, &test_pane())).unwrap().unwrap();
+        let mut sb = block_on(open_history(&mut hal, &app)).unwrap().unwrap();
         while !sb.complete {
-            block_on(TestApp::load_older_scrollback(&mut hal, &test_pane(), &mut sb)).unwrap();
+            block_on(backend::load_older_scrollback(&mut hal, &test_pane(), &mut sb)).unwrap();
         }
         let peak = used();
 
@@ -2789,5 +2350,165 @@ pub mod tests {
             peak <= PANE_HEAP_BUDGET,
             "{PANE_HEAP_BUDGET} bytes of heap allowed: {opened} opening a pane, {live} with output, {peak} with scrollback"
         );
+    }
+
+    /// The keyboard is read by another task, so a page that never waits gets no keys.
+    fn config_pages_let_other_tasks_run(board: &Board) {
+        let mut app = test_app();
+        let mut hal = test_hal(blob(board, [""]));
+        for key in [None, Some(Key::Down)] {
+            app.mode = AppMode::ServerConfig(ServerConfigState::new(PicoConfig::default(), "", false));
+            hal.keys.extend(key);
+            assert!(block_on(app.step(&mut hal)));
+            app.mode = AppMode::WifiConfig(WifiConfigState::new(PicoConfig::default(), "", false));
+            hal.keys.extend(key);
+            assert!(block_on(app.step(&mut hal)));
+        }
+        assert_eq!(hal.idles, 4);
+    }
+
+    fn herdr_core_terminals_are_listed_by_machine(board: &Board) {
+        let mut hal = test_hal(blob(board, [""]));
+        hal.herdr.terminals = r#"{"hidden_finished":2,"machines":[{"name":"rohan"}],"terminals":[
+            {"address":"t1","name":"build","title":"","cwd":"/","state":"live","foreground":null},
+            {"address":"t2","name":null,"title":"","cwd":"/","foreground":{"pid":1,"name":"zsh","argv":[],"cwd":"/Users/me/src"}},
+            {"address":"rohan/t1","title":"Fix it","cwd":"/home/me","foreground":{"name":"claude","cwd":"/home/me"}}
+        ]}"#;
+        let mut app = test_app();
+        let server = (String::from(HERDR), String::from("T"), Some(0), ServerConnState::Connected);
+        app.tree.sync_servers(alloc::vec![server], None);
+        let sessions = block_on(backend::fetch_sessions(&mut hal, HERDR)).unwrap();
+        app.tree.set_server_sessions(HERDR, sessions, None);
+        let rows: Vec<_> = app
+            .tree
+            .rows
+            .iter()
+            .map(|row| (row.depth, row.label.as_str(), row.badge.as_str()))
+            .collect();
+        assert_eq!(
+            rows[..6],
+            [
+                (0, "T", "2s 3p"),
+                (1, "local", "2p"),
+                (2, "build", "F2"),
+                (2, "zsh · ~/src", "F3"),
+                (1, "rohan", "1p"),
+                (2, "claude · Fix it", "F4"),
+            ]
+        );
+        assert_eq!(app.tree.pane_for_hotkey(4).unwrap().block_id, "rohan/t1");
+    }
+
+    fn herdr_core_pane_shows_output_and_takes_input(board: &Board) {
+        let mut app = test_app();
+        let mut hal = test_hal(blob(board, [""]));
+        block_on(app.open_pane(&mut hal, herdr_pane())).unwrap();
+        let attached = hal.herdr.attached.pop().unwrap();
+        assert_eq!(attached["terminal"], "t7");
+        assert_eq!((&attached["cols"], &attached["rows"]), (&TERM_COLS.into(), &TERM_ROWS.into()));
+        assert_eq!(attached["display"]["bg"], "#0e1118");
+
+        // What painted the screen of a shell in herdr-core 0.1.23, shortened.
+        let paint = b"\x18\x1b[!p\x1b[?1049l\x1b[H\x1b[2J\x1b[3g\x1b[9G\x1bH\x1b[H\x1b[0m\x1b[38;5;1mline 99\x1b[0m\r\nsh-3.2$ \x1b[2;9H\x1b[0m\x1b[?9001l";
+        hal.output.extend(paint.chunks(7).map(<[u8]>::to_vec));
+        hal.keys = [Key::Char('l'), Key::Char('s'), Key::Enter].into();
+        assert!(block_on(app.step(&mut hal)));
+        assert_eq!(hal.herdr.input, b"ls\r");
+        while !hal.output.is_empty() {
+            assert!(block_on(app.step(&mut hal)));
+        }
+        assert_eq!(row_text(&app, 0), "line 99");
+        assert_eq!(row_text(&app, 1), "sh-3.2$");
+        // Red is that of our theme.
+        let AppMode::Terminal { term: Some(term), .. } = &app.mode else {
+            panic!("no terminal");
+        };
+        let cell = term.screen().row(0).unwrap().next_cell().unwrap();
+        assert_eq!((cell.fg.r, cell.fg.g, cell.fg.b), (0xe0, 0x60, 0x60));
+    }
+
+    fn herdr_core_history_grows_behind_the_view(board: &Board) {
+        let mut app = test_app();
+        let mut hal = test_hal(blob(board, [""]));
+        let line = herdr_line;
+        hal.herdr.lines = 3000;
+        app.mode = AppMode::Terminal {
+            pane: herdr_pane(),
+            assembler: None,
+            term: Some(Terminal::new(TERM_COLS, TERM_ROWS).unwrap()),
+            scrollback: None,
+            loading_idle_ticks: 0,
+            sync_skipped_bytes: 0,
+        };
+        let top = |app: &TestApp, hal: &mut BlobHal| {
+            let AppMode::Terminal { scrollback: Some(sb), .. } = &app.mode else {
+                panic!("not browsing");
+            };
+            sb.read_visible_lines(&mut hal.psram)[0].clone()
+        };
+        let press = |app: &mut TestApp, hal: &mut BlobHal, key| {
+            hal.keys.push_back(key);
+            // The first step draws, the others fetch.
+            for _ in 0..8 {
+                assert!(block_on(app.step(hal)));
+            }
+        };
+
+        let live = 3000 - TERM_ROWS as usize;
+        press(&mut app, &mut hal, Key::PageUp);
+        assert_eq!(hal.herdr.history_reads, [150]);
+        assert_eq!(top(&app, &mut hal), line(live - SCROLLBACK_PAGE_STEP));
+
+        // Coming near the end of it fetches more, which changes nothing on the screen, although
+        // the program goes on writing.
+        hal.herdr.lines += 100;
+        for page in 2..=9 {
+            press(&mut app, &mut hal, Key::PageUp);
+            assert_eq!(top(&app, &mut hal), line(live - page * SCROLLBACK_PAGE_STEP));
+        }
+        assert_eq!(hal.herdr.history_reads, [150, 1000]);
+
+        press(&mut app, &mut hal, Key::Home);
+        assert_eq!(hal.herdr.history_reads, [150, 1000, 4096]);
+        assert!(top(&app, &mut hal).ends_with(&line(0)));
+        for _ in 0..8 {
+            assert!(block_on(app.step(&mut hal)));
+        }
+        assert_eq!(hal.herdr.history_reads.len(), 3, "there is no more to fetch");
+
+        // A program without history gets the key, and so does one on the alternate screen.
+        press(&mut app, &mut hal, Key::Esc);
+        assert!(hal.herdr.input.is_empty());
+        hal.herdr.lines = 20;
+        press(&mut app, &mut hal, Key::PageUp);
+        assert_eq!(hal.herdr.input, b"\x1b[5~");
+        hal.output.push_back(b"\x1b[?1049h".to_vec());
+        press(&mut app, &mut hal, Key::PageUp);
+        press(&mut app, &mut hal, Key::PageUp);
+        assert_eq!(hal.herdr.input, b"\x1b[5~".repeat(3));
+        assert_eq!(hal.herdr.history_reads.len(), 5);
+    }
+
+    fn herdr_core_pane_stays_within_heap_budget(board: &Board) {
+        let word = |i: usize| format!("\x1b[38;5;{};48;5;{}mword123", i % 256, i % 251);
+        let line = |y: usize| (0..10).map(|x| word(x * 11 + y * 7)).collect::<String>() + "\x1b[0m";
+        let mut hal = test_hal(blob(board, [""]));
+        let mut app = test_app();
+        let start = (board.heap_use)().0;
+        (board.reset_heap_peak)();
+        block_on(app.open_pane(&mut hal, herdr_pane())).unwrap();
+        for y in 0..160 {
+            if y == 80 {
+                hal.output.push_back(b"\x1b[?1049h\x1b[H".to_vec());
+            }
+            hal.output.push_back((line(y) + "\r\n").into_bytes());
+            assert!(block_on(app.step(&mut hal)));
+        }
+        while !hal.output.is_empty() {
+            assert!(block_on(app.step(&mut hal)));
+        }
+        let peak = (board.heap_use)().1 - start;
+        assert!(row_text(&app, 0).starts_with("word123word123"));
+        assert!(peak <= PANE_HEAP_BUDGET, "{PANE_HEAP_BUDGET} bytes of heap allowed: {peak}");
     }
 }

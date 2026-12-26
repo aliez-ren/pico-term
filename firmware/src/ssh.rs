@@ -106,6 +106,12 @@ pub const DEFAULT_DIAL_STDIO_CMD: &str = concat!(
     "$PATH\" exec rex __internal dial-stdio 2>/dev/null"
 );
 
+/// The same for `hc`, which speaks the API of herdr-core on stdin and stdout.
+pub const HC_CONNECT_CMD: &str = concat!(
+    "PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" ",
+    "exec hc connect 2>/dev/null"
+);
+
 #[derive(Clone, Copy)]
 pub struct SshConfig<'a> {
     pub user: &'a str,

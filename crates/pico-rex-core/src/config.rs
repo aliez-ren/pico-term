@@ -47,6 +47,43 @@ impl ThemeMode {
     }
 }
 
+/// What a saved server runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ServerKind {
+    #[default]
+    Rex,
+    /// herdr-core, reached with `hc connect` over SSH.
+    HerdrCore,
+}
+
+impl ServerKind {
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Rex => Self::HerdrCore,
+            Self::HerdrCore => Self::Rex,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Rex => "Rex",
+            Self::HerdrCore => "herdr-core",
+        }
+    }
+
+    /// The kind of server that has this [`RexServerProfile::server_id`].
+    pub fn of_server_id(server_id: &str) -> Self {
+        if server_id.starts_with(HERDR_CORE_ID_PREFIX) {
+            Self::HerdrCore
+        } else {
+            Self::Rex
+        }
+    }
+}
+
+const HERDR_CORE_ID_PREFIX: &str = "herdr-core|";
+
 /// One saved Rex server connection profile with a user-defined alias.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RexServerProfile {
@@ -65,9 +102,25 @@ pub struct RexServerProfile {
     /// SSH password (optional if `/PICO-REX/ID_ED25519` or host SSH key is used).
     #[serde(default)]
     pub pass: String,
+    #[serde(default)]
+    pub kind: ServerKind,
 }
 
 impl RexServerProfile {
+    /// Stable key identifying a server endpoint (preserved across alias edits & list reorders).
+    pub fn server_id(&self) -> String {
+        let prefix = match self.kind {
+            ServerKind::Rex => "",
+            ServerKind::HerdrCore => HERDR_CORE_ID_PREFIX,
+        };
+        format!(
+            "{prefix}{}|{}|{}",
+            self.host.trim(),
+            self.user.trim(),
+            self.pass
+        )
+    }
+
     pub fn is_valid(&self) -> bool {
         !self.host.trim().is_empty()
     }
@@ -96,18 +149,22 @@ impl RexServerProfile {
         "(unnamed)"
     }
 
-    /// Compact address summary (e.g. `user@192.168.1.50` or `ws://...`).
+    /// Compact address summary (e.g. `user@192.168.1.50`, with ` [hc]` for herdr-core, or `ws://...`).
     pub fn endpoint_label(&self) -> String {
         let h = self.host.trim();
         if self.is_ws() {
             return h.to_string();
         }
         let u = self.user.trim();
-        if !u.is_empty() && !h.is_empty() {
+        let mut label = if !u.is_empty() && !h.is_empty() {
             format!("{u}@{h}")
         } else {
             h.to_string()
+        };
+        if self.kind == ServerKind::HerdrCore {
+            label.push_str(" [hc]");
         }
+        label
     }
 
     /// Label shown on the Server node in the homepage tree (`Alias · user@host` or `user@host`).
@@ -165,6 +222,7 @@ impl PicoConfig {
                     host: self.ssh_host.trim().to_string(),
                     user: self.ssh_user.trim().to_string(),
                     pass: self.ssh_pass.clone(),
+                    kind: ServerKind::Rex,
                 });
                 self.active_server = 0;
             } else if !self.ws_server.trim().is_empty() {
@@ -179,6 +237,7 @@ impl PicoConfig {
                     host,
                     user: String::new(),
                     pass: String::new(),
+                    kind: ServerKind::Rex,
                 });
                 self.active_server = 0;
             }
@@ -227,7 +286,7 @@ impl PicoConfig {
         if let Some(existing) = self
             .servers
             .iter()
-            .position(|s| s.host == profile.host && s.user == profile.user)
+            .position(|s| s.host == profile.host && s.user == profile.user && s.kind == profile.kind)
         {
             self.servers[existing] = profile;
             self.active_server = existing;
@@ -481,11 +540,13 @@ pub const SRV_FIELD_ALIAS: usize = 0;
 pub const SRV_FIELD_HOST: usize = 1;
 pub const SRV_FIELD_USER: usize = 2;
 pub const SRV_FIELD_PASS: usize = 3;
-pub const SRV_ACTION_SAVE_CONNECT: usize = 4;
-pub const SRV_ACTION_NEW: usize = 5;
-pub const SRV_LIST_START: usize = 6;
+/// Not typed: `Enter`, `←` and `→` switch it.
+pub const SRV_FIELD_KIND: usize = 4;
+pub const SRV_ACTION_SAVE_CONNECT: usize = 5;
+pub const SRV_ACTION_NEW: usize = 6;
+pub const SRV_LIST_START: usize = 7;
 
-pub const SRV_FIELD_LABELS: [&str; 4] = ["Alias", "Host", "SSH User", "SSH Pass"];
+pub const SRV_FIELD_LABELS: [&str; 5] = ["Alias", "Host", "SSH User", "SSH Pass", "Server"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerConfigAction {
@@ -549,6 +610,7 @@ impl ServerConfigState {
             SRV_FIELD_HOST => &self.draft.host,
             SRV_FIELD_USER => &self.draft.user,
             SRV_FIELD_PASS => &self.draft.pass,
+            SRV_FIELD_KIND => self.draft.kind.label(),
             _ => "",
         }
     }
@@ -660,6 +722,10 @@ impl ServerConfigState {
                 } else {
                     ServerConfigAction::None
                 }
+            }
+            Key::Enter | Key::Left | Key::Right if self.selected == SRV_FIELD_KIND => {
+                self.draft.kind = self.draft.kind.toggle();
+                ServerConfigAction::Redraw
             }
             Key::Enter => match self.selected {
                 SRV_FIELD_ALIAS..=SRV_FIELD_PASS => {
@@ -783,6 +849,16 @@ pub mod tests {
             sst.handle_key(Key::Char(c));
         }
         sst.handle_key(Key::Enter); // moves to Pass
+        sst.handle_key(Key::Down); // moves to Server
+        assert_eq!(sst.field_value(SRV_FIELD_KIND), "Rex");
+        let rex_id = sst.draft.server_id();
+        assert_eq!(sst.handle_key(Key::Char('x')), ServerConfigAction::None);
+        assert_eq!(sst.handle_key(Key::Enter), ServerConfigAction::Redraw);
+        assert_eq!(sst.field_value(SRV_FIELD_KIND), "herdr-core");
+        assert_ne!(sst.draft.server_id(), rex_id);
+        for id in [&rex_id, &sst.draft.server_id()] {
+            assert_eq!(ServerKind::of_server_id(id) == ServerKind::Rex, *id == rex_id);
+        }
         sst.handle_key(Key::Down); // moves to Save & Connect
         assert_eq!(sst.selected, SRV_ACTION_SAVE_CONNECT);
         assert_eq!(sst.handle_key(Key::Enter), ServerConfigAction::SaveAndConnect);
@@ -791,13 +867,14 @@ pub mod tests {
         assert_eq!(idx, 0);
         assert_eq!(
             sst.cfg.active_profile().unwrap().tree_label(),
-            "MacBook · user@192.168.1.50"
+            "MacBook · user@192.168.1.50 [hc]"
         );
 
         sst.cfg.theme = ThemeMode::Light;
         let json = sst.cfg.to_json_bytes();
         let parsed = PicoConfig::from_json_bytes(&json);
         assert_eq!(parsed, sst.cfg);
+        assert_eq!(parsed.servers[0].kind, ServerKind::HerdrCore);
         assert_eq!(parsed.theme, ThemeMode::Light);
 
         // 3. Legacy single-server JSON migrates cleanly into `servers[0]` (default Dark theme)
@@ -806,6 +883,9 @@ pub mod tests {
         assert_eq!(migrated.servers.len(), 1);
         assert_eq!(migrated.servers[0].host, "10.0.0.5");
         assert_eq!(migrated.servers[0].user, "bob");
+        // Servers saved before there was a choice are Rex servers.
+        let old = PicoConfig::from_json_bytes(br#"{"servers":[{"host":"10.0.0.5"}]}"#);
+        assert_eq!(old.servers[0].kind, ServerKind::Rex);
         assert_eq!(migrated.theme, ThemeMode::Dark);
     }
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs clippy on every crate, the firmware's with each font. A warning is an error.
+# Runs clippy on every crate. A warning is an error.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -22,15 +22,13 @@ export CARGO_BUILD_WARNINGS=deny
 cd "$ROOT_DIR"
 echo "Clippy: picocalc-chassis ..."
 cargo clippy --quiet -p picocalc-chassis --all-targets -- -D warnings
-for font in chill7 boutique9; do
-  # Without the tests and with them: some code is only for one of the two.
-  for tests in "" selftest; do
-    echo "Clippy: firmware, $font${tests:+, $tests} ..."
-    cargo clippy --quiet -p pico-rex-vt -p pico-rex-core --target "$TARGET" --no-default-features \
-      --features "pico-rex-core/font-$font${tests:+,pico-rex-core/$tests}" -- -D warnings
-    (
-      cd firmware
-      cargo clippy --quiet --release --no-default-features --features "font-$font${tests:+,$tests}" -- -D warnings
-    )
-  done
+# Without the tests and with them: some code is only for one of the two.
+for tests in "" selftest; do
+  echo "Clippy: firmware${tests:+, $tests} ..."
+  cargo clippy --quiet -p pico-rex-vt -p pico-rex-core --target "$TARGET" \
+    ${tests:+--features "pico-rex-core/$tests"} -- -D warnings
+  (
+    cd firmware
+    cargo clippy --quiet --release ${tests:+--features "$tests"} -- -D warnings
+  )
 done

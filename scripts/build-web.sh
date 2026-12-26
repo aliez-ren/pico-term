@@ -33,7 +33,7 @@ if [[ -e "$OUT" && ! -f "$OUT/sim-worker.js" && -n "$(ls -A "$OUT")" ]]; then
 fi
 
 if [[ $BUILD == 1 ]]; then
-  "$ROOT_DIR/scripts/build-uf2.sh" --font chill7
+  "$ROOT_DIR/scripts/build-uf2.sh"
 fi
 page="$(nix build "$ROOT_DIR#web" --no-link --print-out-paths)"
 

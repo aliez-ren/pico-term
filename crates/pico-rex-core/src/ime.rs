@@ -16,7 +16,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::font::measure_str_px;
+use crate::font::FontSize;
 use crate::key::Key;
 use crate::psram::PsramStore;
 
@@ -762,6 +762,8 @@ pub struct PinyinIme<S: DictSource> {
     open_squote: bool,
     /// Label indicating active dictionary tier (`"SD"` or `"ROM"`).
     dict_tag: &'static str,
+    /// Of the status bar.
+    font: FontSize,
 }
 
 impl PinyinIme<SliceDictSource> {
@@ -793,7 +795,13 @@ impl<S: DictSource> PinyinIme<S> {
             open_dquote: false,
             open_squote: false,
             dict_tag,
+            font: FontSize::default(),
         }
+    }
+
+    /// Call this only between words.
+    pub fn set_font(&mut self, font: FontSize) {
+        self.font = font;
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -855,14 +863,14 @@ impl<S: DictSource> PinyinIme<S> {
             }
             out.push_str(&self.preedit[s..e]);
         }
-        if measure_str_px(&out) <= MAX_PREEDIT_PX {
+        if self.font.text_w(&out) <= MAX_PREEDIT_PX {
             return out;
         }
         let chars: Vec<char> = out.chars().collect();
         let mut start = 0usize;
         while start + 1 < chars.len() {
             let tail: String = chars[start..].iter().collect();
-            if measure_str_px(&tail) <= MAX_PREEDIT_PX - 6 {
+            if self.font.text_w(&tail) <= MAX_PREEDIT_PX - 6 {
                 return format!("..{tail}");
             }
             start += 1;
@@ -878,7 +886,7 @@ impl<S: DictSource> PinyinIme<S> {
             return;
         }
 
-        let pre_w = measure_str_px(&self.format_preedit_display());
+        let pre_w = self.font.text_w(&self.format_preedit_display());
         // Left margin (2) + preedit + space/bar (7) + right nav arrows reserve (14)
         let avail_px = 320usize.saturating_sub(2 + pre_w + 7 + 14).max(80);
 
@@ -888,7 +896,7 @@ impl<S: DictSource> PinyinIme<S> {
             let mut on_page = 0usize;
             while idx + on_page < self.candidates.len() && on_page < 5 {
                 let label = format!("{}{}", on_page + 1, self.candidates[idx + on_page].text);
-                let item_w = measure_str_px(&label) + 5; // +5px gap/padding
+                let item_w = self.font.text_w(&label) + 5; // +5px gap/padding
                 if on_page > 0 && used + item_w > avail_px {
                     break;
                 }

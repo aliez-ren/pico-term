@@ -6,9 +6,9 @@ use alloc::vec::Vec;
 
 use pico_rex_vt::Rgb;
 
+use crate::font::FontSize;
 use crate::herdr::Growth;
 use crate::psram::PsramStore;
-use crate::renderer::TERM_ROWS;
 
 pub(crate) const SCROLLBACK_PSRAM_BASE: usize = 3 * 1024 * 1024;
 pub(crate) const SCROLLBACK_PSRAM_CAP: usize = 1024 * 1024 - SCROLLBACK_INDEX_BYTES;
@@ -21,15 +21,15 @@ pub(crate) const SCROLLBACK_SEGMENT_BYTES: usize = 8 * 1024;
 /// Limit for one response, measured as JSON: dense SGR text grows by ~1.4x.
 /// Decoding a response briefly needs ~3.5x this much heap.
 pub(crate) const SCROLLBACK_MAX_RESPONSE: usize = 12 * 1024;
-pub(crate) const SCROLLBACK_PAGE_STEP: usize = (TERM_ROWS as usize) / 2;
 /// Lines above the visible ones that carry multi-line ANSI styles into the view.
 pub(crate) const SCROLLBACK_CONTEXT_LINES: usize = 4;
-/// Older lines are fetched in the background while fewer than this many remain above the view.
-pub(crate) const SCROLLBACK_LOOKAHEAD_LINES: usize = 4 * SCROLLBACK_PAGE_STEP;
+/// Older lines are fetched in the background while fewer than this many pages remain above the view.
+const SCROLLBACK_LOOKAHEAD_PAGES: usize = 4;
 
 /// Scrollback text fetched on demand, newest part first: `PageUp` shows a screen after a few KiB
 /// however long the history is, and older text follows as the user scrolls towards it. Both the
 /// text and its line index live in PSRAM, so browsing costs no heap beyond the lines on screen.
+#[expect(clippy::struct_excessive_bools, reason = "independent facts about the history")]
 pub struct PsramScrollback {
     pub(crate) base_addr: usize,
     /// Server result to read older text from (`None` if the whole history came at once).
@@ -60,10 +60,19 @@ pub struct PsramScrollback {
     pub top_line: usize,
     /// Default `(fg, bg)` of the live terminal.
     pub(crate) default_colors: (Rgb, Rgb),
+    /// `Terminal::joins_characters` of the live terminal.
+    pub(crate) joins_characters: bool,
+    pub(crate) font: FontSize,
 }
 
 impl PsramScrollback {
-    pub(crate) fn new(base_addr: usize, total: usize, blob_id: Option<u64>, default_colors: (Rgb, Rgb)) -> Self {
+    pub(crate) fn new(
+        base_addr: usize,
+        total: usize,
+        blob_id: Option<u64>,
+        default_colors: (Rgb, Rgb),
+        font: FontSize,
+    ) -> Self {
         Self {
             base_addr,
             blob_id,
@@ -80,6 +89,8 @@ impl PsramScrollback {
             growth: None,
             top_line: 0,
             default_colors,
+            joins_characters: false,
+            font,
         }
     }
 
@@ -164,14 +175,14 @@ impl PsramScrollback {
     }
 
     pub fn max_top_line(&self) -> usize {
-        self.line_count.saturating_sub(TERM_ROWS as usize)
+        self.line_count.saturating_sub(self.font.rows().into())
     }
 
     /// Whether older text should be fetched now.
     pub(crate) fn wants_older(&self) -> bool {
         !self.complete
             && !self.stalled
-            && (self.to_oldest || self.top_line < SCROLLBACK_LOOKAHEAD_LINES)
+            && (self.to_oldest || self.top_line < SCROLLBACK_LOOKAHEAD_PAGES * self.font.page_step())
     }
 
     /// Lines that will be available once everything is loaded, judging by the text so far.
@@ -186,7 +197,7 @@ impl PsramScrollback {
     }
 
     pub(crate) fn position_label(&self) -> String {
-        let last = (self.top_line + TERM_ROWS as usize).min(self.line_count);
+        let last = (self.top_line + usize::from(self.font.rows())).min(self.line_count);
         if self.complete {
             format!("L{}-{}/{}", self.top_line + 1, last, self.line_count)
         } else if self.to_oldest && self.growth.is_some() {
@@ -234,6 +245,6 @@ impl PsramScrollback {
     }
 
     pub(crate) fn read_visible_lines<P: PsramStore>(&self, psram: &mut P) -> Vec<String> {
-        self.read_line_range(psram, self.top_line, self.top_line + TERM_ROWS as usize)
+        self.read_line_range(psram, self.top_line, self.top_line + usize::from(self.font.rows()))
     }
 }

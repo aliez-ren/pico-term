@@ -1,50 +1,22 @@
 //! Zero-framebuffer 320x320 RGB565 strip renderer for ClockworkPi PicoCalc.
 //!
-//! Strictly aligns every layout row to the compiled font's line height:
-//! - Default (`font-chill7`): ChillBitmap 7px, **8 px** line height (`4x8` cell, **40 rows** =
-//!   **80x39** terminal + 8 px bottom status bar, 5.0 KiB strip buffer)
-//! - Optional (`font-boutique9`): BoutiqueBitmap 9x9, **10 px** line height (`5x10` cell, **32 rows** =
-//!   **64x31** terminal with two-pass proportional line fitting + 10 px bottom status bar, 6.25 KiB strip buffer)
+//! Every screen is made of lines of [`FontSize::line_h`] pixels on a strict grid of
+//! [`FontSize::cell_w`]: the terminal, and the status bar in the last line.
 
-use pico_rex_vt::{CursorShape, Rgb, Terminal, VtError};
+use pico_rex_vt::{CursorShape, Rgb, Terminal, VtError, char_width, grapheme_width};
 
 use crate::config::{
     SRV_ACTION_NEW, SRV_ACTION_SAVE_CONNECT, SRV_ACTION_TAILSCALE, SRV_FIELD_KIND,
     SRV_FIELD_LABELS, SRV_LIST_START, ServerConfigState, ThemeMode, WIFI_ACTION_SAVE,
     WIFI_ACTION_SCAN, WIFI_AP_LIST_START, WIFI_FIELD_LABELS, WifiConfigState,
 };
-use crate::font::{
-    FONT_CELL_W, FONT_KERN_MIN_ADV, FONT_LINE_H, FONT_MIN_SPACE_ADV, FONT_SPACE_ADV,
-    FONT_TERM_COLS, is_grid_graphic, is_powerline_sep, is_wide_char, lookup_glyph,
-    lookup_terminal_glyph, measure_str_px, terminal_advance,
-};
+use crate::font::{FontSize, Glyph, MAX_LINE_H, glyph, ui_glyph};
 use crate::ime::ImeBarView;
 use crate::protocol::{PickerRow, PickerRowKind, ServerConnState};
 use crate::tailscale::{TS_LIST_START, TailscalePage, TailscaleState};
 
 pub const SCREEN_W: usize = 320;
 pub const SCREEN_H: usize = 320;
-
-/// Strict uniform line height across terminal and all UI layouts:
-/// - `font-chill7`: 8 px (40 rows = 320 px)
-/// - `font-boutique9`: 10 px (32 rows = 320 px)
-pub const LINE_H: usize = FONT_LINE_H;
-pub const SCREEN_ROWS: usize = SCREEN_H / LINE_H;
-
-/// Base terminal grid cell size:
-/// - `font-chill7`: 4x8 -> 80x39 (wide CJK = 8x8)
-/// - `font-boutique9`: 5x10 -> 64x31 (wide CJK = 10x10)
-pub const CELL_W: usize = FONT_CELL_W; // 4 (chill7) or 5 (boutique9)
-pub const CELL_H: usize = LINE_H;
-
-/// Single status bar at the bottom (`y = SCREEN_H - LINE_H .. SCREEN_H`).
-pub const STATUS_BAR_H: usize = LINE_H;
-pub const STATUS_BAR_Y: usize = SCREEN_H - STATUS_BAR_H;
-
-pub const TERM_COLS: u16 = FONT_TERM_COLS; // 80 (chill7) or 64 (boutique9)
-pub const TERM_ROWS: u16 = ((SCREEN_H - STATUS_BAR_H) / CELL_H) as u16;
-pub const TERM_ORIGIN_X: usize = 0;
-pub const TERM_ORIGIN_Y: usize = 0;
 
 /// Target sink receiving RGB565 horizontal strips (SPI LCD DMA).
 pub trait DisplaySink {
@@ -159,11 +131,12 @@ fn is_light_rgb(c: Rgb) -> bool {
 }
 
 pub struct StripRenderer {
-    /// Single 8- or 10-pixel-tall RGB565 strip buffer (5.0 KiB or 6.25 KiB).
-    buf: [u16; SCREEN_W * LINE_H],
+    /// One line. Only its first `SCREEN_W * line_h` pixels are in use.
+    buf: [u16; SCREEN_W * MAX_LINE_H],
     theme: ThemeMode,
+    font: FontSize,
     /// What each terminal row on the display was drawn from (see `Screen::row_hash`).
-    row_hashes: [u64; TERM_ROWS as usize],
+    row_hashes: [u64; FontSize::Px8.rows() as usize],
 }
 
 impl Default for StripRenderer {
@@ -176,9 +149,10 @@ impl StripRenderer {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            buf: [0u16; SCREEN_W * LINE_H],
+            buf: [0u16; SCREEN_W * MAX_LINE_H],
             theme: ThemeMode::Dark,
-            row_hashes: [0; TERM_ROWS as usize],
+            font: FontSize::Px8,
+            row_hashes: [0; FontSize::Px8.rows() as usize],
         }
     }
 
@@ -189,6 +163,22 @@ impl StripRenderer {
     #[must_use]
     pub const fn theme(&self) -> ThemeMode {
         self.theme
+    }
+
+    /// The whole screen has to be drawn again after this.
+    pub fn set_font(&mut self, font: FontSize) {
+        self.font = font;
+    }
+
+    #[must_use]
+    pub const fn font(&self) -> FontSize {
+        self.font
+    }
+
+    /// Sends the line to the display.
+    fn push_row<D: DisplaySink>(&self, sink: &mut D, row: usize) {
+        let line_h = self.font.line_h();
+        sink.push_strip((row * line_h) as u16, line_h as u16, &self.buf[..SCREEN_W * line_h]);
     }
 
     #[inline]
@@ -208,7 +198,7 @@ impl StripRenderer {
         if start >= end {
             return;
         }
-        for row in 0..LINE_H {
+        for row in 0..self.font.line_h() {
             let base = row * SCREEN_W;
             self.buf[base + start..base + end].fill(color);
         }
@@ -216,7 +206,7 @@ impl StripRenderer {
 
     #[inline]
     fn set_px(&mut self, x: usize, y: usize, color: u16) {
-        if x < SCREEN_W && y < LINE_H {
+        if x < SCREEN_W && y < self.font.line_h() {
             self.buf[y * SCREEN_W + x] = color;
         }
     }
@@ -255,11 +245,11 @@ impl StripRenderer {
         }
     }
 
-    /// Blits a glyph of `width` pixels (`1..=16`) at `(px, 0..LINE_H)`.
+    /// Blits `width` pixels (`1..=16`) of a glyph at `px`.
     #[inline]
     fn draw_bitmap(
         &mut self,
-        rows: &[u16; LINE_H],
+        glyph: &Glyph,
         px: usize,
         width: usize,
         fg: u16,
@@ -271,9 +261,10 @@ impl StripRenderer {
             return;
         }
         let bit_w = max_w.min(16);
-        for (row, &bits) in rows.iter().enumerate() {
+        let line_h = self.font.line_h();
+        for (row, &bits) in glyph[..line_h].iter().enumerate() {
             let base = row * SCREEN_W + px;
-            if underline && row == LINE_H - 1 {
+            if underline && row == line_h - 1 {
                 self.buf[base..base + max_w].fill(fg);
                 continue;
             }
@@ -299,23 +290,24 @@ impl StripRenderer {
         if w == 0 {
             return;
         }
+        let line_h = self.font.line_h();
         match shape {
             CursorShape::Bar => {
-                for cy in 0..LINE_H {
+                for cy in 0..line_h {
                     self.set_px(px, cy, color);
                 }
             }
             CursorShape::Underline => {
                 for cx in 0..w {
-                    self.set_px(px + cx, LINE_H - 1, color);
+                    self.set_px(px + cx, line_h - 1, color);
                 }
             }
             CursorShape::HollowBlock => {
                 for cx in 0..w {
                     self.set_px(px + cx, 0, color);
-                    self.set_px(px + cx, LINE_H - 1, color);
+                    self.set_px(px + cx, line_h - 1, color);
                 }
-                for cy in 0..LINE_H {
+                for cy in 0..line_h {
                     self.set_px(px, cy, color);
                     self.set_px(px + w - 1, cy, color);
                 }
@@ -324,21 +316,31 @@ impl StripRenderer {
         }
     }
 
-    /// Draws proportional UI text strictly inside the 8-pixel strip (`y = 0..8`).
+    /// Draws as much of the text as fits before `max_x`, and returns where it ends.
     fn draw_ui_str(&mut self, text: &str, mut px: usize, max_x: usize, fg: u16, bg: u16) -> usize {
-        for ch in text.chars() {
-            let g = lookup_glyph(ch);
-            let adv = g.advance as usize;
-            if px + adv > max_x {
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            let mut width = self.font.char_w(ch);
+            if px + width > max_x {
                 break;
             }
-            self.draw_bitmap(&g.rows, px, adv, fg, bg, false);
-            px += adv;
+            let mut g = ui_glyph(ch, self.font);
+            // Our own icons can be a bit wider than a cell.
+            let full_w = self.font.line_h();
+            if let Some(spread) = g.spread
+                && px + full_w <= max_x
+                && chars.next_if_eq(&' ').is_some()
+            {
+                g.rows = spread;
+                width = full_w;
+            }
+            self.draw_bitmap(&g.rows, px, width, fg, bg, false);
+            px += width;
         }
         px
     }
 
-    /// Renders the bottom status bar at `y = STATUS_BAR_Y..SCREEN_H`.
+    /// Renders the bottom status bar in the last line.
     pub fn draw_status_bar<D: DisplaySink>(&mut self, sink: &mut D, left: &str, right: &str) {
         let p = self.palette();
         let bg = p.bar_bg;
@@ -347,7 +349,7 @@ impl StripRenderer {
 
         self.fill_strip(bg);
 
-        let right_w = measure_str_px(right);
+        let right_w = self.font.text_w(right);
         let right_x = SCREEN_W.saturating_sub(right_w + 3);
         let left_limit = right_x.saturating_sub(4);
 
@@ -356,10 +358,10 @@ impl StripRenderer {
             self.draw_ui_str(right, right_x, SCREEN_W - 2, accent, bg);
         }
 
-        sink.push_strip(STATUS_BAR_Y as u16, STATUS_BAR_H as u16, &self.buf);
+        self.push_row(sink, self.font.screen_rows() - 1);
     }
 
-    /// Reuses the bottom status bar (`y = STATUS_BAR_Y..SCREEN_H`) to highlight a Rex server
+    /// Reuses the bottom status bar (the last line) to highlight a Rex server
     /// notification with its quick-jump `F2..F10` badge.
     pub fn draw_notice_status_bar<D: DisplaySink>(
         &mut self,
@@ -374,7 +376,7 @@ impl StripRenderer {
         let right_w = if right.is_empty() {
             0
         } else {
-            measure_str_px(right)
+            self.font.text_w(right)
         };
         let right_x = SCREEN_W.saturating_sub(right_w + 3);
         let msg_limit = if right_w > 0 {
@@ -383,7 +385,7 @@ impl StripRenderer {
             SCREEN_W - 2
         };
 
-        let badge_w = measure_str_px(badge);
+        let badge_w = self.font.text_w(badge);
         let pill_end = (badge_w + 5).min(msg_limit);
         self.fill_rect_x(1, pill_end, p.notice_bg);
         let _ = self.draw_ui_str(badge, 3, pill_end, p.notice_fg, p.notice_bg);
@@ -396,10 +398,10 @@ impl StripRenderer {
             self.draw_ui_str(right, right_x, SCREEN_W - 2, p.notice_accent, p.bar_bg);
         }
 
-        sink.push_strip(STATUS_BAR_Y as u16, STATUS_BAR_H as u16, &self.buf);
+        self.push_row(sink, self.font.screen_rows() - 1);
     }
 
-    /// Reuses the exact same bottom status bar (`y = STATUS_BAR_Y..SCREEN_H`) to display
+    /// Reuses the exact same bottom status bar (the last line) to display
     /// active Chinese Pinyin preedit + pixel-fitted candidates (`1词 2词 ...`).
     pub fn draw_ime_status_bar<D: DisplaySink>(&mut self, sink: &mut D, view: &ImeBarView<'_>) {
         let p = self.palette();
@@ -415,7 +417,7 @@ impl StripRenderer {
         self.fill_strip(bg);
 
         // Right page arrows (`<` / `>`) reserve
-        let arrow_w = measure_str_px("<").max(measure_str_px(">")).max(5);
+        let arrow_w = self.font.text_w("<").max(self.font.text_w(">")).max(5);
         let nav_reserve = if view.has_prev_page || view.has_next_page {
             arrow_w * 2 + 3
         } else {
@@ -432,7 +434,7 @@ impl StripRenderer {
             let num_ch = (b'1' + (i as u8)) as char;
             let mut num_buf = [0u8; 4];
             let num_s = num_ch.encode_utf8(&mut num_buf);
-            let item_w = measure_str_px(num_s) + measure_str_px(&cand.text);
+            let item_w = self.font.text_w(num_s) + self.font.text_w(&cand.text);
             if x + item_w + 2 > max_cand_x && i > 0 {
                 break;
             }
@@ -461,7 +463,7 @@ impl StripRenderer {
             self.draw_ui_str(">", SCREEN_W.saturating_sub(arrow_w + 1), SCREEN_W, nav_fg, bg);
         }
 
-        sink.push_strip(STATUS_BAR_Y as u16, STATUS_BAR_H as u16, &self.buf);
+        self.push_row(sink, self.font.screen_rows() - 1);
     }
 
     /// Renders a clean full-screen status / progress splash (used during RP2350 hardware boot,
@@ -476,22 +478,21 @@ impl StripRenderer {
         // Row 0: Header strip
         self.fill_strip(hdr_bg);
         self.draw_ui_str(header, 3, SCREEN_W - 2, hdr_fg, hdr_bg);
-        sink.push_strip(TERM_ORIGIN_Y as u16, LINE_H as u16, &self.buf);
+        self.push_row(sink, 0);
 
-        // Rows 1..(SCREEN_ROWS - 1): clean background with centered-top status message at row 2
-        let visible_rows = (SCREEN_H - STATUS_BAR_H - LINE_H) / LINE_H;
+        // Rows 1..(screen_rows - 1): clean background with centered-top status message at row 2
+        let visible_rows = self.font.screen_rows() - 2;
         for row in 0..visible_rows {
-            let y = (TERM_ORIGIN_Y + LINE_H + row * LINE_H) as u16;
             self.fill_strip(bg);
             if row == 1 && !message.is_empty() {
                 self.draw_ui_str(message, 6, SCREEN_W - 4, msg_fg, bg);
             }
-            sink.push_strip(y, LINE_H as u16, &self.buf);
+            self.push_row(sink, 1 + row);
         }
     }
 
     /// Renders the hierarchical tree picker (`Session -> Tab/Window -> Layer/Split -> Block/Pane`)
-    /// below the top status bar (`y = 8..320`: 1 header row + 38 tree rows, 8 px each).
+    /// above the status bar.
     pub fn draw_tree_picker<D: DisplaySink>(
         &mut self,
         sink: &mut D,
@@ -515,13 +516,13 @@ impl StripRenderer {
         let dim_fg = p.dim_fg;
         let new_fg = p.new_fg;
 
-        // Row 1: 8px Header strip (y = 8..16, directly below top status bar)
+        // Row 0: Header
         self.fill_strip(hdr_bg);
         self.draw_ui_str(header, 3, SCREEN_W - 2, hdr_fg, hdr_bg);
-        sink.push_strip(TERM_ORIGIN_Y as u16, LINE_H as u16, &self.buf);
+        self.push_row(sink, 0);
 
-        // Rows 2..40: 38 visible tree rows (y = 16..320, 8px each).
-        let visible_rows = (SCREEN_H - STATUS_BAR_H - LINE_H) / LINE_H; // 38
+        // Rows 1..(screen_rows - 1): Tree
+        let visible_rows = self.font.screen_rows() - 2;
         let selected = if rows.is_empty() {
             0
         } else {
@@ -533,8 +534,8 @@ impl StripRenderer {
             0
         };
 
+        let cell_w = self.font.cell_w();
         for vis_r in 0..visible_rows {
-            let y = (TERM_ORIGIN_Y + LINE_H + vis_r * LINE_H) as u16;
             let idx = scroll + vis_r;
             if let Some(row) = rows.get(idx) {
                 let is_sel = idx == selected;
@@ -553,34 +554,33 @@ impl StripRenderer {
                 let badge_w = if row.badge.is_empty() {
                     0
                 } else {
-                    measure_str_px(&row.badge) + 4
+                    self.font.text_w(&row.badge) + 4
                 };
                 let right_limit = SCREEN_W.saturating_sub(badge_w + 2);
                 if !row.badge.is_empty() && badge_w + 16 < SCREEN_W {
-                    let bx = SCREEN_W - measure_str_px(&row.badge) - 3;
+                    let bx = SCREEN_W - self.font.text_w(&row.badge) - 3;
                     self.draw_ui_str(&row.badge, bx, SCREEN_W - 2, badge_col, rbg);
                 }
 
-                // Compact half-width (`CELL_W`) tree connectors + 2px breathing gap so
-                // vertical `│` bars align across rows without colliding into `▾` / `○` / `●`.
-                let indent_px = CELL_W + 2;
+                // The tree connectors are full-width, so vertical `│` bars align across rows.
+                let indent_px = self.font.line_h();
                 let mut x = 2usize;
                 for &cont in &row.ancestor_cont {
                     if cont && x + indent_px <= right_limit {
-                        let g = lookup_glyph('│');
-                        self.draw_bitmap(&g.rows, x, CELL_W, branch_col, rbg, false);
+                        let g = ui_glyph('│', self.font).rows;
+                        self.draw_bitmap(&g, x, indent_px, branch_col, rbg, false);
                     }
                     x += indent_px;
                 }
                 if row.depth > 0 && x + indent_px <= right_limit {
                     let corner = if row.is_last { '└' } else { '├' };
-                    let g0 = lookup_glyph(corner);
-                    self.draw_bitmap(&g0.rows, x, CELL_W, branch_col, rbg, false);
+                    let g = ui_glyph(corner, self.font).rows;
+                    self.draw_bitmap(&g, x, indent_px, branch_col, rbg, false);
                     x += indent_px;
                 }
 
                 // Fold chevron for expandable nodes (`▾` expanded / `▸` collapsed)
-                let chev_step = CELL_W + 1;
+                let chev_step = 2 * cell_w;
                 if row.has_children && x + chev_step <= right_limit {
                     let chev = if row.collapsed { "▸" } else { "▾" };
                     let ccol = if is_sel { sel_fg } else { dim_fg };
@@ -614,7 +614,7 @@ impl StripRenderer {
                             ),
                         };
                         let nx = self.draw_ui_str(icon, x, right_limit, icon_col, rbg);
-                        self.draw_ui_str(&row.label, nx + 2, right_limit, text_col, rbg);
+                        self.draw_ui_str(&row.label, nx, right_limit, text_col, rbg);
                     }
                     PickerRowKind::Session { .. } => {
                         let fg = if is_sel { sel_fg } else { sess_fg };
@@ -650,7 +650,7 @@ impl StripRenderer {
                         let text_col = if is_sel { sel_fg } else { pane_fg };
                         let dot = if pane.focused { "●" } else { "○" };
                         let nx = self.draw_ui_str(dot, x, right_limit, dot_col, rbg);
-                        self.draw_ui_str(&row.label, nx + 2, right_limit, text_col, rbg);
+                        self.draw_ui_str(&row.label, nx, right_limit, text_col, rbg);
                     }
                     PickerRowKind::Block { .. } => {
                         let fg = if is_sel { sel_fg } else { dim_fg };
@@ -668,16 +668,11 @@ impl StripRenderer {
                     self.draw_ui_str(status_msg, 6, SCREEN_W - 2, dim_fg, bg);
                 }
             }
-            sink.push_strip(y, LINE_H as u16, &self.buf);
+            self.push_row(sink, 1 + vis_r);
         }
     }
 
-    /// Renders the terminal rows that changed since the last call (or all) using a unified two-pass
-    /// proportional line-fitting layout shared across all compiled fonts:
-    /// - Grid graphics (Box/Block/Braille) stay pinned to `col * CELL_W`
-    /// - Right-aligned text runs pull smoothly into preceding blank gaps so they never clip
-    /// - Overflowing dense text runs gently tighten word spaces (and 1px blank glyph margins)
-    ///   so full `TERM_COLS` lines fit cleanly inside `320 px` on both `80x39` and `64x31`.
+    /// Renders the terminal rows that changed since the last call (or all).
     ///
     /// Returns how many rows it drew.
     pub fn draw_terminal<D: DisplaySink>(
@@ -698,8 +693,9 @@ impl StripRenderer {
         let cursor_color = cursor.color.unwrap_or(fallback_cursor).to_rgb565();
 
         let (cols, rows) = screen.dims();
-        let max_cols = cols.min(TERM_COLS);
-        let max_rows = rows.min(TERM_ROWS);
+        let max_cols = cols.min(self.font.cols());
+        let screen_rows = self.font.rows();
+        let max_rows = rows.min(screen_rows);
 
         let mut row_cells = [RowCell::BLANK; MAX_ROW_CELLS];
         let mut drawn = 0;
@@ -723,21 +719,16 @@ impl StripRenderer {
             let mut cells = screen.row(y)?;
             let mut n_cells = 0usize;
             let mut x: u16 = 0;
-            let mut skip_spacer = false;
 
             while let Some(cell) = cells.next_cell() {
                 if x >= max_cols {
                     break;
                 }
-                if skip_spacer {
-                    skip_spacer = false;
+                if cell.width == 0 {
                     x += 1;
                     continue;
                 }
-                let wide = !is_grid_graphic(cell.ch)
-                    && cell.ch != ' '
-                    && is_wide_char(cell.ch)
-                    && (x + 1 < max_cols);
+                let wide = cell.width == 2 && x + 1 < max_cols;
                 let is_cursor = cursor.visible
                     && cursor.y == y
                     && (cursor.x == x || (wide && cursor.x == x + 1));
@@ -757,299 +748,61 @@ impl StripRenderer {
                     };
                     n_cells += 1;
                 }
-                if wide {
-                    skip_spacer = true;
-                }
                 x += 1;
             }
 
             self.fill_strip(default_bg_565);
-            self.render_fitted_row(
-                &row_cells[..n_cells],
-                default_bg,
-                cursor.shape,
-                cursor_color,
-                SCREEN_W,
-            );
-
-            let screen_y = (TERM_ORIGIN_Y + (y as usize) * CELL_H) as u16;
-            sink.push_strip(screen_y, LINE_H as u16, &self.buf);
+            self.render_row(&row_cells[..n_cells], default_bg, cursor.shape, cursor_color);
+            self.push_row(sink, y.into());
         }
 
-        if full_redraw && max_rows < TERM_ROWS {
+        if full_redraw && max_rows < screen_rows {
             self.fill_strip(default_bg_565);
-            for y in max_rows..TERM_ROWS {
-                let screen_y = (TERM_ORIGIN_Y + (y as usize) * CELL_H) as u16;
-                sink.push_strip(screen_y, LINE_H as u16, &self.buf);
+            for y in max_rows..screen_rows {
+                self.push_row(sink, y.into());
             }
         }
 
         Ok(drawn)
     }
 
-    /// Unified two-pass row renderer used by both `draw_terminal` and `draw_scrollback`.
-    fn render_fitted_row(
+    /// Draws the cells of a row over the default background.
+    fn render_row(
         &mut self,
         cells: &[RowCell],
         default_bg: Rgb,
         cursor_shape: CursorShape,
         cursor_color: u16,
-        max_x: usize,
     ) {
-        let mut i = 0usize;
-        let mut pen_x: usize = TERM_ORIGIN_X;
-        let mut prev_bg = default_bg;
-        let mut preceded_by_gap = false;
-        let mut gap_min_x: usize = 0;
-
-        let is_plain_text = |c: &RowCell| !is_grid_graphic(c.ch) && c.ch != ' ';
-        let is_blank_space = |c: &RowCell| c.ch == ' ' && c.bg == default_bg;
-
-        while i < cells.len() {
-            let c = cells[i];
-            let grid_x = TERM_ORIGIN_X + (c.col as usize) * CELL_W;
-
-            // 1. Grid-pinned graphic (Box Drawing, Block Elements, Braille, Powerline separators, etc.)
-            if is_grid_graphic(c.ch) {
-                preceded_by_gap = false;
-                let (fg, bg) = Self::resolve_cell_colors(&c, cursor_shape, cursor_color);
-                if grid_x > pen_x && prev_bg != default_bg {
-                    // Fill any proportional-text slack before a grid graphic:
-                    // - matching background (`prev_bg == c.bg`) for colored bars / left Powerline caps
-                    // - matching foreground (`prev_bg == c.fg`) for right Powerline separators (``/``/``/``)
-                    if prev_bg == c.bg || (is_powerline_sep(c.ch) && prev_bg == c.fg) {
-                        self.fill_rect_x(pen_x, grid_x.min(max_x), prev_bg.to_rgb565());
-                    }
-                }
-                pen_x = grid_x.min(max_x);
-                let w = CELL_W.min(max_x.saturating_sub(pen_x));
-                if w > 0 {
-                    let g = lookup_terminal_glyph(c.ch, false);
-                    self.draw_bitmap(&g.rows, pen_x, w, fg, bg, c.underline);
-                    if c.is_cursor {
-                        self.draw_cursor_overlay(pen_x, w, cursor_shape, cursor_color);
-                    }
-                    pen_x += w;
-                }
-                prev_bg = c.bg;
-                i += 1;
+        let mut cells = cells.iter().peekable();
+        while let Some(c) = cells.next() {
+            if c.ch == ' ' && c.bg == default_bg && !c.is_cursor && !c.underline {
                 continue;
             }
-
-            // 2. Colored space (part of a highlighted bar or colored block)
-            if c.ch == ' ' && c.bg != default_bg {
-                preceded_by_gap = false;
-                let (_, bg) = Self::resolve_cell_colors(&c, cursor_shape, cursor_color);
-                if prev_bg == c.bg {
-                    let target = (grid_x + CELL_W).max(pen_x).min(max_x);
-                    if target > pen_x {
-                        self.fill_rect_x(pen_x, target, bg);
+            let g = glyph(c.ch, c.wide, self.font);
+            // Scrollback has no cells after its text.
+            let ends_text = c.col + 1 < self.font.cols() && c.bg == default_bg && !c.underline;
+            let spread = g.spread.filter(|_| {
+                !c.is_cursor
+                    && match cells.peek() {
+                        None => ends_text,
+                        Some(_) => cells
+                            .next_if(|next| {
+                                next.ch == ' '
+                                    && next.bg == c.bg
+                                    && next.underline == c.underline
+                                    && !next.is_cursor
+                            })
+                            .is_some(),
                     }
-                    if c.is_cursor {
-                        let cw = target.saturating_sub(pen_x).max(CELL_W).min(max_x.saturating_sub(pen_x));
-                        self.draw_cursor_overlay(pen_x, cw, cursor_shape, cursor_color);
-                    }
-                    pen_x = target;
-                } else {
-                    pen_x = grid_x.min(max_x);
-                    let end = (pen_x + CELL_W).min(max_x);
-                    if end > pen_x {
-                        self.fill_rect_x(pen_x, end, bg);
-                        if c.is_cursor {
-                            self.draw_cursor_overlay(pen_x, end - pen_x, cursor_shape, cursor_color);
-                        }
-                    }
-                    pen_x = end;
-                }
-                prev_bg = c.bg;
-                i += 1;
-                continue;
+            });
+            let x = usize::from(c.col) * self.font.cell_w();
+            let width = self.font.cell_w() * if c.wide || spread.is_some() { 2 } else { 1 };
+            let (fg, bg) = Self::resolve_cell_colors(c, cursor_shape, cursor_color);
+            self.draw_bitmap(&spread.unwrap_or(g.rows), x, width, fg, bg, c.underline);
+            if c.is_cursor {
+                self.draw_cursor_overlay(x, width, cursor_shape, cursor_color);
             }
-
-            // 3. Default-background blank space run
-            if is_blank_space(&c) {
-                let mut j = i + 1;
-                while j < cells.len() && is_blank_space(&cells[j]) {
-                    j += 1;
-                }
-                let gap_len = j - i;
-
-                // Render cursor if it sits inside this blank run
-                for cell in &cells[i..j] {
-                    if cell.is_cursor {
-                        let cx = if gap_len == 1 && cell.col > 0 {
-                            pen_x.min(max_x)
-                        } else {
-                            (TERM_ORIGIN_X + (cell.col as usize) * CELL_W).min(max_x)
-                        };
-                        let cw = if gap_len == 1 && cell.col > 0 {
-                            FONT_SPACE_ADV as usize
-                        } else {
-                            CELL_W
-                        }
-                        .min(max_x.saturating_sub(cx));
-                        if cw > 0 {
-                            if cursor_shape == CursorShape::Block {
-                                self.fill_rect_x(cx, cx + cw, cursor_color);
-                            } else {
-                                self.draw_cursor_overlay(cx, cw, cursor_shape, cursor_color);
-                            }
-                        }
-                    }
-                }
-
-                if j == cells.len() {
-                    break;
-                }
-
-                if i == 0 {
-                    // Preserve left-margin indentation on the exact column grid
-                    pen_x = (TERM_ORIGIN_X + (cells[j].col as usize) * CELL_W).min(max_x);
-                    preceded_by_gap = false;
-                } else if gap_len >= 2 {
-                    // Inter-column / right-alignment blank spring: let next text segment pull left if needed
-                    gap_min_x = (pen_x + FONT_SPACE_ADV as usize).min(max_x);
-                    preceded_by_gap = true;
-                } else {
-                    pen_x = (pen_x + FONT_SPACE_ADV as usize).min(max_x);
-                    preceded_by_gap = false;
-                }
-                prev_bg = default_bg;
-                i = j;
-                continue;
-            }
-
-            // 4. Contiguous proportional text segment (printable glyphs + single inter-word spaces)
-            let seg_start = i;
-            let mut seg_end = i + 1;
-            while seg_end < cells.len() {
-                if is_plain_text(&cells[seg_end])
-                    || (is_blank_space(&cells[seg_end])
-                        && seg_end + 1 < cells.len()
-                        && is_plain_text(&cells[seg_end + 1]))
-                {
-                    seg_end += 1;
-                } else {
-                    break;
-                }
-            }
-
-            // Determine hard right boundary `limit_x` so text never overwrites a following box border
-            let mut look = seg_end;
-            while look < cells.len() && is_blank_space(&cells[look]) {
-                look += 1;
-            }
-            let limit_x = if look < cells.len()
-                && (is_grid_graphic(cells[look].ch)
-                    || (cells[look].ch == ' '
-                        && cells[look].bg != default_bg
-                        && cells[look].bg != cells[seg_end - 1].bg))
-            {
-                (TERM_ORIGIN_X + (cells[look].col as usize) * CELL_W).min(max_x)
-            } else {
-                max_x
-            };
-
-            // Pass 1: measure natural proportional width & compression capacity
-            let mut natural_px = 0usize;
-            let mut num_spaces = 0usize;
-            let mut num_shavable = 0usize;
-            for cell in &cells[seg_start..seg_end] {
-                if cell.ch == ' ' {
-                    natural_px += FONT_SPACE_ADV as usize;
-                    num_spaces += 1;
-                } else {
-                    let adv = terminal_advance(cell.ch, cell.wide) as usize;
-                    natural_px += adv;
-                    if !cell.wide && adv >= FONT_KERN_MIN_ADV as usize {
-                        num_shavable += 1;
-                    }
-                }
-            }
-
-            // Place segment: if preceded by an inter-column blank gap and overflowing `limit_x`,
-            // pull start_x smoothly left into the blank gap (eliminates right-edge clipping!).
-            let start_x = if preceded_by_gap {
-                let desired = grid_x.max(gap_min_x).min(max_x);
-                if desired + natural_px > limit_x {
-                    limit_x.saturating_sub(natural_px).max(gap_min_x)
-                } else {
-                    desired
-                }
-            } else {
-                pen_x
-            };
-
-            let avail = limit_x.saturating_sub(start_x);
-            let mut excess = natural_px.saturating_sub(avail);
-
-            let max_sp_save =
-                num_spaces * (FONT_SPACE_ADV as usize).saturating_sub(FONT_MIN_SPACE_ADV as usize);
-            let sp_save = excess.min(max_sp_save);
-            excess -= sp_save;
-
-            let kern_save = excess.min(num_shavable);
-
-            // Pass 2: draw segment with evenly distributed space/margin adjustment (only when excess > 0)
-            pen_x = start_x;
-            let mut sp_acc = 0usize;
-            let mut kern_acc = 0usize;
-            let sp_step_max = (FONT_SPACE_ADV as usize).saturating_sub(FONT_MIN_SPACE_ADV as usize);
-
-            for cell in &cells[seg_start..seg_end] {
-                if pen_x >= limit_x {
-                    break;
-                }
-                if cell.ch == ' ' {
-                    let mut sp_w = FONT_SPACE_ADV as usize;
-                    if sp_save > 0 && num_spaces > 0 {
-                        // Distribute `sp_save` pixels evenly across `num_spaces`
-                        let base_cut = sp_save / num_spaces;
-                        let rem_cut = sp_save % num_spaces;
-                        let mut cut = base_cut;
-                        sp_acc += rem_cut;
-                        if sp_acc >= num_spaces {
-                            sp_acc -= num_spaces;
-                            cut += 1;
-                        }
-                        sp_w = sp_w.saturating_sub(cut.min(sp_step_max));
-                    }
-                    let draw_w = sp_w.min(limit_x.saturating_sub(pen_x));
-                    if cell.is_cursor && draw_w > 0 {
-                        if cursor_shape == CursorShape::Block {
-                            self.fill_rect_x(pen_x, pen_x + draw_w, cursor_color);
-                        } else {
-                            self.draw_cursor_overlay(pen_x, draw_w, cursor_shape, cursor_color);
-                        }
-                    }
-                    pen_x += draw_w;
-                    prev_bg = cell.bg;
-                    continue;
-                }
-
-                let g = lookup_terminal_glyph(cell.ch, cell.wide);
-                let mut adv = g.advance as usize;
-                if kern_save > 0 && !cell.wide && adv >= FONT_KERN_MIN_ADV as usize && num_shavable > 0 {
-                    kern_acc += kern_save;
-                    if kern_acc >= num_shavable {
-                        kern_acc -= num_shavable;
-                        adv -= 1;
-                    }
-                }
-                let draw_w = adv.min(limit_x.saturating_sub(pen_x));
-                let (fg, bg) = Self::resolve_cell_colors(cell, cursor_shape, cursor_color);
-                if draw_w > 0 {
-                    self.draw_bitmap(&g.rows, pen_x, draw_w, fg, bg, cell.underline);
-                    if cell.is_cursor {
-                        self.draw_cursor_overlay(pen_x, draw_w, cursor_shape, cursor_color);
-                    }
-                    pen_x += draw_w;
-                }
-                prev_bg = cell.bg;
-            }
-
-            preceded_by_gap = false;
-            i = seg_end;
         }
     }
 
@@ -1079,7 +832,7 @@ impl StripRenderer {
     }
 }
 
-const MAX_ROW_CELLS: usize = 80;
+const MAX_ROW_CELLS: usize = FontSize::Px8.cols() as usize;
 
 #[derive(Clone, Copy)]
 #[expect(clippy::struct_excessive_bools, reason = "independent text attributes")]
@@ -1111,7 +864,7 @@ impl RowCell {
     };
 }
 
-/// Adds blank cells from `col` up to `to_col` or the end of the row.
+/// Adds blank cells from `col` up to `to_col` or the end of the longest row.
 fn push_blanks(
     cells: &mut [RowCell; MAX_ROW_CELLS],
     n_cells: &mut usize,
@@ -1120,7 +873,7 @@ fn push_blanks(
     fg: Rgb,
     bg: Rgb,
 ) {
-    while *col < to_col.min(TERM_COLS as usize) && *n_cells < MAX_ROW_CELLS {
+    while *col < to_col.min(MAX_ROW_CELLS) && *n_cells < MAX_ROW_CELLS {
         cells[*n_cells] = RowCell {
             col: *col as u16,
             fg,
@@ -1320,8 +1073,7 @@ fn advance_ansi_style(line: &str, style: &mut AnsiStyle, light_theme: bool) {
 
 impl StripRenderer {
     /// Renders a read-only colored scrollback viewport read from PSRAM (`format: "vt"`),
-    /// preserving ANSI 16/256/TrueColor SGR styles, box/block graphics, and dynamic text
-    /// alignment, with a 2px right-edge scrollbar thumb.
+    /// preserving ANSI 16/256/TrueColor SGR styles, with a 2px right-edge scrollbar thumb.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_scrollback<D: DisplaySink>(
         &mut self,
@@ -1332,6 +1084,7 @@ impl StripRenderer {
         total_lines: usize,
         default_fg: Rgb,
         default_bg: Rgb,
+        joins_characters: bool,
     ) {
         let p = self.palette();
         let default_bg_565 = default_bg.to_rgb565();
@@ -1339,8 +1092,7 @@ impl StripRenderer {
         let thumb_col = p.scroll_thumb;
         let light_theme = is_light_rgb(default_bg);
 
-        let rows = TERM_ROWS as usize;
-        let max_text_x = SCREEN_W - 2;
+        let rows = usize::from(self.font.rows());
 
         // Seed ANSI style from a few lines immediately preceding the visible viewport.
         let mut style = AnsiStyle::default();
@@ -1366,7 +1118,7 @@ impl StripRenderer {
                     &mut style,
                     default_fg,
                     default_bg,
-                    max_text_x,
+                    joins_characters,
                 );
             }
             let bar_col = if r >= thumb_start && r < thumb_end {
@@ -1375,8 +1127,7 @@ impl StripRenderer {
                 track_col
             };
             self.fill_rect_x(SCREEN_W - 2, SCREEN_W, bar_col);
-            let screen_y = (TERM_ORIGIN_Y + r * CELL_H) as u16;
-            sink.push_strip(screen_y, LINE_H as u16, &self.buf);
+            self.push_row(sink, r);
         }
     }
 
@@ -1386,7 +1137,7 @@ impl StripRenderer {
         style: &mut AnsiStyle,
         default_fg: Rgb,
         default_bg: Rgb,
-        max_x: usize,
+        joins_characters: bool,
     ) {
         let mut row_cells = [RowCell::BLANK; MAX_ROW_CELLS];
         let mut n_cells = 0usize;
@@ -1446,21 +1197,25 @@ impl StripRenderer {
             let Some(ch) = line[i..].chars().next() else {
                 break;
             };
-            i += ch.len_utf8();
 
             if ch == '\t' {
+                i += 1;
                 let next_col = (col + 8) & !7;
                 let bg = style.bg.unwrap_or(default_bg);
                 push_blanks(&mut row_cells, &mut n_cells, &mut col, next_col, default_fg, bg);
                 continue;
             }
-            if (ch as u32) < 0x20
-                || ch == '\x7F'
-                || matches!(ch, '\u{200B}'..='\u{200F}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}')
-            {
+            // Like the terminal did.
+            let (len, width) = if joins_characters && !ch.is_control() {
+                grapheme_width(&line[i..])
+            } else {
+                (ch.len_utf8(), char_width(ch))
+            };
+            i += len;
+            if width == 0 {
                 continue;
             }
-            if col >= TERM_COLS as usize || n_cells >= MAX_ROW_CELLS {
+            if col >= usize::from(self.font.cols()) || n_cells >= MAX_ROW_CELLS {
                 // Keep scanning so trailing SGR resets still update `style`.
                 continue;
             }
@@ -1470,7 +1225,7 @@ impl StripRenderer {
             if style.inverse {
                 core::mem::swap(&mut fg_rgb, &mut bg_rgb);
             }
-            let wide = !is_grid_graphic(ch) && ch != ' ' && is_wide_char(ch);
+            let wide = width == 2;
             row_cells[n_cells] = RowCell {
                 col: col as u16,
                 ch,
@@ -1487,19 +1242,18 @@ impl StripRenderer {
             col += if wide { 2 } else { 1 };
         }
 
-        self.render_fitted_row(
-            &row_cells[..n_cells],
-            default_bg,
-            CursorShape::Block,
-            0,
-            max_x,
-        );
+        self.render_row(&row_cells[..n_cells], default_bg, CursorShape::Block, 0);
+    }
+
+    /// Where the colons after the labels of a form are.
+    fn colon_x(&self, labels: &[&str]) -> usize {
+        10 + labels.iter().map(|label| self.font.text_w(label)).max().unwrap_or(0) + 2
     }
 
     /// Renders the Wi-Fi configuration page (`W`):
     /// Row 0 header, Row 1 Wi-Fi status, Row 2 divider,
     /// Rows 3..4 SSID/Pass, Rows 5..6 Save/Scan, Row 7 feedback, Row 8 AP header,
-    /// Rows `9..(SCREEN_ROWS - 1)` scrollable scanned Wi-Fi APs, last row bottom status bar.
+    /// Rows `9..(screen_rows - 1)` scrollable scanned Wi-Fi APs, last row bottom status bar.
     pub fn draw_wifi_config<D: DisplaySink>(
         &mut self,
         sink: &mut D,
@@ -1526,26 +1280,25 @@ impl StripRenderer {
         // Row 0: Header
         self.fill_strip(hdr_bg);
         self.draw_ui_str("WIFI CONFIGURATION", 3, SCREEN_W - 2, hdr_fg, hdr_bg);
-        sink.push_strip(0, LINE_H as u16, &self.buf);
+        self.push_row(sink, 0);
 
         // Row 1: Current Wi-Fi status
         self.fill_strip(bg);
         let x = self.draw_ui_str("Wi-Fi:", 4, SCREEN_W - 2, label_fg, bg);
         self.draw_ui_str(net_status, x + 4, SCREEN_W - 2, scan_fg, bg);
-        sink.push_strip(LINE_H as u16, LINE_H as u16, &self.buf);
+        self.push_row(sink, 1);
 
         // Row 2: Thin horizontal divider
         self.fill_strip(bg);
         for px in 4..(SCREEN_W - 4) {
-            self.set_px(px, LINE_H / 2, divider);
+            self.set_px(px, self.font.line_h() / 2, divider);
         }
-        sink.push_strip((2 * LINE_H) as u16, LINE_H as u16, &self.buf);
+        self.push_row(sink, 2);
 
         // Rows 3..4: Wi-Fi SSID & Password
-        let colon_x = if LINE_H >= 10 { 80 } else { 74 };
+        let colon_x = self.colon_x(&WIFI_FIELD_LABELS);
         let val_x = colon_x + 8;
         for (idx, label) in WIFI_FIELD_LABELS.iter().enumerate() {
-            let y = ((3 + idx) * LINE_H) as u16;
             let is_sel = state.selected == idx;
             let is_edit = is_sel && state.editing;
             let rbg = if is_edit {
@@ -1580,7 +1333,7 @@ impl StripRenderer {
                 vfg
             };
             self.draw_ui_str(&display_val, val_x, SCREEN_W - 3, val_col, rbg);
-            sink.push_strip(y, LINE_H as u16, &self.buf);
+            self.push_row(sink, 3 + idx);
         }
 
         // Row 5: [ Save & Connect Wi-Fi ]
@@ -1592,7 +1345,7 @@ impl StripRenderer {
             let marker = if is_sel { ">" } else { " " };
             self.draw_ui_str(marker, 2, 12, fg, rbg);
             self.draw_ui_str("[ Save & Connect Wi-Fi ]", 12, SCREEN_W - 2, fg, rbg);
-            sink.push_strip((5 * LINE_H) as u16, LINE_H as u16, &self.buf);
+            self.push_row(sink, 5);
         }
 
         // Row 6: [ Scan Wi-Fi Networks ]
@@ -1604,7 +1357,7 @@ impl StripRenderer {
             let marker = if is_sel { ">" } else { " " };
             self.draw_ui_str(marker, 2, 12, fg, rbg);
             self.draw_ui_str("[ Scan Wi-Fi Networks ]", 12, SCREEN_W - 2, fg, rbg);
-            sink.push_strip((6 * LINE_H) as u16, LINE_H as u16, &self.buf);
+            self.push_row(sink, 6);
         }
 
         // Row 7: Feedback / status message
@@ -1612,7 +1365,7 @@ impl StripRenderer {
         if !state.status_msg.is_empty() {
             self.draw_ui_str(&state.status_msg, 4, SCREEN_W - 2, warn_fg, bg);
         }
-        sink.push_strip((7 * LINE_H) as u16, LINE_H as u16, &self.buf);
+        self.push_row(sink, 7);
 
         // Row 8: Nearby Wi-Fi section header
         self.fill_strip(bg);
@@ -1622,17 +1375,16 @@ impl StripRenderer {
             "Nearby Wi-Fi (Enter to fill SSID):"
         };
         self.draw_ui_str(ap_hdr, 4, SCREEN_W - 2, dim_fg, bg);
-        sink.push_strip((8 * LINE_H) as u16, LINE_H as u16, &self.buf);
+        self.push_row(sink, 8);
 
-        // Rows 9..(SCREEN_ROWS - 1): scrollable scanned AP rows (30 on 8px, 22 on 10px)
-        let ap_visible = SCREEN_ROWS.saturating_sub(10);
+        // Rows 9..(screen_rows - 1): scrollable scanned AP rows (30 on 8px, 22 on 10px)
+        let ap_visible = self.font.screen_rows() - 10;
         let ap_sel = state.selected.checked_sub(WIFI_AP_LIST_START);
         let ap_scroll = match ap_sel {
             Some(i) if i >= ap_visible => i - ap_visible + 1,
             _ => 0,
         };
         for r in 0..ap_visible {
-            let y = ((9 + r) * LINE_H) as u16;
             let ap_idx = ap_scroll + r;
             if let Some(ap) = state.scanned_aps.get(ap_idx) {
                 let is_sel = ap_sel == Some(ap_idx);
@@ -1649,7 +1401,7 @@ impl StripRenderer {
                 };
                 self.fill_strip(rbg);
                 let rssi_txt = alloc::format!("{}dBm", ap.rssi);
-                let rssi_w = measure_str_px(&rssi_txt);
+                let rssi_w = self.font.text_w(&rssi_txt);
                 let rssi_x = SCREEN_W.saturating_sub(rssi_w + 3);
                 let marker = if is_sel { ">" } else { " " };
                 self.draw_ui_str(marker, 4, 14, fg, rbg);
@@ -1658,7 +1410,7 @@ impl StripRenderer {
             } else {
                 self.fill_strip(bg);
             }
-            sink.push_strip(y, LINE_H as u16, &self.buf);
+            self.push_row(sink, 9 + r);
         }
 
         // Last row: Bottom status bar
@@ -1675,7 +1427,7 @@ impl StripRenderer {
     /// Renders the Rex Server Connection & Alias page (`C`):
     /// Row 0 header, Row 1 active server, Row 2 divider,
     /// Rows 3..7 Alias/Host/SSH User/SSH Pass/Server, Rows 8..10 Save/New/Tailscale, Row 11 feedback,
-    /// Row 12 Saved Servers header, Rows `13..(SCREEN_ROWS - 1)` saved servers, last row bottom bar.
+    /// Row 12 Saved Servers header, Rows `13..(screen_rows - 1)` saved servers, last row bottom bar.
     pub fn draw_server_config<D: DisplaySink>(
         &mut self,
         sink: &mut D,
@@ -1707,26 +1459,25 @@ impl StripRenderer {
             "REX SERVER CONFIG (NEW)"
         };
         self.draw_ui_str(hdr, 3, SCREEN_W - 2, hdr_fg, hdr_bg);
-        sink.push_strip(0, LINE_H as u16, &self.buf);
+        self.push_row(sink, 0);
 
         // Row 1: Active server status
         self.fill_strip(bg);
         let x = self.draw_ui_str("Current:", 4, SCREEN_W - 2, label_fg, bg);
         self.draw_ui_str(current_server, x + 4, SCREEN_W - 2, scan_fg, bg);
-        sink.push_strip(LINE_H as u16, LINE_H as u16, &self.buf);
+        self.push_row(sink, 1);
 
         // Row 2: Thin horizontal divider
         self.fill_strip(bg);
         for px in 4..(SCREEN_W - 4) {
-            self.set_px(px, LINE_H / 2, divider);
+            self.set_px(px, self.font.line_h() / 2, divider);
         }
-        sink.push_strip((2 * LINE_H) as u16, LINE_H as u16, &self.buf);
+        self.push_row(sink, 2);
 
         // Rows 3..7: Alias, Host, SSH User, SSH Pass, Server
-        let colon_x = if LINE_H >= 10 { 80 } else { 74 };
+        let colon_x = self.colon_x(&SRV_FIELD_LABELS);
         let val_x = colon_x + 8;
         for (idx, label) in SRV_FIELD_LABELS.iter().enumerate() {
-            let y = ((3 + idx) * LINE_H) as u16;
             let is_sel = state.selected == idx;
             let is_edit = is_sel && state.editing;
             let rbg = if is_edit {
@@ -1766,7 +1517,7 @@ impl StripRenderer {
                 vfg
             };
             self.draw_ui_str(&display_val, val_x, SCREEN_W - 3, val_col, rbg);
-            sink.push_strip(y, LINE_H as u16, &self.buf);
+            self.push_row(sink, 3 + idx);
         }
 
         // Row 8: [ Save & Connect ]
@@ -1778,7 +1529,7 @@ impl StripRenderer {
             let marker = if is_sel { ">" } else { " " };
             self.draw_ui_str(marker, 2, 12, fg, rbg);
             self.draw_ui_str("[ Save & Connect ]", 12, SCREEN_W - 2, fg, rbg);
-            sink.push_strip((8 * LINE_H) as u16, LINE_H as u16, &self.buf);
+            self.push_row(sink, 8);
         }
 
         // Row 9: [ + New Server ]
@@ -1790,7 +1541,7 @@ impl StripRenderer {
             let marker = if is_sel { ">" } else { " " };
             self.draw_ui_str(marker, 2, 12, fg, rbg);
             self.draw_ui_str("[ + New Server ]", 12, SCREEN_W - 2, fg, rbg);
-            sink.push_strip((9 * LINE_H) as u16, LINE_H as u16, &self.buf);
+            self.push_row(sink, 9);
         }
 
         // Row 10: [ Tailscale ]
@@ -1807,7 +1558,7 @@ impl StripRenderer {
                 "[ Tailscale: Off ]"
             };
             self.draw_ui_str(label, 12, SCREEN_W - 2, fg, rbg);
-            sink.push_strip((10 * LINE_H) as u16, LINE_H as u16, &self.buf);
+            self.push_row(sink, 10);
         }
 
         // Row 11: Feedback / status message
@@ -1815,7 +1566,7 @@ impl StripRenderer {
         if !state.status_msg.is_empty() {
             self.draw_ui_str(&state.status_msg, 4, SCREEN_W - 2, warn_fg, bg);
         }
-        sink.push_strip((11 * LINE_H) as u16, LINE_H as u16, &self.buf);
+        self.push_row(sink, 11);
 
         // Row 12: Saved Servers header
         self.fill_strip(bg);
@@ -1825,17 +1576,16 @@ impl StripRenderer {
             "Saved Servers (Ent:Connect  E:Edit  D:Del):"
         };
         self.draw_ui_str(list_hdr, 4, SCREEN_W - 2, dim_fg, bg);
-        sink.push_strip((12 * LINE_H) as u16, LINE_H as u16, &self.buf);
+        self.push_row(sink, 12);
 
-        // Rows 13..(SCREEN_ROWS - 1): scrollable saved server rows (26 on 8px, 18 on 10px)
-        let srv_visible = SCREEN_ROWS.saturating_sub(14);
+        // Rows 13..(screen_rows - 1): scrollable saved server rows (26 on 8px, 18 on 10px)
+        let srv_visible = self.font.screen_rows() - 14;
         let srv_sel = state.selected.checked_sub(SRV_LIST_START);
         let srv_scroll = match srv_sel {
             Some(i) if i >= srv_visible => i - srv_visible + 1,
             _ => 0,
         };
         for r in 0..srv_visible {
-            let y = ((13 + r) * LINE_H) as u16;
             let srv_idx = srv_scroll + r;
             if let Some(srv) = state.cfg.servers.get(srv_idx) {
                 let is_sel = srv_sel == Some(srv_idx);
@@ -1853,20 +1603,20 @@ impl StripRenderer {
                 self.fill_strip(rbg);
 
                 let ep = srv.endpoint_label();
-                let ep_w = measure_str_px(&ep);
+                let ep_w = self.font.text_w(&ep);
                 let ep_x = SCREEN_W.saturating_sub(ep_w + 3);
                 let marker = if is_sel { ">" } else { " " };
                 let icon = if is_active { "◆" } else { "◇" };
                 self.draw_ui_str(marker, 2, 10, fg, rbg);
                 let nx = self.draw_ui_str(icon, 10, 20, icon_col, rbg);
-                self.draw_ui_str(srv.display_name(), nx + 2, ep_x.saturating_sub(4), fg, rbg);
+                self.draw_ui_str(srv.display_name(), nx, ep_x.saturating_sub(4), fg, rbg);
                 if ep_w + 24 < SCREEN_W {
                     self.draw_ui_str(&ep, ep_x, SCREEN_W - 2, ep_col, rbg);
                 }
             } else {
                 self.fill_strip(bg);
             }
-            sink.push_strip(y, LINE_H as u16, &self.buf);
+            self.push_row(sink, 13 + r);
         }
 
         // Last row: Bottom status bar
@@ -1890,7 +1640,7 @@ impl StripRenderer {
 
     /// Renders the Tailscale page: either the QR code to log in with, or
     /// Row 0 header, Row 1 status, Row 2 divider, Rows 3..5 actions, Row 6 what went wrong,
-    /// Row 7 device list header, Rows `8..(SCREEN_ROWS - 1)` devices, last row bottom bar.
+    /// Row 7 device list header, Rows `8..(screen_rows - 1)` devices, last row bottom bar.
     pub fn draw_tailscale<D: DisplaySink>(
         &mut self,
         sink: &mut D,
@@ -1901,9 +1651,11 @@ impl StripRenderer {
         let bg = p.bg;
         let mut row = 0;
         let mut push = |this: &mut Self| {
-            sink.push_strip((row * LINE_H) as u16, LINE_H as u16, &this.buf);
+            this.push_row(sink, row);
             row += 1;
         };
+        let line_h = self.font.line_h();
+        let screen_rows = self.font.screen_rows();
 
         self.fill_strip(p.hdr_bg);
         self.draw_ui_str("TAILSCALE", 3, SCREEN_W - 2, p.hdr_fg, p.hdr_bg);
@@ -1925,20 +1677,20 @@ impl StripRenderer {
 
         self.fill_strip(bg);
         for px in 4..(SCREEN_W - 4) {
-            self.set_px(px, LINE_H / 2, p.divider);
+            self.set_px(px, self.font.line_h() / 2, p.divider);
         }
         push(self);
 
         if let (true, Some(qr), TailscaleState::Login(url)) = (page.is_on(), &page.qr, &page.view.state) {
             // Phones want four light modules on each side.
             let modules = qr.size + 8;
-            let area = (SCREEN_ROWS - 7) * LINE_H;
+            let area = (screen_rows - 7) * line_h;
             let scale = area / modules;
             let left = (SCREEN_W - modules * scale) / 2;
-            for strip in 0..SCREEN_ROWS - 7 {
+            for strip in 0..screen_rows - 7 {
                 self.fill_strip(bg);
-                for y in 0..LINE_H {
-                    let module_y = (strip * LINE_H + y) / scale;
+                for y in 0..line_h {
+                    let module_y = (strip * line_h + y) / scale;
                     if module_y >= modules {
                         break;
                     }
@@ -1953,9 +1705,9 @@ impl StripRenderer {
             let split = url
                 .char_indices()
                 .map(|(at, _)| at)
-                .take_while(|&at| measure_str_px(&url[..at]) <= SCREEN_W - 8)
+                .take_while(|&at| self.font.text_w(&url[..at]) <= SCREEN_W - 8)
                 .last()
-                .filter(|_| measure_str_px(url) > SCREEN_W - 8)
+                .filter(|_| self.font.text_w(url) > SCREEN_W - 8)
                 .unwrap_or(url.len());
             for text in [&url[..split], &url[split..], ""] {
                 self.fill_strip(bg);
@@ -2017,7 +1769,7 @@ impl StripRenderer {
         self.draw_ui_str(list_hdr, 4, SCREEN_W - 2, p.dim_fg, bg);
         push(self);
 
-        let visible = SCREEN_ROWS - 9;
+        let visible = screen_rows - 9;
         let selected = page.selected.checked_sub(TS_LIST_START);
         let scroll = selected.map_or(0, |i| (i + 1).saturating_sub(visible));
         for r in scroll..scroll + visible {
@@ -2031,11 +1783,11 @@ impl StripRenderer {
                     (_, false) => (p.dim_fg, p.dim_fg),
                 };
                 let address = alloc::format!("{}", device.address);
-                let address_x = SCREEN_W.saturating_sub(measure_str_px(&address) + 3);
+                let address_x = SCREEN_W.saturating_sub(self.font.text_w(&address) + 3);
                 self.draw_ui_str(if is_sel { ">" } else { " " }, 2, 10, fg, rbg);
                 let icon = if device.online { "◆" } else { "◇" };
                 let x = self.draw_ui_str(icon, 10, 20, dot_fg, rbg);
-                self.draw_ui_str(&device.name, x + 2, address_x.saturating_sub(4), fg, rbg);
+                self.draw_ui_str(&device.name, x, address_x.saturating_sub(4), fg, rbg);
                 let address_fg = if is_sel { p.sel_dim_fg } else { p.dim_fg };
                 self.draw_ui_str(&address, address_x, SCREEN_W - 2, address_fg, rbg);
             }
@@ -2057,42 +1809,56 @@ pub mod tests {
         ime_status_bar_reuses_bottom_strip_only,
         scrollback_renders_ansi_truecolor_and_256_colors,
         scrollback_shows_cursor_moves_as_blank_cells,
-        right_aligned_segment_pulls_into_blank_gap_without_clipping,
-        powerline_pill_has_no_black_gap_before_right_separator,
+        text_and_backgrounds_keep_to_the_grid,
+        symbols_are_full_width_before_a_blank,
+        widths_are_those_of_the_terminal,
         theme_mode_switches_picker_and_status_bar_palette,
     ];
 
+    /// The pixels of the first line.
     struct CaptureSink {
-        row0: [u16; SCREEN_W * LINE_H],
+        row0: alloc::vec::Vec<u16>,
+    }
+
+    impl CaptureSink {
+        const fn new() -> Self {
+            Self { row0: alloc::vec::Vec::new() }
+        }
     }
 
     impl DisplaySink for CaptureSink {
         fn push_strip(&mut self, y: u16, height: u16, rgb565: &[u16]) {
-            if y == TERM_ORIGIN_Y as u16 && height == LINE_H as u16 {
-                self.row0.copy_from_slice(rgb565);
+            assert_eq!(rgb565.len(), SCREEN_W * usize::from(height));
+            if y == 0 {
+                self.row0 = rgb565.to_vec();
             }
         }
     }
 
-    fn no_black_gap_after_narrow_text_in_colored_bar() {
-        let mut term = Terminal::new(TERM_COLS, TERM_ROWS).unwrap();
-        term.vt_write(b"\x1b[48;2;30;50;70m hi        \x1b[0m");
-
+    fn renderer(font: FontSize) -> StripRenderer {
         let mut renderer = StripRenderer::new();
-        let mut sink = CaptureSink {
-            row0: [0u16; SCREEN_W * LINE_H],
-        };
-        renderer.draw_terminal(&mut sink, &term, true).unwrap();
+        renderer.set_font(font);
+        renderer
+    }
 
-        let bar_bg = Rgb { r: 30, g: 50, b: 70 }.to_rgb565();
-        // Bottom scanline has no glyph ink for 'h'/'i'; every pixel in 0..32 must be bar_bg!
-        for x in 0..32 {
-            assert_eq!(
-                sink.row0[(LINE_H - 1) * SCREEN_W + x],
-                bar_bg,
-                "unexpected gap pixel at x={x}: got {:#06x}, expected {bar_bg:#06x}",
-                sink.row0[(LINE_H - 1) * SCREEN_W + x]
-            );
+    /// Draws the first line of a terminal without its cursor. Returns that and the background.
+    fn draw_line(font: FontSize, output: &str) -> (alloc::vec::Vec<u16>, u16) {
+        let mut term = Terminal::new(font.cols(), font.rows()).unwrap();
+        term.vt_write(b"\x1b[?25l");
+        term.vt_write(output.as_bytes());
+        let mut sink = CaptureSink::new();
+        renderer(font).draw_terminal(&mut sink, &term, true).unwrap();
+        (sink.row0, term.default_colors().1.to_rgb565())
+    }
+
+    fn no_black_gap_after_narrow_text_in_colored_bar() {
+        for font in FontSize::ALL {
+            let (row, _) = draw_line(font, "\x1b[48;2;30;50;70m hi        \x1b[0m");
+            let bar_bg = Rgb { r: 30, g: 50, b: 70 }.to_rgb565();
+            // No ink of these letters is in the last line of pixels.
+            let bottom = &row[(font.line_h() - 1) * SCREEN_W..];
+            assert_eq!(bottom[..11 * font.cell_w()], alloc::vec![bar_bg; 11 * font.cell_w()]);
+            assert_ne!(bottom[11 * font.cell_w()], bar_bg);
         }
     }
 
@@ -2117,39 +1883,37 @@ pub mod tests {
         let view = ime.bar_view().expect("IME bar view");
         assert_ne!(view.candidates.len(), 0);
 
-        let mut renderer = StripRenderer::new();
-        let mut sink = BarSink {
-            strips: alloc::vec::Vec::new(),
-        };
-        renderer.draw_ime_status_bar(&mut sink, &view);
-        assert_eq!(
-            sink.strips,
-            alloc::vec![(STATUS_BAR_Y as u16, LINE_H as u16, SCREEN_W * LINE_H)]
-        );
+        for font in FontSize::ALL {
+            let mut sink = BarSink {
+                strips: alloc::vec::Vec::new(),
+            };
+            renderer(font).draw_ime_status_bar(&mut sink, &view);
+            let line_h = font.line_h();
+            assert_eq!(
+                sink.strips,
+                alloc::vec![((SCREEN_H - line_h) as u16, line_h as u16, SCREEN_W * line_h)]
+            );
+        }
     }
 
     fn scrollback_renders_ansi_truecolor_and_256_colors() {
         let mut renderer = StripRenderer::new();
-        let mut sink = CaptureSink {
-            row0: [0u16; SCREEN_W * LINE_H],
-        };
+        let mut sink = CaptureSink::new();
         let default_fg = Rgb { r: 220, g: 220, b: 220 };
         let default_bg = Rgb { r: 0, g: 0, b: 0 };
         // Full block `█` with TrueColor RGB (240, 114, 54) on row 0
         let lines = alloc::vec![alloc::string::String::from("\x1b[38;2;240;114;54m█\x1b[0m")];
-        renderer.draw_scrollback(&mut sink, &[], &lines, 0, 1, default_fg, default_bg);
+        renderer.draw_scrollback(&mut sink, &[], &lines, 0, 1, default_fg, default_bg, true);
         let expected = Rgb { r: 240, g: 114, b: 54 }.to_rgb565();
         assert_eq!(sink.row0[0], expected);
     }
 
     fn scrollback_shows_cursor_moves_as_blank_cells() {
         fn draw(line: &str) -> alloc::vec::Vec<u16> {
-            let mut sink = CaptureSink {
-                row0: [0u16; SCREEN_W * LINE_H],
-            };
+            let mut sink = CaptureSink::new();
             let lines = [alloc::string::String::from(line)];
-            StripRenderer::new().draw_scrollback(&mut sink, &[], &lines, 0, 1, Rgb::WHITE, Rgb::BLACK);
-            sink.row0.to_vec()
+            StripRenderer::new().draw_scrollback(&mut sink, &[], &lines, 0, 1, Rgb::WHITE, Rgb::BLACK, true);
+            sink.row0
         }
         for (moves, spaces) in [
             ("\x1b[6Cfn\x1b[1Crun(\x1b[C&self)", "      fn run( &self)"),
@@ -2163,82 +1927,90 @@ pub mod tests {
         assert_ne!(draw("\x1b[6Cfn"), draw("fn"));
     }
 
-    fn right_aligned_segment_pulls_into_blank_gap_without_clipping() {
-        let mut term = Terminal::new(TERM_COLS, TERM_ROWS).unwrap();
-        let left = "? for shortcuts";
-        // Wide right-aligned run whose natural proportional width exceeds `right.len() * CELL_W`
-        // on both `chill7` (4px cell) and `boutique9` (5px cell), exercising gap pull-left.
-        let right = "WWWWWWWWWW · Gemini Neon · high";
-        let pad = (TERM_COLS as usize).saturating_sub(left.chars().count() + right.chars().count());
-        let line = alloc::format!("{left}{}{right}", " ".repeat(pad));
-        term.vt_write(line.as_bytes());
-
-        let mut renderer = StripRenderer::new();
-        let mut sink = CaptureSink {
-            row0: [0u16; SCREEN_W * LINE_H],
-        };
-        renderer.draw_terminal(&mut sink, &term, true).unwrap();
-
-        // The final 'h' of "high" must have lit foreground pixels near the right edge (`310..320`),
-        // proving the right-aligned segment pulled cleanly into the gap instead of clipping.
-        let (_, default_bg) = term.default_colors();
-        let bg_565 = default_bg.to_rgb565();
-        let mut lit_cols = 0usize;
-        for x in (SCREEN_W - 10)..SCREEN_W {
-            if (0..LINE_H).any(|r| sink.row0[r * SCREEN_W + x] != bg_565) {
-                lit_cols += 1;
+    fn text_and_backgrounds_keep_to_the_grid() {
+        let blue = Rgb { r: 40, g: 90, b: 160 }.to_rgb565();
+        for font in FontSize::ALL {
+            let cell_w = font.cell_w();
+            // The last columns are on the screen, whatever is before them.
+            let line = alloc::format!("中WWii{}h", " ".repeat(usize::from(font.cols()) - 7));
+            let (row, bg) = draw_line(font, &line);
+            for (cell, ch) in [(0, '中'), (2, 'W'), (3, 'W'), (4, 'i'), (5, 'i'), (usize::from(font.cols()) - 1, 'h')] {
+                let cells = char_width(ch);
+                let glyph = glyph(ch, cells == 2, font).rows;
+                for y in 0..font.line_h() {
+                    for x in 0..cells * cell_w {
+                        let lit = row[y * SCREEN_W + cell * cell_w + x] != bg;
+                        assert_eq!(lit, glyph[y] << x & 0x8000 != 0, "{ch:?} at {x}, {y}");
+                    }
+                }
             }
+            // A powerline pill has no gaps around its text.
+            let (row, bg) = draw_line(
+                font,
+                "\x1b[38;2;40;90;160m\u{E0B6}\x1b[48;2;40;90;160;38;2;255;255;255mhi\x1b[0;38;2;40;90;160m\u{E0B0}\x1b[0m",
+            );
+            let bottom = &row[(font.line_h() - 1) * SCREEN_W..];
+            assert_eq!(bottom[cell_w..3 * cell_w], alloc::vec![blue; 2 * cell_w]);
+            let middle = &row[font.line_h() / 2 * SCREEN_W..];
+            assert!(!middle[cell_w..4 * cell_w - 1].contains(&bg));
         }
-        assert!(
-            lit_cols >= 3,
-            "expected final 'h' of right-aligned 'high' to render cleanly near x=310..320 (lit_cols={lit_cols})"
-        );
     }
 
-    fn powerline_pill_has_no_black_gap_before_right_separator() {
-        let mut term = Terminal::new(TERM_COLS, TERM_ROWS).unwrap();
-        // Pill with narrow text ("hi") inside colored background followed by Powerline right cap ``
-        // (fg = pill blue, bg = default) and a Powerline right triangle `` transitioning to green.
-        let prompt = "\x1b[38;2;40;90;160m\u{E0B6}\x1b[48;2;40;90;160;38;2;255;255;255mhi\x1b[48;2;50;140;90;38;2;40;90;160m\u{E0B0}\x1b[48;2;50;140;90;38;2;255;255;255m!\x1b[0;38;2;50;140;90m\u{E0B4}\x1b[0m";
-        term.vt_write(prompt.as_bytes());
+    fn cell_pixels(row: &[u16], font: FontSize, x: usize) -> alloc::vec::Vec<u16> {
+        let cell_w = font.cell_w();
+        row.chunks(SCREEN_W).flat_map(|line| &line[x * cell_w..][..cell_w]).copied().collect()
+    }
 
-        let mut renderer = StripRenderer::new();
-        let mut sink = CaptureSink {
-            row0: [0u16; SCREEN_W * LINE_H],
-        };
-        renderer.draw_terminal(&mut sink, &term, true).unwrap();
-
-        let (_, default_bg) = term.default_colors();
-        let default_bg_565 = default_bg.to_rgb565();
-        let blue = Rgb { r: 40, g: 90, b: 160 }.to_rgb565();
-        let green = Rgb { r: 50, g: 140, b: 90 }.to_rgb565();
-
-        // Mid-scanline from col 1 (start of "hi") up to the tip of `` at col 3 must have zero default_bg gaps
-        let mid_y = LINE_H / 2;
-        for x in CELL_W..(CELL_W * 4) {
-            let px = sink.row0[mid_y * SCREEN_W + x];
-            assert_ne!(
-                px, default_bg_565,
-                "unexpected black gap in blue Powerline segment at x={x}"
-            );
+    fn symbols_are_full_width_before_a_blank() {
+        for font in FontSize::ALL {
+            let second_cell = |output: &str| cell_pixels(&draw_line(font, output).0, font, 1);
+            for symbol in "●→█─░—½".chars() {
+                let output = |next| alloc::format!("{symbol}{next}");
+                // The font's glyph takes the blank. Without one, it keeps to its cell.
+                assert_ne!(second_cell(&output(" ")), second_cell("  "), "{symbol:?}");
+                for next in ["a", "\x1b[44m "] {
+                    let blank = alloc::format!(" {next}");
+                    assert_eq!(second_cell(&output(next)), second_cell(&blank), "{symbol:?}");
+                }
+            }
+            // And this icon is 5 px wide.
+            let folder_spreads = second_cell("\u{F07B} ") != second_cell("  ");
+            assert_eq!(folder_spreads, font == FontSize::Px8);
+            assert_eq!(second_cell("\u{F07B}a"), second_cell(" a"));
         }
-        // Check blue filled the slack right before `` (at x = CELL_W * 3 - 1) on bottom scanline
-        assert_eq!(sink.row0[(LINE_H - 1) * SCREEN_W + (CELL_W * 3 - 1)], blue);
-        // Check green filled the slack right before `` (at x = CELL_W * 5 - 1) on bottom scanline
-        assert_eq!(sink.row0[(LINE_H - 1) * SCREEN_W + (CELL_W * 5 - 1)], green);
+    }
+
+    fn widths_are_those_of_the_terminal() {
+        let scrollback = |font, line: &str| {
+            let lines = alloc::vec![alloc::string::String::from(line)];
+            let mut sink = CaptureSink::new();
+            renderer(font).draw_scrollback(&mut sink, &[], &lines, 0, 1, Rgb::WHITE, Rgb::BLACK, true);
+            sink.row0
+        };
+        for font in FontSize::ALL {
+            for draw in [&|line: &str| draw_line(font, line).0, &|line: &str| scrollback(font, line)]
+                as [&dyn Fn(&str) -> alloc::vec::Vec<u16>; 2]
+            {
+                let cell = |line: &str, x| cell_pixels(&draw(line), font, x);
+                // Narrow and wide emoji do not hide or move what is after them.
+                assert_eq!(cell("⏱x", 1), cell(" x", 1));
+                assert_eq!(cell("⚪x", 2), cell("  x", 2));
+                assert_ne!(cell("⚪x", 1), cell("  x", 1));
+                // At the end of the text, too.
+                assert_eq!(cell("①", 1), cell("① ", 1));
+                assert_ne!(cell("①", 1), cell("  ", 1));
+                assert_eq!(cell("\x1b[?2027h❤\u{FE0F}x", 2), cell("  x", 2));
+            }
+        }
     }
 
     fn theme_mode_switches_picker_and_status_bar_palette() {
         let mut renderer = StripRenderer::new();
-        let mut dark_sink = CaptureSink {
-            row0: [0u16; SCREEN_W * LINE_H],
-        };
+        let mut dark_sink = CaptureSink::new();
         renderer.draw_status_screen(&mut dark_sink, "HDR", "");
 
         renderer.set_theme(ThemeMode::Light);
-        let mut light_sink = CaptureSink {
-            row0: [0u16; SCREEN_W * LINE_H],
-        };
+        let mut light_sink = CaptureSink::new();
         renderer.draw_status_screen(&mut light_sink, "HDR", "");
 
         // Far-right background pixel of row 0 header strip switches from dark navy to light tint.

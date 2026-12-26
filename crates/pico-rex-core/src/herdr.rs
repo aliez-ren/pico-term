@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 
+use crate::font::FontSize;
 use crate::app::{HistoryPoll, PlatformHal};
 use crate::config::ThemeMode;
 use crate::protocol::{
@@ -19,9 +20,8 @@ use crate::protocol::{
     TerminalSetThemeArgs, WindowNode, format_pane_display_title, status_summary,
 };
 use crate::psram::PsramStore;
-use crate::renderer::{CELL_H, CELL_W, TERM_COLS, TERM_ROWS};
 use crate::scrollback::{
-    PsramScrollback, SCROLLBACK_INDEX_BYTES, SCROLLBACK_MAX_LINES, SCROLLBACK_PAGE_STEP,
+    PsramScrollback, SCROLLBACK_INDEX_BYTES, SCROLLBACK_MAX_LINES,
     SCROLLBACK_PSRAM_BASE, SCROLLBACK_PSRAM_CAP,
 };
 
@@ -441,13 +441,13 @@ pub(crate) async fn fetch_sessions<H: PlatformHal>(
 }
 
 /// Our colors and cell size, which answer the queries of programs.
-fn display(theme: ThemeMode) -> Value {
+fn display(theme: ThemeMode, font: FontSize) -> Value {
     let colors = TerminalSetThemeArgs::for_mode(theme);
     json!({
         "fg": colors.foreground,
         "bg": colors.background,
         "cursor": colors.cursor,
-        "cell": [CELL_W, CELL_H],
+        "cell": [font.cell_w(), font.line_h()],
     })
 }
 
@@ -456,14 +456,15 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
     hal: &mut H,
     server_id: &str,
     theme: ThemeMode,
+    font: FontSize,
 ) -> Result<PaneEntry, ()> {
     #[derive(Deserialize)]
     struct Created {
         address: String,
     }
     let params = json!({
-        "size": {"cols": TERM_COLS, "rows": TERM_ROWS},
-        "display": display(theme),
+        "size": {"cols": font.cols(), "rows": font.rows()},
+        "display": display(theme, font),
     });
     let created: Created = call(hal, server_id, "terminal.run", &params).await?;
     let machine = machine(&created.address);
@@ -486,13 +487,14 @@ pub(crate) async fn open_stream<H: PlatformHal>(
     hal: &mut H,
     pane: &PaneEntry,
     theme: ThemeMode,
+    font: FontSize,
 ) -> Result<Terminal, ()> {
-    let term = new_terminal(theme).ok_or(())?;
+    let term = new_terminal(theme, font).ok_or(())?;
     let params = json!({
         "terminal": pane.block_id,
-        "cols": TERM_COLS,
-        "rows": TERM_ROWS,
-        "display": display(theme),
+        "cols": font.cols(),
+        "rows": font.rows(),
+        "display": display(theme, font),
         // Asks for in-band size reports to come from the core, as we send none.
         "size_control": true,
     });
@@ -500,7 +502,7 @@ pub(crate) async fn open_stream<H: PlatformHal>(
     Ok(term)
 }
 
-fn new_terminal(theme: ThemeMode) -> Option<Terminal> {
+fn new_terminal(theme: ThemeMode, font: FontSize) -> Option<Terminal> {
     let rgb = |hex: &str| {
         let n = u32::from_str_radix(hex.rsplit('#').next()?, 16).ok()?;
         Some(Rgb {
@@ -514,7 +516,7 @@ fn new_terminal(theme: ThemeMode) -> Option<Terminal> {
     for (to, hex) in palette.iter_mut().zip(colors.palette) {
         *to = rgb(hex)?;
     }
-    let mut term = Terminal::new(TERM_COLS, TERM_ROWS).ok()?;
+    let mut term = Terminal::new(font.cols(), font.rows()).ok()?;
     term.set_scrollback_limit(0).ok()?;
     term.set_default_colors(
         rgb(colors.foreground)?,
@@ -546,14 +548,15 @@ const SECOND_PSRAM_BASE: usize = 1024 * 1024;
 async fn start_history<H: PlatformHal>(
     hal: &mut H,
     pane: &PaneEntry,
+    font: FontSize,
     lines: usize,
     base: usize,
 ) -> Result<(), ()> {
     // Only another stream has the history in color.
     let params = json!({
         "terminal": pane.block_id,
-        "cols": TERM_COLS,
-        "rows": TERM_ROWS,
+        "cols": font.cols(),
+        "rows": font.rows(),
         "observe": true,
         "history": lines,
     });
@@ -569,8 +572,9 @@ fn index_history<P: PsramStore>(
     len: usize,
     lines: usize,
     default_colors: (Rgb, Rgb),
+    font: FontSize,
 ) -> Option<PsramScrollback> {
-    let mut sb = PsramScrollback::new(base, len, None, default_colors);
+    let mut sb = PsramScrollback::new(base, len, None, default_colors, font);
     sb.index_loaded(psram, 0, true);
     let mut start = [0; SCREEN_START.len()];
     let history = (0..sb.line_count).rev().find(|&line| {
@@ -590,6 +594,7 @@ pub(crate) async fn open_scrollback<H: PlatformHal>(
     hal: &mut H,
     pane: &PaneEntry,
     default_colors: (Rgb, Rgb),
+    font: FontSize,
     on_alternate_screen: bool,
 ) -> Result<Option<PsramScrollback>, ()> {
     if on_alternate_screen {
@@ -600,7 +605,7 @@ pub(crate) async fn open_scrollback<H: PlatformHal>(
     {
         return Err(());
     }
-    start_history(hal, pane, FIRST_LINES, SCROLLBACK_PSRAM_BASE).await?;
+    start_history(hal, pane, font, FIRST_LINES, SCROLLBACK_PSRAM_BASE).await?;
     let deadline = hal.now_us() + 10_000_000;
     let len = loop {
         match hal.poll_history(true).await {
@@ -611,9 +616,9 @@ pub(crate) async fn open_scrollback<H: PlatformHal>(
         }
     };
     let psram = hal.psram_mut();
-    let sb = index_history(psram, SCROLLBACK_PSRAM_BASE, len, FIRST_LINES, default_colors);
-    Ok(sb.filter(|sb| sb.line_count > TERM_ROWS as usize).map(|mut sb| {
-        sb.top_line = sb.max_top_line().saturating_sub(SCROLLBACK_PAGE_STEP);
+    let sb = index_history(psram, SCROLLBACK_PSRAM_BASE, len, FIRST_LINES, default_colors, font);
+    Ok(sb.filter(|sb| sb.line_count > usize::from(font.rows())).map(|mut sb| {
+        sb.top_line = sb.max_top_line().saturating_sub(font.page_step());
         sb
     }))
 }
@@ -637,7 +642,7 @@ pub(crate) async fn load_older_scrollback<H: PlatformHal>(
         } else {
             MORE_LINES
         };
-        start_history(hal, pane, lines, base).await?;
+        start_history(hal, pane, sb.font, lines, base).await?;
         growth.fetching = Some(lines);
         return Ok(false);
     };
@@ -647,9 +652,10 @@ pub(crate) async fn load_older_scrollback<H: PlatformHal>(
         HistoryPoll::Done(len) => len,
     };
     let psram = hal.psram_mut();
-    let mut longer = index_history(psram, base, len, lines, sb.default_colors).ok_or(())?;
+    let mut longer = index_history(psram, base, len, lines, sb.default_colors, sb.font).ok_or(())?;
     longer.top_line = same_place(psram, sb, &longer);
     longer.to_oldest = to_oldest;
+    longer.joins_characters = sb.joins_characters;
     *sb = longer;
     Ok(true)
 }

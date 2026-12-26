@@ -99,5 +99,10 @@ runCommand "pico-rex-web" { passthru = { inherit linux sim vt chassis; }; } ''
       printf '\n\n======== %s ========\n\n' "''${file%%:*}"
       cat "''${file#*:}"
     done
+    cd ${../crates/pico-rex-core/assets/fusion-pixel-licenses}
+    for file in OFL.txt */*; do
+      printf '\n\n======== Fusion Pixel Font: %s ========\n\n' "$file"
+      cat "$file"
+    done
   } >$out/licenses.txt
 ''

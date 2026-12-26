@@ -5,13 +5,12 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CARD="$ROOT_DIR/poc/sd.img"
 ELF="$ROOT_DIR/firmware/target/thumbv8m.main-none-eabihf/release/pico-rex-fw"
-FONT_ARGS=()
 SIM_ARGS=()
 BUILD=1
 
 usage() {
   cat <<USAGE
-Usage: $0 [--font chill7|boutique9] [--no-build] [--new-card] [picocalc-sim options]
+Usage: $0 [--no-build] [--new-card] [picocalc-sim options]
 
   --no-build   run the last pico-rex.uf2
   --new-card   make poc/sd.img again, losing the settings saved on it
@@ -24,8 +23,6 @@ USAGE
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --font) FONT_ARGS=(--font "${2:?missing font name}"); shift 2 ;;
-    --font=*) FONT_ARGS=("$1"); shift ;;
     --no-build) BUILD=0; shift ;;
     --new-card) rm -f "$CARD"; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -43,7 +40,7 @@ else
   MKCARD="$sim_package/bin/picocalc-sim-mkcard"
 fi
 if [[ $BUILD == 1 ]]; then
-  "$ROOT_DIR/scripts/build-uf2.sh" ${FONT_ARGS[@]+"${FONT_ARGS[@]}"}
+  "$ROOT_DIR/scripts/build-uf2.sh"
 fi
 
 if [[ ! -f "$CARD" ]]; then

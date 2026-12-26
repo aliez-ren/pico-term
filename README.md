@@ -10,9 +10,10 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
   - Streaming `GHOSTSNP\x01\x00` snapshot assembler
   - Minimal RFC 6455 WebSocket client framing (`ws.rs`)
   - One interface (`backend.rs`) to two kinds of server: Rex (`rex.rs`) and herdr-core (`herdr.rs`)
-  - 320×320 zero-framebuffer RGB565 strip renderer with compile-time selectable bitmap fonts (adaptive grid & row alignment):
-    - **Default (`font-chill7`)**: **ChillBitmap 7x7** (13,507 glyphs, `4×8` grid, `8×8` CJK, **`80×39`** terminal, 5.0 KiB strip buffer)
-    - **Optional (`font-boutique9`)**: **BoutiqueBitmap 9x9** (13,037 glyphs, `5×10` grid, `10×10` CJK, **`64×31`** terminal with two-pass proportional line fitting, 6.25 KiB strip buffer)
+  - 320×320 zero-framebuffer RGB565 strip renderer on a strict half-width / full-width grid, with the monospaced [Fusion Pixel Font](https://github.com/TakWolf/fusion-pixel-font) in two sizes (`F` on the picker screen switches):
+    - **8 px**, the default: 28,348 characters, `4×8` cells, `8×8` CJK, **`80×39`** terminal
+    - **10 px**: 25,142 characters, `5×10` cells, `10×10` CJK, **`64×31`** terminal
+    - Both are built into the firmware (576 KB, made by `scripts/build-fonts.py`). The font has box drawing, blocks, arrows and other symbols only two cells wide, but programs give them one in a terminal: there they are drawn in full if a blank follows, and otherwise `font.rs` has its own for one cell, or a box if there is none. It also draws what the font lacks, such as Powerline and Nerd Font icons
   - Full-Pinyin (全拼) Chinese IME (`ime.rs`) powered by Rime `rime-ice` (`PRDB` v1): built-in ~967 KiB Flash dictionary (7,706 chars + 24,000 top words) + optional TF-card full `rime.bin` (888,253 words) cached in upper 4 MB PSRAM + persistent user frequency DB (`userdb.bin`), reusing the single bottom status bar
   - 8 MB PIO PSRAM block store abstraction (0–2 MB oversized snapshot pages, 2–3 MB live output held back during requests, 3–4 MB scrollback history, 4–8 MB IME dictionary page cache)
 - **`crates/picocalc-chassis`**: The PicoCalc's case and clickable 67-key keyboard (sticky modifiers, highlighting of keys that are down), traced from the official product render. A static library with a C API, drawn around the emulator's LCD.
@@ -42,7 +43,6 @@ nix develop   # the first time, this also builds libghostty-vt for the RP2350
 ```sh
 # Builds the emulator (`nix build .#picocalc-sim`) and the firmware, then opens the window
 ./scripts/sim.sh
-./scripts/sim.sh --font boutique9
 
 ./scripts/sim.sh --no-build        # run the last pico-rex.uf2
 ./scripts/sim.sh --scale 1.5       # smaller window
@@ -57,7 +57,7 @@ nix develop   # the first time, this also builds libghostty-vt for the RP2350
 - **What it does not show**: radio range and interference, real SD card and Wi-Fi timing, and power problems still need the device.
 
 Controls:
-- **Picker screen (`Server -> Session -> Tab -> Split -> Pane`)**: `↑` / `↓` select row, `←` / `→` collapse/expand tree, `Enter` open pane / switch saved server / toggle fold, **`W`** open Wi-Fi config, **`C`** open Rex server config (with alias & saved server list), **`F2–F10`** jump directly to pane, `N` create new shell, `R` refresh tree
+- **Picker screen (`Server -> Session -> Tab -> Split -> Pane`)**: `↑` / `↓` select row, `←` / `→` collapse/expand tree, `Enter` open pane / switch saved server / toggle fold, **`W`** open Wi-Fi config, **`C`** open Rex server config (with alias & saved server list), **`F2–F10`** jump directly to pane, `N` create new shell, `R` refresh tree, `T` switch between the dark and light theme, **`F`** switch between the 8 px and 10 px font
 - **Wi-Fi config screen (`W`)**: `↑` / `↓` navigate SSID/Pass, `[ Save & Connect Wi-Fi ]`, `[ Scan Wi-Fi Networks ]`, and scanned AP list; `Enter` edit / select AP / connect; `Ctrl+U` clear text; `Esc` cancel or return
 - **Rex server config screen (`C`)**: `↑` / `↓` navigate `Alias`, `Host` (`IP[:port]` / `ws://IP:port`), `SSH User`, `SSH Pass`, `Server` (`←` / `→` / `Enter` switch between `Rex` and `herdr-core`), `[ Save & Connect ]`, `[ + New Server ]`, `[ Tailscale ]`, and saved servers (`Enter` connect, `E` edit, `D` delete); `Esc` cancel or return
 - **Terminal screen**: type normally, `F1` return to tree picker, **`F2–F10`** switch directly between panes, **`CapsLock` / `Ctrl+Space` / `Shift+Space`** toggle Chinese Pinyin IME (全拼), **`PageUp` (`Shift+↑`)** enter PSRAM scrollback history (`↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End`/`Esc`, automatically passes through to `vim`/`less` in alternate screen)
@@ -88,14 +88,10 @@ User phrase frequency is automatically saved to `/PICO-REX/USERDB.BIN` on the TF
 
 ### 3. Build RP2350 `.uf2` Firmware for PicoCalc (Pico 2 W)
 
-No compile-time credential environment variables are required—Wi-Fi and Rex server settings are configured directly on the device and saved to the TF card. Choose the bitmap font at compile time:
+No compile-time credential environment variables are required—Wi-Fi and Rex server settings are configured directly on the device and saved to the TF card.
 
 ```sh
-# Default: ChillBitmap 7x7 (8 px row height -> 80x39 terminal)
 ./scripts/build-uf2.sh
-
-# Optional: BoutiqueBitmap 9x9 (10 px row height -> 64x31 terminal)
-./scripts/build-uf2.sh --font boutique9
 ```
 
 Hold **BOOTSEL** on the Pico 2 W, plug in USB, and copy `pico-rex.uf2` to the `RP2350` mass-storage drive (or flash with `picotool load -f pico-rex.uf2`).
@@ -118,9 +114,8 @@ Hold **BOOTSEL** on the Pico 2 W, plug in USB, and copy `pico-rex.uf2` to the `R
 ### 5. Running the Tests
 
 ```sh
-./scripts/test.sh                    # with both fonts
-./scripts/test.sh --font chill7
-cargo test                           # crates/picocalc-chassis, the only crate for the computer
+./scripts/test.sh
+cargo test          # crates/picocalc-chassis, the only crate for the computer
 ```
 
 Everything else is built only for the RP2350, so `test.sh` builds the tests as firmware (`firmware/src/bin/selftest.rs`) and runs them in the emulator, on the same libghostty-vt, heap and PSRAM driver as the real thing. Each `tests` module lists its tests in `TESTS` or `BOARD_TESTS`; one missing from the list does not compile.

@@ -8,7 +8,7 @@
 //!
 //! Note: Because Pico 2 W does not expose QMI on the 40-pin header, this 8 MB
 //! PSRAM is accessed via explicit `PsramStore::read/write` block operations
-//! (caching `GHOSTSNP` snapshots, CJK font glyphs, and scrollback outside SRAM).
+//! (caching `GHOSTSNP` snapshots and scrollback outside SRAM).
 
 use embassy_rp::gpio::Drive;
 use embassy_rp::peripherals::{PIN_2, PIN_3, PIN_20, PIN_21, PIO1};

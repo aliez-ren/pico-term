@@ -167,6 +167,8 @@ pub struct GhosttyTerminalModeConfig {
 }
 /// DECSCNM: swaps the default foreground and background.
 pub const GHOSTTY_MODE_REVERSE_COLORS: u16 = 5;
+/// Characters that belong together share their cells.
+pub const GHOSTTY_MODE_GRAPHEME_CLUSTER: u16 = 2027;
 
 // Grid references
 pub type GhosttyPointTag = c_int;
@@ -210,9 +212,15 @@ pub struct GhosttyCellsView {
 pub type GhosttyCellData = c_int;
 pub const GHOSTTY_CELL_DATA_CODEPOINT: GhosttyCellData = 1;
 pub const GHOSTTY_CELL_DATA_CONTENT_TAG: GhosttyCellData = 2;
+pub const GHOSTTY_CELL_DATA_WIDE: GhosttyCellData = 3;
 pub const GHOSTTY_CELL_DATA_STYLE_ID: GhosttyCellData = 6;
 pub const GHOSTTY_CELL_DATA_COLOR_PALETTE: GhosttyCellData = 10;
 pub const GHOSTTY_CELL_DATA_COLOR_RGB: GhosttyCellData = 11;
+
+pub type GhosttyCellWide = c_int;
+pub const GHOSTTY_CELL_WIDE_NARROW: GhosttyCellWide = 0;
+pub const GHOSTTY_CELL_WIDE_WIDE: GhosttyCellWide = 1;
+pub const GHOSTTY_CELL_WIDE_SPACER_TAIL: GhosttyCellWide = 2;
 
 pub type GhosttyCellContentTag = c_int;
 pub const GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE: GhosttyCellContentTag = 2;
@@ -230,6 +238,9 @@ pub type GhosttySnapshotDecoderData = c_int;
 pub const GHOSTTY_SNAPSHOT_DECODER_DATA_SOURCE_OFFSET: GhosttySnapshotDecoderData = 2;
 
 unsafe extern "C" {
+    pub safe fn ghostty_unicode_codepoint_width(cp: u32) -> u8;
+    pub fn ghostty_unicode_grapheme_width(cps: *const u32, len: usize, width: *mut u8) -> usize;
+
     // Terminal lifecycle & IO
     pub fn ghostty_terminal_new(
         allocator: *const GhosttyAllocator,

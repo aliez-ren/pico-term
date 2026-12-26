@@ -12,6 +12,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
+use crate::font::FontSize;
 use crate::key::Key;
 
 /// UI & Rex terminal color scheme (`Dark` or `Light`), toggled with `T` on the homepage
@@ -209,6 +210,8 @@ pub struct PicoConfig {
     pub active_server: usize,
     #[serde(default)]
     pub theme: ThemeMode,
+    #[serde(default)]
+    pub font: FontSize,
     /// Whether servers at Tailscale's addresses (100.64.0.0/10) are reached through Tailscale.
     #[serde(default)]
     pub tailscale: bool,
@@ -899,6 +902,7 @@ pub mod tests {
         );
 
         sst.cfg.theme = ThemeMode::Light;
+        sst.cfg.font = FontSize::Px10;
         let json = sst.cfg.to_json_bytes();
         let parsed = PicoConfig::from_json_bytes(&json);
         assert_eq!(parsed, sst.cfg);
@@ -914,6 +918,6 @@ pub mod tests {
         // Servers saved before there was a choice are Rex servers.
         let old = PicoConfig::from_json_bytes(br#"{"servers":[{"host":"10.0.0.5"}]}"#);
         assert_eq!(old.servers[0].kind, ServerKind::Rex);
-        assert_eq!(migrated.theme, ThemeMode::Dark);
+        assert_eq!((migrated.theme, migrated.font), (ThemeMode::Dark, FontSize::Px8));
     }
 }

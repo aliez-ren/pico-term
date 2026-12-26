@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use pico_rex_vt::Rgb;
 use serde_json::Value;
 
+use crate::font::FontSize;
 use crate::app::PlatformHal;
 use crate::config::ThemeMode;
 use crate::protocol::{
@@ -22,10 +23,9 @@ use crate::protocol::{
     session_create_shell_payload,
 };
 use crate::psram::PsramStore;
-use crate::renderer::{CELL_H, CELL_W, TERM_COLS, TERM_ROWS};
 use crate::scrollback::{
     PsramScrollback, SCROLLBACK_CONTEXT_LINES, SCROLLBACK_INDEX_BYTES, SCROLLBACK_MAX_RESPONSE,
-    SCROLLBACK_PAGE_STEP, SCROLLBACK_PSRAM_BASE, SCROLLBACK_PSRAM_CAP, SCROLLBACK_SEGMENT_BYTES,
+    SCROLLBACK_PSRAM_BASE, SCROLLBACK_PSRAM_CAP, SCROLLBACK_SEGMENT_BYTES,
 };
 
 async fn rpc<H: PlatformHal, P: serde::Serialize>(
@@ -151,7 +151,12 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
 }
 
 /// Takes the pane over at our screen size and colors.
-pub(crate) async fn claim_pane<H: PlatformHal>(hal: &mut H, pane: &PaneEntry, theme: ThemeMode) {
+pub(crate) async fn claim_pane<H: PlatformHal>(
+    hal: &mut H,
+    pane: &PaneEntry,
+    theme: ThemeMode,
+    font: FontSize,
+) {
     // Claim ownership first so Rex applies our resize immediately on the PTY.
     let _ = rpc(
         hal,
@@ -173,10 +178,10 @@ pub(crate) async fn claim_pane<H: PlatformHal>(hal: &mut H, pane: &PaneEntry, th
             session_id: &pane.session_id,
             block_id: &pane.block_id,
             args: TerminalResizeArgs {
-                columns: TERM_COLS,
-                rows: TERM_ROWS,
-                cell_width_px: CELL_W as u16,
-                cell_height_px: CELL_H as u16,
+                columns: font.cols(),
+                rows: font.rows(),
+                cell_width_px: font.cell_w() as u16,
+                cell_height_px: font.line_h() as u16,
             },
         },
     )
@@ -288,6 +293,7 @@ pub(crate) async fn open_scrollback<H: PlatformHal>(
     hal: &mut H,
     pane: &PaneEntry,
     default_colors: (Rgb, Rgb),
+    font: FontSize,
 ) -> Result<Option<PsramScrollback>, ()> {
     if let Ok(modes) = rpc(
         hal,
@@ -331,21 +337,21 @@ pub(crate) async fn open_scrollback<H: PlatformHal>(
     let mut sb;
     if fmt.id.is_some() {
         let total = fmt.total.ok_or(())?;
-        sb = PsramScrollback::new(SCROLLBACK_PSRAM_BASE, total, fmt.id, default_colors);
-        let first_view = TERM_ROWS as usize + SCROLLBACK_PAGE_STEP + SCROLLBACK_CONTEXT_LINES;
+        sb = PsramScrollback::new(SCROLLBACK_PSRAM_BASE, total, fmt.id, default_colors, font);
+        let first_view = usize::from(font.rows()) + font.page_step() + SCROLLBACK_CONTEXT_LINES;
         while !sb.complete && sb.line_count() < first_view {
             load_older_scrollback(hal, pane, &mut sb).await?;
         }
     } else {
         let text = fmt.content.as_bytes();
-        sb = PsramScrollback::new(SCROLLBACK_PSRAM_BASE, text.len(), None, default_colors);
+        sb = PsramScrollback::new(SCROLLBACK_PSRAM_BASE, text.len(), None, default_colors, font);
         sb.store_text(hal.psram_mut(), 0, text);
         sb.index_loaded(hal.psram_mut(), 0, true);
     }
-    if sb.line_count() <= TERM_ROWS as usize {
+    if sb.line_count() <= usize::from(font.rows()) {
         return Ok(None);
     }
-    sb.top_line = sb.max_top_line().saturating_sub(SCROLLBACK_PAGE_STEP);
+    sb.top_line = sb.max_top_line().saturating_sub(font.page_step());
     Ok(Some(sb))
 }
 

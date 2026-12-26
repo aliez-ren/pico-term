@@ -4,7 +4,7 @@ Downloads Rime `rime-ice` (雾凇拼音) dictionaries and compiles them into com
 `#![no_std]`-friendly `PRDB` v1 binary dictionaries for `pico-rex`:
 
   1. Built-in RP2350 Flash dictionary (`crates/pico-rex-core/assets/ime_builtin.bin`):
-     - All common single chars from `8105.dict.yaml` (renderable in ChillBitmap 7px)
+     - All common single chars from `8105.dict.yaml` that the 8 px font has
      - Top ~30,000 high-frequency words from `base.dict.yaml` (~750 KB total)
   2. Full TF-card dictionary (`poc/rime-ice/rime.bin` -> copy to `/PICO-REX/RIME.BIN`):
      - Complete `8105.dict.yaml` + `base.dict.yaml` + `ext.dict.yaml` (+ optional `--extra`)
@@ -52,10 +52,14 @@ DIR_BUCKETS = 26 * 27  # c0 in 0..26, c1 in 0..27 (0 = 1-char key, 1..26 = 'a'..
 
 def load_font_codepoints(font_bin_path: str) -> set[int]:
     data = open(font_bin_path, "rb").read()
-    assert data[:8] == b"CHILL7\x00\x01", f"unexpected font header in {font_bin_path}"
-    (count,) = struct.unpack_from("<I", data, 8)
-    cps = struct.unpack_from(f"<{count}H", data, 12)
-    return set(cps)
+    # See build-fonts.py for the format.
+    cps = set()
+    for high, number in enumerate(data[:768]):
+        if number:
+            at = 768 + (number - 1) * 66
+            present = int.from_bytes(data[at + 2 : at + 34], "little")
+            cps.update(high << 8 | low for low in range(256) if present >> low & 1)
+    return cps
 
 
 def ensure_rime_files(cache_dir: str) -> dict[str, str]:
@@ -238,7 +242,7 @@ def compile_builtin(paths: dict[str, str], font_cps: set[int], out_path: str):
     def renderable(word: str) -> bool:
         return all(ord(ch) in font_cps for ch in word)
 
-    # 1. All single chars from 8105.dict.yaml that exist in ChillBitmap 7px
+    # 1. All single chars from 8105.dict.yaml that the 8 px font has
     char_count = 0
     for word, syls, wt in parse_rime_dict_yaml(paths["8105.dict.yaml"]):
         if len(word) != 1 or not renderable(word):
@@ -299,7 +303,7 @@ def main():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     ap = argparse.ArgumentParser(description="Compile Rime rime-ice dictionaries into PRDB v1 binaries")
     ap.add_argument("--cache-dir", default=os.path.join(root, "poc", "rime-ice"))
-    ap.add_argument("--font-bin", default=os.path.join(root, "crates", "pico-rex-core", "assets", "chillbitmap_7px.bin"))
+    ap.add_argument("--font-bin", default=os.path.join(root, "crates", "pico-rex-core", "assets", "fusion_8px.bin"))
     ap.add_argument("--builtin-out", default=os.path.join(root, "crates", "pico-rex-core", "assets", "ime_builtin.bin"))
     ap.add_argument("--full-out", default=os.path.join(root, "poc", "rime-ice", "rime.bin"))
     ap.add_argument("--extra", action="append", default=[], help="Extra Rime .dict.yaml files to include in full dict")

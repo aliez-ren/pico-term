@@ -919,7 +919,7 @@ fn init_tailscale() -> &'static Tailscale {
 fn init_ime_and_app(
     sd_storage: Option<&Rc<RefCell<SdCardStorage>>>,
     psram: &SharedPsram,
-    theme: pico_rex_core::config::ThemeMode,
+    cfg: &PicoConfig,
 ) -> (&'static mut PicoRexApp<FirmwareDictSource>, &'static str) {
     use core::sync::atomic::{AtomicBool, Ordering};
     static APP_TAKEN: AtomicBool = AtomicBool::new(false);
@@ -956,7 +956,8 @@ fn init_ime_and_app(
 
     let dict_tag = ime.dict_tag();
     let mut app = PicoRexApp::new(ime, AppConfig::rp2350());
-    app.set_theme(theme);
+    app.set_theme(cfg.theme);
+    app.set_font(cfg.font);
     let app_ref = unsafe { (&mut *core::ptr::addr_of_mut!(APP_SLOT)).write(app) };
     (app_ref, dict_tag)
 }
@@ -1000,7 +1001,7 @@ async fn main(spawner: Spawner) {
         .as_ref()
         .map_or_default(|sd| sd.borrow_mut().load_config());
 
-    let (app, dict_tag) = init_ime_and_app(sd_storage.as_ref(), &psram, cfg.theme);
+    let (app, dict_tag) = init_ime_and_app(sd_storage.as_ref(), &psram, &cfg);
 
     app.draw_status_screen(
         &mut display,

@@ -6,9 +6,6 @@ license = "GPL-3.0-only"
 description = "RP2350 (Pico 2 W / PicoCalc) Embassy firmware for pico-rex"
 
 [features]
-default = ["font-chill7"]
-font-chill7 = ["pico-rex-core/font-chill7"]
-font-boutique9 = ["pico-rex-core/font-boutique9"]
 selftest = ["pico-rex-core/selftest"]
 
 [[bin]]

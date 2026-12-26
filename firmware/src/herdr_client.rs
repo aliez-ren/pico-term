@@ -16,7 +16,6 @@ use pico_rex_core::herdr::{
     ResponseHead, encode_frame, encode_request, hello_accepted, parse_event,
 };
 use pico_rex_core::protocol::{RexNotification, ServerConnState};
-use pico_rex_core::renderer::{TERM_COLS, TERM_ROWS};
 
 use crate::server_pool::{
     HistoryItem, LIVE_CREDIT_STEP, RpcReply, ServerPool, ServerSlot, WorkerCmd, flush_pending_data,
@@ -48,13 +47,15 @@ fn fail<T>(reason: &str) -> Res<T> {
 enum Call {
     Subscribe,
     Rpc,
-    OpenData { terminal: String },
+    OpenData { terminal: String, size: (u16, u16) },
     OpenHistory { generation: u8 },
 }
 
 struct Live {
     channel: u32,
     terminal: String,
+    /// The columns and rows we asked for.
+    size: (u16, u16),
     /// Another client gave the terminal its own size, so its output does not fit our screen.
     foreign_size: bool,
 }
@@ -230,7 +231,9 @@ impl<C: Read + Write> Connection<'_, C> {
                 self.close_live().await?;
                 let params: Value = serde_json::from_str(&request).unwrap_or_default();
                 let terminal = String::from(params["terminal"].as_str().unwrap_or(""));
-                self.start_call(Call::OpenData { terminal }, "terminal.attach", &request).await
+                let number = |name| params[name].as_u64().unwrap_or(0) as u16;
+                let size = (number("cols"), number("rows"));
+                self.start_call(Call::OpenData { terminal, size }, "terminal.attach", &request).await
             }
             WorkerCmd::OpenHistory {
                 request,
@@ -303,10 +306,11 @@ impl<C: Read + Write> Connection<'_, C> {
                 return Ok(());
             }
             Call::Subscribe if head.channel().is_some() => self.events.channel = head.channel(),
-            Call::OpenData { terminal } if head.channel().is_some() => {
+            Call::OpenData { terminal, size } if head.channel().is_some() => {
                 self.live = head.channel().map(|channel| Live {
                     channel,
                     terminal,
+                    size,
                     foreign_size: false,
                 });
                 self.slot.status.borrow_mut().data_open = true;
@@ -411,7 +415,7 @@ impl<C: Read + Write> Connection<'_, C> {
             && let Some(live) = self.live.as_mut().filter(|live| live.terminal == terminal)
         {
             let was_foreign = live.foreign_size;
-            live.foreign_size = (cols, rows) != (TERM_COLS, TERM_ROWS);
+            live.foreign_size = (cols, rows) != live.size;
             // The output is for our size again, but the screen it goes on from is not.
             if was_foreign && !live.foreign_size {
                 self.slot.data_lost.set(true);

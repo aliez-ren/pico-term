@@ -2,23 +2,17 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-FONT="chill7"
-OUT_UF2=""
+OUT_UF2="$ROOT_DIR/pico-rex.uf2"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --font)
-      shift
-      FONT="${1:?missing font name (chill7 or boutique9)}"
-      shift
-      ;;
-    --font=*)
-      FONT="${1#--font=}"
-      shift
-      ;;
     -h|--help)
-      echo "Usage: $0 [--font chill7|boutique9] [output.uf2]"
+      echo "Usage: $0 [output.uf2]"
       exit 0
+      ;;
+    -*)
+      echo "Unknown option $1" >&2
+      exit 2
       ;;
     *)
       OUT_UF2="$1"
@@ -27,23 +21,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-case "$FONT" in
-  chill7|7|chill)
-    CARGO_FEAT_ARGS=(--no-default-features --features font-chill7)
-    ;;
-  boutique9|9|boutique)
-    CARGO_FEAT_ARGS=(--no-default-features --features font-boutique9)
-    ;;
-  *)
-    echo "Unknown font '$FONT' (expected: chill7 or boutique9)" >&2
-    exit 1
-    ;;
-esac
-
-OUT_UF2="${OUT_UF2:-$ROOT_DIR/pico-rex.uf2}"
-
 # Memory budgets in bytes. The linker only fails once nothing is left, not even for the stack.
-FLASH_MAX=$((3328 * 1024))
+FLASH_MAX=$((3840 * 1024)) # of 4 MB
 STATIC_MAX=$((54 * 1024)) # SRAM besides the heap and the Core 0 stack
 STACK_MIN=$((48 * 1024)) # Core 0; see scripts/test-tailscale/run.sh for the deepest use
 
@@ -66,12 +45,12 @@ check_memory() {
 
 (
   cd "$ROOT_DIR/firmware"
-  echo "Building RP2350 firmware with font=$FONT (${CARGO_FEAT_ARGS[*]}) ..."
-  cargo build --release "${CARGO_FEAT_ARGS[@]}"
+  echo "Building RP2350 firmware ..."
+  cargo build --release
   ELF="target/thumbv8m.main-none-eabihf/release/pico-rex-fw"
   check_memory "$ELF"
   picotool uf2 convert -t elf "$ELF" "$OUT_UF2" --family rp2350-arm-s
   picotool info -a "$OUT_UF2"
 )
 
-echo "Built UF2 firmware ($FONT): $OUT_UF2"
+echo "Built UF2 firmware: $OUT_UF2"

@@ -1,195 +1,272 @@
-//! Zero-copy `#![no_std]` compile-time selectable bitmap font engine:
-//! - Default (`font-chill7`): Warren2060 **ChillBitmap 7px** (`13,507` BMP glyphs, `4x8` grid,
-//!   strict **8 px** line height -> `80x39` terminal on 320x320, ~145 KiB Flash).
-//! - Optional (`font-boutique9`): scott0107000 **BoutiqueBitmap 9x9** (`13,037` BMP glyphs, `5x10`
-//!   grid, strict **10 px** line height -> `64x31` terminal on 320x320, ~293 KiB Flash).
+//! The two sizes of the monospaced Fusion Pixel Font.
 //!
-//! Both fonts share the same two-pass proportional line-fitting renderer (with per-font metrics)
-//! so `CELL_W * TERM_COLS == 320` fills the display edge-to-edge while right-aligned TUI labels
-//! and wide ASCII runs never clip past `320 px`.
+//! Every character takes one or two cells of a strict grid, as many as the terminal says:
+//! - 8 px: `4x8` cells, `8x8` for CJK, an `80x39` terminal
+//! - 10 px: `5x10` cells, `10x10` for CJK, a `64x31` terminal
+//!
+//! `scripts/build-fonts.py` makes the font data and describes its format. The font has box
+//! drawing, blocks, arrows and other symbols only two cells wide, but programs give them one in a
+//! terminal. There the font's glyph is drawn if a blank follows (see [`CharGlyph::spread`]).
+//! Otherwise it is one that is drawn here, or a box if there is none. The same goes for what the
+//! font does not have. Outside of a terminal, [`ui_glyph`] is as wide as the font has it.
 
 // Glyphs that look the same stay on lines of their own, in the order of their code points.
 #![allow(clippy::match_same_arms)]
 
-#[cfg(feature = "font-boutique9")]
-pub const FONT_NAME: &str = "BoutiqueBitmap 9x9";
-#[cfg(not(feature = "font-boutique9"))]
-pub const FONT_NAME: &str = "ChillBitmap 7px";
+use serde::{Deserialize, Serialize};
 
-#[cfg(feature = "font-boutique9")]
-pub const FONT_LINE_H: usize = 10;
-#[cfg(not(feature = "font-boutique9"))]
-pub const FONT_LINE_H: usize = 8;
+use pico_rex_vt::char_width;
 
-#[cfg(feature = "font-boutique9")]
-pub const FONT_CELL_W: usize = 5;
-#[cfg(not(feature = "font-boutique9"))]
-pub const FONT_CELL_W: usize = 4;
+use crate::renderer::SCREEN_W;
 
-#[cfg(feature = "font-boutique9")]
-pub const FONT_TERM_COLS: u16 = 64;
-#[cfg(not(feature = "font-boutique9"))]
-pub const FONT_TERM_COLS: u16 = 80;
+/// Height of a line in the larger size.
+pub const MAX_LINE_H: usize = 10;
 
-#[cfg(feature = "font-boutique9")]
-pub const FONT_SPACE_ADV: u8 = 4;
-#[cfg(not(feature = "font-boutique9"))]
-pub const FONT_SPACE_ADV: u8 = 3;
-
-/// Minimum single-space advance allowed when compressing an overflowing text segment.
-pub const FONT_MIN_SPACE_ADV: u8 = 2;
-
-/// Minimum glyph advance eligible for 1px blank-margin kerning when a segment still overflows.
-#[cfg(feature = "font-boutique9")]
-pub const FONT_KERN_MIN_ADV: u8 = 5;
-#[cfg(not(feature = "font-boutique9"))]
-pub const FONT_KERN_MIN_ADV: u8 = 4;
-
-#[cfg(feature = "font-boutique9")]
-pub const FONT_WIDE_W: u8 = 10;
-#[cfg(not(feature = "font-boutique9"))]
-pub const FONT_WIDE_W: u8 = 8;
-
-#[cfg(feature = "font-boutique9")]
-const ATLAS: &[u8] = include_bytes!("../assets/boutique_9x9.bin");
-#[cfg(not(feature = "font-boutique9"))]
-const ATLAS: &[u8] = include_bytes!("../assets/chillbitmap_7px.bin");
-
-#[derive(Debug, Clone, Copy)]
-pub struct Glyph {
-    /// Pixel advance width (`1..=FONT_WIDE_W`).
-    pub advance: u8,
-    /// `FONT_LINE_H` monochrome scanlines (MSB bit 15 = leftmost col 0).
-    pub rows: [u16; FONT_LINE_H],
+/// Which size of the font is in use, and with it the grid of the terminal. `F` on the homepage
+/// switches it, and `CONFIG.JSN` keeps it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FontSize {
+    #[default]
+    #[serde(rename = "8px")]
+    Px8,
+    #[serde(rename = "10px")]
+    Px10,
 }
 
-#[cfg(not(feature = "font-boutique9"))]
-const FALLBACK_GLYPH: Glyph = Glyph {
-    advance: 4,
-    rows: [
-        0x0000, 0xE000, 0xA000, 0xA000, 0xA000, 0xE000, 0x0000, 0x0000,
-    ],
-};
+impl FontSize {
+    pub const ALL: [Self; 2] = [Self::Px8, Self::Px10];
 
-#[cfg(feature = "font-boutique9")]
-const FALLBACK_GLYPH: Glyph = Glyph {
-    advance: 5,
-    rows: [
-        0x0000, 0xF000, 0x9000, 0x9000, 0x9000, 0x9000, 0x9000, 0xF000, 0x0000, 0x0000,
-    ],
-};
-
-const GLYPH_COUNT: usize =
-    u32::from_le_bytes([ATLAS[8], ATLAS[9], ATLAS[10], ATLAS[11]]) as usize;
-const ATLAS_CODEPOINTS: usize = 12;
-const ATLAS_ADVANCES: usize = ATLAS_CODEPOINTS + GLYPH_COUNT * 2;
-const ATLAS_BITMAPS: usize = ATLAS_ADVANCES + GLYPH_COUNT;
-
-const fn atlas_codepoint(index: usize) -> u16 {
-    let p = ATLAS_CODEPOINTS + index * 2;
-    u16::from_le_bytes([ATLAS[p], ATLAS[p + 1]])
-}
-
-const fn atlas_glyph(index: usize) -> Glyph {
-    let mut rows = [0u16; FONT_LINE_H];
-    let mut r = 0;
-    while r < FONT_LINE_H {
-        #[cfg(not(feature = "font-boutique9"))]
-        {
-            rows[r] = (ATLAS[ATLAS_BITMAPS + index * FONT_LINE_H + r] as u16) << 8;
+    #[must_use]
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Px8 => Self::Px10,
+            Self::Px10 => Self::Px8,
         }
-        #[cfg(feature = "font-boutique9")]
-        {
-            let p = ATLAS_BITMAPS + (index * FONT_LINE_H + r) * 2;
-            rows[r] = u16::from_le_bytes([ATLAS[p], ATLAS[p + 1]]);
-        }
-        r += 1;
     }
-    Glyph {
-        advance: ATLAS[ATLAS_ADVANCES + index],
-        rows,
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Px8 => "8px",
+            Self::Px10 => "10px",
+        }
+    }
+
+    /// Height of a line, and width of a full-width character.
+    #[must_use]
+    pub const fn line_h(self) -> usize {
+        match self {
+            Self::Px8 => 8,
+            Self::Px10 => 10,
+        }
+    }
+
+    #[must_use]
+    pub const fn cell_w(self) -> usize {
+        self.line_h() / 2
+    }
+
+    /// Pixels that the character takes outside of a terminal: as many as the font says.
+    #[must_use]
+    pub fn char_w(self, ch: char) -> usize {
+        if is_too_wide(ch, self) {
+            self.line_h()
+        } else {
+            char_width(ch) * self.cell_w()
+        }
+    }
+
+    /// Pixels that the text takes outside of a terminal.
+    #[must_use]
+    pub fn text_w(self, text: &str) -> usize {
+        text.chars().map(|ch| self.char_w(ch)).sum()
+    }
+
+    /// Lines on the screen, with the status bar.
+    #[must_use]
+    pub const fn screen_rows(self) -> usize {
+        SCREEN_W / self.line_h()
+    }
+
+    /// Columns of the terminal.
+    #[must_use]
+    pub const fn cols(self) -> u16 {
+        (SCREEN_W / self.cell_w()) as u16
+    }
+
+    /// Rows of the terminal: all but the status bar.
+    #[must_use]
+    pub const fn rows(self) -> u16 {
+        self.screen_rows() as u16 - 1
+    }
+
+    /// Lines that `PageUp` and `PageDown` scroll by.
+    #[must_use]
+    pub const fn page_step(self) -> usize {
+        self.rows() as usize / 2
+    }
+
+    /// Where the characters start in `data`.
+    const fn glyphs_at(self) -> usize {
+        match self {
+            Self::Px8 => const { glyphs_start(Self::Px8.data()) },
+            Self::Px10 => const { glyphs_start(Self::Px10.data()) },
+        }
+    }
+
+    const fn data(self) -> &'static [u8] {
+        match self {
+            Self::Px8 => include_bytes!("../assets/fusion_8px.bin"),
+            Self::Px10 => include_bytes!("../assets/fusion_10px.bin"),
+        }
     }
 }
 
-const SPACE_GLYPH: Glyph = Glyph {
-    advance: FONT_SPACE_ADV,
-    rows: [0; FONT_LINE_H],
-};
+/// `FontSize::line_h` rows of pixels, with the leftmost one in the highest bit.
+pub type Glyph = [u16; MAX_LINE_H];
 
-/// Index of the first atlas glyph in each 256-codepoint block (the atlas is sorted).
-static ATLAS_BLOCKS: [u16; 257] = {
-    let mut starts = [0u16; 257];
+const PAGE_TABLE_LEN: usize = 768;
+const PAGE_LEN: usize = 2 + 2 * PAGE_BITS;
+/// A bit for each character of a page.
+const PAGE_BITS: usize = 32;
+
+const fn glyphs_start(data: &[u8]) -> usize {
+    let mut at = PAGE_TABLE_LEN;
     let mut i = 0;
-    let mut block = 0;
-    while block <= 256 {
-        while i < GLYPH_COUNT && (atlas_codepoint(i) >> 8) < block as u16 {
-            i += 1;
-        }
-        starts[block] = i as u16;
-        block += 1;
-    }
-    starts
-};
-
-const ASCII_FIRST: usize = 0x20;
-
-/// Printable ASCII, which makes up most terminal output, ready to use without a search.
-static ASCII_GLYPHS: [Glyph; 0x7F - ASCII_FIRST] = {
-    let mut glyphs = [FALLBACK_GLYPH; 0x7F - ASCII_FIRST];
-    let mut i = 0;
-    while i < GLYPH_COUNT && atlas_codepoint(i) < 0x7F {
-        let cp = atlas_codepoint(i) as usize;
-        if cp > ASCII_FIRST {
-            glyphs[cp - ASCII_FIRST] = atlas_glyph(i);
+    while i < PAGE_TABLE_LEN {
+        if data[i] != 0 {
+            at += PAGE_LEN;
         }
         i += 1;
     }
-    glyphs[0] = SPACE_GLYPH;
-    glyphs
-};
-
-#[inline]
-fn ascii_glyph(ch: char) -> Option<&'static Glyph> {
-    ASCII_GLYPHS.get((ch as usize).wrapping_sub(ASCII_FIRST))
+    at
 }
 
-fn lookup_atlas(ch: char) -> Option<Glyph> {
-    if ch == ' ' {
-        return Some(SPACE_GLYPH);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CharGlyph {
+    pub rows: Glyph,
+    /// What to draw instead when there is a blank after the character, over that, too: the font's
+    /// glyph if that is wider than the terminal gives it. Some of our icons are also 5 px wide, one
+    /// more than a cell of the 8 px font.
+    pub spread: Option<Glyph>,
+}
+
+/// The character for a terminal, which gives it two cells if it `is_wide`, and one otherwise.
+#[must_use]
+pub fn glyph(ch: char, is_wide: bool, size: FontSize) -> CharGlyph {
+    let font = font_glyph(ch, size);
+    if let Some((rows, is_full_width)) = font
+        && (is_wide || !is_full_width)
+    {
+        return CharGlyph { rows, spread: None };
     }
-    let cp = ch as u32;
-    if !(0x20..=0xFFFF).contains(&cp) {
+    let rows = drawn_glyph(ch, size)
+        .or_else(|| left_half(ch, font?.0, size))
+        .unwrap_or_else(|| missing_glyph(is_wide, size));
+    let spread = match font {
+        Some((full, _)) => Some(full),
+        None => (!is_wide && rows.iter().any(|row| row << size.cell_w() != 0)).then_some(rows),
+    };
+    CharGlyph { rows, spread }
+}
+
+/// The character for text outside of a terminal, `FontSize::char_w` pixels wide.
+#[must_use]
+pub fn ui_glyph(ch: char, size: FontSize) -> CharGlyph {
+    match font_glyph(ch, size) {
+        Some((rows, _)) => CharGlyph { rows, spread: None },
+        None => glyph(ch, char_width(ch) == 2, size),
+    }
+}
+
+/// Whether the font has the character in two cells only, while it takes one in a terminal.
+fn is_too_wide(ch: char, size: FontSize) -> bool {
+    char_width(ch) == 1 && font_glyph(ch, size).is_some_and(|(_, is_full_width)| is_full_width)
+}
+
+/// Box drawing and shades for one cell: the left half of the font's glyph, so that they meet those
+/// that are drawn in full. Vertical lines are at the right edge of the cell.
+fn left_half(ch: char, full: Glyph, size: FontSize) -> Option<Glyph> {
+    if !matches!(ch, '\u{2500}'..='\u{2570}' | '\u{2574}'..='\u{257F}' | '░' | '▒' | '▓') {
         return None;
     }
-    let target = cp as u16;
-    let block = (cp >> 8) as usize;
-    let mut lo = ATLAS_BLOCKS[block] as usize;
-    let mut hi = ATLAS_BLOCKS[block + 1] as usize;
-    while lo < hi {
-        let mid = lo + ((hi - lo) >> 1);
-        let mid_cp = atlas_codepoint(mid);
-        match mid_cp.cmp(&target) {
-            core::cmp::Ordering::Less => lo = mid + 1,
-            core::cmp::Ordering::Greater => hi = mid,
-            core::cmp::Ordering::Equal => return Some(atlas_glyph(mid)),
-        }
+    let mut rows = full.map(|row| row & !(0xFFFF >> size.cell_w()));
+    // The curve is in the right half. Without it the vertical line goes up to the horizontal one.
+    let middle = size.cell_w();
+    let vertical = 1 << (16 - size.cell_w());
+    match ch {
+        '╭' => rows[middle + 1..size.line_h()].fill(vertical),
+        '╰' => rows[..middle].fill(vertical),
+        _ => {}
     }
-    None
+    Some(rows)
 }
 
-#[cfg(not(feature = "font-boutique9"))]
-#[inline]
-fn lift_4x8_to_grid(rows: [u8; 8]) -> [u16; FONT_LINE_H] {
-    [
-        u16::from(rows[0]) << 8,
-        u16::from(rows[1]) << 8,
-        u16::from(rows[2]) << 8,
-        u16::from(rows[3]) << 8,
-        u16::from(rows[4]) << 8,
-        u16::from(rows[5]) << 8,
-        u16::from(rows[6]) << 8,
-        u16::from(rows[7]) << 8,
-    ]
+/// Reads the character from the font, and whether it is full-width.
+fn font_glyph(ch: char, size: FontSize) -> Option<(Glyph, bool)> {
+    let data = size.data();
+    let cp = ch as usize;
+    let number = usize::from(*data[..PAGE_TABLE_LEN].get(cp >> 8)?).checked_sub(1)?;
+    let page = &data[PAGE_TABLE_LEN + number * PAGE_LEN..][..PAGE_LEN];
+    let (present, full_width) = page[2..].split_at(PAGE_BITS);
+    let (byte, bit) = ((cp & 0xFF) / 8, cp % 8);
+    if present[byte] >> bit & 1 == 0 {
+        return None;
+    }
+    let before = present[..byte].iter().map(|b| b.count_ones()).sum::<u32>()
+        + (present[byte] & ((1 << bit) - 1)).count_ones();
+    let index = usize::from(u16::from_le_bytes([page[0], page[1]])) + before as usize;
+
+    let px = size.line_h();
+    let len = (px * px).div_ceil(8);
+    let mut packed = [0; 16];
+    packed[..len].copy_from_slice(&data[size.glyphs_at() + index * len..][..len]);
+    let mut bits = u128::from_be_bytes(packed);
+    let mut glyph = [0; MAX_LINE_H];
+    for row in &mut glyph[..px] {
+        *row = (bits >> 112) as u16 & (0xFFFF << (16 - px));
+        bits <<= px;
+    }
+    Some((glyph, full_width[byte] >> bit & 1 != 0))
+}
+
+/// A box as wide as the character.
+fn missing_glyph(is_wide: bool, size: FontSize) -> Glyph {
+    let width = if is_wide { size.line_h() } else { size.cell_w() } - 1;
+    let edge = 0xFFFF << (16 - width);
+    let mut glyph = [0; MAX_LINE_H];
+    let rows = &mut glyph[1..size.line_h() - 1];
+    rows.fill(0x8000 | 1 << (16 - width));
+    rows[0] = edge;
+    rows[size.line_h() - 3] = edge;
+    glyph
+}
+
+/// The glyphs that the font does not have, or only too wide for a terminal.
+fn drawn_glyph(ch: char, size: FontSize) -> Option<Glyph> {
+    if let Some(glyph) = grid_graphic(ch, size) {
+        return Some(glyph);
+    }
+    let mut glyph = match size {
+        FontSize::Px8 => symbol_4x8(ch).map(from_4x8),
+        FontSize::Px10 => symbol_5x10(ch),
+    }
+    .or_else(|| {
+        let mut glyph = from_4x8(extra_symbol(ch)?);
+        glyph.rotate_right((size.line_h() - 8) / 2);
+        Some(glyph)
+    })?;
+    // These are drawn a pixel above the middle of the text.
+    glyph[..size.line_h()].rotate_right(1);
+    Some(glyph)
+}
+
+fn from_4x8(rows: [u8; 8]) -> Glyph {
+    let mut glyph = [0; MAX_LINE_H];
+    for (to, row) in glyph.iter_mut().zip(rows) {
+        *to = u16::from(row) << 8;
+    }
+    glyph
 }
 
 /// Morphologically scales a 4x8 grid graphic to 5x10:
@@ -197,9 +274,7 @@ fn lift_4x8_to_grid(rows: [u8; 8]) -> [u16; FONT_LINE_H] {
 ///   while preserving 1px thickness, left/right edges, and continuous box junctions.
 /// - Vertical `[r0, r0&r1, r1, r2, r3, r4, r4&r5, r5, r6, r7]` centers horizontal bars
 ///   at row 4, keeps `━` 2px thick (rows 4..=5), `▀`/`▄` exact 5/10 halves, and `⎿` at baseline row 7.
-#[cfg(feature = "font-boutique9")]
-#[inline]
-fn lift_4x8_to_grid(rows: [u8; 8]) -> [u16; FONT_LINE_H] {
+fn scale_4x8_to_5x10(rows: [u8; 8]) -> Glyph {
     #[inline]
     fn h5(b: u8) -> u16 {
         let b3 = u16::from((b >> 7) & 1);
@@ -232,150 +307,34 @@ fn lift_4x8_to_grid(rows: [u8; 8]) -> [u16; FONT_LINE_H] {
     ]
 }
 
-#[cfg(not(feature = "font-boutique9"))]
-#[inline]
-fn lift_symbol_8px(advance: u8, rows: [u8; 8]) -> Glyph {
-    Glyph {
-        advance,
-        rows: [
-            u16::from(rows[0]) << 8,
-            u16::from(rows[1]) << 8,
-            u16::from(rows[2]) << 8,
-            u16::from(rows[3]) << 8,
-            u16::from(rows[4]) << 8,
-            u16::from(rows[5]) << 8,
-            u16::from(rows[6]) << 8,
-            u16::from(rows[7]) << 8,
-        ],
-    }
-}
-
-#[cfg(feature = "font-boutique9")]
-#[inline]
-fn lift_symbol_8px(advance: u8, rows: [u8; 8]) -> Glyph {
-    Glyph {
-        advance: advance.min(FONT_WIDE_W),
-        rows: [
-            0,
-            u16::from(rows[0]) << 8,
-            u16::from(rows[1]) << 8,
-            u16::from(rows[2]) << 8,
-            u16::from(rows[3]) << 8,
-            u16::from(rows[4]) << 8,
-            u16::from(rows[5]) << 8,
-            u16::from(rows[6]) << 8,
-            u16::from(rows[7]) << 8,
-            0,
-        ],
-    }
-}
-
-/// Returns true for Powerline & Powerline Extra separator glyphs (`U+E0B0..=U+E0D7`).
-#[inline]
-#[must_use]
-pub fn is_powerline_sep(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0xE0B0..=0xE0C8 | 0xE0CA | 0xE0CC..=0xE0D2 | 0xE0D4 | 0xE0D6..=0xE0D7
-    )
-}
-
-/// Returns true for grid-aligned graphic glyphs (Box Drawing, Block Elements, Braille,
-/// Powerline & Powerline Extra separators `U+E0B0..=U+E0D7`, Git Branch Drawing symbols
-/// `U+F5D0..=U+F60D` used by lazygit / vim-flog / Ghostty / Kitty, Miscellaneous Technical
-/// box/line/dentistry/bracket/scan-line pieces such as `⎿`, Dingbat vertical bars, and
-/// Legacy Computing block/box graphics) that must snap to the `FONT_CELL_W x FONT_LINE_H`
-/// terminal grid so borders, git commit graphs, Powerline pills, trees, and charts align seamlessly.
-#[inline]
-#[must_use]
-pub fn is_grid_graphic(ch: char) -> bool {
-    let cp = ch as u32;
-    if cp < 0x2308 {
-        return false;
-    }
-    if is_powerline_sep(ch) {
-        return true;
-    }
-    matches!(
-        cp,
-        0x2308..=0x2310
-            | 0x2319
-            | 0x231C..=0x2321
-            | 0x239B..=0x23CC
-            | 0x23D0
-            | 0x23E4
-            | 0x2500..=0x259F
-            | 0x2758..=0x275A
-            | 0x2800..=0x28FF
-            | 0xF5D0..=0xF60D
-            | 0xFFE8
-            | 0x1FB00..=0x1FB3B
-            | 0x1FB70..=0x1FB92
-            | 0x1FB94..=0x1FBAF
-    )
-}
-
-/// Procedural grid-aligned bitmaps for:
-/// - Box Drawing (`U+2500..=U+257F`, 128 chars)
-/// - Block Elements (`U+2580..=U+259F`, 32 chars)
-/// - Braille Patterns (`U+2800..=U+28FF`, 256 chars)
-/// - Powerline & Powerline Extra Separators (`U+E0B0..=U+E0D7`, exact native 4x8 & 5x10!)
-/// - Git Branch Drawing (`U+F5D0..=U+F60D`, 62 chars for lazygit / vim-flog, exact native 4x8 & 5x10!)
+/// Graphics that fill the cell, so that borders, git commit graphs, Powerline pills, trees and
+/// charts have no gaps:
+/// - Block Elements (`U+2580..=U+259F`), but for `░▒▓`, and the diagonals `╱╲╳`
+/// - Powerline & Powerline Extra Separators (`U+E0B0..=U+E0D7`)
+/// - Git Branch Drawing (`U+F5D0..=U+F60D`, for lazygit / vim-flog)
 /// - Extended Box/Line/Technical Drawing (`U+2308..=U+2310`, `U+2319`, `U+231C..=U+2321`,
 ///   `U+239B..=U+23CC` incl. `⎿`, `U+23D0`, `U+23E4`, `U+2758..=U+275A`, `U+FFE8`)
 /// - Symbols for Legacy Computing (`U+1FB00..=U+1FB3B`, `U+1FB70..=U+1FB92`, `U+1FB94..=U+1FBAF`)
-fn procedural_grid(ch: char) -> Option<Glyph> {
+fn grid_graphic(ch: char, size: FontSize) -> Option<Glyph> {
     let cp = ch as u32;
-    #[cfg(feature = "font-boutique9")]
-    if matches!(cp, 0x2800..=0x28FF) {
-        return Some(Glyph {
-            advance: FONT_CELL_W as u8,
-            rows: render_braille_5x10((cp - 0x2800) as u8),
-        });
+    if size == FontSize::Px10 {
+        match cp {
+            0xE0B0..=0xE0C8 | 0xE0CA | 0xE0CC..=0xE0D2 | 0xE0D4 | 0xE0D6..=0xE0D7 => {
+                return Some(render_powerline_5x10(cp));
+            }
+            0xF5D0..=0xF60D => return Some(render_git_branch_5x10(cp)),
+            _ => {}
+        }
     }
-    #[cfg(feature = "font-boutique9")]
-    if matches!(
-        cp,
-        0xE0B0..=0xE0C8 | 0xE0CA | 0xE0CC..=0xE0D2 | 0xE0D4 | 0xE0D6..=0xE0D7
-    ) {
-        return Some(Glyph {
-            advance: FONT_CELL_W as u8,
-            rows: render_powerline_5x10(cp),
-        });
-    }
-    #[cfg(feature = "font-boutique9")]
-    if matches!(cp, 0xF5D0..=0xF60D) {
-        return Some(Glyph {
-            advance: FONT_CELL_W as u8,
-            rows: render_git_branch_5x10(cp),
-        });
-    }
-    #[cfg(feature = "font-boutique9")]
-    if matches!(cp, 0x256D..=0x2573) {
-        // Exact 5x10 rounded corners & diagonals (center cx=2, cy=4)
-        let rows: [u16; 10] = match cp {
-            0x256D => [0, 0, 0, 0, 0x1800, 0x2000, 0x2000, 0x2000, 0x2000, 0x2000], // ╭
-            0x256E => [0, 0, 0, 0, 0xC000, 0x2000, 0x2000, 0x2000, 0x2000, 0x2000], // ╮
-            0x256F => [0x2000, 0x2000, 0x2000, 0x2000, 0xC000, 0, 0, 0, 0, 0],     // ╯
-            0x2570 => [0x2000, 0x2000, 0x2000, 0x2000, 0x1800, 0, 0, 0, 0, 0],     // ╰
-            0x2571 => [0x0800, 0x0800, 0x1000, 0x1000, 0x2000, 0x2000, 0x4000, 0x4000, 0x8000, 0x8000], // ╱
-            0x2572 => [0x8000, 0x8000, 0x4000, 0x4000, 0x2000, 0x2000, 0x1000, 0x1000, 0x0800, 0x0800], // ╲
-            0x2573 => [0x8800, 0x8800, 0x5000, 0x5000, 0x2000, 0x2000, 0x5000, 0x5000, 0x8800, 0x8800], // ╳
-            _ => [0; 10],
-        };
-        return Some(Glyph {
-            advance: FONT_CELL_W as u8,
-            rows,
-        });
-    }
-    let rows_4x8 = match cp {
-        0x2580..=0x259F => render_block_element_4x8(cp),
-        0x2800..=0x28FF => render_braille_4x8((cp - 0x2800) as u8),
-        0x2500..=0x257F => render_box_drawing_4x8(cp),
+    let rows = match cp {
         0xE0B0..=0xE0C8 | 0xE0CA | 0xE0CC..=0xE0D2 | 0xE0D4 | 0xE0D6..=0xE0D7 => {
             render_powerline_4x8(cp)
         }
         0xF5D0..=0xF60D => render_git_branch_4x8(cp),
+        0x2571 => [0x10, 0x10, 0x20, 0x20, 0x40, 0x40, 0x80, 0x80], // ╱
+        0x2572 => [0x80, 0x80, 0x40, 0x40, 0x20, 0x20, 0x10, 0x10], // ╲
+        0x2573 => [0x90, 0x90, 0x60, 0x60, 0x60, 0x60, 0x90, 0x90], // ╳
+        0x2580..=0x2590 | 0x2594..=0x259F => render_block_element_4x8(cp),
         0x2308..=0x2310
         | 0x2319
         | 0x231C..=0x2321
@@ -388,15 +347,14 @@ fn procedural_grid(ch: char) -> Option<Glyph> {
         0x1FB70..=0x1FB92 | 0x1FB94..=0x1FBAF => render_legacy_computing_4x8(cp),
         _ => return None,
     };
-    Some(Glyph {
-        advance: FONT_CELL_W as u8,
-        rows: lift_4x8_to_grid(rows_4x8),
+    Some(match size {
+        FontSize::Px8 => from_4x8(rows),
+        FontSize::Px10 => scale_4x8_to_5x10(rows),
     })
 }
 
 /// Renders all Powerline & Powerline Extra separators (`U+E0B0..=U+E0D7`) pixel-exact
-/// for `5x10` (`font-boutique9`, cols 0..4 = bits 15..11 = `0xF800` full mask).
-#[cfg(feature = "font-boutique9")]
+/// for `5x10` (cols 0..4 = bits 15..11 = `0xF800` full mask).
 fn render_powerline_5x10(cp: u32) -> [u16; 10] {
     match cp {
         // Core Powerline triangles & chevrons
@@ -445,7 +403,7 @@ fn render_powerline_5x10(cp: u32) -> [u16; 10] {
 }
 
 /// Renders all Powerline & Powerline Extra separators (`U+E0B0..=U+E0D7`) pixel-exact
-/// for `4x8` (`font-chill7`, cols 0..3 = bits 7..4 = `0xF0` full mask).
+/// for `4x8` (cols 0..3 = bits 7..4 = `0xF0` full mask).
 fn render_powerline_4x8(cp: u32) -> [u8; 8] {
     match cp {
         // Core Powerline triangles & chevrons
@@ -552,8 +510,7 @@ const GB_NODE_ARMS: [u8; 16] = [
 ];
 
 /// Renders Git Branch Drawing symbols (`U+F5D0..=U+F60D`) pixel-exact for `5x10`
-/// (`font-boutique9`, center `cx = 2` = `0x2000`, `cy = 4`, full 5x5 commit circles).
-#[cfg(feature = "font-boutique9")]
+/// (center `cx = 2` = `0x2000`, `cy = 4`, full 5x5 commit circles).
 fn render_git_branch_5x10(cp: u32) -> [u16; 10] {
     let mut r = [0u16; 10];
     match cp {
@@ -634,7 +591,7 @@ fn render_git_branch_5x10(cp: u32) -> [u16; 10] {
 }
 
 /// Renders Git Branch Drawing symbols (`U+F5D0..=U+F60D`) pixel-exact for `4x8`
-/// (`font-chill7`, center `cx = 1` = `0x40`, `cy = 3`, 4x4 commit circles).
+/// (center `cx = 1` = `0x40`, `cy = 3`, 4x4 commit circles).
 fn render_git_branch_4x8(cp: u32) -> [u8; 8] {
     let mut r = [0u8; 8];
     match cp {
@@ -712,7 +669,8 @@ fn render_git_branch_4x8(cp: u32) -> [u8; 8] {
     r
 }
 
-/// Renders all 32 Unicode Block Elements (`U+2580..=U+259F`) pixel-exact for a 4x8 cell.
+/// Renders the Unicode Block Elements (`U+2580..=U+259F`), but for the shades `░▒▓`, pixel-exact
+/// for a 4x8 cell.
 fn render_block_element_4x8(cp: u32) -> [u8; 8] {
     const FULL: u8 = 0xF0; // cols 0..3 (4 pixels)
     const LEFT_HALF: u8 = 0xC0; // cols 0..1 (2 pixels)
@@ -743,9 +701,6 @@ fn render_block_element_4x8(cp: u32) -> [u8; 8] {
             r.fill(mask);
         }
         0x2590 => r.fill(RIGHT_HALF), // ▐ Right half
-        0x2591 => r = [0x80, 0x00, 0x20, 0x00, 0x80, 0x00, 0x20, 0x00], // ░
-        0x2592 => r = [0xA0, 0x50, 0xA0, 0x50, 0xA0, 0x50, 0xA0, 0x50], // ▒
-        0x2593 => r = [0xF0, 0xD0, 0xF0, 0x70, 0xF0, 0xD0, 0xF0, 0x70], // ▓
         0x2594 => r[0] = FULL,        // ▔
         0x2595 => r.fill(0x10),       // ▕ right 1px (col 3)
         0x2596..=0x259F => {
@@ -776,227 +731,6 @@ fn render_block_element_4x8(cp: u32) -> [u8; 8] {
             r[6] = bot;
             r[7] = bot;
         }
-        _ => {}
-    }
-    r
-}
-
-/// Renders all 256 Unicode Braille Patterns (`U+2800..=U+28FF`) as an equidistant
-/// 2x4 dot matrix in `5x10` (cols 1 & 3, rows 1, 3, 5, 7 -> uniform 2px x 2px pitch,
-/// aligned to BoutiqueBitmap 9x9 cap-to-baseline rows `1..=7`).
-#[cfg(feature = "font-boutique9")]
-fn render_braille_5x10(bits: u8) -> [u16; 10] {
-    // Left dot = col 1 (0x4000), right dot = col 3 (0x1000)
-    let mut r = [0u16; 10];
-    if (bits & 0x01) != 0 { r[1] |= 0x4000; }
-    if (bits & 0x02) != 0 { r[3] |= 0x4000; }
-    if (bits & 0x04) != 0 { r[5] |= 0x4000; }
-    if (bits & 0x08) != 0 { r[1] |= 0x1000; }
-    if (bits & 0x10) != 0 { r[3] |= 0x1000; }
-    if (bits & 0x20) != 0 { r[5] |= 0x1000; }
-    if (bits & 0x40) != 0 { r[7] |= 0x4000; }
-    if (bits & 0x80) != 0 { r[7] |= 0x1000; }
-    r
-}
-
-/// Renders all 256 Unicode Braille Patterns (`U+2800..=U+28FF`) as a 2x4 dot matrix in 4x8.
-fn render_braille_4x8(bits: u8) -> [u8; 8] {
-    // Left dot = col 0 (0x80), right dot = col 2 (0x20)
-    let mut r = [0u8; 8];
-    if (bits & 0x01) != 0 { r[0] |= 0x80; }
-    if (bits & 0x02) != 0 { r[2] |= 0x80; }
-    if (bits & 0x04) != 0 { r[4] |= 0x80; }
-    if (bits & 0x08) != 0 { r[0] |= 0x20; }
-    if (bits & 0x10) != 0 { r[2] |= 0x20; }
-    if (bits & 0x20) != 0 { r[4] |= 0x20; }
-    if (bits & 0x40) != 0 { r[6] |= 0x80; }
-    if (bits & 0x80) != 0 { r[6] |= 0x20; }
-    r
-}
-
-/// Renders Unicode Box Drawing (`U+2500..=U+257F`) seamlessly aligned to `4x8`
-/// with center at `(cx = 1, cy = 3)`.
-fn render_box_drawing_4x8(cp: u32) -> [u8; 8] {
-    let mut r = [0u8; 8];
-
-    match cp {
-        0x256D => return [0x00, 0x00, 0x00, 0x30, 0x40, 0x40, 0x40, 0x40], // ╭
-        0x256E => return [0x00, 0x00, 0x00, 0x80, 0x40, 0x40, 0x40, 0x40], // ╮
-        0x256F => return [0x40, 0x40, 0x40, 0x80, 0x00, 0x00, 0x00, 0x00], // ╯
-        0x2570 => return [0x40, 0x40, 0x40, 0x30, 0x00, 0x00, 0x00, 0x00], // ╰
-        0x2571 => return [0x10, 0x10, 0x20, 0x20, 0x40, 0x40, 0x80, 0x80], // ╱
-        0x2572 => return [0x80, 0x80, 0x40, 0x40, 0x20, 0x20, 0x10, 0x10], // ╲
-        0x2573 => return [0x90, 0x90, 0x60, 0x60, 0x60, 0x60, 0x90, 0x90], // ╳
-        0x2504 | 0x2508 | 0x254C => { r[3] = 0xD0; return r; }
-        0x2505 | 0x2509 | 0x254D => { r[3] = 0xD0; r[4] = 0xD0; return r; }
-        0x2506 | 0x250A | 0x254E => return [0x40, 0x40, 0x00, 0x40, 0x40, 0x00, 0x40, 0x40],
-        0x2507 | 0x250B | 0x254F => return [0x60, 0x60, 0x00, 0x60, 0x60, 0x00, 0x60, 0x60],
-        _ => {}
-    }
-
-    let (u, ri, d, l): (u8, u8, u8, u8) = match cp {
-        0x2500 => (0, 1, 0, 1), // ─
-        0x2501 => (0, 2, 0, 2), // ━
-        0x2502 => (1, 0, 1, 0), // │
-        0x2503 => (2, 0, 2, 0), // ┃
-        0x250C => (0, 1, 1, 0), // ┌
-        0x250D => (0, 2, 1, 0), // ┍
-        0x250E => (0, 1, 2, 0), // ┎
-        0x250F => (0, 2, 2, 0), // ┏
-        0x2510 => (0, 0, 1, 1), // ┐
-        0x2511 => (0, 0, 1, 2), // ┑
-        0x2512 => (0, 0, 2, 1), // ┒
-        0x2513 => (0, 0, 2, 2), // ┓
-        0x2514 => (1, 1, 0, 0), // └
-        0x2515 => (1, 2, 0, 0), // ┕
-        0x2516 => (2, 1, 0, 0), // ┖
-        0x2517 => (2, 2, 0, 0), // ┗
-        0x2518 => (1, 0, 0, 1), // ┘
-        0x2519 => (1, 0, 0, 2), // ┙
-        0x251A => (2, 0, 0, 1), // ┚
-        0x251B => (2, 0, 0, 2), // ┛
-        0x251C => (1, 1, 1, 0), // ├
-        0x251D => (1, 2, 1, 0), // ┝
-        0x251E => (2, 1, 1, 0), // ┞
-        0x251F => (1, 1, 2, 0), // ┟
-        0x2520 => (2, 1, 2, 0), // ┠
-        0x2521 => (2, 2, 1, 0), // ┡
-        0x2522 => (1, 2, 2, 0), // ┢
-        0x2523 => (2, 2, 2, 0), // ┣
-        0x2524 => (1, 0, 1, 1), // ┤
-        0x2525 => (1, 0, 1, 2), // ┥
-        0x2526 => (2, 0, 1, 1), // ┦
-        0x2527 => (1, 0, 2, 1), // ┧
-        0x2528 => (2, 0, 2, 1), // ┨
-        0x2529 => (2, 0, 1, 2), // ┩
-        0x252A => (1, 0, 2, 2), // ┪
-        0x252B => (2, 0, 2, 2), // ┫
-        0x252C => (0, 1, 1, 1), // ┬
-        0x252D => (0, 1, 1, 2), // ┭
-        0x252E => (0, 2, 1, 1), // ┮
-        0x252F => (0, 2, 1, 2), // ┯
-        0x2530 => (0, 1, 2, 1), // ┰
-        0x2531 => (0, 1, 2, 2), // ┱
-        0x2532 => (0, 2, 2, 1), // ┲
-        0x2533 => (0, 2, 2, 2), // ┳
-        0x2534 => (1, 1, 0, 1), // ┴
-        0x2535 => (1, 1, 0, 2), // ┵
-        0x2536 => (1, 2, 0, 1), // ┶
-        0x2537 => (1, 2, 0, 2), // ┷
-        0x2538 => (2, 1, 0, 1), // ┸
-        0x2539 => (2, 1, 0, 2), // ┹
-        0x253A => (2, 2, 0, 1), // ┺
-        0x253B => (2, 2, 0, 2), // ┻
-        0x253C => (1, 1, 1, 1), // ┼
-        0x253D => (1, 1, 1, 2), // ┽
-        0x253E => (1, 2, 1, 1), // ┾
-        0x253F => (1, 2, 1, 2), // ┿
-        0x2540 => (2, 1, 1, 1), // ╀
-        0x2541 => (1, 1, 2, 1), // ╁
-        0x2542 => (2, 1, 2, 1), // ╂
-        0x2543 => (2, 1, 1, 2), // ╃
-        0x2544 => (2, 2, 1, 1), // ╄
-        0x2545 => (1, 1, 2, 2), // ╅
-        0x2546 => (1, 2, 2, 1), // ╆
-        0x2547 => (2, 2, 1, 2), // ╇
-        0x2548 => (1, 2, 2, 2), // ╈
-        0x2549 => (2, 1, 2, 2), // ╉
-        0x254A => (2, 2, 2, 1), // ╊
-        0x254B => (2, 2, 2, 2), // ╋
-        0x2550 => (0, 3, 0, 3), // ═
-        0x2551 => (3, 0, 3, 0), // ║
-        0x2552 => (0, 3, 1, 0), // ╒
-        0x2553 => (0, 1, 3, 0), // ╓
-        0x2554 => (0, 3, 3, 0), // ╔
-        0x2555 => (0, 0, 1, 3), // ╕
-        0x2556 => (0, 0, 3, 1), // ╖
-        0x2557 => (0, 0, 3, 3), // ╗
-        0x2558 => (1, 3, 0, 0), // ╘
-        0x2559 => (3, 1, 0, 0), // ╙
-        0x255A => (3, 3, 0, 0), // ╚
-        0x255B => (1, 0, 0, 3), // ╛
-        0x255C => (3, 0, 0, 1), // ╜
-        0x255D => (3, 0, 0, 3), // ╝
-        0x255E => (1, 3, 1, 0), // ╞
-        0x255F => (3, 1, 3, 0), // ╟
-        0x2560 => (3, 3, 3, 0), // ╠
-        0x2561 => (1, 0, 1, 3), // ╡
-        0x2562 => (3, 0, 3, 1), // ╢
-        0x2563 => (3, 0, 3, 3), // ╣
-        0x2564 => (0, 3, 1, 3), // ╤
-        0x2565 => (0, 1, 3, 1), // ╥
-        0x2566 => (0, 3, 3, 3), // ╦
-        0x2567 => (1, 3, 0, 3), // ╧
-        0x2568 => (3, 1, 0, 1), // ╨
-        0x2569 => (3, 3, 0, 3), // ╩
-        0x256A => (1, 3, 1, 3), // ╪
-        0x256B => (3, 1, 3, 1), // ╫
-        0x256C => (3, 3, 3, 3), // ╬
-        0x2574 => (0, 0, 0, 1), // ╴
-        0x2575 => (1, 0, 0, 0), // ╵
-        0x2576 => (0, 1, 0, 0), // ╶
-        0x2577 => (0, 0, 1, 0), // ╷
-        0x2578 => (0, 0, 0, 2), // ╸
-        0x2579 => (2, 0, 0, 0), // ╹
-        0x257A => (0, 2, 0, 0), // ╺
-        0x257B => (0, 0, 2, 0), // ╻
-        0x257C => (0, 2, 0, 1), // ╼
-        0x257D => (1, 0, 2, 0), // ╽
-        0x257E => (0, 1, 0, 2), // ╾
-        0x257F => (2, 0, 1, 0), // ╿
-        _ => (0, 1, 0, 1),
-    };
-
-    // Up arm (rows 0..=3): light=col1 (0x40), heavy=cols1..2 (0x60), double=cols0,2 (0xA0)
-    match u {
-        1 => {
-            for row in &mut r[..=3] {
-                *row |= 0x40;
-            }
-        }
-        2 => {
-            for row in &mut r[..=3] {
-                *row |= 0x60;
-            }
-        }
-        3 => {
-            for row in &mut r[..=3] {
-                *row |= 0xA0;
-            }
-        }
-        _ => {}
-    }
-    // Down arm (rows 3..8)
-    match d {
-        1 => {
-            for row in &mut r[3..] {
-                *row |= 0x40;
-            }
-        }
-        2 => {
-            for row in &mut r[3..] {
-                *row |= 0x60;
-            }
-        }
-        3 => {
-            for row in &mut r[3..] {
-                *row |= 0xA0;
-            }
-        }
-        _ => {}
-    }
-    // Left arm (cols 0..=1 = 0xC0)
-    match l {
-        1 => r[3] |= 0xC0,
-        2 => { r[3] |= 0xC0; r[4] |= 0xC0; }
-        3 => { r[2] |= 0xC0; r[4] |= 0xC0; }
-        _ => {}
-    }
-    // Right arm (cols 1..=3 = 0x70)
-    match ri {
-        1 => r[3] |= 0x70,
-        2 => { r[3] |= 0x70; r[4] |= 0x70; }
-        3 => { r[2] |= 0x70; r[4] |= 0x70; }
         _ => {}
     }
     r
@@ -1068,7 +802,7 @@ fn render_ext_box_4x8(cp: u32) -> [u8; 8] {
 
         // Dentistry Box-Drawing Symbols (U+23BE..=U+23CC):
         // Vertical stem at col 1 (0x40) connects cleanly with │; top bar at row 1 (cap height),
-        // bottom bar at row 5 (exact ChillBitmap 7px text baseline) for crisp CLI trees like `⎿`.
+        // bottom bar at row 5 for crisp CLI trees like `⎿`.
         0x23BE => [0x00, 0x70, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40], // ⎾ LIGHT VERTICAL AND TOP RIGHT
         0x23BF => [0x40, 0x40, 0x40, 0x40, 0x40, 0x70, 0x00, 0x00], // ⎿ LIGHT VERTICAL AND BOTTOM RIGHT
         0x23C0 => [0x40, 0x40, 0xE0, 0xA0, 0xE0, 0x40, 0x40, 0x40], // ⏀ LIGHT VERTICAL WITH CIRCLE
@@ -1204,25 +938,16 @@ fn render_legacy_computing_4x8(cp: u32) -> [u8; 8] {
     r
 }
 
-/// Native half-width (`FONT_CELL_W x FONT_LINE_H`, i.e. `5x10` for `font-boutique9` and
-/// `4x8` for `font-chill7`) geometric, bullet, status, spinner, and arrow symbols.
-///
-/// Checked *before* the CJK bitmap atlas because East Asian bitmap fonts store these
-/// Unicode Ambiguous-width symbols (`○`, `●`, `◆`, `■`, `★`, `✓`, `→`, etc.) at full CJK
-/// width (`8px`/`10px`), which breaks 1-column terminal alignment with Braille (`⣷`) and
-/// Box Drawing (`└`) in modern CLIs.
-#[cfg(feature = "font-boutique9")]
-fn lookup_halfwidth_symbol(ch: char) -> Option<Glyph> {
-    if matches!(ch, '·' | '∙') {
-        return Some(Glyph {
-            advance: 3,
-            rows: [0, 0, 0, 0, 0x4000, 0, 0, 0, 0, 0],
-        });
-    }
-    let rows: [u16; 10] = match ch {
+/// Geometric, bullet, status, spinner and arrow symbols of one cell, which align with box drawing
+/// (`└`) in the interfaces of terminal programs.
+fn symbol_5x10(ch: char) -> Option<Glyph> {
+    let rows = match ch {
+        '∙' => [0, 0, 0, 0, 0x4000, 0, 0, 0, 0, 0],
+        '—' | '―' => [0, 0, 0, 0, 0xF800, 0, 0, 0, 0, 0],
+
         // Circles, dots & progress rings (5x5 centered at rows 2..=6, matching git commit nodes)
-        '●' | '⏺' | '⚫' => [0, 0, 0x7000, 0xF800, 0xF800, 0xF800, 0x7000, 0, 0, 0],
-        '○' | '◯' | '⚪' => [0, 0, 0x7000, 0x8800, 0x8800, 0x8800, 0x7000, 0, 0, 0],
+        '●' | '⏺' => [0, 0, 0x7000, 0xF800, 0xF800, 0xF800, 0x7000, 0, 0, 0],
+        '○' | '◯' => [0, 0, 0x7000, 0x8800, 0x8800, 0x8800, 0x7000, 0, 0, 0],
         '◉' | '◎' => [0, 0, 0x7000, 0x8800, 0xA800, 0x8800, 0x7000, 0, 0, 0],
         '◌' => [0, 0, 0x5000, 0x0000, 0x8800, 0x0000, 0x5000, 0, 0, 0],
         '◍' => [0, 0, 0x7000, 0xF800, 0x8800, 0xF800, 0x7000, 0, 0, 0],
@@ -1237,9 +962,11 @@ fn lookup_halfwidth_symbol(ch: char) -> Option<Glyph> {
 
         // Squares, pause/stop & diamonds
         '■' | '⏹' | '◼' => [0, 0, 0xF800, 0xF800, 0xF800, 0xF800, 0xF800, 0, 0, 0],
-        '□' | '◻' => [0, 0, 0xF800, 0x8800, 0x8800, 0x8800, 0xF800, 0, 0, 0],
-        '▪' | '◾' => [0, 0, 0, 0x7000, 0x7000, 0x7000, 0, 0, 0, 0],
-        '▫' | '◽' => [0, 0, 0, 0x7000, 0x5000, 0x7000, 0, 0, 0, 0],
+        '□' | '◻' | '☐' => [0, 0, 0xF800, 0x8800, 0x8800, 0x8800, 0xF800, 0, 0, 0],
+        '☑' => [0, 0, 0xF800, 0x9800, 0xD800, 0xA800, 0xF800, 0, 0, 0],
+        '☒' => [0, 0, 0xF800, 0xD800, 0xA800, 0xD800, 0xF800, 0, 0, 0],
+        '▪' => [0, 0, 0, 0x7000, 0x7000, 0x7000, 0, 0, 0, 0],
+        '▫' => [0, 0, 0, 0x7000, 0x5000, 0x7000, 0, 0, 0, 0],
         '⏸' => [0, 0, 0xD800, 0xD800, 0xD800, 0xD800, 0xD800, 0, 0, 0],
         '◆' => [0, 0, 0x2000, 0x7000, 0xF800, 0x7000, 0x2000, 0, 0, 0],
         '◇' | '◊' => [0, 0, 0x2000, 0x5000, 0x8800, 0x5000, 0x2000, 0, 0, 0],
@@ -1269,7 +996,7 @@ fn lookup_halfwidth_symbol(ch: char) -> Option<Glyph> {
 
         // Check / cross
         '✓' | '✔' => [0, 0, 0x0800, 0x1000, 0xA000, 0x4000, 0, 0, 0, 0],
-        '✗' | '✘' | '✕' | '✖' | '×' => [0, 0, 0x8800, 0x5000, 0x2000, 0x5000, 0x8800, 0, 0, 0],
+        '✗' | '✘' | '✕' | '✖' => [0, 0, 0x8800, 0x5000, 0x2000, 0x5000, 0x8800, 0, 0, 0],
 
         // Arrows (cardinal, diagonal, double, dashed, curved)
         '→' | '➜' | '➔' | '➤' => [0, 0, 0x2000, 0x1000, 0xF800, 0x1000, 0x2000, 0, 0, 0],
@@ -1301,24 +1028,21 @@ fn lookup_halfwidth_symbol(ch: char) -> Option<Glyph> {
         '↻' => [0, 0, 0x7000, 0x9800, 0xB800, 0x8000, 0x7000, 0, 0, 0],
         _ => return None,
     };
-    Some(Glyph {
-        advance: FONT_CELL_W as u8,
-        rows,
-    })
+    Some(rows)
 }
 
-/// Native half-width (`4x8`, `advance = 4`) geometric, bullet, status, spinner, and arrow
-/// symbols for `font-chill7`, overriding full-width CJK atlas entries so 1-column TUI markers
-/// (`○`, `●`, `◆`, `■`, `★`, `✓`, `→`, etc.) align cleanly with Braille (`⣷`) and Box Drawing (`└`).
-#[cfg(not(feature = "font-boutique9"))]
-fn lookup_halfwidth_symbol(ch: char) -> Option<Glyph> {
-    if matches!(ch, '·' | '∙') {
-        return Some(lift_symbol_8px(3, [0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00]));
-    }
-    let rows: [u8; 8] = match ch {
+/// The same for `4x8`.
+fn symbol_4x8(ch: char) -> Option<[u8; 8]> {
+    let rows = match ch {
+        '∙' => [0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00],
+        '…' => [0x00, 0x00, 0x00, 0x00, 0x00, 0xA0, 0x00, 0x00],
+        '—' | '―' => [0x00, 0x00, 0x00, 0xF0, 0x00, 0x00, 0x00, 0x00],
+        '‘' | '’' => [0x40, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        '“' | '”' => [0x50, 0xA0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+
         // Circles, dots & progress rings (4x4 at rows 2..=5, matching git commit nodes)
-        '●' | '⏺' | '⚫' => [0x00, 0x00, 0x60, 0xF0, 0xF0, 0x60, 0x00, 0x00],
-        '○' | '◯' | '⚪' => [0x00, 0x00, 0x60, 0x90, 0x90, 0x60, 0x00, 0x00],
+        '●' | '⏺' => [0x00, 0x00, 0x60, 0xF0, 0xF0, 0x60, 0x00, 0x00],
+        '○' | '◯' => [0x00, 0x00, 0x60, 0x90, 0x90, 0x60, 0x00, 0x00],
         '◉' | '◎' => [0x00, 0x60, 0x90, 0xB0, 0x90, 0x60, 0x00, 0x00],
         '◌' => [0x00, 0x00, 0x40, 0x10, 0x80, 0x20, 0x00, 0x00],
         '◍' => [0x00, 0x00, 0x60, 0xF0, 0x90, 0x60, 0x00, 0x00],
@@ -1334,8 +1058,11 @@ fn lookup_halfwidth_symbol(ch: char) -> Option<Glyph> {
         // Squares, pause/stop & diamonds (strictly left-right symmetric in 4x8)
         '■' | '⏹' | '◼' => [0x00, 0x00, 0xF0, 0xF0, 0xF0, 0xF0, 0x00, 0x00],
         '□' | '◻' => [0x00, 0x00, 0xF0, 0x90, 0x90, 0xF0, 0x00, 0x00],
-        '▪' | '◾' => [0x00, 0x00, 0xE0, 0xE0, 0xE0, 0x00, 0x00, 0x00],
-        '▫' | '◽' => [0x00, 0x00, 0xE0, 0xA0, 0xE0, 0x00, 0x00, 0x00],
+        '☐' => [0x00, 0xF0, 0x90, 0x90, 0x90, 0xF0, 0x00, 0x00],
+        '☑' => [0x00, 0xF0, 0xB0, 0xB0, 0xD0, 0xF0, 0x00, 0x00],
+        '☒' => [0x00, 0xF0, 0xD0, 0xB0, 0xD0, 0xF0, 0x00, 0x00],
+        '▪' => [0x00, 0x00, 0xE0, 0xE0, 0xE0, 0x00, 0x00, 0x00],
+        '▫' => [0x00, 0x00, 0xE0, 0xA0, 0xE0, 0x00, 0x00, 0x00],
         '⏸' => [0x00, 0x90, 0x90, 0x90, 0x90, 0x90, 0x00, 0x00],
         '◆' => [0x00, 0x40, 0xE0, 0xE0, 0x40, 0x00, 0x00, 0x00],
         '◇' | '◊' => [0x00, 0x40, 0xA0, 0xA0, 0x40, 0x00, 0x00, 0x00],
@@ -1365,7 +1092,7 @@ fn lookup_halfwidth_symbol(ch: char) -> Option<Glyph> {
 
         // Check / cross
         '✓' | '✔' => [0x00, 0x10, 0x20, 0xA0, 0x40, 0x00, 0x00, 0x00],
-        '✗' | '✘' | '✕' | '✖' | '×' => [0x00, 0x90, 0x60, 0x60, 0x90, 0x00, 0x00, 0x00],
+        '✗' | '✘' | '✕' | '✖' => [0x00, 0x90, 0x60, 0x60, 0x90, 0x00, 0x00, 0x00],
 
         // Arrows (cardinal, diagonal, double, dashed, curved)
         '→' | '➜' | '➔' | '➤' => [0x00, 0x40, 0x20, 0xF0, 0x20, 0x40, 0x00, 0x00],
@@ -1397,234 +1124,90 @@ fn lookup_halfwidth_symbol(ch: char) -> Option<Glyph> {
         '↻' => [0x00, 0x60, 0xB0, 0x90, 0x80, 0x60, 0x00, 0x00],
         _ => return None,
     };
-    Some(lift_symbol_8px(FONT_CELL_W as u8, rows))
+    Some(rows)
 }
 
-/// Handcrafted symbols for modern CLI, TUI, AI-agent, and Powerline icons absent from the atlas.
-fn lookup_extra_symbol(ch: char) -> Option<Glyph> {
-    let (advance, rows) = match ch {
+/// Symbols and Nerd Font icons for prompts and the interfaces of terminal programs. Some are 5 px
+/// wide: with the 8 px font, the last column shows if a blank follows.
+fn extra_symbol(ch: char) -> Option<[u8; 8]> {
+    let rows = match ch {
         // Prompts & chevrons (incl. Nerd Font Codicon & FAE prompt chevrons)
-        '❯' | '›' | '\u{EAB6}' => (4, [0x00, 0x80, 0x40, 0x20, 0x40, 0x80, 0x00, 0x00]),
-        '❮' | '‹' | '\u{EAB5}' => (4, [0x00, 0x20, 0x40, 0x80, 0x40, 0x20, 0x00, 0x00]),
-        '\u{E285}' => (5, [0x00, 0xC0, 0x60, 0x30, 0x60, 0xC0, 0x00, 0x00]), //  bold prompt
-        '\u{EAB4}' => (6, [0x00, 0x00, 0x88, 0x50, 0x20, 0x00, 0x00, 0x00]), //  chevron_down
-        '\u{EAB7}' => (6, [0x00, 0x00, 0x20, 0x50, 0x88, 0x00, 0x00, 0x00]), //  chevron_up
-        '»' => (6, [0x00, 0x90, 0x48, 0x24, 0x48, 0x90, 0x00, 0x00]),
-        '«' => (6, [0x00, 0x24, 0x48, 0x90, 0x48, 0x24, 0x00, 0x00]),
+        '❯' | '\u{EAB6}' => [0x00, 0x80, 0x40, 0x20, 0x40, 0x80, 0x00, 0x00],
+        '›' => [0x00, 0x80, 0x40, 0x20, 0x40, 0x80, 0x00, 0x00],
+        '❮' | '\u{EAB5}' => [0x00, 0x20, 0x40, 0x80, 0x40, 0x20, 0x00, 0x00],
+        '‹' => [0x00, 0x20, 0x40, 0x80, 0x40, 0x20, 0x00, 0x00],
+        '\u{E285}' => [0x00, 0xC0, 0x60, 0x30, 0x60, 0xC0, 0x00, 0x00], //  bold prompt
+        '\u{EAB4}' => [0x00, 0x00, 0x88, 0x50, 0x20, 0x00, 0x00, 0x00], //  chevron_down
+        '\u{EAB7}' => [0x00, 0x00, 0x20, 0x50, 0x88, 0x00, 0x00, 0x00], //  chevron_up
 
         // Codicon prompt arrows
-        '\u{EA9C}' => (5, [0x00, 0x40, 0x20, 0xF0, 0x20, 0x40, 0x00, 0x00]), //  cod-arrow_right
-        '\u{EA9B}' => (5, [0x00, 0x20, 0x40, 0xF0, 0x40, 0x20, 0x00, 0x00]), //  cod-arrow_left
-        '\u{EAA1}' => (6, [0x00, 0x20, 0x70, 0xA8, 0x20, 0x20, 0x00, 0x00]), //  cod-arrow_up
-        '\u{EA9A}' => (6, [0x00, 0x20, 0x20, 0xA8, 0x70, 0x20, 0x00, 0x00]), //  cod-arrow_down
+        '\u{EA9C}' => [0x00, 0x40, 0x20, 0xF0, 0x20, 0x40, 0x00, 0x00], //  cod-arrow_right
+        '\u{EA9B}' => [0x00, 0x20, 0x40, 0xF0, 0x40, 0x20, 0x00, 0x00], //  cod-arrow_left
+        '\u{EAA1}' => [0x00, 0x20, 0x70, 0xA8, 0x20, 0x20, 0x00, 0x00], //  cod-arrow_up
+        '\u{EA9A}' => [0x00, 0x20, 0x20, 0xA8, 0x70, 0x20, 0x00, 0x00], //  cod-arrow_down
 
-        // Logic / tree tacks (⊥ is in atlas)
-        '⊢' => (4, [0x00, 0x80, 0x80, 0xF0, 0x80, 0x80, 0x00, 0x00]),
-        '⊣' => (4, [0x00, 0x10, 0x10, 0xF0, 0x10, 0x10, 0x00, 0x00]),
-        '⊤' => (6, [0x00, 0xF8, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00]),
+        // Logic / tree tacks
+        '⊢' => [0x00, 0x80, 0x80, 0xF0, 0x80, 0x80, 0x00, 0x00],
+        '⊣' => [0x00, 0x10, 0x10, 0xF0, 0x10, 0x10, 0x00, 0x00],
+        '⊤' => [0x00, 0xF8, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00],
 
         // Punctuation & macOS/CLI keycaps
-        '…' => (6, [0x00, 0x00, 0x00, 0x00, 0x00, 0xA8, 0x00, 0x00]),
-        '–' | '—' => (6, [0x00, 0x00, 0x00, 0xF8, 0x00, 0x00, 0x00, 0x00]),
-        '‘' | '’' => (3, [0x00, 0x40, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00]),
-        '“' | '”' => (5, [0x00, 0x50, 0xA0, 0x00, 0x00, 0x00, 0x00, 0x00]),
-        '⌘' => (6, [0x00, 0x50, 0xF8, 0x50, 0xF8, 0x50, 0x00, 0x00]),
-        '⌥' => (6, [0x00, 0xC8, 0x20, 0x10, 0x18, 0x00, 0x00, 0x00]),
-        '⇧' => (6, [0x00, 0x20, 0x50, 0x88, 0x50, 0x70, 0x00, 0x00]),
-        '⌃' => (6, [0x00, 0x20, 0x50, 0x88, 0x00, 0x00, 0x00, 0x00]),
-        '⌫' => (6, [0x00, 0x78, 0xC8, 0xA8, 0xC8, 0x78, 0x00, 0x00]),
-        '⇥' => (6, [0x00, 0x28, 0x18, 0xF8, 0x18, 0x28, 0x00, 0x00]),
-        '⎋' => (6, [0x00, 0x88, 0x50, 0x20, 0x50, 0x88, 0x00, 0x00]),
-        '⚡' => (6, [0x00, 0x10, 0x30, 0xF8, 0x60, 0x40, 0x00, 0x00]),
-        '⚠' => (6, [0x00, 0x20, 0x70, 0x50, 0xF8, 0xD8, 0x00, 0x00]),
-        'ℹ' => (4, [0x00, 0x40, 0x00, 0xC0, 0x40, 0xE0, 0x00, 0x00]),
-
-        // Zero-width formatters / variation selectors (never render a fallback box)
-        '\u{200B}'..='\u{200F}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' => (0, [0; 8]),
+        '‖' => [0xA0, 0xA0, 0xA0, 0xA0, 0xA0, 0xA0, 0xA0, 0x00],
+        '⌘' => [0x00, 0x50, 0xF8, 0x50, 0xF8, 0x50, 0x00, 0x00],
+        '⌥' => [0x00, 0xC8, 0x20, 0x10, 0x18, 0x00, 0x00, 0x00],
+        '⇧' => [0x00, 0x20, 0x50, 0x88, 0x50, 0x70, 0x00, 0x00],
+        '⇥' => [0x00, 0x28, 0x18, 0xF8, 0x18, 0x28, 0x00, 0x00],
+        '⌃' => [0x00, 0x20, 0x50, 0x88, 0x00, 0x00, 0x00, 0x00],
+        '⌫' => [0x00, 0x78, 0xC8, 0xA8, 0xC8, 0x78, 0x00, 0x00],
+        '⎋' => [0x00, 0x88, 0x50, 0x20, 0x50, 0x88, 0x00, 0x00],
+        '⚡' => [0x00, 0x10, 0x30, 0xF8, 0x60, 0x40, 0x00, 0x00],
+        '⚠' => [0x00, 0x20, 0x70, 0x50, 0xF8, 0xD8, 0x00, 0x00],
+        'ℹ' => [0x00, 0x40, 0x00, 0xC0, 0x40, 0xE0, 0x00, 0x00],
 
         // Math / git status
-        '≡' => (6, [0x00, 0xF8, 0x00, 0xF8, 0x00, 0xF8, 0x00, 0x00]),
+        '≡' => [0x00, 0xF8, 0x00, 0xF8, 0x00, 0xF8, 0x00, 0x00],
 
         // Powerline & Nerd Font prompt icons (git, GitHub, folder, home, timer, calendar, shell, OS)
         '\u{E0A0}' | '\u{F126}' | '\u{F418}' | '\u{E725}' | '\u{F062C}' => {
-            (6, [0x00, 0x88, 0x88, 0xF0, 0x80, 0x80, 0x00, 0x00]) //   git branch
+            [0x00, 0x88, 0x88, 0xF0, 0x80, 0x80, 0x00, 0x00] //   git branch
         }
         '\u{F408}' | '\u{F09B}' | '\u{F113}' | '\u{E709}' => {
-            (6, [0x00, 0x88, 0xF8, 0xA8, 0xF8, 0x50, 0x00, 0x00]) //  GitHub Octocat
+            [0x00, 0x88, 0xF8, 0xA8, 0xF8, 0x50, 0x00, 0x00] //  GitHub Octocat
         }
         '\u{F1D3}' | '\u{E702}' => {
-            (6, [0x00, 0x20, 0x70, 0xD8, 0x70, 0x20, 0x00, 0x00]) //   git diamond
+            [0x00, 0x20, 0x70, 0xD8, 0x70, 0x20, 0x00, 0x00] //   git diamond
         }
-        '\u{E0A1}' => (6, [0x00, 0x80, 0x80, 0xE8, 0x28, 0x38, 0x00, 0x00]), //  LN
+        '\u{E0A1}' => [0x00, 0x80, 0x80, 0xE8, 0x28, 0x38, 0x00, 0x00], //  LN
         '\u{E0A2}' | '\u{F023}' | '\u{F456}' | '\u{F033E}' => {
-            (6, [0x00, 0x70, 0x88, 0xF8, 0xF8, 0xF8, 0x00, 0x00]) //  padlock
+            [0x00, 0x70, 0x88, 0xF8, 0xF8, 0xF8, 0x00, 0x00] //  padlock
         }
-        '\u{E0A3}' => (6, [0x00, 0x70, 0x80, 0x80, 0x80, 0x70, 0x00, 0x00]), //  CN
-        '\u{E5FA}'..='\u{E5FF}'
-        | '\u{F07B}'
-        | '\u{F07C}'
-        | '\u{F114}'
-        | '\u{F115}'
-        | '\u{EA83}'
-        | '\u{F413}'
-        | '\u{F024B}'
-        | '\u{F0770}' => {
-            (6, [0x00, 0xE0, 0xF8, 0x88, 0x88, 0xF8, 0x00, 0x00]) //   folder
+        '\u{E0A3}' => [0x00, 0x70, 0x80, 0x80, 0x80, 0x70, 0x00, 0x00], //  CN
+        '\u{E5FA}'..='\u{E5FF}' | '\u{F07B}' | '\u{F07C}' | '\u{F114}' | '\u{F115}' | '\u{EA83}' | '\u{F413}' | '\u{F024B}' | '\u{F0770}' => {
+            [0x00, 0xE0, 0xF8, 0x88, 0x88, 0xF8, 0x00, 0x00] //   folder
         }
         '\u{F015}' | '\u{F46D}' | '\u{F02DC}' => {
-            (6, [0x00, 0x20, 0x70, 0xF8, 0xA8, 0xA8, 0x00, 0x00]) // home
+            [0x00, 0x20, 0x70, 0xF8, 0xA8, 0xA8, 0x00, 0x00] // home
         }
         '\u{EBA2}' | '\u{23F1}' => {
-            (6, [0x20, 0x70, 0xA8, 0xB8, 0x88, 0x70, 0x00, 0x00]) //  stopwatch / watch
+            [0x20, 0x70, 0xA8, 0xB8, 0x88, 0x70, 0x00, 0x00] //  stopwatch / watch
         }
-        '\u{F017}' | '\u{F43A}' | '\u{F251}'..='\u{F254}' | '\u{F051F}' | '\u{F0954}'
-        | '\u{23F3}' => (6, [0x00, 0x70, 0xA8, 0xB8, 0x88, 0x70, 0x00, 0x00]), // clock
+        '\u{F017}' | '\u{F43A}' | '\u{F251}'..='\u{F254}' | '\u{F051F}' | '\u{F0954}' | '\u{23F3}' => [0x00, 0x70, 0xA8, 0xB8, 0x88, 0x70, 0x00, 0x00], // clock
         '\u{F073}' | '\u{F133}' | '\u{F455}' | '\u{EAB0}' | '\u{F00ED}' => {
-            (6, [0x50, 0xF8, 0x88, 0xA8, 0x88, 0xF8, 0x00, 0x00]) //  calendar
+            [0x50, 0xF8, 0x88, 0xA8, 0x88, 0xF8, 0x00, 0x00] //  calendar
         }
         '\u{F120}' | '\u{E795}' | '\u{EA85}' | '\u{F489}' => {
-            (6, [0x00, 0x80, 0x40, 0x20, 0x40, 0x98, 0x00, 0x00]) //  >_ terminal/shell
+            [0x00, 0x80, 0x40, 0x20, 0x40, 0x98, 0x00, 0x00] //  >_ terminal/shell
         }
-        '\u{F179}' => (6, [0x00, 0x30, 0x78, 0xF8, 0xF8, 0x68, 0x00, 0x00]), // Apple
-        '\u{F17C}' => (6, [0x00, 0x70, 0xA8, 0x70, 0xF8, 0xD8, 0x00, 0x00]), // Linux
-        '\u{F313}' => (6, [0x00, 0x50, 0xF8, 0x50, 0xF8, 0x50, 0x00, 0x00]), //  NixOS
-        '\u{F00C}' | '\u{F42E}' => (6, [0x00, 0x08, 0x10, 0xA0, 0x40, 0x00, 0x00, 0x00]), // check
-        '\u{F00D}' | '\u{F467}' => (6, [0x00, 0x88, 0x50, 0x20, 0x50, 0x88, 0x00, 0x00]), // cross
-        '\u{F0E7}' => (6, [0x00, 0x10, 0x30, 0xF8, 0x60, 0x40, 0x00, 0x00]), // lightning
-        '\u{F013}' => (6, [0x00, 0x50, 0xF8, 0xA8, 0xF8, 0x50, 0x00, 0x00]), // gear
+        '\u{F179}' => [0x00, 0x30, 0x78, 0xF8, 0xF8, 0x68, 0x00, 0x00], // Apple
+        '\u{F17C}' => [0x00, 0x70, 0xA8, 0x70, 0xF8, 0xD8, 0x00, 0x00], // Linux
+        '\u{F313}' => [0x00, 0x50, 0xF8, 0x50, 0xF8, 0x50, 0x00, 0x00], //  NixOS
+        '\u{F00C}' | '\u{F42E}' => [0x00, 0x08, 0x10, 0xA0, 0x40, 0x00, 0x00, 0x00], // check
+        '\u{F00D}' | '\u{F467}' => [0x00, 0x88, 0x50, 0x20, 0x50, 0x88, 0x00, 0x00], // cross
+        '\u{F0E7}' => [0x00, 0x10, 0x30, 0xF8, 0x60, 0x40, 0x00, 0x00], // lightning
+        '\u{F013}' => [0x00, 0x50, 0xF8, 0xA8, 0xF8, 0x50, 0x00, 0x00], // gear
         _ => return None,
     };
-    Some(lift_symbol_8px(advance, rows))
-}
-
-/// Looks up a glyph with its natural dynamic advance width for the compiled font.
-/// Used identically for both UI text and dynamic-width terminal text runs.
-#[must_use]
-pub fn lookup_glyph(ch: char) -> Glyph {
-    if let Some(g) = ascii_glyph(ch) {
-        return *g;
-    }
-    if let Some(g) = procedural_grid(ch) {
-        return g;
-    }
-    if let Some(g) = lookup_halfwidth_symbol(ch) {
-        return g;
-    }
-    if let Some(g) = lookup_atlas(ch) {
-        return g;
-    }
-    if let Some(g) = lookup_extra_symbol(ch) {
-        return g;
-    }
-    FALLBACK_GLYPH
-}
-
-/// Looks up a glyph for terminal rendering:
-/// - Box Drawing / Block Elements / Braille: exact `FONT_CELL_W x FONT_LINE_H`
-/// - Half-width geometric / status / arrow symbols: exact `FONT_CELL_W x FONT_LINE_H`
-/// - Wide (CJK/fullwidth): exact `FONT_WIDE_W x FONT_LINE_H` (8x8 or 10x10)
-/// - Latin/ASCII/Symbols: native dynamic proportional advance width
-#[inline]
-#[must_use]
-pub fn lookup_terminal_glyph(ch: char, is_wide: bool) -> Glyph {
-    // ASCII is never wide.
-    if let Some(g) = ascii_glyph(ch) {
-        return *g;
-    }
-    if let Some(g) = procedural_grid(ch) {
-        return g;
-    }
-    if let Some(g) = lookup_halfwidth_symbol(ch) {
-        return g;
-    }
-    if is_wide {
-        let mut g = lookup_atlas(ch)
-            .or_else(|| lookup_extra_symbol(ch))
-            .unwrap_or(FALLBACK_GLYPH);
-        g.advance = FONT_WIDE_W;
-        return g;
-    }
-    if let Some(g) = lookup_atlas(ch) {
-        return g;
-    }
-    if let Some(g) = lookup_extra_symbol(ch) {
-        return g;
-    }
-    FALLBACK_GLYPH
-}
-
-/// Advance of [`lookup_terminal_glyph`].
-#[inline]
-#[must_use]
-pub fn terminal_advance(ch: char, is_wide: bool) -> u8 {
-    match ascii_glyph(ch) {
-        Some(g) => g.advance,
-        None => lookup_terminal_glyph(ch, is_wide).advance,
-    }
-}
-
-/// Returns the proportional pixel width of a string rendered with ChillBitmap 7px.
-#[must_use]
-pub fn measure_str_px(s: &str) -> usize {
-    let mut w = 0usize;
-    for ch in s.chars() {
-        w += lookup_glyph(ch).advance as usize;
-    }
-    w
-}
-
-/// Returns true for East Asian Wide / Fullwidth / Emoji characters occupying 2 terminal columns (8px).
-#[inline]
-#[must_use]
-pub fn is_wide_char(ch: char) -> bool {
-    let cp = ch as u32;
-    if cp < 0x1100 {
-        return false;
-    }
-    matches!(
-        cp,
-        0x1100..=0x115F
-            | 0x231A..=0x231B
-            | 0x2329..=0x232A
-            | 0x23E9..=0x23F3
-            | 0x2614..=0x2615
-            | 0x2648..=0x2653
-            | 0x267F
-            | 0x2693
-            | 0x26A1
-            | 0x26BD..=0x26BE
-            | 0x26C4..=0x26C5
-            | 0x26CE
-            | 0x26D4
-            | 0x26EA
-            | 0x26F2..=0x26F3
-            | 0x26F5
-            | 0x26FA
-            | 0x26FD
-            | 0x2705
-            | 0x270A..=0x270B
-            | 0x2728
-            | 0x274C
-            | 0x274E
-            | 0x2753..=0x2755
-            | 0x2757
-            | 0x2795..=0x2797
-            | 0x27B0
-            | 0x27BF
-            | 0x2E80..=0x303E
-            | 0x3040..=0x33FF
-            | 0x3400..=0x4DBF
-            | 0x4E00..=0xA4CF
-            | 0xA960..=0xA97C
-            | 0xAC00..=0xD7A3
-            | 0xF900..=0xFAFF
-            | 0xFE10..=0xFE19
-            | 0xFE30..=0xFE6F
-            | 0xFF01..=0xFF60
-            | 0xFFE0..=0xFFE6
-            | 0x1F000..=0x1FFFF
-            | 0x20000..=0x3FFFD
-    )
+    Some(rows)
 }
 
 /// Runs on the board. See `scripts/test.sh`.
@@ -1634,141 +1217,111 @@ pub mod tests {
     use pico_rex_vt::{Test, test_list};
 
     pub const TESTS: &[Test] = &test_list![
-        lookup_finds_exactly_the_atlas_characters,
-        ascii_table_matches_the_general_lookup,
-        proportional_ascii_wide_cjk_and_tui_symbols,
+        font_data_is_complete,
+        text_keeps_to_its_cells,
+        only_draws_what_the_font_lacks,
+        terminal_symbols_take_one_cell,
     ];
 
-    fn lookup_finds_exactly_the_atlas_characters() {
-        let parts = |g: Glyph| (g.advance, g.rows);
-        // A space has its own advance.
-        let mut next = usize::from(atlas_codepoint(0) == 0x20);
-        for cp in 0x21..=0xFFFFu32 {
-            let Some(ch) = char::from_u32(cp) else { continue };
-            let listed = next < GLYPH_COUNT && u32::from(atlas_codepoint(next)) == cp;
-            let expected = listed.then(|| parts(atlas_glyph(next)));
-            assert_eq!(lookup_atlas(ch).map(parts), expected, "U+{cp:04X}");
-            next += usize::from(listed);
-        }
-        assert_eq!(next, GLYPH_COUNT, "atlas must be sorted for the search");
+    fn chars(range: core::ops::RangeInclusive<u32>) -> impl Iterator<Item = char> {
+        range.filter_map(char::from_u32)
     }
 
-    fn ascii_table_matches_the_general_lookup() {
-        for ch in (0..=0xFFu8).map(char::from) {
-            let general = procedural_grid(ch)
-                .or_else(|| lookup_halfwidth_symbol(ch))
-                .or_else(|| lookup_atlas(ch))
-                .or_else(|| lookup_extra_symbol(ch))
-                .unwrap_or(FALLBACK_GLYPH);
-            let g = lookup_terminal_glyph(ch, false);
-            assert_eq!((g.advance, g.rows), (general.advance, general.rows), "{ch:?}");
-            assert_eq!(terminal_advance(ch, false), general.advance, "{ch:?}");
+    fn font_data_is_complete() {
+        for size in FontSize::ALL {
+            let count = chars(0..=0x2_FFFF).filter(|&ch| font_glyph(ch, size).is_some()).count();
+            let px = size.line_h();
+            assert_eq!(size.glyphs_at() + count * (px * px).div_ceil(8), size.data().len());
+            assert_eq!(font_glyph('\u{10FFFF}', size), None);
         }
+        assert_eq!(
+            glyph('a', false, FontSize::Px8).rows,
+            [0, 0, 0, 0x6000, 0xA000, 0xA000, 0x6000, 0, 0, 0]
+        );
+        assert_eq!(
+            glyph('a', false, FontSize::Px10).rows,
+            [0, 0, 0, 0, 0x6000, 0x1000, 0x7000, 0x9000, 0x7000, 0]
+        );
     }
 
-    fn proportional_ascii_wide_cjk_and_tui_symbols() {
-        #[cfg(not(feature = "font-boutique9"))]
-        {
-            assert_eq!(lookup_terminal_glyph('i', false).advance, 2);
-            assert_eq!(lookup_terminal_glyph('l', false).advance, 2);
-            assert_eq!(lookup_terminal_glyph('a', false).advance, 4);
-            assert_eq!(lookup_terminal_glyph('A', false).advance, 5);
-            assert_eq!(lookup_terminal_glyph('W', false).advance, 6);
-            assert_eq!(lookup_terminal_glyph('中', true).advance, 8);
-            assert_eq!(lookup_terminal_glyph('▛', false).advance, 4);
+    fn text_keeps_to_its_cells() {
+        for size in FontSize::ALL {
+            for ch in chars(0x21..=0x7E).chain("àéîõüçßñ£«»°±·×–⠋⣿".chars()) {
+                assert_eq!(char_width(ch), 1, "{ch:?}");
+                let (font, is_full_width) = font_glyph(ch, size).unwrap();
+                assert!(!is_full_width, "{ch:?}");
+                assert_eq!(glyph(ch, false, size), CharGlyph { rows: font, spread: None }, "{ch:?}");
+                assert_ne!(font, [0; MAX_LINE_H], "{ch:?}");
+            }
+            for ch in "中文，。「」あ한！".chars() {
+                assert_eq!(char_width(ch), 2, "{ch:?}");
+                let (font, is_full_width) = font_glyph(ch, size).unwrap();
+                assert!(is_full_width, "{ch:?}");
+                assert_eq!(glyph(ch, true, size), CharGlyph { rows: font, spread: None }, "{ch:?}");
+            }
+            assert_eq!(glyph('\u{378}', false, size).rows, missing_glyph(false, size));
         }
-        #[cfg(feature = "font-boutique9")]
-        {
-            assert_eq!(lookup_terminal_glyph('i', false).advance, 4);
-            assert_eq!(lookup_terminal_glyph('l', false).advance, 4);
-            assert_eq!(lookup_terminal_glyph('A', false).advance, 6);
-            assert_eq!(lookup_terminal_glyph('W', false).advance, 8);
-            assert_eq!(lookup_terminal_glyph('中', true).advance, 10);
-            assert_eq!(lookup_terminal_glyph('▛', false).advance, 5);
-        }
+        assert_eq!(FontSize::Px8.text_w("a中\u{200B}e\u{301}"), 16);
+        assert_eq!(FontSize::Px10.text_w("↑↓:"), 25);
+    }
 
-        for ch in [
-            '❯', '▛', '▜', '▘', '▝', '▎', '╭', '╯', '⠋', '✓', '✦', '◐', '⏵', '⇡',
-            // Dentistry & extended box/line-drawing (incl. Claude Code `⎿`)
-            '⎾', '⎿', '⏀', '⏁', '⏂', '⏃', '⏄', '⏅', '⏆', '⏇', '⏈', '⏉', '⏊', '⏋', '⏌',
-            // Scan lines, bracket pieces, corners, vertical bars
-            '⎺', '⎻', '⎼', '⎽', '⎸', '⎹', '⌈', '⌉', '⌊', '⌋', '⌜', '⌝', '⌞', '⌟',
-            '⎛', '⎜', '⎝', '⎡', '⎢', '⎣', '⎧', '⎨', '⎩', '❘', '❙', '❚', '￨',
-            // Legacy computing sextants, thin outer corners, diagonal box lines
-            '🬀', '🬻', '🭼', '🭽', '🭾', '🭿', '🮠', '🮮', '🮯',
-            // Powerline & Powerline Extra separators + prompt icons
-            '≡', '\u{E0A0}', '\u{E0A1}', '\u{E0A2}', '\u{E0A3}',
-            '\u{E0B0}', '\u{E0B1}', '\u{E0B2}', '\u{E0B3}',
-            '\u{E0B4}', '\u{E0B5}', '\u{E0B6}', '\u{E0B7}',
-            '\u{E0B8}', '\u{E0B9}', '\u{E0BA}', '\u{E0BB}',
-            '\u{E0BC}', '\u{E0BD}', '\u{E0BE}', '\u{E0BF}',
-            '\u{E0C0}', '\u{E0C4}', '\u{E0C8}', '\u{E0CC}', '\u{E0D2}', '\u{E0D4}',
-            '\u{E0D6}', '\u{E0D7}',
-            '\u{F07B}', '\u{F07C}', '\u{E5FF}', '\u{F408}', '\u{E725}', '\u{EA9C}',
-            '\u{EBA2}', '\u{F073}', '\u{E285}', '\u{EAB6}',
-            '\u{F126}', '\u{F017}', '\u{F120}', '\u{F179}', '\u{F313}',
-            // Git Branch Drawing (lazygit / vim-flog `U+F5D0..=U+F60D`) + classic `◯`
-            '◯', '\u{F5D0}', '\u{F5D1}', '\u{F5D2}', '\u{F5D6}', '\u{F5DA}',
-            '\u{F5EE}', '\u{F5EF}', '\u{F5FA}', '\u{F5FB}', '\u{F60C}', '\u{F60D}',
-        ] {
-            let g = lookup_terminal_glyph(ch, false);
-            assert_ne!(g.rows, FALLBACK_GLYPH.rows, "missing glyph for {ch:?}");
-            assert_ne!(g.rows, [0; FONT_LINE_H], "blank glyph for {ch:?}");
-        }
-
-        // Half-width CLI geometric/status/arrow symbols must override full-width CJK atlas
-        // entries and stay strictly `FONT_CELL_W` wide (matching Braille `⣷` and Box `└`).
-        for ch in [
-            '○', '●', '◯', '⏺', '⚪', '⚫', '◉', '◎', '◌', '◍', '◐', '◑', '◒', '◓', '◔', '◕',
-            '•', '◦', '■', '□', '⏹', '⏸', '▪', '▫', '◆', '◇', '◈', '▶', '▸', '⏵', '◀', '◂',
-            '▼', '▾', '▲', '▴', '★', '☆', '✦', '✧', '✶', '✳', '✽', '✓', '✔', '✗', '✘', '×',
-            '→', '←', '↑', '↓', '↔', '↕', '⇡', '⇣', '↖', '↗', '↘', '↙', '⇒', '⇐', '⇑', '⇓', '⇔',
-            '⇕', '►', '◄', '◢', '◣', '◤', '◥',
-        ] {
-            assert!(!is_wide_char(ch), "{ch:?} must be half-width");
-            let g = lookup_terminal_glyph(ch, false);
-            assert_eq!(
-                g.advance, FONT_CELL_W as u8,
-                "expected half-width {FONT_CELL_W}px advance for {ch:?}"
-            );
-            assert_ne!(g.rows, [0; FONT_LINE_H], "blank glyph for {ch:?}");
-        }
-
-        // Verify full 8-dot Braille (`⣿`) has strictly equidistant 2px vertical & horizontal pitch
-        let full_braille = lookup_terminal_glyph('⣿', false);
-        let lit_rows: alloc::vec::Vec<usize> = full_braille
-            .rows
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &b)| if b != 0 { Some(i) } else { None })
-            .collect();
-        assert_eq!(lit_rows.len(), 4);
-        assert_eq!(lit_rows[1] - lit_rows[0], lit_rows[2] - lit_rows[1]);
-        assert_eq!(lit_rows[2] - lit_rows[1], lit_rows[3] - lit_rows[2]);
-
-        // Grid graphics must stay strictly in sync with procedural_grid and advance=FONT_CELL_W
-        for cp in (0x2300u32..=0x28FF)
-            .chain(0xE0B0..=0xE0DF)
-            .chain(0xF5C0..=0xF61F)
-            .chain(0xFFE0..=0xFFEF)
-            .chain(0x1FB00..=0x1FBBF)
-        {
-            if let Some(ch) = char::from_u32(cp) {
-                let proc = procedural_grid(ch);
-                assert_eq!(
-                    is_grid_graphic(ch),
-                    proc.is_some(),
-                    "is_grid_graphic/procedural_grid mismatch at U+{cp:04X}"
-                );
-                if let Some(g) = proc {
-                    assert_eq!(
-                        g.advance, FONT_CELL_W as u8,
-                        "expected {FONT_CELL_W}px grid advance at U+{cp:04X}"
-                    );
-                    if cp != 0x2800 {
-                        assert_ne!(g.rows, [0; FONT_LINE_H], "blank grid glyph at U+{cp:04X}");
-                    }
+    fn only_draws_what_the_font_lacks() {
+        for ch in chars(0..=0x1_FFFF) {
+            let fits = |size| font_glyph(ch, size).is_some() && !is_too_wide(ch, size);
+            assert!(!fits(FontSize::Px8) || symbol_4x8(ch).is_none(), "{ch:?}");
+            assert!(!fits(FontSize::Px10) || symbol_5x10(ch).is_none(), "{ch:?}");
+            for size in FontSize::ALL {
+                if let Some(drawn) = drawn_glyph(ch, size) {
+                    assert_ne!(drawn, [0; MAX_LINE_H], "U+{:04X}", ch as u32);
+                    assert!(!FontSize::ALL.into_iter().all(fits), "{ch:?} U+{:04X}", ch as u32);
                 }
+            }
+        }
+    }
+
+    fn terminal_symbols_take_one_cell() {
+        for size in FontSize::ALL {
+            let cell = !(0xFFFF >> size.cell_w());
+            for ch in "❯✓✦⏵⎾⎿⏋⎺⎻⎸⌈⌋⎛⎜⎡⎧❘❙❚￨🬀🬻🭼🭿🮠🮮🮯⏺⏹✧✶✳✽✔✗✘\
+                \u{E0B0}\u{E0B1}\u{E0B6}\u{E0C0}\u{E0D4}\u{E0D7}\u{F5D0}\u{F5EE}\u{F60D}\
+                \u{E0A0}\u{E0A2}\u{E285}\u{E5FF}\u{E725}\u{EA9C}\u{F07B}\u{F120}\u{F179}\u{F313}"
+                .chars()
+            {
+                assert_eq!(char_width(ch), 1, "{ch:?}");
+                assert_ne!(glyph(ch, false, size).rows, missing_glyph(false, size), "{ch:?}");
+            }
+            // All that the font has too wide.
+            let mut count = 0;
+            for ch in chars(0..=0x2_FFFF).filter(|&ch| is_too_wide(ch, size)) {
+                let g = glyph(ch, false, size);
+                let (font, _) = font_glyph(ch, size).unwrap();
+                assert!(g.rows.iter().any(|row| row & cell != 0) || font == [0; MAX_LINE_H], "{ch:?}");
+                assert_eq!(g.spread, Some(font), "{ch:?}");
+                assert_eq!(ui_glyph(ch, size), CharGlyph { rows: font, spread: None }, "{ch:?}");
+                assert_eq!(size.char_w(ch), size.line_h(), "{ch:?}");
+                count += 1;
+            }
+            assert!(count > 400, "{count}");
+            for ch in "①©½℃".chars().filter(|&ch| font_glyph(ch, size).is_some()) {
+                assert_eq!(glyph(ch, false, size).rows, missing_glyph(false, size), "{ch:?}");
+            }
+            // Box drawing meets itself, whether it is drawn in full or not.
+            for ch in "│║┃┤╣┐╗╮╯".chars() {
+                let g = glyph(ch, false, size);
+                assert_eq!(g.rows, g.spread.unwrap().map(|row| row & cell), "{ch:?}");
+            }
+            // Lines and blocks go on in the next cell.
+            let lines = size.line_h();
+            let rows = |ch| glyph(ch, false, size).rows;
+            assert!(rows('█')[..lines].iter().all(|&row| row == cell));
+            let [left, right] = ['▌', '▐'].map(rows);
+            assert!(left[..lines].iter().all(|row| row & 0x8000 != 0));
+            assert!(right[..lines].iter().all(|row| row & 0x8000 == 0 && *row != 0));
+            let [line, bar, cross] = ['─', '│', '┼'].map(rows);
+            assert_eq!(line.iter().filter(|&&row| row == cell).count(), 1);
+            assert!(bar[..lines].iter().all(|&row| row != 0 && row == bar[0]));
+            for y in 0..lines {
+                assert_eq!(cross[y], line[y] | bar[y]);
             }
         }
     }

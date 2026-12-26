@@ -6,6 +6,7 @@ use pico_rex_vt::{Rgb, Terminal};
 
 use crate::app::PlatformHal;
 use crate::config::{ServerKind, ThemeMode};
+use crate::font::FontSize;
 use crate::protocol::{PaneEntry, SessionNode};
 use crate::scrollback::PsramScrollback;
 use crate::{herdr, rex};
@@ -34,17 +35,23 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
     hal: &mut H,
     server_id: &str,
     theme: ThemeMode,
+    font: FontSize,
 ) -> Result<PaneEntry, ()> {
     match ServerKind::of_server_id(server_id) {
         ServerKind::Rex => rex::create_shell_pane(hal, server_id).await,
-        ServerKind::HerdrCore => herdr::create_shell_pane(hal, server_id, theme).await,
+        ServerKind::HerdrCore => herdr::create_shell_pane(hal, server_id, theme, font).await,
     }
 }
 
 /// Takes the pane over at our screen size and colors.
-pub(crate) async fn claim_pane<H: PlatformHal>(hal: &mut H, pane: &PaneEntry, theme: ThemeMode) {
+pub(crate) async fn claim_pane<H: PlatformHal>(
+    hal: &mut H,
+    pane: &PaneEntry,
+    theme: ThemeMode,
+    font: FontSize,
+) {
     match ServerKind::of_server_id(&pane.server_id) {
-        ServerKind::Rex => rex::claim_pane(hal, pane, theme).await,
+        ServerKind::Rex => rex::claim_pane(hal, pane, theme, font).await,
         // Opening the stream does.
         ServerKind::HerdrCore => {}
     }
@@ -65,10 +72,11 @@ pub(crate) async fn open_stream<H: PlatformHal>(
     hal: &mut H,
     pane: &PaneEntry,
     theme: ThemeMode,
+    font: FontSize,
 ) -> Result<Option<Terminal>, ()> {
     match ServerKind::of_server_id(&pane.server_id) {
         ServerKind::Rex => rex::open_stream(hal, pane).await.map(|()| None),
-        ServerKind::HerdrCore => herdr::open_stream(hal, pane, theme).await.map(Some),
+        ServerKind::HerdrCore => herdr::open_stream(hal, pane, theme, font).await.map(Some),
     }
 }
 
@@ -117,12 +125,13 @@ pub(crate) async fn open_scrollback<H: PlatformHal>(
     hal: &mut H,
     pane: &PaneEntry,
     default_colors: (Rgb, Rgb),
+    font: FontSize,
     on_alternate_screen: bool,
 ) -> Result<Option<PsramScrollback>, ()> {
     match ServerKind::of_server_id(&pane.server_id) {
-        ServerKind::Rex => rex::open_scrollback(hal, pane, default_colors).await,
+        ServerKind::Rex => rex::open_scrollback(hal, pane, default_colors, font).await,
         ServerKind::HerdrCore => {
-            herdr::open_scrollback(hal, pane, default_colors, on_alternate_screen).await
+            herdr::open_scrollback(hal, pane, default_colors, font, on_alternate_screen).await
         }
     }
 }

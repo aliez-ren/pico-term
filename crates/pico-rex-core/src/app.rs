@@ -16,14 +16,15 @@ use crate::config::{
     PicoConfig, ServerConfigAction, ServerConfigState, ThemeMode, WifiAp, WifiConfigAction,
     WifiConfigState,
 };
+use crate::font::FontSize;
 use crate::ime::{DictSource, ImeAction, PinyinIme};
 use crate::key::Key;
 use crate::protocol::{
     PaneEntry, PickerRowKind, RexNotification, ServerConnState, TreePickerState,
 };
 use crate::psram::PsramStore;
-use crate::renderer::{CELL_H, CELL_W, DisplaySink, StripRenderer, TERM_COLS, TERM_ROWS};
-use crate::scrollback::{PsramScrollback, SCROLLBACK_PAGE_STEP};
+use crate::renderer::{DisplaySink, StripRenderer};
+use crate::scrollback::PsramScrollback;
 use crate::snapshot_stream::{SnapshotAssembler, SnapshotError, SnapshotEvent};
 use crate::tailscale::{TailscaleAction, TailscalePage, TailscaleRequest, TailscaleView};
 
@@ -348,6 +349,12 @@ impl<D: DictSource> PicoRexApp<D> {
         self.theme
     }
 
+    /// Only while no pane is open, as panes have the size of the screen in one font.
+    pub fn set_font(&mut self, font: FontSize) {
+        self.renderer.set_font(font);
+        self.ime.set_font(font);
+    }
+
     /// Reuses the app's single `StripRenderer` for boot / Wi-Fi / SSH splash screens
     /// (avoiding a duplicate 6.25 KiB strip buffer in firmware `main`).
     pub fn draw_status_screen<S: DisplaySink>(
@@ -387,6 +394,7 @@ impl<D: DictSource> PicoRexApp<D> {
         self.ime_bar_dirty = false;
         let cfg = hal.load_config();
         self.set_theme(cfg.theme);
+        self.set_font(cfg.font);
         self.mode = AppMode::WifiConfig(WifiConfigState::new(cfg, status_msg, mandatory));
         self.need_full_redraw = true;
     }
@@ -403,6 +411,7 @@ impl<D: DictSource> PicoRexApp<D> {
         self.ime_bar_dirty = false;
         let cfg = hal.load_config();
         self.set_theme(cfg.theme);
+        self.set_font(cfg.font);
         self.mode = AppMode::ServerConfig(ServerConfigState::new(cfg, status_msg, mandatory));
         self.need_full_redraw = true;
     }
@@ -498,6 +507,7 @@ impl<D: DictSource> PicoRexApp<D> {
         self.ime_bar_dirty = false;
         let saved_cfg = hal.load_config();
         self.set_theme(saved_cfg.theme);
+        self.set_font(saved_cfg.font);
         self.active_notice = None;
         self.mode = AppMode::Picker {
             status: String::from("Press Enter to create shell"),
@@ -541,7 +551,7 @@ impl<D: DictSource> PicoRexApp<D> {
         self.renderer
             .draw_status_bar(hal.display_mut(), &open_msg, "Resize + Ticket");
 
-        backend::claim_pane(hal, &pane, self.theme).await;
+        backend::claim_pane(hal, &pane, self.theme, self.renderer.font()).await;
         self.open_stream(hal, pane).await?;
         self.ime.clear();
         self.ime_bar_dirty = false;
@@ -551,7 +561,7 @@ impl<D: DictSource> PicoRexApp<D> {
     /// Opens the pane's output, which starts with what is on its screen.
     async fn open_stream<H: PlatformHal>(&mut self, hal: &mut H, pane: PaneEntry) -> Result<(), ()> {
         self.release_terminal_resources();
-        let term = backend::open_stream(hal, &pane, self.theme).await?;
+        let term = backend::open_stream(hal, &pane, self.theme, self.renderer.font()).await?;
 
         let open_msg = format!("Opening {}/{}...", pane.session_label, pane.title);
         self.renderer
@@ -702,12 +712,24 @@ impl<D: DictSource> PicoRexApp<D> {
             return;
         }
         let left = if status.is_empty() || status == "Press Enter to create shell" {
-            "W:WiFi C:Srv T:Theme F2-10"
+            "W:WiFi C:Srv T:Theme F:Font F2-10"
         } else {
             status
         };
         self.renderer
             .draw_status_bar(hal.display_mut(), left, &right);
+    }
+
+    fn toggle_font<H: PlatformHal>(&mut self, hal: &mut H) {
+        let next = self.renderer.font().toggle();
+        self.set_font(next);
+        let mut cfg = hal.load_config();
+        cfg.font = next;
+        let _ = hal.save_config(&cfg);
+        if let AppMode::Picker { status } = &mut self.mode {
+            *status = format!("Font: {} ({}x{})", next.label(), next.cols(), next.rows());
+        }
+        self.need_full_redraw = true;
     }
 
     /// Toggles Dark/Light mode locally (UI + persisted config) and syncs the new scheme
@@ -1232,9 +1254,11 @@ impl<D: DictSource> PicoRexApp<D> {
                     self.toggle_theme_and_sync(hal).await;
                     break;
                 }
+                Key::Char('f' | 'F') => self.toggle_font(hal),
                 Key::Char('n' | 'N') => {
                     if let Some(sid) = self.tree.selected_server_id().map(ToString::to_string) {
-                        if let Ok(pane) = backend::create_shell_pane(hal, &sid, self.theme).await {
+                        let font = self.renderer.font();
+                        if let Ok(pane) = backend::create_shell_pane(hal, &sid, self.theme, font).await {
                             if let Ok(sessions) = backend::fetch_sessions(hal, &sid).await {
                                 self.tree.set_server_sessions(
                                     &sid,
@@ -1279,7 +1303,8 @@ impl<D: DictSource> PicoRexApp<D> {
                         self.need_full_redraw = true;
                     }
                     Some(PickerRowKind::NewShell { server_id }) => {
-                        if let Ok(pane) = backend::create_shell_pane(hal, &server_id, self.theme).await {
+                        let font = self.renderer.font();
+                        if let Ok(pane) = backend::create_shell_pane(hal, &server_id, self.theme, font).await {
                             if let Ok(sessions) = backend::fetch_sessions(hal, &server_id).await {
                                 self.tree.set_server_sessions(
                                     &server_id,
@@ -1443,6 +1468,7 @@ impl<D: DictSource> PicoRexApp<D> {
             total,
             default_fg,
             default_bg,
+            sb.joins_characters,
         );
         let label = sb.position_label();
         self.renderer
@@ -1483,7 +1509,7 @@ impl<D: DictSource> PicoRexApp<D> {
                     sb.to_oldest = false;
                     match key {
                         Key::PageUp => {
-                            sb.top_line = sb.top_line.saturating_sub(SCROLLBACK_PAGE_STEP);
+                            sb.top_line = sb.top_line.saturating_sub(sb.font.page_step());
                             self.need_full_redraw = true;
                         }
                         Key::Up | Key::Char('k') => {
@@ -1492,10 +1518,10 @@ impl<D: DictSource> PicoRexApp<D> {
                         }
                         Key::PageDown => {
                             let max_top = sb.max_top_line();
-                            if sb.top_line + SCROLLBACK_PAGE_STEP >= max_top {
+                            if sb.top_line + sb.font.page_step() >= max_top {
                                 *scrollback = None;
                             } else {
-                                sb.top_line += SCROLLBACK_PAGE_STEP;
+                                sb.top_line += sb.font.page_step();
                             }
                             self.need_full_redraw = true;
                         }
@@ -1532,9 +1558,12 @@ impl<D: DictSource> PicoRexApp<D> {
             // PageUp outside IME composition enters PSRAM scrollback (primary screen only)
             if key == Key::PageUp && !self.ime.is_composing() {
                 let (colors, alternate) = self.live_screen();
-                match backend::open_scrollback(hal, &pane_clone, colors, alternate).await {
-                    Ok(Some(sb)) => {
-                        if let AppMode::Terminal { scrollback, .. } = &mut self.mode {
+                let font = self.renderer.font();
+                match backend::open_scrollback(hal, &pane_clone, colors, font, alternate).await {
+                    Ok(Some(mut sb)) => {
+                        if let AppMode::Terminal { scrollback, term, .. } = &mut self.mode {
+                            sb.joins_characters =
+                                term.as_ref().is_some_and(Terminal::joins_characters);
                             *scrollback = Some(sb);
                             self.need_full_redraw = true;
                         }
@@ -1623,11 +1652,12 @@ impl<D: DictSource> PicoRexApp<D> {
                                     history_pending,
                                 })) => {
                                     // The renderer only draws our actual screen dims.
+                                    let font = self.renderer.font();
                                     let _ = terminal.resize(
-                                        TERM_COLS,
-                                        TERM_ROWS,
-                                        CELL_W as u32,
-                                        CELL_H as u32,
+                                        font.cols(),
+                                        font.rows(),
+                                        font.cell_w() as u32,
+                                        font.line_h() as u32,
                                     );
                                     if !tail_vt.is_empty() {
                                         terminal.vt_write(&tail_vt);
@@ -1804,7 +1834,6 @@ impl<D: DictSource> PicoRexApp<D> {
 pub mod tests {
     use super::*;
     use crate::psram::PICOCALC_PSRAM_BYTES;
-    use crate::renderer::STATUS_BAR_Y;
     use crate::scrollback::{
         SCROLLBACK_MAX_LINES, SCROLLBACK_PSRAM_BASE, SCROLLBACK_PSRAM_CAP, SCROLLBACK_SEGMENT_BYTES,
     };
@@ -1812,6 +1841,10 @@ pub mod tests {
     use alloc::collections::VecDeque;
     use core::fmt::Write;
     use pico_rex_vt::{Test, test_list};
+
+    // The tests use this font if they do not say otherwise.
+    const ROWS: usize = FontSize::Px8.rows() as usize;
+    const PAGE_STEP: usize = FontSize::Px8.page_step();
 
     pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
         scrollback_holds_the_newest_lines_of_any_history,
@@ -1824,6 +1857,7 @@ pub mod tests {
         herdr_core_terminals_are_listed_by_machine,
         herdr_core_pane_shows_output_and_takes_input,
         herdr_core_history_grows_behind_the_view,
+        homepage_switches_the_font,
         herdr_core_pane_stays_within_heap_budget,
     ];
 
@@ -1939,6 +1973,7 @@ pub mod tests {
         reads: Vec<(usize, bool)>,
         keys: VecDeque<Key>,
         idles: usize,
+        saved: PicoConfig,
         herdr: FakeHerdr,
     }
 
@@ -1984,6 +2019,13 @@ pub mod tests {
         fn now_us(&self) -> u64 {
             self.display.clock_us
         }
+        fn load_config(&mut self) -> PicoConfig {
+            self.saved.clone()
+        }
+        fn save_config(&mut self, cfg: &PicoConfig) -> bool {
+            self.saved = cfg.clone();
+            true
+        }
         async fn poll_key(&mut self) -> Option<Key> {
             self.keys.pop_front()
         }
@@ -2013,7 +2055,7 @@ pub mod tests {
             assert_eq!(request["observe"], true);
             let wanted = request["history"].as_u64().unwrap();
             self.herdr.history_reads.push(wanted);
-            let screen = self.herdr.lines.saturating_sub(TERM_ROWS as usize);
+            let screen = self.herdr.lines.saturating_sub(ROWS);
             let first = screen.saturating_sub(wanted as usize);
             let mut filter = crate::herdr::HistoryFilter::default();
             let mut len = 0;
@@ -2028,7 +2070,7 @@ pub mod tests {
             for i in first..self.herdr.lines {
                 if i == screen && first < screen {
                     send("\x1b[0m\r");
-                    send(&"\n".repeat(TERM_ROWS as usize + 1));
+                    send(&"\n".repeat(ROWS + 1));
                     send("\x1b[H\x1b[2J");
                 } else if i > first {
                     send("\r\n");
@@ -2168,13 +2210,14 @@ pub mod tests {
             reads: Vec::new(),
             keys: VecDeque::new(),
             idles: 0,
+            saved: PicoConfig::default(),
             herdr: FakeHerdr::default(),
         }
     }
 
     async fn open_history(hal: &mut BlobHal, app: &TestApp) -> Result<Option<PsramScrollback>, ()> {
         let (colors, alternate) = app.live_screen();
-        backend::open_scrollback(hal, &test_pane(), colors, alternate).await
+        backend::open_scrollback(hal, &test_pane(), colors, app.renderer.font(), alternate).await
     }
 
     fn open(blob: Blob) -> (BlobHal, Option<PsramScrollback>) {
@@ -2239,16 +2282,16 @@ pub mod tests {
         let mut sb = sb.unwrap();
         assert_eq!(hal.reads.len(), 1, "one read covers the first view");
         assert!(hal.reads[0].0 >= total - SCROLLBACK_SEGMENT_BYTES);
-        assert_eq!(sb.top_line, sb.max_top_line() - SCROLLBACK_PAGE_STEP);
+        assert_eq!(sb.top_line, sb.max_top_line() - PAGE_STEP);
         let label = sb.position_label();
-        assert!(label.starts_with(&format!("-{SCROLLBACK_PAGE_STEP}/")), "{label}");
+        assert!(label.starts_with(&format!("-{PAGE_STEP}/")), "{label}");
 
         // Loading older text leaves the view where it is.
         let before = sb.read_visible_lines(&mut hal.psram);
         load_all(&mut hal, &mut sb);
         assert_eq!(sb.read_visible_lines(&mut hal.psram), before);
-        let last = 4096 - SCROLLBACK_PAGE_STEP;
-        let first = last + 1 - TERM_ROWS as usize;
+        let last = 4096 - PAGE_STEP;
+        let first = last + 1 - ROWS;
         assert_eq!(sb.position_label(), format!("L{first}-{last}/4096"));
         // 4096 lines take ~70 KiB, so the rest of the 700 KiB is never read.
         assert!(hal.reads.len() < 12, "{} reads", hal.reads.len());
@@ -2271,7 +2314,7 @@ pub mod tests {
         app.mode = AppMode::Terminal {
             pane: test_pane(),
             assembler: None,
-            term: Some(Terminal::new(TERM_COLS, TERM_ROWS).unwrap()),
+            term: Some(Terminal::new(FontSize::Px8.cols(), FontSize::Px8.rows()).unwrap()),
             scrollback: None,
             loading_idle_ticks: 0,
             sync_skipped_bytes: 0,
@@ -2284,7 +2327,7 @@ pub mod tests {
             hal.display.strips - before
         };
         let frame = step(&mut hal, true);
-        assert_eq!(frame, TERM_ROWS as usize + 1);
+        assert_eq!(frame, ROWS + 1);
 
         // 1000 chunks in 1000 ms, half of which goes to frames of one strip per ms.
         hal.output = (0..1000).map(|i| format!("line {i}\r\n").into_bytes()).collect();
@@ -2300,7 +2343,7 @@ pub mod tests {
         }
         assert_eq!(step(&mut hal, false), 0);
         // Without the status bar, whose memory figure may change.
-        let screen = |hal: &BlobHal| hal.display.pixels[..STATUS_BAR_Y].to_vec();
+        let screen = |hal: &BlobHal| hal.display.pixels[..ROWS * FontSize::Px8.line_h()].to_vec();
         let shown = screen(&hal);
         assert_eq!(step(&mut hal, true), frame);
         assert!(shown == screen(&hal), "the last frame is out of date");
@@ -2318,7 +2361,7 @@ pub mod tests {
 
     fn lost_output_is_replaced_by_a_snapshot(board: &Board) {
         let live = |text: &str| {
-            let mut term = Terminal::new(TERM_COLS, TERM_ROWS).unwrap();
+            let mut term = Terminal::new(FontSize::Px8.cols(), FontSize::Px8.rows()).unwrap();
             term.vt_write(text.as_bytes());
             term
         };
@@ -2474,7 +2517,7 @@ pub mod tests {
         block_on(app.open_pane(&mut hal, herdr_pane())).unwrap();
         let attached = hal.herdr.attached.pop().unwrap();
         assert_eq!(attached["terminal"], "t7");
-        assert_eq!((&attached["cols"], &attached["rows"]), (&TERM_COLS.into(), &TERM_ROWS.into()));
+        assert_eq!((&attached["cols"], &attached["rows"]), (&80.into(), &39.into()));
         assert_eq!(attached["display"]["bg"], "#0e1118");
 
         // What painted the screen of a shell in herdr-core 0.1.23, shortened.
@@ -2496,6 +2539,39 @@ pub mod tests {
         assert_eq!((cell.fg.r, cell.fg.g, cell.fg.b), (0xe0, 0x60, 0x60));
     }
 
+    fn homepage_switches_the_font(board: &Board) {
+        let mut app = test_app();
+        let mut hal = test_hal(blob(board, [""]));
+        for (font, size, cell) in [(FontSize::Px10, (64_u16, 31_u16), [5, 10]), (FontSize::Px8, (80, 39), [4, 8])] {
+            app.mode = AppMode::Picker { status: String::new() };
+            hal.keys.push_back(Key::Char('f'));
+            let before = hal.display.strips;
+            assert!(block_on(app.step(&mut hal)));
+            assert_eq!(app.renderer.font(), font);
+            assert_eq!(hal.saved.font, font);
+            assert_eq!(hal.display.strips - before, font.screen_rows());
+
+            block_on(app.open_pane(&mut hal, herdr_pane())).unwrap();
+            let attached = hal.herdr.attached.pop().unwrap();
+            assert_eq!((&attached["cols"], &attached["rows"]), (&size.0.into(), &size.1.into()));
+            assert_eq!(attached["display"]["cell"], serde_json::json!(cell));
+            hal.output.push_back(b"\x1b[999;999Hx".to_vec());
+            assert!(block_on(app.step(&mut hal)));
+            assert_eq!(row_text(&app, size.1 - 1).len(), usize::from(size.0));
+
+            // History pages are as long as the screen.
+            hal.herdr.lines = 3000;
+            hal.keys.push_back(Key::PageUp);
+            assert!(block_on(app.step(&mut hal)));
+            let AppMode::Terminal { scrollback: Some(sb), .. } = &app.mode else {
+                panic!("not browsing");
+            };
+            let shown = sb.read_visible_lines(&mut hal.psram);
+            assert_eq!(shown.len(), usize::from(size.1));
+            assert_eq!(shown[0], herdr_line(3000 - usize::from(size.1) - font.page_step()));
+        }
+    }
+
     fn herdr_core_history_grows_behind_the_view(board: &Board) {
         let mut app = test_app();
         let mut hal = test_hal(blob(board, [""]));
@@ -2504,7 +2580,7 @@ pub mod tests {
         app.mode = AppMode::Terminal {
             pane: herdr_pane(),
             assembler: None,
-            term: Some(Terminal::new(TERM_COLS, TERM_ROWS).unwrap()),
+            term: Some(Terminal::new(FontSize::Px8.cols(), FontSize::Px8.rows()).unwrap()),
             scrollback: None,
             loading_idle_ticks: 0,
             sync_skipped_bytes: 0,
@@ -2523,17 +2599,17 @@ pub mod tests {
             }
         };
 
-        let live = 3000 - TERM_ROWS as usize;
+        let live = 3000 - ROWS;
         press(&mut app, &mut hal, Key::PageUp);
         assert_eq!(hal.herdr.history_reads, [150]);
-        assert_eq!(top(&app, &mut hal), line(live - SCROLLBACK_PAGE_STEP));
+        assert_eq!(top(&app, &mut hal), line(live - PAGE_STEP));
 
         // Coming near the end of it fetches more, which changes nothing on the screen, although
         // the program goes on writing.
         hal.herdr.lines += 100;
         for page in 2..=9 {
             press(&mut app, &mut hal, Key::PageUp);
-            assert_eq!(top(&app, &mut hal), line(live - page * SCROLLBACK_PAGE_STEP));
+            assert_eq!(top(&app, &mut hal), line(live - page * PAGE_STEP));
         }
         assert_eq!(hal.herdr.history_reads, [150, 1000]);
 

@@ -26,7 +26,8 @@ use embassy_rp::multicore::{Stack, spawn_core1};
 use embassy_rp::peripherals::{CORE1, PIN_10, PIN_11, PIN_13, PIN_14, PIN_15, SPI1};
 use embassy_rp::spi::{Blocking, Config as SpiConfig, Spi};
 use embassy_time::{Duration, Timer};
-use pico_rex_core::renderer::{DisplaySink, LINE_H, SCREEN_ROWS, SCREEN_W};
+use pico_rex_core::font::{FontSize, MAX_LINE_H};
+use pico_rex_core::renderer::{DisplaySink, SCREEN_W};
 
 /// Conservative SPI clock for panel register initialization commands.
 const LCD_INIT_FREQ_HZ: u32 = 25_000_000;
@@ -48,11 +49,13 @@ const SR_TNF: u32 = 1 << 1;
 const SR_RNE: u32 = 1 << 2;
 const SR_BSY: u32 = 1 << 4;
 
+const MAX_ROWS: usize = FontSize::Px8.screen_rows();
+
 /// Lock-free single-producer (Core 0) / single-consumer (Core 1) 2-slot strip ring.
 const RING_SLOTS: usize = 2;
 
 struct StripRing {
-    pixels: [UnsafeCell<[u16; SCREEN_W * LINE_H]>; RING_SLOTS],
+    pixels: [UnsafeCell<[u16; SCREEN_W * MAX_LINE_H]>; RING_SLOTS],
     meta: [UnsafeCell<(u16, u16)>; RING_SLOTS],
     head: AtomicUsize,
     tail: AtomicUsize,
@@ -65,8 +68,8 @@ unsafe impl Sync for StripRing {}
 
 static STRIP_RING: StripRing = StripRing {
     pixels: [
-        UnsafeCell::new([0u16; SCREEN_W * LINE_H]),
-        UnsafeCell::new([0u16; SCREEN_W * LINE_H]),
+        UnsafeCell::new([0u16; SCREEN_W * MAX_LINE_H]),
+        UnsafeCell::new([0u16; SCREEN_W * MAX_LINE_H]),
     ],
     meta: [UnsafeCell::new((0, 0)), UnsafeCell::new((0, 0))],
     head: AtomicUsize::new(0),
@@ -278,8 +281,11 @@ impl<'a> PicoCalcDisplayHw<'a> {
 /// Core 0 handle to the Core 1 SPI1 display engine.
 /// Owns the per-row 64-bit hash cache so unchanged strips are skipped on Core 0 without copying.
 pub struct PicoCalcDisplay {
-    row_hashes: [u64; SCREEN_ROWS],
-    row_valid: u64,
+    hashes: [u64; MAX_ROWS],
+    /// A bit for each row that has its hash.
+    valid: u64,
+    /// Height of the rows in `hashes`.
+    height: u16,
 }
 
 impl PicoCalcDisplay {
@@ -312,8 +318,9 @@ impl PicoCalcDisplay {
         });
 
         Self {
-            row_hashes: [0u64; SCREEN_ROWS],
-            row_valid: 0,
+            hashes: [0u64; MAX_ROWS],
+            valid: 0,
+            height: 0,
         }
     }
 
@@ -339,7 +346,7 @@ impl PicoCalcDisplay {
 
 impl DisplaySink for PicoCalcDisplay {
     fn push_strip(&mut self, y: u16, height: u16, rgb565: &[u16]) {
-        if height == 0 || (height as usize) > LINE_H {
+        if height == 0 || (height as usize) > MAX_LINE_H {
             return;
         }
         let px_count = (height as usize) * SCREEN_W;
@@ -349,19 +356,23 @@ impl DisplaySink for PicoCalcDisplay {
         let pixels = &rgb565[..px_count];
 
         // Skip unchanged strips right on Core 0 without copying or waking Core 1.
-        if height as usize == LINE_H && (y as usize).is_multiple_of(LINE_H) {
-            let row_idx = (y as usize) / LINE_H;
-            if row_idx < SCREEN_ROWS {
+        if height != self.height {
+            self.height = height;
+            self.valid = 0;
+        }
+        if y.is_multiple_of(height) {
+            let row_idx = usize::from(y / height);
+            if row_idx < MAX_ROWS {
                 let h = Self::hash_strip(pixels);
                 let bit = 1u64 << row_idx;
-                if (self.row_valid & bit) != 0 && self.row_hashes[row_idx] == h {
+                if (self.valid & bit) != 0 && self.hashes[row_idx] == h {
                     return;
                 }
-                self.row_hashes[row_idx] = h;
-                self.row_valid |= bit;
+                self.hashes[row_idx] = h;
+                self.valid |= bit;
             }
         } else {
-            self.row_valid = 0;
+            self.valid = 0;
         }
 
         // Wait (without `wfe()`, which belongs to Core 0's Embassy executor!) only if

@@ -113,6 +113,8 @@ pub struct CursorInfo {
 #[expect(clippy::struct_excessive_bools, reason = "independent text attributes")]
 pub struct CellInfo {
     pub ch: char,
+    /// How many cells the character takes: 2 for wide ones, and 0 for the cell after them.
+    pub width: u8,
     pub fg: Rgb,
     pub bg: Rgb,
     pub bold: bool,
@@ -409,16 +411,24 @@ impl Terminal {
         {
             return (Rgb { r: 255, g: 255, b: 255 }, Rgb::BLACK);
         }
-        let mut reverse = ffi::GhosttyTerminalModeConfig {
-            mode: ffi::GHOSTTY_MODE_REVERSE_COLORS,
-            value: false,
-        };
-        self.get_into(ffi::GHOSTTY_TERMINAL_DATA_MODE, &mut reverse);
-        if reverse.value {
+        if self.mode(ffi::GHOSTTY_MODE_REVERSE_COLORS) {
             (bg.into(), fg.into())
         } else {
             (fg.into(), bg.into())
         }
+    }
+
+    /// Whether characters that belong together, such as those of `❤️`, share their cells, as
+    /// [`grapheme_width`] measures them.
+    #[must_use]
+    pub fn joins_characters(&self) -> bool {
+        self.mode(ffi::GHOSTTY_MODE_GRAPHEME_CLUSTER)
+    }
+
+    fn mode(&self, mode: u16) -> bool {
+        let mut config = ffi::GhosttyTerminalModeConfig { mode, value: false };
+        self.get_into(ffi::GHOSTTY_TERMINAL_DATA_MODE, &mut config);
+        config.value
     }
 
     /// Reads `data`, whose type `T` must be, into `out`. Returns whether it has a value.
@@ -666,10 +676,18 @@ impl RowCells<'_> {
             code => char::from_u32(code).unwrap_or(' '),
         };
 
+        let narrow = ffi::GHOSTTY_CELL_WIDE_NARROW;
+        let width = match cell_get(raw, ffi::GHOSTTY_CELL_DATA_WIDE, narrow) {
+            ffi::GHOSTTY_CELL_WIDE_WIDE => 2,
+            ffi::GHOSTTY_CELL_WIDE_SPACER_TAIL => 0,
+            _ => 1,
+        };
+
         let inverse = (style.flags & ffi::GHOSTTY_STYLE_FLAG_INVERSE) != 0;
         let (fg, bg) = if inverse { (bg, fg) } else { (fg, bg) };
         CellInfo {
             ch,
+            width,
             fg,
             bg,
             bold: (style.flags & ffi::GHOSTTY_STYLE_FLAG_BOLD) != 0,
@@ -678,6 +696,43 @@ impl RowCells<'_> {
             faint: (style.flags & ffi::GHOSTTY_STYLE_FLAG_FAINT) != 0,
             invisible: (style.flags & ffi::GHOSTTY_STYLE_FLAG_INVISIBLE) != 0,
         }
+    }
+}
+
+/// How many cells a terminal gives the character: 2 for wide ones, and 0 for those that only change
+/// the one before, and for control characters.
+#[must_use]
+pub fn char_width(ch: char) -> usize {
+    ffi::ghostty_unicode_codepoint_width(ch.into()).into()
+}
+
+/// Measures the characters at the start of `text` that belong together. Returns their length in
+/// bytes, which is only 0 at the end of `text`, and how many cells a terminal that joins them gives
+/// them.
+#[must_use]
+pub fn grapheme_width(text: &str) -> (usize, usize) {
+    const MAX: usize = 32;
+    let mut code_points = [0; MAX];
+    let mut len = 0;
+    let mut chars = text.chars().take(MAX);
+    // Most characters are alone, which the next one shows.
+    let mut wanted = 2;
+    loop {
+        while len < wanted
+            && let Some(ch) = chars.next()
+        {
+            code_points[len] = ch.into();
+            len += 1;
+        }
+        let mut width = 0;
+        let used = unsafe {
+            ffi::ghostty_unicode_grapheme_width(code_points.as_ptr(), len, &raw mut width)
+        };
+        if used < wanted || wanted == MAX {
+            let bytes = text.chars().take(used).map(char::len_utf8).sum();
+            return (bytes, width.into());
+        }
+        wanted *= 2;
     }
 }
 
@@ -711,6 +766,7 @@ pub mod tests {
         viewport_only_snapshot_keeps_no_scrollback_for_live_output,
         cut_snapshots_are_rejected,
         screen_resolves_colors_and_cursor,
+        cells_know_their_width,
         row_hash_changes_with_what_the_row_shows,
     ];
 
@@ -836,6 +892,35 @@ pub mod tests {
         // Other rows, and writing the same again.
         term.vt_write("\x1b[2;1Hother\x1b[H中".as_bytes());
         assert_eq!(seen.last(), Some(&hash(&term)));
+    }
+
+    fn cells_know_their_width() {
+        let mut term = Terminal::new(20, 4).expect("create terminal");
+        term.vt_write("a中⏱⚪①e\u{301}😀".as_bytes());
+        let screen = term.screen();
+        let mut row = screen.row(0).expect("read row");
+        let cells = core::iter::from_fn(|| row.next_cell()).map(|cell| (cell.ch, cell.width));
+        let expected =
+            [('a', 1), ('中', 2), (' ', 0), ('⏱', 1), ('⚪', 2), (' ', 0), ('①', 1), ('e', 1), ('😀', 2), (' ', 0), (' ', 1)];
+        assert_eq!(cells.take(expected.len()).collect::<Vec<_>>(), expected);
+        // Joined characters, measured as the terminal does it.
+        for text in ["❤\u{FE0F}", "👨\u{200D}👩\u{200D}👧", "👍\u{1F3FD}", "1\u{FE0F}\u{20E3}", "🇨🇳", "e\u{301}", "❤", "中"] {
+            let mut term = Terminal::new(20, 4).expect("create terminal");
+            term.vt_write(b"\x1b[?2027h");
+            assert!(term.joins_characters());
+            term.vt_write(alloc::format!("{text}x").as_bytes());
+            let line = alloc::format!("{text}x");
+            let (bytes, width) = grapheme_width(&line);
+            assert_eq!(bytes, text.len(), "{text}");
+            let screen = term.screen();
+            let mut row = screen.row(0).expect("read row");
+            let x = core::iter::from_fn(|| row.next_cell()).position(|cell| cell.ch == 'x');
+            assert_eq!(x, Some(width), "{text}");
+        }
+        assert_eq!(grapheme_width(""), (0, 0));
+        assert_eq!(grapheme_width(&"e\u{301}".repeat(40)), (3, 1));
+
+        assert_eq!(['a', '中', '⏱', '⚪', '\u{301}', '\u{FE0F}'].map(char_width), [1, 2, 1, 2, 0, 0]);
     }
 
     fn screen_resolves_colors_and_cursor() {

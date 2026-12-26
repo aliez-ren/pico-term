@@ -2,7 +2,7 @@
 name = "pico-rex-core"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license = "GPL-3.0-only"
 description = "no_std Rex client core, protocol codec, PSRAM cache, and 320x320 strip renderer"
 
 [features]

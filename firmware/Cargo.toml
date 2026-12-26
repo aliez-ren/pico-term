@@ -2,7 +2,7 @@
 name = "pico-rex-fw"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license = "GPL-3.0-only"
 description = "RP2350 (Pico 2 W / PicoCalc) Embassy firmware for pico-rex"
 
 [features]

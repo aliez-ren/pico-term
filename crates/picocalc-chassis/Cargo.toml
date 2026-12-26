@@ -2,7 +2,7 @@
 name = "picocalc-chassis"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license = "GPL-3.0-only"
 description = "ClockworkPi PicoCalc shell and clickable 67-key keyboard drawn around picocalc-sim's LCD"
 
 [lib]

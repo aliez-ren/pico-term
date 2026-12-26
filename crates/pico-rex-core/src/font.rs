@@ -76,72 +76,106 @@ const FALLBACK_GLYPH: Glyph = Glyph {
     ],
 };
 
-#[inline]
-fn glyph_count() -> usize {
-    u32::from_le_bytes([ATLAS[8], ATLAS[9], ATLAS[10], ATLAS[11]]) as usize
+const GLYPH_COUNT: usize =
+    u32::from_le_bytes([ATLAS[8], ATLAS[9], ATLAS[10], ATLAS[11]]) as usize;
+const ATLAS_CODEPOINTS: usize = 12;
+const ATLAS_ADVANCES: usize = ATLAS_CODEPOINTS + GLYPH_COUNT * 2;
+const ATLAS_BITMAPS: usize = ATLAS_ADVANCES + GLYPH_COUNT;
+
+const fn atlas_codepoint(index: usize) -> u16 {
+    let p = ATLAS_CODEPOINTS + index * 2;
+    u16::from_le_bytes([ATLAS[p], ATLAS[p + 1]])
 }
 
-/// Binary-searches the compiled Flash bitmap font atlas. Returns `None` if absent.
+const fn atlas_glyph(index: usize) -> Glyph {
+    let mut rows = [0u16; FONT_LINE_H];
+    let mut r = 0;
+    while r < FONT_LINE_H {
+        #[cfg(not(feature = "font-boutique9"))]
+        {
+            rows[r] = (ATLAS[ATLAS_BITMAPS + index * FONT_LINE_H + r] as u16) << 8;
+        }
+        #[cfg(feature = "font-boutique9")]
+        {
+            let p = ATLAS_BITMAPS + (index * FONT_LINE_H + r) * 2;
+            rows[r] = u16::from_le_bytes([ATLAS[p], ATLAS[p + 1]]);
+        }
+        r += 1;
+    }
+    Glyph {
+        advance: ATLAS[ATLAS_ADVANCES + index],
+        rows,
+    }
+}
+
+const SPACE_GLYPH: Glyph = Glyph {
+    advance: FONT_SPACE_ADV,
+    rows: [0; FONT_LINE_H],
+};
+
+/// Index of the first atlas glyph in each 256-codepoint block (the atlas is sorted).
+static ATLAS_BLOCKS: [u16; 257] = {
+    let mut starts = [0u16; 257];
+    let mut i = 0;
+    let mut block = 0;
+    while block <= 256 {
+        while i < GLYPH_COUNT && (atlas_codepoint(i) >> 8) < block as u16 {
+            i += 1;
+        }
+        starts[block] = i as u16;
+        block += 1;
+    }
+    starts
+};
+
+const ASCII_FIRST: usize = 0x20;
+
+/// Printable ASCII, which makes up most terminal output, ready to use without a search.
+static ASCII_GLYPHS: [Glyph; 0x7F - ASCII_FIRST] = {
+    let mut glyphs = [FALLBACK_GLYPH; 0x7F - ASCII_FIRST];
+    let mut i = 0;
+    while i < GLYPH_COUNT && atlas_codepoint(i) < 0x7F {
+        let cp = atlas_codepoint(i) as usize;
+        if cp > ASCII_FIRST {
+            glyphs[cp - ASCII_FIRST] = atlas_glyph(i);
+        }
+        i += 1;
+    }
+    glyphs[0] = SPACE_GLYPH;
+    glyphs
+};
+
+#[inline]
+fn ascii_glyph(ch: char) -> Option<&'static Glyph> {
+    ASCII_GLYPHS.get((ch as usize).wrapping_sub(ASCII_FIRST))
+}
+
 fn lookup_atlas(ch: char) -> Option<Glyph> {
     if ch == ' ' {
-        return Some(Glyph {
-            advance: FONT_SPACE_ADV,
-            rows: [0; FONT_LINE_H],
-        });
+        return Some(SPACE_GLYPH);
     }
     let cp = ch as u32;
     if cp < 0x20 || cp > 0xFFFF {
         return None;
     }
     let target = cp as u16;
-    let n = glyph_count();
-    let cp_off = 12usize;
-    let adv_off = cp_off + n * 2;
-    let bmp_off = adv_off + n;
-
-    let mut lo = 0usize;
-    let mut hi = n;
+    let block = (cp >> 8) as usize;
+    let mut lo = ATLAS_BLOCKS[block] as usize;
+    let mut hi = ATLAS_BLOCKS[block + 1] as usize;
     while lo < hi {
         let mid = lo + ((hi - lo) >> 1);
-        let p = cp_off + mid * 2;
-        let mid_cp = u16::from_le_bytes([ATLAS[p], ATLAS[p + 1]]);
+        let mid_cp = atlas_codepoint(mid);
         if mid_cp < target {
             lo = mid + 1;
         } else if mid_cp > target {
             hi = mid;
         } else {
-            let adv = ATLAS[adv_off + mid];
-            #[cfg(not(feature = "font-boutique9"))]
-            {
-                let b = bmp_off + mid * 8;
-                let rows = [
-                    (ATLAS[b] as u16) << 8,
-                    (ATLAS[b + 1] as u16) << 8,
-                    (ATLAS[b + 2] as u16) << 8,
-                    (ATLAS[b + 3] as u16) << 8,
-                    (ATLAS[b + 4] as u16) << 8,
-                    (ATLAS[b + 5] as u16) << 8,
-                    (ATLAS[b + 6] as u16) << 8,
-                    (ATLAS[b + 7] as u16) << 8,
-                ];
-                return Some(Glyph { advance: adv, rows });
-            }
-            #[cfg(feature = "font-boutique9")]
-            {
-                let b = bmp_off + mid * 20;
-                let mut rows = [0u16; 10];
-                for r in 0..10 {
-                    let o = b + r * 2;
-                    rows[r] = u16::from_le_bytes([ATLAS[o], ATLAS[o + 1]]);
-                }
-                return Some(Glyph { advance: adv, rows });
-            }
+            return Some(atlas_glyph(mid));
         }
     }
     None
 }
 
-/// Maps a 4x8 procedural graphic bitmap cleanly onto the active `FONT_CELL_W x FONT_LINE_H` grid.
 #[cfg(not(feature = "font-boutique9"))]
 #[inline]
 fn lift_4x8_to_grid(rows: [u8; 8]) -> [u16; FONT_LINE_H] {
@@ -252,10 +286,13 @@ pub fn is_powerline_sep(ch: char) -> bool {
 /// terminal grid so borders, git commit graphs, Powerline pills, trees, and charts align seamlessly.
 #[inline]
 pub fn is_grid_graphic(ch: char) -> bool {
+    let cp = ch as u32;
+    if cp < 0x2308 {
+        return false;
+    }
     if is_powerline_sep(ch) {
         return true;
     }
-    let cp = ch as u32;
     matches!(
         cp,
         0x2308..=0x2310
@@ -1440,6 +1477,9 @@ fn lookup_extra_symbol(ch: char) -> Option<Glyph> {
 /// Looks up a glyph with its natural dynamic advance width for the compiled font.
 /// Used identically for both UI text and dynamic-width terminal text runs.
 pub fn lookup_glyph(ch: char) -> Glyph {
+    if let Some(g) = ascii_glyph(ch) {
+        return *g;
+    }
     if let Some(g) = procedural_grid(ch) {
         return g;
     }
@@ -1462,11 +1502,9 @@ pub fn lookup_glyph(ch: char) -> Glyph {
 /// - Latin/ASCII/Symbols: native dynamic proportional advance width
 #[inline]
 pub fn lookup_terminal_glyph(ch: char, is_wide: bool) -> Glyph {
-    if ch == ' ' {
-        return Glyph {
-            advance: FONT_SPACE_ADV,
-            rows: [0; FONT_LINE_H],
-        };
+    // ASCII is never wide.
+    if let Some(g) = ascii_glyph(ch) {
+        return *g;
     }
     if let Some(g) = procedural_grid(ch) {
         return g;
@@ -1490,6 +1528,15 @@ pub fn lookup_terminal_glyph(ch: char, is_wide: bool) -> Glyph {
     FALLBACK_GLYPH
 }
 
+/// Advance of [`lookup_terminal_glyph`].
+#[inline]
+pub fn terminal_advance(ch: char, is_wide: bool) -> u8 {
+    match ascii_glyph(ch) {
+        Some(g) => g.advance,
+        None => lookup_terminal_glyph(ch, is_wide).advance,
+    }
+}
+
 /// Returns the proportional pixel width of a string rendered with ChillBitmap 7px.
 pub fn measure_str_px(s: &str) -> usize {
     let mut w = 0usize;
@@ -1503,6 +1550,9 @@ pub fn measure_str_px(s: &str) -> usize {
 #[inline]
 pub fn is_wide_char(ch: char) -> bool {
     let cp = ch as u32;
+    if cp < 0x1100 {
+        return false;
+    }
     matches!(
         cp,
         0x1100..=0x115F
@@ -1552,6 +1602,35 @@ pub fn is_wide_char(ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lookup_finds_exactly_the_atlas_characters() {
+        let parts = |g: Glyph| (g.advance, g.rows);
+        // A space has its own advance.
+        let mut next = (atlas_codepoint(0) == 0x20) as usize;
+        for cp in 0x21..=0xFFFFu32 {
+            let Some(ch) = char::from_u32(cp) else { continue };
+            let listed = next < GLYPH_COUNT && atlas_codepoint(next) as u32 == cp;
+            let expected = listed.then(|| parts(atlas_glyph(next)));
+            assert_eq!(lookup_atlas(ch).map(parts), expected, "U+{cp:04X}");
+            next += listed as usize;
+        }
+        assert_eq!(next, GLYPH_COUNT, "atlas must be sorted for the search");
+    }
+
+    #[test]
+    fn ascii_table_matches_the_general_lookup() {
+        for ch in (0..=0xFFu8).map(char::from) {
+            let general = procedural_grid(ch)
+                .or_else(|| lookup_halfwidth_symbol(ch))
+                .or_else(|| lookup_atlas(ch))
+                .or_else(|| lookup_extra_symbol(ch))
+                .unwrap_or(FALLBACK_GLYPH);
+            let g = lookup_terminal_glyph(ch, false);
+            assert_eq!((g.advance, g.rows), (general.advance, general.rows), "{ch:?}");
+            assert_eq!(terminal_advance(ch, false), general.advance, "{ch:?}");
+        }
+    }
 
     #[test]
     fn proportional_ascii_wide_cjk_and_tui_symbols() {

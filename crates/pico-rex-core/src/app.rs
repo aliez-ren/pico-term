@@ -77,6 +77,9 @@ pub trait PlatformHal {
         }
     }
 
+    /// Monotonic clock in microseconds.
+    fn now_us(&self) -> u64;
+
     /// Polls the next keyboard input event (non-blocking).
     async fn poll_key(&mut self) -> Option<Key>;
 
@@ -222,6 +225,9 @@ const SCROLLBACK_SEGMENT_BYTES: usize = 8 * 1024;
 /// Limit for one response, measured as JSON: dense SGR text grows by ~1.4x.
 /// Decoding a response briefly needs ~3.5x this much heap.
 const SCROLLBACK_MAX_RESPONSE: usize = 12 * 1024;
+/// Longest pause between two frames of the live screen (usually as long as drawing took).
+const LIVE_DRAW_PAUSE_MAX_US: u64 = 100_000;
+
 const SCROLLBACK_PAGE_STEP: usize = (TERM_ROWS as usize) / 2;
 /// Lines above the visible ones that carry multi-line ANSI styles into the view.
 const SCROLLBACK_CONTEXT_LINES: usize = 4;
@@ -477,6 +483,8 @@ pub struct PicoRexApp<D: DictSource> {
     mode: AppMode,
     cfg: AppConfig,
     need_full_redraw: bool,
+    /// New output is not drawn before this time ([`PlatformHal::now_us`]).
+    next_live_draw_us: u64,
     ime_bar_dirty: bool,
     last_battery: Option<u8>,
 }
@@ -496,6 +504,7 @@ impl<D: DictSource> PicoRexApp<D> {
             },
             cfg,
             need_full_redraw: true,
+            next_live_draw_us: 0,
             ime_bar_dirty: false,
             last_battery: None,
         })
@@ -2235,9 +2244,12 @@ impl<D: DictSource> PicoRexApp<D> {
             return true;
         }
 
+        // Nothing is received while a frame is drawn, so after each one leave as much time to the
+        // network: otherwise a burst of output is drawn a few KiB at a time.
         let mut redrew_bar = false;
         let has_term = matches!(self.mode, AppMode::Terminal { term: Some(_), .. });
-        if has_term {
+        let draw_start = hal.now_us();
+        if has_term && (self.need_full_redraw || draw_start >= self.next_live_draw_us) {
             if self.rs.is_none() {
                 match RenderState::new() {
                     Ok(rs) => self.rs = Some(rs),
@@ -2263,6 +2275,9 @@ impl<D: DictSource> PicoRexApp<D> {
                         self.need_full_redraw = false;
                         self.ime_bar_dirty = false;
                         redrew_bar = true;
+                        let now = hal.now_us();
+                        let pause = (now - draw_start).min(LIVE_DRAW_PAUSE_MAX_US);
+                        self.next_live_draw_us = now + pause;
                     }
                 }
                 Some(Err(e)) => {
@@ -2286,10 +2301,33 @@ impl<D: DictSource> PicoRexApp<D> {
 mod tests {
     use super::*;
     use crate::psram::{MockPsram, PICOCALC_PSRAM_BYTES};
+    use crate::renderer::{SCREEN_H, SCREEN_W, STATUS_BAR_Y};
+    use alloc::collections::VecDeque;
+    use alloc::vec;
 
-    struct NullDisplay;
-    impl DisplaySink for NullDisplay {
-        fn push_strip(&mut self, _y: u16, _height: u16, _rgb565: &[u16]) {}
+    /// Keeps the pixels. Each strip takes 1 ms.
+    struct TestDisplay {
+        clock_us: u64,
+        strips: usize,
+        pixels: Vec<u16>,
+    }
+    impl TestDisplay {
+        fn new() -> Self {
+            Self {
+                clock_us: 0,
+                strips: 0,
+                pixels: vec![0; SCREEN_W * SCREEN_H],
+            }
+        }
+    }
+    impl DisplaySink for TestDisplay {
+        fn push_strip(&mut self, y: u16, height: u16, rgb565: &[u16]) {
+            let at = y as usize * SCREEN_W;
+            let n = height as usize * SCREEN_W;
+            self.pixels[at..at + n].copy_from_slice(&rgb565[..n]);
+            self.strips += 1;
+            self.clock_us += 1000;
+        }
     }
 
     /// Serves `blob` like Rex server: reads end on a character boundary, but each stray
@@ -2297,7 +2335,8 @@ mod tests {
     struct BlobHal {
         blob: String,
         psram: MockPsram,
-        display: NullDisplay,
+        display: TestDisplay,
+        output: VecDeque<Vec<u8>>,
         /// `(requested offset, starts on a character boundary)` per `blob_read`.
         reads: Vec<(usize, bool)>,
     }
@@ -2314,10 +2353,10 @@ mod tests {
     }
 
     impl PlatformHal for BlobHal {
-        type Display = NullDisplay;
+        type Display = TestDisplay;
         type Psram = MockPsram;
 
-        fn display_mut(&mut self) -> &mut NullDisplay {
+        fn display_mut(&mut self) -> &mut TestDisplay {
             &mut self.display
         }
         fn psram_mut(&mut self) -> &mut MockPsram {
@@ -2325,6 +2364,9 @@ mod tests {
         }
         fn servers(&self) -> Vec<HalServerInfo> {
             Vec::new()
+        }
+        fn now_us(&self) -> u64 {
+            self.display.clock_us
         }
         async fn poll_key(&mut self) -> Option<Key> {
             None
@@ -2359,8 +2401,13 @@ mod tests {
             Err(())
         }
         async fn close_data_stream(&mut self) {}
-        async fn poll_data_chunk(&mut self, _wait: bool) -> Result<DataPoll, ()> {
-            Ok(DataPoll::None)
+        /// A chunk arrives per millisecond, so only one is there at a time.
+        async fn poll_data_chunk(&mut self, wait: bool) -> Result<DataPoll, ()> {
+            if !wait {
+                return Ok(DataPoll::None);
+            }
+            self.display.clock_us += if self.output.is_empty() { 3000 } else { 1000 };
+            Ok(self.output.pop_front().map_or(DataPoll::None, DataPoll::Chunk))
         }
         fn save_userdb(&mut self, _bytes: &[u8]) -> bool {
             false
@@ -2391,17 +2438,26 @@ mod tests {
         }
     }
 
-    fn open(blob: String) -> (BlobHal, Option<PsramScrollback>) {
-        let mut hal = BlobHal {
+    fn test_app() -> TestApp {
+        let ime = PinyinIme::new_builtin(crate::ime::UserDb::new(16));
+        PicoRexApp::new(ime, AppConfig::default()).unwrap()
+    }
+
+    fn test_hal(blob: String) -> BlobHal {
+        BlobHal {
             blob,
             psram: MockPsram::new(PICOCALC_PSRAM_BYTES),
-            display: NullDisplay,
+            display: TestDisplay::new(),
+            output: VecDeque::new(),
             reads: Vec::new(),
-        };
+        }
+    }
+
+    fn open(blob: String) -> (BlobHal, Option<PsramScrollback>) {
+        let mut hal = test_hal(blob);
         hal.psram.write(SCROLLBACK_PSRAM_BASE - 4, b"LIVE");
         hal.psram.write(SCROLLBACK_PSRAM_BASE + 1024 * 1024, b"DICT");
-        let ime = PinyinIme::new_builtin(crate::ime::UserDb::new(16));
-        let mut app = PicoRexApp::new(ime, AppConfig::default()).unwrap();
+        let mut app = test_app();
         let sb = block_on(app.open_scrollback(&mut hal, &test_pane())).unwrap();
         (hal, sb)
     }
@@ -2504,5 +2560,56 @@ mod tests {
             misaligned += hal.reads.iter().filter(|r| !r.1).count();
         }
         assert!(misaligned > 0, "test must cover reads that start inside a character");
+    }
+
+    #[test]
+    fn output_bursts_are_drawn_in_few_frames_and_up_to_the_end() {
+        let mut app = test_app();
+        app.mode = AppMode::Terminal {
+            pane: test_pane(),
+            assembler: None,
+            term: Some(Terminal::new(TERM_COLS, TERM_ROWS).unwrap()),
+            scrollback: None,
+            loading_idle_ticks: 0,
+            sync_skipped_bytes: 0,
+        };
+        let mut hal = test_hal(String::new());
+        let mut step = |hal: &mut BlobHal, full: bool| {
+            app.need_full_redraw |= full;
+            let before = hal.display.strips;
+            assert!(block_on(app.step(hal)));
+            hal.display.strips - before
+        };
+        let frame = step(&mut hal, true);
+        assert_eq!(frame, TERM_ROWS as usize + 1);
+
+        // 1000 chunks in 1000 ms, half of which goes to frames of one strip per ms.
+        hal.output = (0..1000).map(|i| format!("line {i}\r\n").into_bytes()).collect();
+        let mut strips = 0;
+        while !hal.output.is_empty() {
+            strips += step(&mut hal, false);
+        }
+        assert!((800..1200).contains(&strips), "{strips} strips");
+
+        // The end of the burst shows up without further output.
+        for _ in 0..frame {
+            step(&mut hal, false);
+        }
+        assert_eq!(step(&mut hal, false), 0);
+        // Without the status bar, whose memory figure depends on the tests running alongside.
+        let screen = |hal: &BlobHal| hal.display.pixels[..STATUS_BAR_Y * SCREEN_W].to_vec();
+        let shown = screen(&hal);
+        assert_eq!(step(&mut hal, true), frame);
+        assert!(shown == screen(&hal), "the last frame is out of date");
+
+        // After a quiet moment, output is drawn at once.
+        for _ in 0..frame {
+            step(&mut hal, false);
+        }
+        hal.output.push_back(b"x".to_vec());
+        assert!(step(&mut hal, false) > 0);
+        // A redraw the user asked for does not wait for the pause to end.
+        assert_eq!(step(&mut hal, true), frame);
+        assert_eq!(step(&mut hal, true), frame);
     }
 }

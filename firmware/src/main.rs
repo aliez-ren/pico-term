@@ -251,6 +251,10 @@ impl<'a, 'b> PlatformHal for OfflineConfigHal<'a, 'b> {
         Vec::new()
     }
 
+    fn now_us(&self) -> u64 {
+        Instant::now().as_micros()
+    }
+
     async fn poll_key(&mut self) -> Option<Key> {
         if let Some(k) = keyboard::try_poll_key() {
             self.hw.mark_active().await;
@@ -415,6 +419,10 @@ impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
             });
         }
         out
+    }
+
+    fn now_us(&self) -> u64 {
+        Instant::now().as_micros()
     }
 
     async fn poll_key(&mut self) -> Option<Key> {

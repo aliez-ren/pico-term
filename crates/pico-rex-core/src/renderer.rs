@@ -16,7 +16,7 @@ use crate::config::{
 use crate::font::{
     FONT_CELL_W, FONT_KERN_MIN_ADV, FONT_LINE_H, FONT_MIN_SPACE_ADV, FONT_SPACE_ADV,
     FONT_TERM_COLS, is_grid_graphic, is_powerline_sep, is_wide_char, lookup_glyph,
-    lookup_terminal_glyph, measure_str_px,
+    lookup_terminal_glyph, measure_str_px, terminal_advance,
 };
 use crate::ime::ImeBarView;
 use crate::protocol::{PickerRow, PickerRowKind, ServerConnState};
@@ -253,7 +253,7 @@ impl StripRenderer {
     #[inline]
     fn draw_bitmap(
         &mut self,
-        rows: [u16; LINE_H],
+        rows: &[u16; LINE_H],
         px: usize,
         width: usize,
         fg: u16,
@@ -327,7 +327,7 @@ impl StripRenderer {
             if px + adv > max_x {
                 break;
             }
-            self.draw_bitmap(g.rows, px, adv, fg, bg, false);
+            self.draw_bitmap(&g.rows, px, adv, fg, bg, false);
             px += adv;
         }
         px
@@ -563,14 +563,14 @@ impl StripRenderer {
                 for &cont in &row.ancestor_cont {
                     if cont && x + indent_px <= right_limit {
                         let g = lookup_glyph('│');
-                        self.draw_bitmap(g.rows, x, CELL_W, branch_col, rbg, false);
+                        self.draw_bitmap(&g.rows, x, CELL_W, branch_col, rbg, false);
                     }
                     x += indent_px;
                 }
                 if row.depth > 0 && x + indent_px <= right_limit {
                     let corner = if row.is_last { '└' } else { '├' };
                     let g0 = lookup_glyph(corner);
-                    self.draw_bitmap(g0.rows, x, CELL_W, branch_col, rbg, false);
+                    self.draw_bitmap(&g0.rows, x, CELL_W, branch_col, rbg, false);
                     x += indent_px;
                 }
 
@@ -805,7 +805,7 @@ impl StripRenderer {
                 let w = CELL_W.min(max_x.saturating_sub(pen_x));
                 if w > 0 {
                     let g = lookup_terminal_glyph(c.ch, false);
-                    self.draw_bitmap(g.rows, pen_x, w, fg, bg, c.underline);
+                    self.draw_bitmap(&g.rows, pen_x, w, fg, bg, c.underline);
                     if c.is_cursor {
                         self.draw_cursor_overlay(pen_x, w, cursor_shape, cursor_color);
                     }
@@ -940,7 +940,7 @@ impl StripRenderer {
                     natural_px += FONT_SPACE_ADV as usize;
                     num_spaces += 1;
                 } else {
-                    let adv = lookup_terminal_glyph(cell.ch, cell.wide).advance as usize;
+                    let adv = terminal_advance(cell.ch, cell.wide) as usize;
                     natural_px += adv;
                     if !cell.wide && adv >= FONT_KERN_MIN_ADV as usize {
                         num_shavable += 1;
@@ -1020,7 +1020,7 @@ impl StripRenderer {
                 let draw_w = adv.min(limit_x.saturating_sub(pen_x));
                 let (fg, bg) = Self::resolve_cell_colors(cell, cursor_shape, cursor_color);
                 if draw_w > 0 {
-                    self.draw_bitmap(g.rows, pen_x, draw_w, fg, bg, cell.underline);
+                    self.draw_bitmap(&g.rows, pen_x, draw_w, fg, bg, cell.underline);
                     if cell.is_cursor {
                         self.draw_cursor_overlay(pen_x, draw_w, cursor_shape, cursor_color);
                     }

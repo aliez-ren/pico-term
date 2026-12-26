@@ -5,7 +5,7 @@
 //! - SCL : GP7 (I2C1)
 //! - I2C Address : 0x1F (7-bit) @ 10 kHz
 
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use embassy_rp::i2c::{Async, Config as I2cConfig, I2c};
 use embassy_rp::peripherals::I2C1;
@@ -17,6 +17,8 @@ use pico_term_core::key::Key;
 static KEY_CH: Channel<CriticalSectionRawMutex, Key, 16> = Channel::new();
 /// Cached battery percentage (`0..=100`), or `0xFF` if not yet read.
 static BATTERY_PCT: AtomicU8 = AtomicU8::new(0xFF);
+/// Whether Caps Lock is on, as the keyboard said last.
+static CAPS_LOCK: AtomicBool = AtomicBool::new(false);
 /// Brightness of the screen and the keys to set, from 0 to 255.
 static LIGHTS: [AtomicU8; 2] = [AtomicU8::new(178), AtomicU8::new(51)];
 
@@ -45,6 +47,11 @@ pub fn cached_battery_pct() -> Option<u8> {
     if v <= 100 { Some(v) } else { None }
 }
 
+/// Whether Caps Lock is on.
+pub fn caps_lock() -> bool {
+    CAPS_LOCK.load(Ordering::Relaxed)
+}
+
 /// Background I2C1 keyboard & battery poller so 10 kHz I2C transactions never stall
 /// terminal rendering or SSH/WS packet draining.
 #[embassy_executor::task]
@@ -54,11 +61,14 @@ pub async fn kbd_task(mut kbd: PicoCalcKeyboard<'static>) -> ! {
     }
     let mut last_bat = Instant::now();
     let mut lights = [None; 2];
+    // Whether a key may have changed Caps Lock since it was read. It may be on from before a restart.
+    let mut caps_stale = true;
     // Code and key that is held down, since when, and when it was sent last.
     let mut held: Option<(u8, Key, Instant, Instant)> = None;
 
     loop {
         if let Some((state, code)) = kbd.poll_event().await {
+            caps_stale = true;
             let key = kbd.key(state, code);
             match key {
                 // The keyboard says so once.
@@ -81,6 +91,10 @@ pub async fn kbd_task(mut kbd: PicoCalcKeyboard<'static>) -> ! {
             // Keep draining immediately while there is something in the STM32 FIFO: after Shift, or
             // a key that was let go, comes the one that was just pressed.
             continue;
+        }
+        if caps_stale && let Some(on) = kbd.caps_lock().await {
+            CAPS_LOCK.store(on, Ordering::Relaxed);
+            caps_stale = false;
         }
         if let Some((_, key, since, sent)) = &mut held {
             if since.elapsed() >= REPEAT_MAX {
@@ -113,11 +127,14 @@ pub async fn kbd_task(mut kbd: PicoCalcKeyboard<'static>) -> ! {
 }
 
 const KBD_ADDR: u8 = 0x1F;
+const REG_ID_KEY: u8 = 0x04;
 const REG_ID_BKL: u8 = 0x05;
 const REG_ID_FIF: u8 = 0x09;
 const REG_ID_BK2: u8 = 0x0A;
 const REG_ID_BAT: u8 = 0x0B;
 const REG_WRITE: u8 = 1 << 7;
+/// In `REG_ID_KEY`, next to the number of entries in the FIFO.
+const KEY_CAPSLOCK: u8 = 1 << 5;
 
 const STATE_PRESSED: u8 = 1;
 const STATE_HOLD: u8 = 2;
@@ -175,6 +192,16 @@ impl<'a> PicoCalcKeyboard<'a> {
             .await
             .ok()?;
         Some(buf[1] & 0x7F)
+    }
+
+    /// Whether Caps Lock is on, which the keyboard keeps track of itself.
+    async fn caps_lock(&mut self) -> Option<bool> {
+        let mut buf = [0u8; 2];
+        self.i2c
+            .write_read_async(KBD_ADDR, [REG_ID_KEY], &mut buf)
+            .await
+            .ok()?;
+        Some(buf[0] & KEY_CAPSLOCK != 0)
     }
 
     /// Polls one entry from the STM32 keyboard FIFO and translates it to `pico_term_core::key::Key`.

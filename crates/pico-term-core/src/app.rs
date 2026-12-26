@@ -88,6 +88,11 @@ pub trait PlatformHal {
         None
     }
 
+    /// Whether Caps Lock is on.
+    fn caps_lock(&self) -> bool {
+        false
+    }
+
     /// Plays a short, non-blocking terminal BEL (`0x07`) audio beep (PicoCalc PWM speaker / host alert).
     fn beep(&mut self) {}
 
@@ -433,7 +438,7 @@ impl<'a> Picker<'a> {
         }
         let (info, info_tone) = self.info();
         View {
-            title: Cow::Borrowed("pico-term"),
+            title: Cow::Borrowed("PICO TERM"),
             status: Cow::Owned(status),
             status_tone,
             rows,
@@ -446,6 +451,7 @@ impl<'a> Picker<'a> {
 }
 
 /// Single shared `#![no_std]` application core for PicoCalc `pico-term`.
+#[expect(clippy::struct_excessive_bools, reason = "independent facts about the app")]
 pub struct PicoTermApp<D: DictSource> {
     renderer: StripRenderer,
     theme: ThemeMode,
@@ -481,6 +487,7 @@ pub struct PicoTermApp<D: DictSource> {
     next_live_draw_us: u64,
     ime_bar_dirty: bool,
     last_battery: Option<u8>,
+    caps_lock: bool,
 }
 
 impl<D: DictSource> PicoTermApp<D> {
@@ -511,6 +518,7 @@ impl<D: DictSource> PicoTermApp<D> {
             next_live_draw_us: 0,
             ime_bar_dirty: false,
             last_battery: None,
+            caps_lock: false,
         }
     }
 
@@ -1031,7 +1039,13 @@ impl<D: DictSource> PicoTermApp<D> {
         let battery = self.last_battery.map_or_else(String::new, |b| format!("{b}%"));
         let is_low = self.last_battery.is_some_and(|b| b <= LOW_BATTERY);
         let battery = (battery.as_str(), if is_low { Tone::Warn } else { Tone::Dim });
-        let ime = (if self.ime.is_enabled() { "中" } else { "" }, Tone::Good);
+        let input = match (self.ime.is_enabled(), self.caps_lock) {
+            (true, true) => "中 A",
+            (true, false) => "中",
+            (false, true) => "A",
+            (false, false) => "",
+        };
+        let input = (input, Tone::Good);
         let own_chip = self.pane_chip(pane);
         let (chip, news) = notice_text(&self.tree, &self.notices).unwrap_or_default();
         if !news.is_empty() && now < self.notice_until_us {
@@ -1039,7 +1053,7 @@ impl<D: DictSource> PicoTermApp<D> {
                 chip: &chip,
                 chip_tone: Tone::Warn,
                 text: &news,
-                right: &[("Shift+Esc Go", Tone::Dim), ime],
+                right: &[("Shift+Esc Go", Tone::Dim), input],
             };
             self.renderer.draw_bar(hal.display_mut(), &bar);
             return;
@@ -1048,7 +1062,7 @@ impl<D: DictSource> PicoTermApp<D> {
             chip: &own_chip,
             chip_tone: Tone::Session,
             text: self.toast.as_ref().map_or(&pane.title, |toast| &toast.0),
-            right: &[("F1 List", Tone::Dim), battery, ime, (&chip, Tone::Warn), (&loading, Tone::Dim)],
+            right: &[("F1 List", Tone::Dim), battery, input, (&chip, Tone::Warn), (&loading, Tone::Dim)],
         };
         self.renderer.draw_bar(hal.display_mut(), &bar);
     }
@@ -1132,6 +1146,11 @@ impl<D: DictSource> PicoTermApp<D> {
                     hal.beep();
                 }
             }
+        }
+        let caps_lock = hal.caps_lock();
+        if caps_lock != self.caps_lock {
+            self.caps_lock = caps_lock;
+            self.ime_bar_dirty = true;
         }
         if self.toast.as_ref().is_some_and(|toast| now >= toast.2) {
             self.toast = None;

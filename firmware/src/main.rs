@@ -693,6 +693,10 @@ impl PlatformHal for MultiServerHal<'_> {
         keyboard::cached_battery_pct()
     }
 
+    fn caps_lock(&self) -> bool {
+        keyboard::caps_lock()
+    }
+
     fn beep(&mut self) {
         audio::trigger_beep();
     }
@@ -978,7 +982,7 @@ async fn show_crash(display: &mut PicoCalcDisplay, kbd: &mut PicoCalcKeyboard<'_
 #[inline(never)]
 fn draw_crash(display: &mut PicoCalcDisplay, report: &str) {
     let mut renderer = StripRenderer::new();
-    renderer.draw_status_screen(display, "PICO-TERM crashed and started again", report);
+    renderer.draw_status_screen(display, "PICO TERM crashed and started again", report);
     renderer.draw_status_bar(display, "Any key: go on", "");
 }
 

@@ -449,7 +449,7 @@ impl StripRenderer {
                 }
             }
             if row == name_row {
-                self.draw_centered("pico-term", p.pane_fg, p.bg);
+                self.draw_centered("PICO TERM", p.pane_fg, p.bg);
             } else if row == name_row + 2 {
                 self.draw_centered(message, p.dim_fg, p.bg);
             }

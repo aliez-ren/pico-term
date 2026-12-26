@@ -267,6 +267,9 @@ impl<'a> PicoCalcKeyboard<'a> {
             0x09 => Some(Key::Tab),
             0x0A => Some(Key::Enter),
             0xB1 => Some(Key::Esc),
+            // The keyboard sends these two as they are. With Ctrl or Alt they are for programs.
+            0xB4 if self.shift && !self.ctrl && !self.alt => Some(Key::ShiftLeft),
+            0xB7 if self.shift && !self.ctrl && !self.alt => Some(Key::ShiftRight),
             0xB4 => Some(Key::Left),
             0xB5 => Some(Key::Up),
             0xB6 => Some(Key::Down),

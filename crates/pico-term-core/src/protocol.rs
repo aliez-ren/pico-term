@@ -1480,6 +1480,21 @@ impl TreePickerState {
             .find(|p| p.server_id == server_id && p.block_id == block_id)
     }
 
+    /// The pane after this one in the list, or the one before. The ends are next to each other.
+    /// `None` if there is no other.
+    #[must_use]
+    pub fn neighbor(&self, server_id: &str, block_id: &str, forward: bool) -> Option<&PaneEntry> {
+        let is_this = |p: &PaneEntry| p.server_id == server_id && p.block_id == block_id;
+        let last = self.ordered_panes.len().checked_sub(1)?;
+        let to = match (self.ordered_panes.iter().position(is_this), forward) {
+            (Some(at), true) if at < last => at + 1,
+            (Some(at), false) if at > 0 => at - 1,
+            (_, true) => 0,
+            (_, false) => last,
+        };
+        self.ordered_panes.get(to).filter(|p| !is_this(p))
+    }
+
     /// Returns the dynamic hotkey number (`2..=10`) for a given `(server_id, block_id)`.
     #[must_use]
     pub fn hotkey_for_pane(&self, server_id: &str, block_id: &str) -> Option<u8> {

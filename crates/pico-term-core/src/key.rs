@@ -24,6 +24,8 @@ pub enum Key {
     /// `Shift+Esc` on the PicoCalc.
     Break,
     ShiftSpace,
+    ShiftLeft,
+    ShiftRight,
     F(u8),
     /// Keys held together that only programs know, as what they send.
     Sequence(&'static str),
@@ -64,12 +66,29 @@ impl Key {
         Self::Sequence(sequence)
     }
 
+    /// The key where Shift makes no difference to the arrows, which is outside of terminals.
+    #[must_use]
+    pub const fn without_shift(self) -> Self {
+        match self {
+            Self::ShiftLeft => Self::Left,
+            Self::ShiftRight => Self::Right,
+            _ => self,
+        }
+    }
+
     /// Whether holding the key down presses it again and again.
     #[must_use]
     pub const fn repeats(self) -> bool {
         !matches!(
             self,
-            Self::Enter | Self::Esc | Self::Break | Self::ShiftSpace | Self::ShiftEnter | Self::F(_)
+            Self::Enter
+                | Self::Esc
+                | Self::Break
+                | Self::ShiftSpace
+                | Self::ShiftEnter
+                | Self::ShiftLeft
+                | Self::ShiftRight
+                | Self::F(_)
         )
     }
 
@@ -118,7 +137,7 @@ impl Key {
             Key::Delete => s.push_str("\x1b[3~"),
             // What programs take for it that cannot tell it from `Enter`.
             Key::ShiftEnter => s.push_str("\x1b\r"),
-            Key::Break => return None,
+            Key::Break | Key::ShiftLeft | Key::ShiftRight => return None,
             Key::Sequence(sequence) => s.push_str(sequence),
             Key::ShiftSpace => s.push(' '),
             Key::F(n) => s.push_str(function_key(n)?),

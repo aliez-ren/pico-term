@@ -1,0 +1,16 @@
+diff --git a/frontend/sdl.c b/frontend/sdl.c
+index b836ade..8f644c3 100644
+--- a/frontend/sdl.c
++++ b/frontend/sdl.c
+@@ -341,6 +341,11 @@ int picocalc_sim_frontend_sdl_run(void)
+     ui_fit_window(picocalc_sim_opts.scale);
+     SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+     SDL_ShowWindow(window);
++#ifdef SDL_PLATFORM_APPLE
++    // A binary run from a terminal is not a bundle, so macOS leaves the app behind the terminal
++    // when its window is shown. Raising it activates the app, bringing the window to the front.
++    SDL_RaiseWindow(window);
++#endif
+     SDL_AudioStream *audio = open_audio();
+     bool muted = picocalc_sim_opts.mute;
+ 

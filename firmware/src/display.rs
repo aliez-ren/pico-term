@@ -223,6 +223,16 @@ impl<'a> PicoCalcDisplayHw<'a> {
         self.write_cmd(0x29);
         Timer::after(Duration::from_millis(50)).await;
 
+        // Column inversion: with the default 1-dot inversion, the background of a row darkens
+        // when the row has many black pixels. The ST7365P ignores B0h and up until F0h unlocks
+        // them. Unlock them for this alone: the values above are the ILI9488's, and C5h would
+        // set the ST7365P's VCOM to 0.3 V.
+        self.cmd_with_data(0xF0, &[0xC3]);
+        self.cmd_with_data(0xF0, &[0x96]);
+        self.cmd_with_data(0xB4, &[0x00]);
+        self.cmd_with_data(0xF0, &[0x3C]);
+        self.cmd_with_data(0xF0, &[0x69]);
+
         // Ramp SPI1 up to 75 MHz (150 MHz / 2) now that panel init is complete.
         self.spi.set_frequency(LCD_DATA_FREQ_HZ);
     }

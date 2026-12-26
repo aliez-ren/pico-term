@@ -177,9 +177,9 @@ async fn scan_cyw43_aps(control: &mut cyw43::Control<'_>) -> Vec<WifiAp> {
     aps
 }
 
-/// Idle duration before automatically switching CYW43439 Wi-Fi from `Performance`
+/// Idle duration on the Picker before switching CYW43439 Wi-Fi from `Performance`
 /// to `PowerSave` (wakes back to `Performance` immediately on any key, data, or RPC).
-const WIFI_IDLE_POWERSAVE_SECS: u64 = 15;
+const WIFI_IDLE_POWERSAVE_SECS: u64 = 45;
 
 /// Hardware peripherals shared between offline config pages and online multi-server Rex sessions.
 struct HwCtx<'a> {
@@ -541,7 +541,6 @@ impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
         let Some(idx) = self.active_data_slot else {
             if wait {
                 Timer::after(Duration::from_millis(4)).await;
-                self.hw.maybe_enter_power_save().await;
             }
             return Ok(DataPoll::None);
         };
@@ -550,7 +549,7 @@ impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
             if matches!(item, DataPoll::Closed) {
                 self.active_data_slot = None;
             } else {
-                self.hw.mark_active().await;
+                self.hw.last_activity = Instant::now();
             }
             return Ok(item);
         }
@@ -566,14 +565,11 @@ impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
                 if matches!(item, DataPoll::Closed) {
                     self.active_data_slot = None;
                 } else {
-                    self.hw.mark_active().await;
+                    self.hw.last_activity = Instant::now();
                 }
                 Ok(item)
             }
-            Err(_) => {
-                self.hw.maybe_enter_power_save().await;
-                Ok(DataPoll::None)
-            }
+            Err(_) => Ok(DataPoll::None),
         }
     }
 
@@ -687,6 +683,81 @@ async fn run_offline_server_config(
     while app.step(&mut hal).await {}
 }
 
+/// Draws the initial hardware boot splash using a temporary `StripRenderer` in its own
+/// non-inlined stack frame so those 6.4 KiB are popped immediately and never bloat `main`'s
+/// async `poll()` stack during terminal snapshot decoding.
+#[inline(never)]
+fn draw_boot_splash(display: &mut PicoCalcDisplay) {
+    let mut boot_renderer = StripRenderer::new();
+    boot_renderer.draw_status_screen(display, "PICO-REX (RP2350)", "Booting hardware...");
+    boot_renderer.draw_status_bar(display, "Init I2C + PSRAM + SD...", "Core1 SPI");
+}
+
+#[inline(never)]
+fn init_cyw43_state() -> &'static mut cyw43::State {
+    static CYW43_STATE: StaticCell<cyw43::State> = StaticCell::new();
+    CYW43_STATE.init(cyw43::State::new())
+}
+
+#[inline(never)]
+fn init_net_resources() -> &'static mut StackResources<8> {
+    static NET_RES: StaticCell<StackResources<8>> = StaticCell::new();
+    NET_RES.init(StackResources::new())
+}
+
+#[inline(never)]
+fn init_server_pool() -> &'static ServerPool {
+    static SERVER_POOL: StaticCell<ServerPool> = StaticCell::new();
+    SERVER_POOL.init(ServerPool::new())
+}
+
+/// Initializes the IME dictionary (TF-card + PSRAM cache or built-in ROM) and constructs
+/// `PicoRexApp` in-place inside a static slot so its ~7.2 KiB struct never sits on `main`'s
+/// async stack frame during terminal snapshot decoding.
+#[inline(never)]
+fn init_ime_and_app(
+    sd_storage: Option<&Rc<RefCell<SdCardStorage>>>,
+    psram: &SharedPsram,
+    theme: pico_rex_core::config::ThemeMode,
+) -> (&'static mut PicoRexApp<FirmwareDictSource>, &'static str) {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static APP_TAKEN: AtomicBool = AtomicBool::new(false);
+    static mut APP_SLOT: MaybeUninit<PicoRexApp<FirmwareDictSource>> = MaybeUninit::uninit();
+    assert!(!APP_TAKEN.swap(true, Ordering::AcqRel));
+
+    let userdb = sd_storage
+        .map(|sd| {
+            let bytes = sd.borrow_mut().load_userdb();
+            UserDb::from_bytes(&bytes, 256)
+        })
+        .unwrap_or_else(|| UserDb::new(256));
+
+    // Upper PSRAM (4 MB..6 MB): 4 KiB page cache (512 slots -> 2 MB cache, -2 KiB SRAM tags)
+    let ime = if let Some(sd_src) =
+        sd_storage.and_then(|sd| SdRimeSource::new(Rc::clone(sd)))
+    {
+        let cached = PsramCachedDict::new(sd_src, psram.clone(), 4 * 1024 * 1024, 512);
+        if let Some(dict) = PrdbDict::open(FirmwareDictSource::SdCached(cached)) {
+            PinyinIme::new(dict, userdb, "SD")
+        } else {
+            let dict =
+                PrdbDict::open(FirmwareDictSource::Builtin(SliceDictSource(BUILTIN_DICT_BYTES)))
+                    .expect("built-in PRDB");
+            PinyinIme::new(dict, UserDb::new(256), "ROM")
+        }
+    } else {
+        let dict = PrdbDict::open(FirmwareDictSource::Builtin(SliceDictSource(BUILTIN_DICT_BYTES)))
+            .expect("built-in PRDB");
+        PinyinIme::new(dict, userdb, "ROM")
+    };
+
+    let dict_tag = ime.dict_tag();
+    let mut app = PicoRexApp::new(ime, AppConfig::rp2350()).unwrap();
+    app.set_theme(theme);
+    let app_ref = unsafe { (&mut *core::ptr::addr_of_mut!(APP_SLOT)).write(app) };
+    (app_ref, dict_tag)
+}
+
 #[embassy_executor::main(executor = "embassy_rp::executor::Executor", entry = "cortex_m_rt::entry")]
 async fn main(spawner: Spawner) {
     unsafe {
@@ -696,26 +767,21 @@ async fn main(spawner: Spawner) {
 
     let p = embassy_rp::init(Default::default());
 
-    // 1. Initialize 320x320 SPI1 LCD and offload 75 MHz 16-bit DMA blitting to RP2350 Core 1
+    // 1. Initialize 320x320 SPI1 LCD and offload 75 MHz SPI1 blitting to RP2350 Core 1
     let mut display_hw = PicoCalcDisplayHw::new(
-        p.SPI1, p.DMA_CH1, p.PIN_10, p.PIN_11, p.PIN_13, p.PIN_14, p.PIN_15,
+        p.SPI1, p.PIN_10, p.PIN_11, p.PIN_13, p.PIN_14, p.PIN_15,
     );
     display_hw.init().await;
     let mut display = PicoCalcDisplay::spawn_on_core1(p.CORE1, display_hw);
 
-    // Draw initial boot splash with a scoped StripRenderer (0 bytes kept across `.await`!).
-    {
-        let mut boot_renderer = StripRenderer::new();
-        boot_renderer.draw_status_screen(&mut display, "PICO-REX (RP2350)", "Booting hardware...");
-        boot_renderer.draw_status_bar(&mut display, "Init I2C + PSRAM + SD...", "Core1 DMA");
-    }
+    draw_boot_splash(&mut display);
 
-    // 2. Initialize STM32 I2C1 keyboard & backlight (background task) + PWM speaker task
+    // 2. Initialize STM32 I2C1 keyboard & backlight + PWM speaker task
+    //    (defer spawning `kbd_task` until after CYW43 init so I2C never delays Wi-Fi boot)
     let i2c = I2c::new_async(p.I2C1, p.PIN_7, p.PIN_6, Irqs, PicoCalcKeyboard::i2c_config());
     let mut kbd = PicoCalcKeyboard::new(i2c);
     kbd.set_lcd_backlight(180).await;
     kbd.set_kbd_backlight(40).await;
-    spawner.spawn(keyboard::kbd_task(kbd).unwrap());
     spawner
         .spawn(audio::audio_task(p.PWM_SLICE5, p.PIN_26, p.PIN_27).unwrap());
 
@@ -736,36 +802,7 @@ async fn main(spawner: Spawner) {
         .map(|sd| sd.borrow_mut().load_config())
         .unwrap_or_default();
 
-    let userdb = sd_storage
-        .as_ref()
-        .map(|sd| {
-            let bytes = sd.borrow_mut().load_userdb();
-            UserDb::from_bytes(&bytes, 256)
-        })
-        .unwrap_or_else(|| UserDb::new(256));
-
-    // Upper PSRAM (4 MB..6 MB): 4 KiB page cache (512 slots -> 2 MB cache, -2 KiB SRAM tags)
-    let ime = if let Some(sd_src) =
-        sd_storage.as_ref().and_then(|sd| SdRimeSource::new(Rc::clone(sd)))
-    {
-        let cached = PsramCachedDict::new(sd_src, psram.clone(), 4 * 1024 * 1024, 512);
-        if let Some(dict) = PrdbDict::open(FirmwareDictSource::SdCached(cached)) {
-            PinyinIme::new(dict, userdb, "SD")
-        } else {
-            let dict =
-                PrdbDict::open(FirmwareDictSource::Builtin(SliceDictSource(BUILTIN_DICT_BYTES)))
-                    .expect("built-in PRDB");
-            PinyinIme::new(dict, UserDb::new(256), "ROM")
-        }
-    } else {
-        let dict = PrdbDict::open(FirmwareDictSource::Builtin(SliceDictSource(BUILTIN_DICT_BYTES)))
-            .expect("built-in PRDB");
-        PinyinIme::new(dict, userdb, "ROM")
-    };
-
-    let dict_tag = ime.dict_tag();
-    let mut app = PicoRexApp::new(ime, AppConfig::rp2350()).unwrap();
-    app.set_theme(cfg.theme);
+    let (app, dict_tag) = init_ime_and_app(sd_storage.as_ref(), &psram, cfg.theme);
 
     app.draw_status_screen(
         &mut display,
@@ -793,9 +830,8 @@ async fn main(spawner: Spawner) {
         dma::Channel::new(p.DMA_CH0, Irqs),
     );
 
-    static CYW43_STATE: StaticCell<cyw43::State> = StaticCell::new();
     let (net_device, mut control, runner) =
-        cyw43::new(CYW43_STATE.init(cyw43::State::new()), pwr, spi, fw, nvram).await;
+        cyw43::new(init_cyw43_state(), pwr, spi, fw, nvram).await;
     spawner.spawn(cyw43_task(runner).unwrap());
 
     control.init(clm).await;
@@ -806,22 +842,21 @@ async fn main(spawner: Spawner) {
     // very first cold-boot `control.join()` succeeds on attempt 1/2 instead of failing.
     Timer::after(Duration::from_millis(500)).await;
 
-    static NET_RES: StaticCell<StackResources<8>> = StaticCell::new();
     let seed = Instant::now().as_ticks() ^ 0x51A7_9023_u64;
     let (stack, net_runner) = embassy_net::new(
         net_device,
         NetConfig::dhcpv4(Default::default()),
-        NET_RES.init(StackResources::new()),
+        init_net_resources(),
         seed,
     );
     spawner.spawn(net_task(net_runner).unwrap());
 
     // Spawn the 5 persistent multi-server worker tasks once.
-    static SERVER_POOL: StaticCell<ServerPool> = StaticCell::new();
-    let pool: &'static ServerPool = SERVER_POOL.init(ServerPool::new());
+    let pool: &'static ServerPool = init_server_pool();
     for slot_idx in 0..MAX_CONCURRENT_SERVERS {
         spawner.spawn(server_worker_task(pool, slot_idx, stack).unwrap());
     }
+    spawner.spawn(keyboard::kbd_task(kbd).unwrap());
 
     let mut joined_ssid = String::new();
     let mut net_status = String::from("Not connected");
@@ -843,17 +878,17 @@ async fn main(spawner: Spawner) {
                 last_activity: Instant::now(),
                 wifi_power_save: false,
             };
-            run_offline_wifi_config(&mut app, &mut hw, "Select Scan or enter Wi-Fi").await;
+            run_offline_wifi_config(app, &mut hw, "Select Scan or enter Wi-Fi").await;
             continue;
         }
 
         // 2. Join (or switch) Wi-Fi network if not yet joined to `cfg.wifi_ssid`
         if joined_ssid != cfg.wifi_ssid || !stack.is_config_up() {
-            control
-                .set_power_management(cyw43::PowerManagementMode::Performance)
-                .await;
             pool.disconnect_all();
             if !joined_ssid.is_empty() {
+                control
+                    .set_power_management(cyw43::PowerManagementMode::Performance)
+                    .await;
                 let _ = with_timeout(Duration::from_secs(3), control.leave()).await;
                 joined_ssid.clear();
             }
@@ -932,7 +967,7 @@ async fn main(spawner: Spawner) {
                     last_activity: Instant::now(),
                     wifi_power_save: false,
                 };
-                run_offline_wifi_config(&mut app, &mut hw, err_msg).await;
+                run_offline_wifi_config(app, &mut hw, err_msg).await;
                 continue;
             }
             joined_ssid = cfg.wifi_ssid.clone();
@@ -957,7 +992,7 @@ async fn main(spawner: Spawner) {
                     last_activity: Instant::now(),
                     wifi_power_save: false,
                 };
-                run_offline_wifi_config(&mut app, &mut hw, "DHCP timeout! Check router/2.4GHz")
+                run_offline_wifi_config(app, &mut hw, "DHCP timeout! Check router/2.4GHz")
                     .await;
                 continue;
             }
@@ -988,7 +1023,7 @@ async fn main(spawner: Spawner) {
                 last_activity: Instant::now(),
                 wifi_power_save: false,
             };
-            run_offline_server_config(&mut app, &mut hw, "Add a Rex Server to connect").await;
+            run_offline_server_config(app, &mut hw, "Add a Rex Server to connect").await;
             if hw.wifi_reconnect_requested {
                 joined_ssid.clear();
             }
@@ -1052,7 +1087,7 @@ async fn main(spawner: Spawner) {
                 last_activity: Instant::now(),
                 wifi_power_save: false,
             };
-            run_offline_server_config(&mut app, &mut hw, &err_msg).await;
+            run_offline_server_config(app, &mut hw, &err_msg).await;
             if hw.wifi_reconnect_requested {
                 joined_ssid.clear();
             }
@@ -1098,7 +1133,7 @@ async fn main(spawner: Spawner) {
             app.shutdown(&mut hal).await;
         } else {
             drop(hal);
-            run_offline_server_config(&mut app, &mut hw, "Rex session bootstrap failed").await;
+            run_offline_server_config(app, &mut hw, "Rex session bootstrap failed").await;
         }
 
         if hw.wifi_reconnect_requested {

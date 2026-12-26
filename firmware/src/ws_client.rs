@@ -171,7 +171,7 @@ impl<S: Read + Write> WsClient<S> {
     }
 
     pub async fn read_raw_into_decoder(&mut self) -> Result<usize, NetError> {
-        let mut tmp = [0u8; 1024];
+        let mut tmp = [0u8; 512];
         let n = self.stream.read(&mut tmp).await.map_err(|_| NetError::Io)?;
         if n == 0 {
             return Err(NetError::Io);

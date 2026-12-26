@@ -1,12 +1,13 @@
 //! PicoCalc 320x320 SPI1 LCD driver (ILI9488 / ST7365P) offloaded to **RP2350 Core 1**
-//! with **75 MHz 16-bit Hardware DMA (`DMA_CH1`)** and a lock-free double-buffered strip ring.
+//! via a lock-free double-buffered strip ring.
 //!
 //! - **Core 0** (`PicoCalcDisplay` implementing `DisplaySink`): checks per-row 64-bit strip
 //!   hashes to skip unchanged strips in ~15 us, copies changed strips into the 2-slot lock-free
 //!   ring, and immediately returns to continue rendering / Wi-Fi / TCP / SSH in parallel.
-//! - **Core 1** (`display_core1_loop`): exclusively owns `SPI1` + `DMA_CH1`, sets the panel
-//!   window, switches PL022 `SPI1` to 16-bit mode, and blasts native RGB565 halfwords straight
-//!   from the strip ring to `SPI1_DR` via `DMA_CH1` (`DREQ_SPI1_TX = 0x1A`) at 75 MHz.
+//! - **Core 1** (`display_core1_loop`): exclusively owns `SPI1`, sets the panel window, switches
+//!   PL022 `SPI1` to 16-bit mode, and streams native RGB565 halfwords at full **75 MHz** wire
+//!   rate (1 pixel = 32 CPU cycles vs 4-cycle FIFO push, saturating 100% of the SPI clock with
+//!   zero DMA contention against CYW43 `DMA_CH0`).
 //!
 //! Hardware pinout (ClockworkPi v2.0 mainboard):
 //! - SCK  : GP10 (SPI1)
@@ -22,7 +23,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use embassy_rp::Peri;
 use embassy_rp::gpio::{Level, Output};
 use embassy_rp::multicore::{Stack, spawn_core1};
-use embassy_rp::peripherals::{CORE1, DMA_CH1, PIN_10, PIN_11, PIN_13, PIN_14, PIN_15, SPI1};
+use embassy_rp::peripherals::{CORE1, PIN_10, PIN_11, PIN_13, PIN_14, PIN_15, SPI1};
 use embassy_rp::spi::{Blocking, Config as SpiConfig, Spi};
 use embassy_time::{Duration, Timer};
 use pico_rex_core::renderer::{DisplaySink, LINE_H, SCREEN_ROWS, SCREEN_W};
@@ -38,8 +39,6 @@ const SPI_CR0: *mut u32 = (SPI1_BASE + 0x00) as *mut u32;
 const SPI_CR1: *mut u32 = (SPI1_BASE + 0x04) as *mut u32;
 const SPI_DR: *mut u32 = (SPI1_BASE + 0x08) as *mut u32;
 const SPI_SR: *const u32 = (SPI1_BASE + 0x0C) as *const u32;
-const SPI_ICR: *mut u32 = (SPI1_BASE + 0x20) as *mut u32;
-const SPI_DMACR: *mut u32 = (SPI1_BASE + 0x24) as *mut u32;
 
 const CR0_DSS_MASK: u32 = 0x0F;
 const CR0_DSS_8BIT: u32 = 0b0111;
@@ -48,30 +47,6 @@ const CR1_SSE: u32 = 1 << 1;
 const SR_TNF: u32 = 1 << 1;
 const SR_RNE: u32 = 1 << 2;
 const SR_BSY: u32 = 1 << 4;
-const DMACR_TXDMAE: u32 = 1 << 1;
-
-/// RP2350 DMA Channel 1 registers (`DMA` base `0x5000_0000`, stride `0x40` bytes).
-/// Bit fields verified against `rp-pac-7.0.0/src/rp235x/dma/regs.rs` & `vals.rs`:
-/// - `EN` = bit 0
-/// - `DATA_SIZE` = bits 2..3 (`1` = 16-bit HALFWORD)
-/// - `INCR_READ` = bit 4
-/// - `CHAIN_TO` = bits 13..16 (`1` = self, disables chaining)
-/// - `TREQ_SEL` = bits 17..22 (`0x1A` = `DREQ_SPI1_TX`)
-/// - `IRQ_QUIET` = bit 23 (no DMA IRQ generated on Core 0)
-/// - `BUSY` = bit 26
-const DMA_CH1_BASE: usize = 0x5000_0000 + 0x40;
-const DMA_CH1_READ_ADDR: *mut u32 = (DMA_CH1_BASE + 0x00) as *mut u32;
-const DMA_CH1_WRITE_ADDR: *mut u32 = (DMA_CH1_BASE + 0x04) as *mut u32;
-const DMA_CH1_TRANS_COUNT: *mut u32 = (DMA_CH1_BASE + 0x08) as *mut u32;
-const DMA_CH1_CTRL_TRIG: *mut u32 = (DMA_CH1_BASE + 0x0C) as *mut u32;
-
-const DMA_CTRL_SPI1_16BIT_TX: u32 = (1 << 0) // EN
-    | (1 << 2) // DATA_SIZE = SIZE_HALFWORD (16-bit RGB565)
-    | (1 << 4) // INCR_READ
-    | (1 << 13) // CHAIN_TO = 1 (self, no chaining)
-    | (0x1A << 17) // TREQ_SEL = SPI1_TX (0x1A on RP2350)
-    | (1 << 23); // IRQ_QUIET (do not assert Core 0 DMA IRQ0)
-const DMA_CTRL_BUSY: u32 = 1 << 26;
 
 /// Lock-free single-producer (Core 0) / single-consumer (Core 1) 2-slot strip ring.
 const RING_SLOTS: usize = 2;
@@ -98,12 +73,12 @@ static STRIP_RING: StripRing = StripRing {
     tail: AtomicUsize::new(0),
 };
 
-static mut CORE1_STACK: Stack<2048> = Stack::new();
+#[unsafe(link_section = ".sram8_stack")]
+static mut CORE1_STACK: Stack<4096> = Stack::new();
 
-/// Low-level SPI1 + DMA_CH1 panel driver initialized on Core 0 and moved onto Core 1.
+/// Low-level SPI1 panel driver initialized on Core 0 and moved onto Core 1.
 pub struct PicoCalcDisplayHw<'a> {
     spi: Spi<'a, SPI1, Blocking>,
-    _dma_ch1: Peri<'a, DMA_CH1>,
     cs: Output<'a>,
     dc: Output<'a>,
     rst: Output<'a>,
@@ -112,7 +87,6 @@ pub struct PicoCalcDisplayHw<'a> {
 impl<'a> PicoCalcDisplayHw<'a> {
     pub fn new(
         spi1: Peri<'a, SPI1>,
-        dma_ch1: Peri<'a, DMA_CH1>,
         sck: Peri<'a, PIN_10>,
         mosi: Peri<'a, PIN_11>,
         cs_pin: Peri<'a, PIN_13>,
@@ -125,13 +99,7 @@ impl<'a> PicoCalcDisplayHw<'a> {
         let cs = Output::new(cs_pin, Level::High);
         let dc = Output::new(dc_pin, Level::High);
         let rst = Output::new(rst_pin, Level::High);
-        Self {
-            spi,
-            _dma_ch1: dma_ch1,
-            cs,
-            dc,
-            rst,
-        }
+        Self { spi, cs, dc, rst }
     }
 
     #[inline]
@@ -163,26 +131,23 @@ impl<'a> PicoCalcDisplayHw<'a> {
         }
     }
 
-    /// Streams native RGB565 `u16` pixels at full 75 MHz wire rate via `DMA_CH1` -> `SPI1_DR`.
+    /// Streams native RGB565 `u16` pixels directly through PL022's 16-bit TX FIFO
+    /// at full 75 MHz wire rate on dedicated Core 1 (zero byte-swap, zero DMA contention).
     #[inline]
-    fn write_pixels_16bit_dma(&mut self, pixels: &[u16]) {
+    fn write_pixels_16bit_fifo(&mut self, pixels: &[u16]) {
         self.set_word_bits(CR0_DSS_16BIT);
         unsafe {
-            write_volatile(SPI_DMACR, DMACR_TXDMAE);
-            write_volatile(DMA_CH1_READ_ADDR, pixels.as_ptr() as u32);
-            write_volatile(DMA_CH1_WRITE_ADDR, SPI_DR as u32);
-            write_volatile(DMA_CH1_TRANS_COUNT, pixels.len() as u32);
-            cortex_m::asm::dsb();
-            write_volatile(DMA_CH1_CTRL_TRIG, DMA_CTRL_SPI1_16BIT_TX);
-
-            while (read_volatile(DMA_CH1_CTRL_TRIG) & DMA_CTRL_BUSY) != 0 {}
+            for &px in pixels {
+                while (read_volatile(SPI_SR) & SR_TNF) == 0 {}
+                write_volatile(SPI_DR, px as u32);
+                if (read_volatile(SPI_SR) & SR_RNE) != 0 {
+                    let _ = read_volatile(SPI_DR);
+                }
+            }
             while (read_volatile(SPI_SR) & SR_BSY) != 0 {}
-
-            write_volatile(SPI_DMACR, 0);
             while (read_volatile(SPI_SR) & SR_RNE) != 0 {
                 let _ = read_volatile(SPI_DR);
             }
-            write_volatile(SPI_ICR, 1); // clear RORIC (RX overrun from TX-only DMA)
         }
         self.set_word_bits(CR0_DSS_8BIT);
     }
@@ -285,19 +250,19 @@ impl<'a> PicoCalcDisplayHw<'a> {
     }
 
     #[inline]
-    fn blit_strip_dma(&mut self, y: u16, height: u16, pixels: &[u16]) {
+    fn blit_strip(&mut self, y: u16, height: u16, pixels: &[u16]) {
         let y_end = y.saturating_add(height).saturating_sub(1);
         self.set_window(0, y, (SCREEN_W - 1) as u16, y_end);
 
         self.write_cmd(0x2C);
         self.dc.set_high();
         self.cs.set_low();
-        self.write_pixels_16bit_dma(pixels);
+        self.write_pixels_16bit_fifo(pixels);
         self.cs.set_high();
     }
 }
 
-/// Core 0 handle to the Core 1 DMA display engine.
+/// Core 0 handle to the Core 1 SPI1 display engine.
 /// Owns the per-row 64-bit hash cache so unchanged strips are skipped on Core 0 without copying.
 pub struct PicoCalcDisplay {
     row_hashes: [u64; SCREEN_ROWS],
@@ -305,7 +270,7 @@ pub struct PicoCalcDisplay {
 }
 
 impl PicoCalcDisplay {
-    /// Spawns the dedicated SPI1 + DMA_CH1 display blitter on RP2350 Core 1 and returns
+    /// Spawns the dedicated 75 MHz SPI1 display blitter on RP2350 Core 1 and returns
     /// the Core 0 `DisplaySink` proxy.
     pub fn spawn_on_core1(
         core1: Peri<'static, CORE1>,
@@ -328,9 +293,8 @@ impl PicoCalcDisplay {
                         px_count,
                     )
                 };
-                hw.blit_strip_dma(y, height, pixels);
+                hw.blit_strip(y, height, pixels);
                 STRIP_RING.tail.store(tail.wrapping_add(1), Ordering::Release);
-                cortex_m::asm::sev();
             }
         });
 
@@ -387,10 +351,11 @@ impl DisplaySink for PicoCalcDisplay {
             self.row_valid = 0;
         }
 
-        // Wait only if both ring slots are still being DMA'd by Core 1.
+        // Wait (without `wfe()`, which belongs to Core 0's Embassy executor!) only if
+        // both ring slots are still being blitted by Core 1.
         let head = STRIP_RING.head.load(Ordering::Relaxed);
         while head.wrapping_sub(STRIP_RING.tail.load(Ordering::Acquire)) >= RING_SLOTS {
-            cortex_m::asm::wfe();
+            core::hint::spin_loop();
         }
         let slot = head & (RING_SLOTS - 1);
         unsafe {

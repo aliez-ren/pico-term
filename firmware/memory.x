@@ -37,5 +37,13 @@ SECTIONS {
     } > FLASH
 } INSERT AFTER .uninit;
 
+SECTIONS {
+    /* Dedicated 4 KiB Scratch-X SRAM bank for RP2350 Core 1 stack (zero bus contention, +4 KiB Core 0 stack). */
+    .sram8_stack (NOLOAD) : ALIGN(32)
+    {
+        *(.sram8_stack .sram8_stack.*);
+    } > SRAM8
+}
+
 PROVIDE(start_to_end = __end_block_addr - __start_block_addr);
 PROVIDE(end_to_start = __start_block_addr - __end_block_addr);

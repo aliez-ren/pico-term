@@ -52,7 +52,7 @@ pub async fn kbd_task(mut kbd: PicoCalcKeyboard<'static>) -> ! {
             }
             last_bat = Instant::now();
         }
-        Timer::after(Duration::from_millis(12)).await;
+        Timer::after(Duration::from_millis(16)).await;
     }
 }
 

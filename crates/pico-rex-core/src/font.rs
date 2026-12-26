@@ -983,6 +983,7 @@ fn symbol_5x10(ch: char) -> Option<Glyph> {
     let rows = match ch {
         '∙' => [0, 0, 0, 0, 0x4000, 0, 0, 0, 0, 0],
         '—' | '―' => [0, 0, 0, 0, 0xF800, 0, 0, 0, 0, 0],
+        'π' => [0, 0, 0, 0xF800, 0x5000, 0x5000, 0x5000, 0x5000, 0, 0],
 
         // Circles, dots & progress rings (5x5 centered at rows 2..=6, matching git commit nodes)
         '●' | '⏺' => [0, 0, 0x7000, 0xF800, 0xF800, 0xF800, 0x7000, 0, 0, 0],
@@ -1076,6 +1077,8 @@ fn symbol_4x8(ch: char) -> Option<[u8; 8]> {
         '∙' => [0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00],
         '…' => [0x00, 0x00, 0x00, 0x00, 0x00, 0xA0, 0x00, 0x00],
         '—' | '―' => [0x00, 0x00, 0x00, 0xF0, 0x00, 0x00, 0x00, 0x00],
+        // The legs are at the left to be apart from the next letter, as in `2πr`.
+        'π' => [0x00, 0x00, 0xF0, 0xA0, 0xA0, 0xA0, 0x00, 0x00],
         '‘' | '’' => [0x40, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
         '“' | '”' => [0x50, 0xA0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
 
@@ -1322,7 +1325,7 @@ pub mod tests {
     fn terminal_symbols_take_one_cell() {
         for size in FontSize::ALL {
             let cell = !(0xFFFF >> size.cell_w());
-            for ch in "❯✓✦⏵⎾⎿⏋⎺⎻⎸⌈⌋⎛⎜⎡⎧❘❙❚￨🬀🬻🭼🭿🮠🮮🮯⏺⏹✧✶✳✽✔✗✘\
+            for ch in "π❯✓✦⏵⎾⎿⏋⎺⎻⎸⌈⌋⎛⎜⎡⎧❘❙❚￨🬀🬻🭼🭿🮠🮮🮯⏺⏹✧✶✳✽✔✗✘\
                 \u{E0B0}\u{E0B1}\u{E0B6}\u{E0C0}\u{E0D4}\u{E0D7}\u{F5D0}\u{F5EE}\u{F60D}\
                 \u{E0A0}\u{E0A2}\u{E285}\u{E5FF}\u{E725}\u{EA9C}\u{F07B}\u{F120}\u{F179}\u{F313}"
                 .chars()

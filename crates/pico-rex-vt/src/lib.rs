@@ -9,6 +9,7 @@ pub mod ffi;
 mod shims;
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -177,7 +178,7 @@ impl Terminal {
 
         let mut term_raw: ffi::GhosttyTerminal = ptr::null_mut();
         VtError::check(unsafe { ffi::ghostty_snapshot_decoder_ready(decoder, &mut term_raw) })?;
-        let terminal = Self {
+        let mut terminal = Self {
             raw: term_raw,
             bell_pending: Box::new(AtomicBool::new(false)),
         };
@@ -185,14 +186,7 @@ impl Terminal {
         // The snapshot also restores the server's scrollback limit (~64 MiB). Left in place,
         // live output adds a ~32 KiB page every ~40 rows until the RP2350 heap is exhausted.
         if max_history_pages == Some(0) {
-            let zero: usize = 0;
-            VtError::check(unsafe {
-                ffi::ghostty_terminal_set(
-                    terminal.raw,
-                    ffi::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
-                    (&zero as *const usize).cast(),
-                )
-            })?;
+            terminal.set_scrollback_limit(0)?;
         }
 
         let mut pages_decoded = 0usize;
@@ -220,6 +214,32 @@ impl Terminal {
         };
 
         Ok((terminal, consumed))
+    }
+
+    /// Limits how much scrollback the terminal keeps. Rex server allows ~64 MiB.
+    pub fn set_scrollback_limit(&mut self, max_bytes: usize) -> Result<(), VtError> {
+        VtError::check(unsafe {
+            ffi::ghostty_terminal_set(
+                self.raw,
+                ffi::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
+                (&max_bytes as *const usize).cast(),
+            )
+        })
+    }
+
+    /// Encodes this terminal like Rex server does for `/api/data`. Fails with
+    /// [`VtError::OutOfSpace`] if the snapshot takes more than `max_bytes`.
+    pub fn encode_snapshot(&self, max_bytes: usize) -> Result<Vec<u8>, VtError> {
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(max_bytes)
+            .map_err(|_| VtError::OutOfMemory)?;
+        buf.resize(max_bytes, 0);
+        let mut len = 0usize;
+        VtError::check(unsafe {
+            ffi::ghostty_snapshot_encode_buf(self.raw, buf.as_mut_ptr(), buf.len(), &mut len)
+        })?;
+        buf.truncate(len);
+        Ok(buf)
     }
 
     /// Registers the `libghostty-vt` BEL (`0x07`) callback so live terminal bells
@@ -710,12 +730,6 @@ mod tests {
     }
 
     unsafe extern "C" {
-        fn ghostty_snapshot_encode_buf(
-            terminal: ffi::GhosttyTerminal,
-            buf: *mut u8,
-            buf_len: usize,
-            out_written: *mut usize,
-        ) -> ffi::GhosttyResult;
         fn ghostty_terminal_get(
             terminal: ffi::GhosttyTerminal,
             data: core::ffi::c_int,
@@ -742,28 +756,11 @@ mod tests {
         let _serial = serial();
         // Like Rex server: the source terminal advertises a huge scrollback limit.
         let mut server = Terminal::new(80, 39).expect("create terminal");
-        let limit: usize = 64 * 1024 * 1024;
-        assert_eq!(
-            unsafe {
-                ffi::ghostty_terminal_set(
-                    server.raw,
-                    ffi::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
-                    (&limit as *const usize).cast(),
-                )
-            },
-            ffi::GHOSTTY_SUCCESS
-        );
+        server.set_scrollback_limit(64 * 1024 * 1024).expect("set limit");
         server.vt_write(b"server prompt\r\n");
 
-        let mut snapshot = alloc::vec![0u8; 4 * 1024 * 1024];
-        let mut len = 0usize;
-        let res = unsafe {
-            ghostty_snapshot_encode_buf(server.raw, snapshot.as_mut_ptr(), snapshot.len(), &mut len)
-        };
-        assert_eq!(res, ffi::GHOSTTY_SUCCESS);
-
-        let (mut term, _) =
-            Terminal::from_snapshot(&snapshot[..len], Some(0)).expect("restore viewport");
+        let snapshot = server.encode_snapshot(4 * 1024 * 1024).expect("encode snapshot");
+        let (mut term, _) = Terminal::from_snapshot(&snapshot, Some(0)).expect("restore viewport");
         for i in 0..5000 {
             term.vt_write(alloc::format!("live output {i}\r\n").as_bytes());
         }

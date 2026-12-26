@@ -13,7 +13,7 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
     - **Default (`font-chill7`)**: **ChillBitmap 7x7** (13,507 glyphs, `4×8` grid, `8×8` CJK, **`80×39`** terminal, 5.0 KiB strip buffer)
     - **Optional (`font-boutique9`)**: **BoutiqueBitmap 9x9** (13,037 glyphs, `5×10` grid, `10×10` CJK, **`64×31`** terminal with two-pass proportional line fitting, 6.25 KiB strip buffer)
   - Full-Pinyin (全拼) Chinese IME (`ime.rs`) powered by Rime `rime-ice` (`PRDB` v1): built-in ~967 KiB Flash dictionary (7,706 chars + 24,000 top words) + optional TF-card full `rime.bin` (888,253 words) cached in upper 4 MB PSRAM + persistent user frequency DB (`userdb.bin`), reusing the single bottom status bar
-  - 8 MB PIO PSRAM block store abstraction (lower 4 MB snapshot LRU cache, upper 4 MB IME dictionary page cache)
+  - 8 MB PIO PSRAM block store abstraction (0–2 MB oversized snapshot pages, 2–3 MB live output held back during requests, 3–4 MB scrollback history, 4–8 MB IME dictionary page cache)
 - **`crates/picocalc-chassis`**: The PicoCalc's case and clickable 67-key keyboard (sticky modifiers, highlighting of keys that are down), traced from the official product render. A static library with a C API, drawn around the emulator's LCD.
 - **Emulator**: [picocalc-sim](https://github.com/sg/picocalc-sim) (MIT), pinned by `flake.nix` and patched with `patches/picocalc-sim/`. It runs the real `pico-rex.uf2` instruction by instruction on an emulated RP2350: both cores, 520 KB SRAM, PIO, DMA, PSRAM, TF card, keyboard controller, LCD, and CYW43439.
 - **`firmware/`**: Standalone RP2350 Embassy firmware (`embassy-rp`, `cyw43`, `embassy-net`, `sunset`, `embedded-sdmmc`):

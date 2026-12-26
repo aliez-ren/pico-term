@@ -1,8 +1,7 @@
 //! Abstraction over PicoCalc's 8 MB PIO/SPI PSRAM (APS6404L) for caching
-//! raw `GHOSTSNP` snapshots, scrollback blocks, and font atlases outside the
+//! large `GHOSTSNP` records, scrollback text, and dictionary pages outside the
 //! RP2350's 520 KB on-chip SRAM.
 
-use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -56,93 +55,101 @@ impl PsramStore for MockPsram {
     }
 }
 
-#[derive(Debug, Clone)]
-struct CacheSlot {
-    key: String,
-    offset: usize,
+/// Byte queue in a range of PSRAM.
+pub struct PsramQueue {
+    area: core::ops::Range<usize>,
+    head: usize,
     len: usize,
-    tick: u64,
 }
 
-/// Fixed-slot snapshot cache inside external PSRAM (e.g., 16 slots × 256 KiB = 4 MiB).
-pub struct PsramSnapshotCache {
-    base_offset: usize,
-    slot_size: usize,
-    max_slots: usize,
-    slots: Vec<CacheSlot>,
-    clock: u64,
-}
-
-impl PsramSnapshotCache {
-    pub fn new(base_offset: usize, slot_size: usize, max_slots: usize) -> Self {
+impl PsramQueue {
+    pub fn new(area: core::ops::Range<usize>) -> Self {
         Self {
-            base_offset,
-            slot_size,
-            max_slots,
-            slots: Vec::new(),
-            clock: 0,
+            area,
+            head: 0,
+            len: 0,
         }
     }
 
-    pub fn put<P: PsramStore>(&mut self, psram: &mut P, key: &str, data: &[u8]) -> bool {
-        if data.len() > self.slot_size || self.max_slots == 0 {
+    pub fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
+
+    /// Bytes that still fit (none if `psram` does not reach that far).
+    pub fn free<P: PsramStore>(&self, psram: &P) -> usize {
+        if self.area.end > psram.capacity() {
+            return 0;
+        }
+        self.area.len() - self.len
+    }
+
+    /// Appends all of `bytes`, or nothing if they do not fit.
+    pub fn push<P: PsramStore>(&mut self, psram: &mut P, bytes: &[u8]) -> bool {
+        if bytes.len() > self.free(psram) {
             return false;
         }
-        self.clock += 1;
-        let tick = self.clock;
-
-        if let Some(slot) = self.slots.iter_mut().find(|s| s.key == key) {
-            if !psram.write(slot.offset, data) {
-                return false;
-            }
-            slot.len = data.len();
-            slot.tick = tick;
-            return true;
-        }
-
-        let offset = if self.slots.len() < self.max_slots {
-            let off = self.base_offset + self.slots.len() * self.slot_size;
-            if !psram.write(off, data) {
-                return false;
-            }
-            self.slots.push(CacheSlot {
-                key: String::from(key),
-                offset: off,
-                len: data.len(),
-                tick,
-            });
-            return true;
-        } else {
-            // Evict LRU slot
-            let (idx, _) = self
-                .slots
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, s)| s.tick)
-                .unwrap();
-            let off = self.slots[idx].offset;
-            if !psram.write(off, data) {
-                return false;
-            }
-            self.slots[idx].key.clear();
-            self.slots[idx].key.push_str(key);
-            self.slots[idx].len = data.len();
-            self.slots[idx].tick = tick;
-            off
-        };
-        let _ = offset;
-        true
+        let at = (self.head + self.len) % self.area.len();
+        let (first, wrapped) = bytes.split_at(bytes.len().min(self.area.len() - at));
+        self.len += bytes.len();
+        psram.write(self.area.start + at, first) && psram.write(self.area.start, wrapped)
     }
 
-    pub fn get<P: PsramStore>(&mut self, psram: &mut P, key: &str) -> Option<Vec<u8>> {
-        self.clock += 1;
-        let tick = self.clock;
-        let slot = self.slots.iter_mut().find(|s| s.key == key)?;
-        let mut buf = vec![0u8; slot.len];
-        if !psram.read(slot.offset, &mut buf) {
+    /// Takes up to `max` of the oldest bytes. Returns `None` if the queue is empty.
+    pub fn pop<P: PsramStore>(&mut self, psram: &mut P, max: usize) -> Option<Vec<u8>> {
+        let n = max.min(self.len).min(self.area.len() - self.head);
+        if n == 0 {
             return None;
         }
-        slot.tick = tick;
-        Some(buf)
+        let mut out = vec![0u8; n];
+        psram.read(self.area.start + self.head, &mut out);
+        self.head = (self.head + n) % self.area.len();
+        self.len -= n;
+        Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_returns_bytes_in_order_across_the_end_of_its_area() {
+        let mut psram = MockPsram::new(300);
+        psram.write(0, &[0xEE; 300]);
+        let mut queue = PsramQueue::new(100..200);
+        let (mut next_in, mut next_out) = (0u8, 0u8);
+        for round in 0..200 {
+            let bytes: Vec<u8> = (0..round % 41).map(|i| next_in.wrapping_add(i)).collect();
+            if queue.push(&mut psram, &bytes) {
+                next_in = next_in.wrapping_add(bytes.len() as u8);
+            } else {
+                assert!(bytes.len() > queue.free(&psram));
+            }
+            for b in queue.pop(&mut psram, 17).into_iter().flatten() {
+                assert_eq!(b, next_out);
+                next_out = next_out.wrapping_add(1);
+            }
+        }
+        while let Some(rest) = queue.pop(&mut psram, 17) {
+            for b in rest {
+                assert_eq!(b, next_out);
+                next_out = next_out.wrapping_add(1);
+            }
+        }
+        assert_eq!(next_in, next_out);
+        let mut outside = [0u8; 200];
+        psram.read(0, &mut outside[..100]);
+        psram.read(200, &mut outside[100..]);
+        assert_eq!(outside, [0xEE; 200]);
+    }
+
+    #[test]
+    fn queue_without_psram_accepts_nothing() {
+        let mut psram = MockPsram::new(0);
+        let mut queue = PsramQueue::new(100..200);
+        assert_eq!(queue.free(&psram), 0);
+        assert!(!queue.push(&mut psram, b"x"));
+        assert!(queue.pop(&mut psram, 10).is_none());
     }
 }

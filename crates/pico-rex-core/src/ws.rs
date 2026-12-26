@@ -141,11 +141,32 @@ impl WsDecoder {
     /// Fallible variant of [`push_bytes`] that returns `Err(WsError::FrameTooLarge)`
     /// on allocator OOM instead of panicking on memory-constrained microcontrollers.
     pub fn try_push_bytes(&mut self, data: &[u8]) -> Result<(), WsError> {
-        self.buf
-            .try_reserve(data.len())
-            .map_err(|_| WsError::FrameTooLarge)?;
+        if self.buf.capacity() - self.buf.len() < data.len() {
+            // Grow to the size of the frame being received. Doubling instead asks for one block
+            // of up to twice that size, which a fragmented heap may not have.
+            let whole = self.buffered_frame_len().saturating_sub(self.buf.len());
+            if whole <= data.len() || self.buf.try_reserve_exact(whole).is_err() {
+                self.buf
+                    .try_reserve_exact(data.len())
+                    .map_err(|_| WsError::FrameTooLarge)?;
+            }
+        }
         self.buf.extend_from_slice(data);
         Ok(())
+    }
+
+    /// Total length of the frame at the start of the buffer if [`Self::next_message`] would wait
+    /// for all of it, otherwise 0.
+    fn buffered_frame_len(&self) -> usize {
+        let len = match self.buf[..] {
+            _ if self.stream_bin_remaining > 0 => 0,
+            [_, l, a, b, ..] if l & 0x7F == 126 => 4 + u16::from_be_bytes([a, b]) as usize,
+            [_, l, 0, 0, 0, 0, a, b, c, d, ..] if l & 0x7F == 127 => {
+                10usize.saturating_add(u32::from_be_bytes([a, b, c, d]) as usize)
+            }
+            _ => 0,
+        };
+        if len > self.max_frame_bytes { 0 } else { len }
     }
 
     fn maybe_shrink_buf(&mut self) {

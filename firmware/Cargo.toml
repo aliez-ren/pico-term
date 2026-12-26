@@ -49,8 +49,8 @@ cyw43-pio = "0.10"
 # Pinned to `a1e07b5` (just before upstream commit `1c16551`, which introduced a typo
 # `pending_adjust.max(u32::MAX)` instead of `.min(u32::MAX)` in `channel.rs`, causing
 # OpenSSH to drop any channel as soon as >500 bytes are received).
-sunset = { git = "https://github.com/mkj/sunset", rev = "a1e07b5f17852c67c3682232be151611677021df", default-features = false, features = ["embedded-io", "openssh-key"] }
-sunset-async = { git = "https://github.com/mkj/sunset", rev = "a1e07b5f17852c67c3682232be151611677021df", default-features = false }
+sunset = { path = "vendor/sunset", default-features = false, features = ["embedded-io", "openssh-key"] }
+sunset-async = { path = "vendor/sunset/async", default-features = false }
 ssh-key = { version = "0.7", default-features = false, features = ["sha2"] }
 
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
@@ -65,3 +65,21 @@ lto = true
 codegen-units = 1
 debug = false
 strip = false
+
+# Terminal output over SSH is limited by how fast it can be received and decrypted.
+[profile.release.package]
+chacha20 = { opt-level = 3 }
+poly1305 = { opt-level = 3 }
+universal-hash = { opt-level = 3 }
+cipher = { opt-level = 3 }
+aes = { opt-level = 3 }
+ctr = { opt-level = 3 }
+inout = { opt-level = 3 }
+sha2 = { opt-level = 3 }
+curve25519-dalek = { opt-level = 3 }
+sunset = { opt-level = 3 }
+sunset-async = { opt-level = 3 }
+smoltcp = { opt-level = 3 }
+embassy-net = { opt-level = 3 }
+cyw43 = { opt-level = 3 }
+cyw43-pio = { opt-level = 3 }

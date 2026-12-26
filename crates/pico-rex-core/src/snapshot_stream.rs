@@ -5,14 +5,23 @@
 //! arrives, immediately frees the prefix buffer, and streams/skips all subsequent
 //! scrollback history records until `FINISH` (`tag == 6`) with zero heap allocation—
 //! allowing arbitrarily large server scrollback histories to open cleanly on 520 KiB SRAM.
+//! Large PAGE records before `READY` go through PSRAM (see [`crate::page_trim`]).
 
 use alloc::vec::Vec;
 use pico_rex_vt::{Terminal, VtError};
 
+use crate::page_trim::PageSpill;
+use crate::psram::PsramStore;
+
 const ENVELOPE: &[u8; 10] = b"GHOSTSNP\x01\x00";
-const RECORD_HEADER_LEN: usize = 10;
+pub(crate) const RECORD_HEADER_LEN: usize = 10;
+const TAG_TERMINAL: u16 = 1;
+pub(crate) const TAG_PAGE: u16 = 3;
 const TAG_READY: u16 = 5;
 const TAG_FINISH: u16 = 6;
+
+/// PAGE payloads up to this size are decoded from SRAM as they are.
+const SPILL_MIN_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapshotError {
@@ -32,8 +41,6 @@ pub enum SnapshotEvent {
     Ready {
         terminal: Terminal,
         tail_vt: Vec<u8>,
-        /// Raw snapshot bytes (populated only when full-history buffering is enabled).
-        snapshot_bytes: Vec<u8>,
         /// Bytes processed from `GHOSTSNP\x01\x00` up to this point.
         total_bytes: usize,
         /// `true` if `TAG_FINISH` has not arrived yet (still skipping scrollback history).
@@ -58,10 +65,35 @@ fn try_clone_slice(src: &[u8]) -> Result<Vec<u8>, SnapshotError> {
     Ok(out)
 }
 
+/// Moves bytes from `chunk` to `buf` until `buf` holds `target` bytes. Returns whether it does.
+fn fill(buf: &mut Vec<u8>, target: usize, chunk: &mut &[u8]) -> Result<bool, SnapshotError> {
+    let n = target.saturating_sub(buf.len()).min(chunk.len());
+    if buf.capacity() - buf.len() < n {
+        // Grow in 4 KiB steps, but never past the end of the record.
+        let step = n.max(4096).min(target - buf.len());
+        if buf.try_reserve_exact(step).is_err() {
+            buf.try_reserve_exact(n)
+                .map_err(|_| SnapshotError::Vt(VtError::OutOfMemory))?;
+        }
+    }
+    let (now, rest) = chunk.split_at(n);
+    buf.extend_from_slice(now);
+    *chunk = rest;
+    Ok(buf.len() >= target)
+}
+
 enum Phase {
     /// Accumulating records up to `TAG_READY` (if `max_history_pages == Some(0)`)
     /// or `TAG_FINISH` (otherwise).
-    Buffering { buf: Vec<u8>, scan: usize },
+    Buffering {
+        buf: Vec<u8>,
+        /// Offset in `buf` of the record being received.
+        scan: usize,
+        /// Set while that record goes to PSRAM instead of `buf`.
+        spill: Option<PageSpill>,
+        /// Rows of the active area, from the TERMINAL record.
+        rows: u16,
+    },
     /// Viewport already decoded and handed to the caller at `TAG_READY`; skipping
     /// history records in-place with zero heap allocation until `TAG_FINISH` completes.
     SkippingToFinish {
@@ -77,24 +109,35 @@ pub struct SnapshotAssembler {
     phase: Phase,
     max_bytes: usize,
     max_history_pages: Option<usize>,
+    /// PSRAM address range that may hold one PAGE record in viewport-only mode.
+    spill_area: core::ops::Range<usize>,
 }
 
 impl SnapshotAssembler {
-    pub fn new(max_bytes: usize, max_history_pages: Option<usize>) -> Self {
+    pub fn new(
+        max_bytes: usize,
+        max_history_pages: Option<usize>,
+        spill_area: core::ops::Range<usize>,
+    ) -> Self {
         Self {
             phase: Phase::Buffering {
                 buf: Vec::new(),
                 scan: 0,
+                spill: None,
+                rows: 0,
             },
             max_bytes,
             max_history_pages,
+            spill_area,
         }
     }
 
     /// Total snapshot bytes seen so far (useful for progress indication while skipping history).
     pub fn total_bytes(&self) -> usize {
         match &self.phase {
-            Phase::Buffering { buf, .. } => buf.len(),
+            Phase::Buffering { buf, spill, .. } => {
+                buf.len() + spill.as_ref().map_or(0, PageSpill::written)
+            }
             Phase::SkippingToFinish { total_bytes, .. } => *total_bytes,
         }
     }
@@ -104,110 +147,115 @@ impl SnapshotAssembler {
     /// In viewport-only mode (`max_history_pages == Some(0)`), emits [`SnapshotEvent::Ready`]
     /// as soon as `TAG_READY` arrives (so the terminal renders in ~200ms even for multi-MB
     /// scrollback panes), followed by [`SnapshotEvent::Finished`] once `TAG_FINISH` passes.
-    pub fn push(&mut self, chunk: &[u8]) -> Result<Option<SnapshotEvent>, SnapshotError> {
+    pub fn push<P: PsramStore>(
+        &mut self,
+        psram: &mut P,
+        mut chunk: &[u8],
+    ) -> Result<Option<SnapshotEvent>, SnapshotError> {
         let viewport_only = self.max_history_pages == Some(0);
+        let Phase::Buffering {
+            buf,
+            scan,
+            spill,
+            rows,
+        } = &mut self.phase
+        else {
+            return self.skip_to_finish(chunk);
+        };
 
-        match &mut self.phase {
-            Phase::SkippingToFinish { .. } => self.skip_to_finish(chunk),
-            Phase::Buffering { buf, scan } => {
-                // In viewport-only mode, allow `chunk` to extend slightly past `READY`
-                // while we locate the `TAG_READY` boundary, then immediately trim & free.
-                let limit = if viewport_only {
-                    self.max_bytes.saturating_add(chunk.len())
-                } else {
-                    self.max_bytes
-                };
-                if buf.len().saturating_add(chunk.len()) > limit {
-                    return Err(SnapshotError::TooLarge);
+        loop {
+            if let Some(page) = spill {
+                let n = page.push(psram, chunk)?;
+                chunk = &chunk[n..];
+                if !page.is_complete() {
+                    return Ok(None);
                 }
-                if buf.capacity().saturating_sub(buf.len()) < chunk.len() {
-                    let extra = chunk.len().max(4096).min(limit.saturating_sub(buf.len()));
-                    if buf.try_reserve_exact(extra).is_err() {
-                        buf.try_reserve_exact(chunk.len())
-                            .map_err(|_| SnapshotError::TooLarge)?;
-                    }
+                if let Some(page) = spill.take() {
+                    page.finish(psram, *rows, buf)?;
                 }
-                buf.extend_from_slice(chunk);
-
-                if *scan == 0 {
-                    if buf.len() < ENVELOPE.len() {
-                        return Ok(None);
-                    }
-                    if &buf[..10] != ENVELOPE {
-                        return Err(SnapshotError::InvalidEnvelope);
-                    }
-                    *scan = 10;
-                }
-
-                while buf.len() >= *scan + RECORD_HEADER_LEN {
-                    let hdr = &buf[*scan..*scan + RECORD_HEADER_LEN];
-                    let tag = u16::from_le_bytes([hdr[0], hdr[1]]);
-                    let len = u32::from_le_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]) as usize;
-                    if len > self.max_bytes.saturating_sub(*scan + RECORD_HEADER_LEN) {
-                        return Err(SnapshotError::TooLarge);
-                    }
-                    let end = *scan + RECORD_HEADER_LEN + len;
-                    if end > buf.len() {
-                        return Ok(None);
-                    }
-                    *scan = end;
-
-                    if viewport_only && tag == TAG_READY {
-                        let (terminal, _consumed) =
-                            Terminal::from_snapshot(&buf[..end], Some(0))
-                                .map_err(SnapshotError::Vt)?;
-                        let leftover = try_clone_slice(&buf[end..])?;
-                        // Immediately drop `buf` before skipping history records!
-                        self.phase = Phase::SkippingToFinish {
-                            hdr: [0u8; RECORD_HEADER_LEN],
-                            hdr_len: 0,
-                            skip_body: 0,
-                            finish_seen: false,
-                            total_bytes: end,
-                        };
-                        return match self.skip_to_finish(&leftover)? {
-                            Some(SnapshotEvent::Finished {
-                                tail_vt,
-                                total_bytes,
-                            }) => Ok(Some(SnapshotEvent::Ready {
-                                terminal,
-                                tail_vt,
-                                snapshot_bytes: Vec::new(),
-                                total_bytes,
-                                history_pending: false,
-                            })),
-                            _ => Ok(Some(SnapshotEvent::Ready {
-                                terminal,
-                                tail_vt: Vec::new(),
-                                snapshot_bytes: Vec::new(),
-                                total_bytes: self.total_bytes(),
-                                history_pending: true,
-                            })),
-                        };
-                    }
-
-                    if tag == TAG_FINISH {
-                        let (terminal, _consumed) =
-                            Terminal::from_snapshot(&buf[..end], self.max_history_pages)
-                                .map_err(SnapshotError::Vt)?;
-                        let tail_vt = try_clone_slice(&buf[end..])?;
-                        let mut snapshot_bytes = core::mem::take(buf);
-                        snapshot_bytes.truncate(end);
-                        *scan = 0;
-                        return Ok(Some(SnapshotEvent::Ready {
-                            terminal,
-                            tail_vt,
-                            snapshot_bytes,
-                            total_bytes: end,
-                            history_pending: false,
-                        }));
-                    }
-                }
-
                 if buf.len() > self.max_bytes {
                     return Err(SnapshotError::TooLarge);
                 }
-                Ok(None)
+                *scan = buf.len();
+            }
+
+            if *scan == 0 {
+                if !fill(buf, ENVELOPE.len(), &mut chunk)? {
+                    return Ok(None);
+                }
+                if buf != ENVELOPE {
+                    return Err(SnapshotError::InvalidEnvelope);
+                }
+                *scan = ENVELOPE.len();
+            }
+
+            let body = *scan + RECORD_HEADER_LEN;
+            if !fill(buf, body, &mut chunk)? {
+                return Ok(None);
+            }
+            let mut hdr = [0u8; RECORD_HEADER_LEN];
+            hdr.copy_from_slice(&buf[*scan..body]);
+            let tag = u16::from_le_bytes([hdr[0], hdr[1]]);
+            let len = u32::from_le_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]) as usize;
+
+            if viewport_only
+                && tag == TAG_PAGE
+                && len > SPILL_MIN_BYTES
+                && len <= self.spill_area.len()
+                && self.spill_area.end <= psram.capacity()
+                && *rows > 0
+            {
+                buf.truncate(*scan);
+                *spill = Some(PageSpill::new(&hdr, self.spill_area.start));
+                continue;
+            }
+
+            if len > self.max_bytes.saturating_sub(body) {
+                return Err(SnapshotError::TooLarge);
+            }
+            let end = body + len;
+            if !fill(buf, end, &mut chunk)? {
+                return Ok(None);
+            }
+            *scan = end;
+            if tag == TAG_TERMINAL && len >= 4 {
+                *rows = u16::from_le_bytes([buf[body + 2], buf[body + 3]]);
+            }
+
+            if viewport_only && tag == TAG_READY {
+                let (terminal, _consumed) =
+                    Terminal::from_snapshot(buf, Some(0)).map_err(SnapshotError::Vt)?;
+                // Drops `buf` before skipping history records!
+                self.phase = Phase::SkippingToFinish {
+                    hdr: [0u8; RECORD_HEADER_LEN],
+                    hdr_len: 0,
+                    skip_body: 0,
+                    finish_seen: false,
+                    total_bytes: end,
+                };
+                let (tail_vt, history_pending) = match self.skip_to_finish(chunk)? {
+                    Some(SnapshotEvent::Finished { tail_vt, .. }) => (tail_vt, false),
+                    _ => (Vec::new(), true),
+                };
+                return Ok(Some(SnapshotEvent::Ready {
+                    terminal,
+                    tail_vt,
+                    total_bytes: self.total_bytes(),
+                    history_pending,
+                }));
+            }
+
+            if tag == TAG_FINISH {
+                let (terminal, _consumed) = Terminal::from_snapshot(buf, self.max_history_pages)
+                    .map_err(SnapshotError::Vt)?;
+                *buf = Vec::new();
+                *scan = 0;
+                return Ok(Some(SnapshotEvent::Ready {
+                    terminal,
+                    tail_vt: try_clone_slice(chunk)?,
+                    total_bytes: end,
+                    history_pending: false,
+                }));
             }
         }
     }
@@ -272,6 +320,128 @@ impl SnapshotAssembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::psram::MockPsram;
+    use alloc::format;
+    use alloc::string::String;
+    use pico_rex_vt::RenderState;
+
+    /// What a user sees: text and colors of each cell, plus the cursor.
+    fn screen(term: &Terminal) -> Vec<String> {
+        let mut rs = RenderState::new().unwrap();
+        rs.update(term).unwrap();
+        let mut rows = Vec::new();
+        rs.visit_rows(false, |_, cells| {
+            let mut row = String::new();
+            while let Some(cell) = cells.next_cell() {
+                row.push_str(&format!("{cell:?}"));
+            }
+            rows.push(row);
+        })
+        .unwrap();
+        rows
+    }
+
+    /// Where the terminal holds the accents of "e\u{301}", which the screen does not show: the
+    /// encoded grapheme entries (row, column, codepoint count, codepoint).
+    fn accents(term: &Terminal) -> Vec<Vec<u8>> {
+        term.encode_snapshot(16 * 1024 * 1024)
+            .unwrap()
+            .windows(10)
+            .filter(|w| w[4..] == [1, 0, 0x01, 0x03, 0, 0])
+            .map(<[u8]>::to_vec)
+            .collect()
+    }
+
+    fn test_server() -> Terminal {
+        let mut server = Terminal::new(80, 39).unwrap();
+        server.set_scrollback_limit(64 * 1024 * 1024).unwrap();
+        server
+    }
+
+    fn assert_restores_screen(server: &Terminal, history: usize, spills: bool) {
+        let mut stream = server.encode_snapshot(16 * 1024 * 1024).unwrap();
+        let snapshot_len = stream.len();
+        let (expected, _) = Terminal::from_snapshot(&stream, Some(0)).unwrap();
+        stream.extend_from_slice(b"live");
+
+        for chunk_len in [137, 4096, stream.len()] {
+            let mut psram = MockPsram::new(4 * 1024 * 1024);
+            let mut asm = SnapshotAssembler::new(160 * 1024, Some(0), 0..4 * 1024 * 1024);
+            let (mut term, mut tail, mut end) = (None, None, 0);
+            for chunk in stream.chunks(chunk_len) {
+                match asm.push(&mut psram, chunk).unwrap() {
+                    Some(SnapshotEvent::Ready {
+                        terminal,
+                        tail_vt,
+                        history_pending,
+                        ..
+                    }) => {
+                        term = Some(terminal);
+                        if !history_pending {
+                            tail = Some(tail_vt);
+                        }
+                    }
+                    Some(SnapshotEvent::Finished {
+                        tail_vt,
+                        total_bytes,
+                    }) => {
+                        tail = Some(tail_vt);
+                        end = total_bytes;
+                    }
+                    None => {}
+                }
+            }
+            let term = term.unwrap();
+            assert_eq!(screen(&term), screen(&expected), "{history} rows");
+            assert_eq!(accents(&term), accents(&expected), "{history} rows");
+            assert!(!accents(&term).is_empty());
+            assert!(b"live".starts_with(&tail.unwrap()));
+            assert!(end <= snapshot_len);
+            let mut start = [0u8; 2];
+            psram.read(0, &mut start);
+            assert_eq!(start != [0, 0], spills, "{history} rows, PSRAM use");
+        }
+    }
+
+    #[test]
+    fn oversized_active_page_restores_the_same_screen() {
+        for (rows, unique_styles, spills) in
+            [(20, true, false), (60, false, true), (400, true, true), (4000, true, true)]
+        {
+            let mut server = test_server();
+            for i in 0..rows {
+                let mut line = String::new();
+                for col in 0..12 {
+                    let k = if unique_styles { i * 12 + col } else { col };
+                    line.push_str(&format!("\x1b[38;2;{};{};90m测{:02}", k % 256, k / 256 % 256, col));
+                }
+                // Graphemes and hyperlinks take the page's other tables.
+                line.push_str("\x1b[0me\u{301}👩\u{200d}💻");
+                line.push_str(&format!("\x1b]8;;http://x/{i}\x1b\\L\x1b]8;id=a{i};http://y\x1b\\M\x1b]8;;\x1b\\"));
+                line.push_str("\r\n");
+                server.vt_write(line.as_bytes());
+            }
+            server.vt_write(b"$ ");
+            assert_restores_screen(&server, rows, spills);
+        }
+    }
+
+    #[test]
+    fn damaged_oversized_page_is_rejected() {
+        let mut server = test_server();
+        for i in 0..200 {
+            server.vt_write(format!("\x1b[31m{i:0>79}\r\n").as_bytes());
+        }
+        let mut stream = server.encode_snapshot(16 * 1024 * 1024).unwrap();
+        let middle = stream.len() / 2;
+        stream[middle] ^= 1;
+        let mut psram = MockPsram::new(4 * 1024 * 1024);
+        let mut asm = SnapshotAssembler::new(160 * 1024, Some(0), 0..4 * 1024 * 1024);
+        assert!(matches!(
+            asm.push(&mut psram, &stream),
+            Err(SnapshotError::InvalidEnvelope)
+        ));
+    }
 
     #[test]
     fn skip_to_finish_handles_huge_history_with_zero_buffering() {
@@ -285,6 +455,7 @@ mod tests {
             },
             max_bytes: 32 * 1024,
             max_history_pages: Some(0),
+            spill_area: 0..0,
         };
 
         // Feed a 256 KiB history record (tag=3) + FINISH (tag=6) + live tail_vt in 137-byte chunks
@@ -298,9 +469,10 @@ mod tests {
         stream.extend_from_slice(&0u32.to_le_bytes());
         stream.extend_from_slice(b"LIVE_VT_TAIL");
 
+        let mut psram = MockPsram::new(0);
         let mut finished = None;
         for chunk in stream.chunks(137) {
-            if let Some(ev) = asm.push(chunk).unwrap() {
+            if let Some(ev) = asm.push(&mut psram, chunk).unwrap() {
                 finished = Some(ev);
                 break;
             }

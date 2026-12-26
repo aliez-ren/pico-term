@@ -38,6 +38,17 @@ use crate::ws_client::{NetError, WsClient, parse_ipv4_endpoint_with_default_port
 /// Maximum simultaneous Rex server connections kept alive in RP2350 SRAM.
 pub const MAX_CONCURRENT_SERVERS: usize = 5;
 
+/// Heap buffers for reads from the control and data WebSockets.
+const CTRL_READ_BUF: usize = 1024;
+const DATA_READ_BUF: usize = 2048;
+
+/// TCP receive buffer of connections that carry terminal output: the most that can arrive per
+/// round trip.
+const STREAM_TCP_RX_BUF: usize = 8 * 1024;
+
+/// Terminal output held in SRAM during an RPC while the app has not taken it yet.
+const MAX_PENDING_DATA: usize = 64 * 1024;
+
 /// Stable key identifying a server endpoint (preserved across alias edits & list reorders).
 pub fn profile_server_id(prof: &RexServerProfile) -> String {
     format!(
@@ -298,6 +309,8 @@ fn alloc_zeroed_box(len: usize) -> Result<Box<[u8]>, ()> {
 #[allow(async_fn_in_trait)]
 trait DataOpener {
     type Stream: Read + Write;
+    /// Whether unread terminal output also holds up the control stream.
+    const SHARES_TRANSPORT: bool;
     async fn open_data_ws(&mut self) -> Result<WsClient<Self::Stream>, NetError>;
     async fn close_data_ws(&mut self, ws: WsClient<Self::Stream>);
 }
@@ -308,6 +321,7 @@ struct SshDataOpener<'t, 'c, 'buf> {
 
 impl<'c, 'buf> DataOpener for SshDataOpener<'_, 'c, 'buf> {
     type Stream = ChanInOut<'c>;
+    const SHARES_TRANSPORT: bool = true;
 
     async fn open_data_ws(&mut self) -> Result<WsClient<Self::Stream>, NetError> {
         let io = self.tunnel.open_dial_stdio().await?;
@@ -317,6 +331,7 @@ impl<'c, 'buf> DataOpener for SshDataOpener<'_, 'c, 'buf> {
             DATA_PATH,
             DATA_SUBPROTOCOL,
             96 * 1024,
+            DATA_READ_BUF,
             (Instant::now().as_ticks() as u32) ^ 0x1357_9BDF,
         )
         .await
@@ -335,6 +350,7 @@ struct HeapTcpDataOpener {
 
 impl DataOpener for HeapTcpDataOpener {
     type Stream = OwnedTcpSocket;
+    const SHARES_TRANSPORT: bool = false;
 
     async fn open_data_ws(&mut self) -> Result<WsClient<Self::Stream>, NetError> {
         let mut owned = OwnedTcpSocket::try_new(self.stack)?;
@@ -345,6 +361,7 @@ impl DataOpener for HeapTcpDataOpener {
             DATA_PATH,
             DATA_SUBPROTOCOL,
             96 * 1024,
+            DATA_READ_BUF,
             (Instant::now().as_ticks() as u32) ^ 0x1357_9BDF,
         )
         .await
@@ -363,7 +380,7 @@ struct OwnedTcpSocket {
 
 impl OwnedTcpSocket {
     fn try_new(stack: Stack<'static>) -> Result<Self, NetError> {
-        let mut rx = alloc_zeroed_box(4096).map_err(|_| NetError::Io)?;
+        let mut rx = alloc_zeroed_box(STREAM_TCP_RX_BUF).map_err(|_| NetError::Io)?;
         let mut tx = alloc_zeroed_box(1024).map_err(|_| NetError::Io)?;
         let rx_slice: &'static mut [u8] =
             unsafe { core::slice::from_raw_parts_mut(rx.as_mut_ptr(), rx.len()) };
@@ -408,6 +425,32 @@ impl Write for OwnedTcpSocket {
     }
 }
 
+/// Moves queued terminal output to the app while it has room.
+fn flush_pending_data(slot: &ServerSlot, pending_data: &mut VecDeque<DataPoll>) {
+    while let Some(item) = pending_data.pop_front() {
+        if let Err(TrySendError::Full(item)) = slot.data_ch.try_send(item) {
+            pending_data.push_front(item);
+            return;
+        }
+    }
+}
+
+/// Waits until [`flush_pending_data`] can move something. Unlike `data_ch.send(item)`, dropping
+/// this future in a `select` loses nothing.
+async fn pending_data_can_move(slot: &ServerSlot, pending_data: &VecDeque<DataPoll>) {
+    if pending_data.is_empty() {
+        core::future::pending::<()>().await;
+    }
+    core::future::poll_fn(|cx| slot.data_ch.poll_ready_to_send(cx)).await
+}
+
+enum RpcError {
+    /// The server refused the request or did not answer in time.
+    Failed,
+    /// The control stream ended or lost bytes, so no later response can be read from it either.
+    ControlLost,
+}
+
 async fn exec_control_rpc<C: Read + Write, D: DataOpener>(
     ctrl_ws: &mut WsClient<C>,
     data_ws: &mut Option<WsClient<D::Stream>>,
@@ -416,24 +459,23 @@ async fn exec_control_rpc<C: Read + Write, D: DataOpener>(
     method: &str,
     payload: &Value,
     slot: &ServerSlot,
-) -> Result<Value, ()> {
+) -> Result<Value, RpcError> {
     let id = *next_id;
     *next_id += 1;
-    let (id_str, text) = encode_control_request(id, method, payload).map_err(|_| ())?;
-    ctrl_ws.send_text(&text).await.map_err(|_| ())?;
+    let (id_str, text) =
+        encode_control_request(id, method, payload).map_err(|_| RpcError::Failed)?;
+    ctrl_ws
+        .send_text(&text)
+        .await
+        .map_err(|_| RpcError::ControlLost)?;
 
     let deadline = Instant::now() + Duration::from_secs(12);
-    let mut queued_bytes: usize = pending_data
-        .iter()
-        .map(|p| match p {
-            DataPoll::Chunk(c) => c.len(),
-            _ => 0,
-        })
-        .sum();
-
     loop {
         loop {
-            match ctrl_ws.try_pop_message().map_err(|_| ())? {
+            match ctrl_ws
+                .try_pop_message()
+                .map_err(|_| RpcError::ControlLost)?
+            {
                 Some(WsMessage::Ping(p)) => ctrl_ws.send_pong(&p).await,
                 Some(WsMessage::Text(txt)) => match decode_control_incoming(&txt) {
                     Ok(ControlIncoming::Response {
@@ -443,7 +485,7 @@ async fn exec_control_rpc<C: Read + Write, D: DataOpener>(
                         ..
                     }) if resp_id == id_str => {
                         if error.is_some() {
-                            return Err(());
+                            return Err(RpcError::Failed);
                         }
                         return Ok(payload.unwrap_or(Value::Null));
                     }
@@ -452,7 +494,7 @@ async fn exec_control_rpc<C: Read + Write, D: DataOpener>(
                     }
                     _ => {}
                 },
-                Some(WsMessage::Close(_)) => return Err(()),
+                Some(WsMessage::Close(_)) => return Err(RpcError::ControlLost),
                 Some(_) => {}
                 None => break,
             }
@@ -460,52 +502,61 @@ async fn exec_control_rpc<C: Read + Write, D: DataOpener>(
 
         let now = Instant::now();
         if now >= deadline {
-            return Err(());
+            return Err(RpcError::Failed);
         }
-        let remaining = deadline - now;
 
-        if let Some(dws) = data_ws.as_mut() {
-            match with_timeout(
-                remaining,
-                select(
-                    ctrl_ws.read_raw_into_decoder(),
-                    dws.read_raw_into_decoder(),
-                ),
-            )
-            .await
-            {
-                Ok(Either::First(Ok(_))) => {}
-                Ok(Either::First(Err(_))) => return Err(()),
-                Ok(Either::Second(Ok(_))) => {
-                    while let Ok(Some(msg)) = dws.try_pop_stream_event() {
-                        match msg {
-                            WsMessage::Ping(p) => dws.send_pong(&p).await,
-                            WsMessage::Binary(chunk) => {
-                                if queued_bytes.saturating_add(chunk.len()) <= 64 * 1024 {
-                                    queued_bytes += chunk.len();
-                                    pending_data.push_back(DataPoll::Chunk(chunk));
-                                }
-                            }
-                            WsMessage::Close(_) => {
-                                pending_data.push_back(DataPoll::Closed);
-                                *data_ws = None;
-                                break;
-                            }
-                            _ => {}
+        // The app moves output from `data_ch` to PSRAM while it waits for this RPC, so
+        // `pending_data` stays short.
+        flush_pending_data(slot, pending_data);
+        let queued: usize = pending_data
+            .iter()
+            .map(|p| match p {
+                DataPoll::Chunk(c) => c.len(),
+                _ => 0,
+            })
+            .sum();
+        let full = queued >= MAX_PENDING_DATA;
+        let read_data = async {
+            match data_ws.as_mut() {
+                // Over SSH, output left unread would block the response as well.
+                Some(dws) if !full || D::SHARES_TRANSPORT => dws.read_raw_into_decoder().await,
+                _ => core::future::pending().await,
+            }
+        };
+        match with_timeout(
+            deadline - now,
+            select3(
+                ctrl_ws.read_raw_into_decoder(),
+                read_data,
+                pending_data_can_move(slot, pending_data),
+            ),
+        )
+        .await
+        {
+            Err(_) => return Err(RpcError::Failed),
+            Ok(Either3::First(Ok(_)) | Either3::Third(())) => {}
+            Ok(Either3::First(Err(_))) => return Err(RpcError::ControlLost),
+            Ok(Either3::Second(Ok(_))) => {
+                while let Some(dws) = data_ws.as_mut() {
+                    match dws.try_pop_stream_event() {
+                        Ok(Some(WsMessage::Ping(p))) => dws.send_pong(&p).await,
+                        // Dropping output garbles the screen, but beats a stuck connection.
+                        Ok(Some(WsMessage::Binary(chunk))) if !full => {
+                            pending_data.push_back(DataPoll::Chunk(chunk));
                         }
+                        Ok(Some(WsMessage::Close(_))) | Err(_) => {
+                            pending_data.push_back(DataPoll::Closed);
+                            *data_ws = None;
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) => break,
                     }
                 }
-                Ok(Either::Second(Err(_))) => {
-                    pending_data.push_back(DataPoll::Closed);
-                    *data_ws = None;
-                }
-                Err(_) => return Err(()),
             }
-        } else {
-            with_timeout(remaining, ctrl_ws.read_raw_into_decoder())
-                .await
-                .map_err(|_| ())?
-                .map_err(|_| ())?;
+            Ok(Either3::Second(Err(_))) => {
+                pending_data.push_back(DataPoll::Closed);
+                *data_ws = None;
+            }
         }
     }
 }
@@ -610,15 +661,7 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
 
     loop {
         // Flush already-decoded data chunks into `slot.data_ch` while room is available.
-        while let Some(front) = pending_data.front() {
-            let _ = front;
-            if let Some(item) = pending_data.pop_front() {
-                if let Err(TrySendError::Full(returned)) = slot.data_ch.try_send(item) {
-                    pending_data.push_front(returned);
-                    break;
-                }
-            }
-        }
+        flush_pending_data(slot, &mut pending_data);
 
         // Also pop any already-buffered stream events from `data_ws` if queue has room.
         if pending_data.is_empty()
@@ -655,11 +698,11 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
             DataFlushed,
         }
 
-        let step = if let Some(item) = pending_data.pop_front() {
+        let step = if !pending_data.is_empty() {
             match select3(
                 slot.cmd_ch.receive(),
                 ctrl_ws.read_raw_into_decoder(),
-                slot.data_ch.send(item),
+                pending_data_can_move(slot, &pending_data),
             )
             .await
             {
@@ -688,8 +731,18 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
 
         match step {
             Step::DataFlushed => {}
-            Step::CtrlRead(Ok(_)) => {
-                while let Ok(Some(msg)) = ctrl_ws.try_pop_message() {
+            Step::CtrlRead(Ok(_)) => loop {
+                {
+                    let msg = match ctrl_ws.try_pop_message() {
+                        Ok(Some(msg)) => msg,
+                        Ok(None) => break,
+                        Err(_) => {
+                            close_active_data(&mut data_ws, opener, &mut pending_data).await;
+                            return Err(SshFailReason::Detail(String::from(
+                                "Control stream damaged",
+                            )));
+                        }
+                    };
                     match msg {
                         WsMessage::Ping(p) => ctrl_ws.send_pong(&p).await,
                         WsMessage::Text(txt) => {
@@ -706,7 +759,7 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
                         _ => {}
                     }
                 }
-            }
+            },
             Step::CtrlRead(Err(_)) => {
                 close_active_data(&mut data_ws, opener, &mut pending_data).await;
                 return Err(SshFailReason::Detail(String::from("Control stream dropped")));
@@ -761,11 +814,11 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
                     slot,
                 )
                 .await;
-                let failed = res.is_err();
-                slot.rpc_resp.signal(res);
-                if failed {
-                    // Check if control connection died (vs RPC-level error)
-                    // Keep slot alive unless control_ws actually errors on next read.
+                let lost = matches!(res, Err(RpcError::ControlLost));
+                slot.rpc_resp.signal(res.map_err(|_| ()));
+                if lost {
+                    close_active_data(&mut data_ws, opener, &mut pending_data).await;
+                    return Err(SshFailReason::Detail(String::from("Control stream lost")));
                 }
             }
             Step::Cmd(WorkerCmd::OpenData { ticket }) => {
@@ -853,6 +906,7 @@ pub async fn server_worker_task(
                                 CONTROL_PATH,
                                 CONTROL_SUBPROTOCOL,
                                 64 * 1024,
+                                CTRL_READ_BUF,
                                 (Instant::now().as_ticks() as u32) ^ (slot_idx as u32 * 0x9E37),
                             );
                             match select(connect_fut, slot.cmd_ch.receive()).await {
@@ -890,7 +944,7 @@ pub async fn server_worker_task(
                 ))),
                 Ok(endpoint) => {
                     let bufs = (
-                        alloc_zeroed_box(4096),
+                        alloc_zeroed_box(STREAM_TCP_RX_BUF),
                         alloc_zeroed_box(1024),
                         alloc_zeroed_box(8192),
                         alloc_zeroed_box(1536),
@@ -926,6 +980,7 @@ pub async fn server_worker_task(
                                         CONTROL_PATH,
                                         CONTROL_SUBPROTOCOL,
                                         64 * 1024,
+                                        CTRL_READ_BUF,
                                         (Instant::now().as_ticks() as u32)
                                             ^ (slot_idx as u32 * 0x517C),
                                     )

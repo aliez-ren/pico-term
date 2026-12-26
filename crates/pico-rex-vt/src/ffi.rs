@@ -252,6 +252,14 @@ unsafe extern "C" {
         out: *mut c_void,
     ) -> GhosttyResult;
 
+    // Snapshot encoder
+    pub fn ghostty_snapshot_encode_buf(
+        terminal: GhosttyTerminal,
+        buf: *mut u8,
+        buf_len: usize,
+        out_written: *mut usize,
+    ) -> GhosttyResult;
+
     // Snapshot decoder
     pub fn ghostty_snapshot_decoder_new_buf(
         allocator: *const GhosttyAllocator,

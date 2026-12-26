@@ -40,20 +40,23 @@ use embassy_rp::i2c::I2c;
 use embassy_rp::peripherals::{DMA_CH0, I2C1, PIO0, PIO1};
 use embassy_rp::pio::{InterruptHandler as PioInterruptHandler, Pio};
 use embassy_rp::{bind_interrupts, dma};
-use embassy_time::{Duration, Instant, Timer, with_timeout};
+use embassy_futures::select::{Either, select};
+use embassy_time::{Duration, Instant, Timer, with_deadline, with_timeout};
 use embedded_alloc::LlffHeap as Heap;
 use panic_halt as _;
 use serde_json::Value;
 use static_cell::StaticCell;
 
-use pico_rex_core::app::{AppConfig, DataPoll, HalServerInfo, PicoRexApp, PlatformHal};
+use pico_rex_core::app::{
+    AppConfig, DataPoll, HalServerInfo, LIVE_DATA_PSRAM_AREA, PicoRexApp, PlatformHal,
+};
 use pico_rex_core::config::{PicoConfig, WifiAp};
 use pico_rex_core::ime::{
     BUILTIN_DICT_BYTES, DictSource, PinyinIme, PrdbDict, PsramCachedDict, SliceDictSource, UserDb,
 };
 use pico_rex_core::key::Key;
 use pico_rex_core::protocol::{RexNotification, ServerConnState};
-use pico_rex_core::psram::PsramStore;
+use pico_rex_core::psram::{PsramQueue, PsramStore};
 use pico_rex_core::renderer::StripRenderer;
 
 use crate::display::{PicoCalcDisplay, PicoCalcDisplayHw};
@@ -87,7 +90,7 @@ static HEAP: Heap = Heap::empty();
 const HEAP_SIZE: usize = 384 * 1024;
 static mut HEAP_MEM: [MaybeUninit<u8>; HEAP_SIZE] = [MaybeUninit::uninit(); HEAP_SIZE];
 
-/// Shared handle to PicoCalc's 8 MB PIO PSRAM (lower 3 MB snapshots, 1 MB scrollback, upper 4 MB IME cache).
+/// Shared handle to PicoCalc's 8 MB PIO PSRAM (see `pico_rex_core::app` for its layout).
 #[derive(Clone)]
 struct SharedPsram(Rc<RefCell<PioPsram<'static>>>);
 
@@ -344,12 +347,19 @@ impl<'a, 'b> PlatformHal for OfflineConfigHal<'a, 'b> {
     }
 }
 
+/// Room kept in the PSRAM queue for the next chunk, which is at most one WebSocket read.
+const LIVE_QUEUE_MIN_FREE: usize = 8 * 1024;
+
 /// Multi-server RP2350 Embassy HAL routing `PicoRexApp` across up to 5 live worker slots.
 struct MultiServerHal<'a, 'b> {
     hw: &'a mut HwCtx<'b>,
     stack: Stack<'static>,
     pool: &'static ServerPool,
     active_data_slot: Option<usize>,
+    /// Terminal output that arrived while the app was waiting for an RPC response.
+    live_queue: PsramQueue,
+    /// The data stream closed after what is in `live_queue`.
+    live_queue_closed: bool,
     link_down_since: Option<Instant>,
 }
 
@@ -453,9 +463,33 @@ impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
         {
             return Err(());
         }
-        with_timeout(Duration::from_secs(14), slot.rpc_resp.wait())
-            .await
-            .map_err(|_| ())?
+        let deadline = Instant::now() + Duration::from_secs(14);
+        loop {
+            // Keep the terminal's output flowing meanwhile: over SSH it shares the connection
+            // with the response, and the worker has little room for it.
+            let output = async {
+                match self.active_data_slot {
+                    Some(data_idx)
+                        if !self.live_queue_closed
+                            && self.live_queue.free(self.hw.psram) >= LIVE_QUEUE_MIN_FREE =>
+                    {
+                        self.pool.slots[data_idx].data_ch.receive().await
+                    }
+                    _ => core::future::pending().await,
+                }
+            };
+            match with_deadline(deadline, select(slot.rpc_resp.wait(), output))
+                .await
+                .map_err(|_| ())?
+            {
+                Either::First(res) => return res,
+                Either::Second(DataPoll::Chunk(bytes)) => {
+                    self.live_queue.push(self.hw.psram, &bytes);
+                }
+                Either::Second(DataPoll::Closed) => self.live_queue_closed = true,
+                Either::Second(DataPoll::None) => {}
+            }
+        }
     }
 
     async fn poll_control_events(&mut self) -> Vec<String> {
@@ -527,6 +561,8 @@ impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
     }
 
     async fn close_data_stream(&mut self) {
+        self.live_queue.clear();
+        self.live_queue_closed = false;
         if let Some(idx) = self.active_data_slot.take() {
             let slot = &self.pool.slots[idx];
             slot.close_data_done.reset();
@@ -544,6 +580,15 @@ impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
             }
             return Ok(DataPoll::None);
         };
+        if let Some(chunk) = self.live_queue.pop(self.hw.psram, 2048) {
+            self.hw.last_activity = Instant::now();
+            return Ok(DataPoll::Chunk(chunk));
+        }
+        if self.live_queue_closed {
+            self.live_queue_closed = false;
+            self.active_data_slot = None;
+            return Ok(DataPoll::Closed);
+        }
         let slot = &self.pool.slots[idx];
         if let Ok(item) = slot.data_ch.try_receive() {
             if matches!(item, DataPoll::Closed) {
@@ -1125,6 +1170,8 @@ async fn main(spawner: Spawner) {
             stack,
             pool,
             active_data_slot: None,
+            live_queue: PsramQueue::new(LIVE_DATA_PSRAM_AREA),
+            live_queue_closed: false,
             link_down_since: None,
         };
 

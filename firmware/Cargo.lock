@@ -2060,7 +2060,6 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "sunset"
 version = "0.6.0"
-source = "git+https://github.com/mkj/sunset?rev=a1e07b5f17852c67c3682232be151611677021df#a1e07b5f17852c67c3682232be151611677021df"
 dependencies = [
  "aes",
  "ascii",
@@ -2088,7 +2087,6 @@ dependencies = [
 [[package]]
 name = "sunset-async"
 version = "0.6.0"
-source = "git+https://github.com/mkj/sunset?rev=a1e07b5f17852c67c3682232be151611677021df#a1e07b5f17852c67c3682232be151611677021df"
 dependencies = [
  "embassy-futures",
  "embassy-sync",
@@ -2101,7 +2099,6 @@ dependencies = [
 [[package]]
 name = "sunset-sshwire-derive"
 version = "0.3.0"
-source = "git+https://github.com/mkj/sunset?rev=a1e07b5f17852c67c3682232be151611677021df#a1e07b5f17852c67c3682232be151611677021df"
 dependencies = [
  "virtue",
 ]

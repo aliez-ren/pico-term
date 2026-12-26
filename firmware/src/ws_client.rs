@@ -2,6 +2,7 @@
 //! stream (either a raw `embassy-net` `TcpSocket` or an encrypted `sunset` SSH
 //! exec channel running `rex __internal dial-stdio`).
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use embassy_net::tcp::TcpSocket;
 use embassy_net::{IpAddress, IpEndpoint, Ipv4Address};
@@ -66,6 +67,7 @@ pub fn parse_ipv4_endpoint_with_default_port(
 pub struct WsClient<S> {
     stream: S,
     decoder: WsDecoder,
+    read_buf: Box<[u8]>,
     mask_state: u32,
 }
 
@@ -77,6 +79,7 @@ impl<'a> WsClient<TcpSocket<'a>> {
         path: &str,
         subprotocol: &str,
         max_frame_bytes: usize,
+        read_buf_bytes: usize,
         seed: u32,
     ) -> Result<Self, NetError> {
         sock.set_keep_alive(Some(Duration::from_secs(15)));
@@ -86,7 +89,16 @@ impl<'a> WsClient<TcpSocket<'a>> {
             .await
             .map_err(|_| NetError::ConnectTimeout)?
             .map_err(|_| NetError::Connect)?;
-        Self::connect_stream(sock, host_header, path, subprotocol, max_frame_bytes, seed).await
+        Self::connect_stream(
+            sock,
+            host_header,
+            path,
+            subprotocol,
+            max_frame_bytes,
+            read_buf_bytes,
+            seed,
+        )
+        .await
     }
 }
 
@@ -97,6 +109,7 @@ impl<S: Read + Write> WsClient<S> {
         path: &str,
         subprotocol: &str,
         max_frame_bytes: usize,
+        read_buf_bytes: usize,
         seed: u32,
     ) -> Result<Self, NetError> {
         let mut nonce = [0u8; 16];
@@ -149,9 +162,16 @@ impl<S: Read + Write> WsClient<S> {
                 .map_err(|_| NetError::Protocol)?;
         }
 
+        let mut read_buf = Vec::new();
+        read_buf
+            .try_reserve_exact(read_buf_bytes)
+            .map_err(|_| NetError::Io)?;
+        read_buf.resize(read_buf_bytes, 0);
+
         Ok(Self {
             stream,
             decoder,
+            read_buf: read_buf.into_boxed_slice(),
             mask_state: st,
         })
     }
@@ -171,13 +191,16 @@ impl<S: Read + Write> WsClient<S> {
     }
 
     pub async fn read_raw_into_decoder(&mut self) -> Result<usize, NetError> {
-        let mut tmp = [0u8; 512];
-        let n = self.stream.read(&mut tmp).await.map_err(|_| NetError::Io)?;
+        let n = self
+            .stream
+            .read(&mut self.read_buf)
+            .await
+            .map_err(|_| NetError::Io)?;
         if n == 0 {
             return Err(NetError::Io);
         }
         self.decoder
-            .try_push_bytes(&tmp[..n])
+            .try_push_bytes(&self.read_buf[..n])
             .map_err(|_| NetError::Protocol)?;
         Ok(n)
     }

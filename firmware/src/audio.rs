@@ -34,9 +34,9 @@ pub fn trigger_notify() {
 }
 
 /// RP2350 `clk_sys` = 150 MHz with PWM divider = 16 -> 9.375 MHz tick clock:
-/// - A5 (880.0 Hz):  top = 10_653
-/// - C6 (1046.5 Hz): top = 8_957
-/// - E6 (1318.5 Hz): top = 7_109
+/// - A5 (880.0 Hz):  top = `10_653`
+/// - C6 (1046.5 Hz): top = `8_957`
+/// - E6 (1318.5 Hz): top = `7_109`
 const PWM_DIVIDER: u16 = 16;
 const TOP_A5: u16 = 10_653;
 const TOP_C6: u16 = 8_957;

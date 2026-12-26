@@ -64,11 +64,10 @@ pub(crate) async fn fetch_sessions<H: PlatformHal>(
             },
         )
         .await
+            && let Some(mut node) = parse_session_view(&view)
         {
-            if let Some(mut node) = parse_session_view(&view) {
-                enrich_session_titles(hal, server_id, &mut node).await;
-                nodes.push(node);
-            }
+            enrich_session_titles(hal, server_id, &mut node).await;
+            nodes.push(node);
         }
     }
     Ok(nodes)
@@ -256,7 +255,11 @@ pub(crate) async fn switch_app_themes<H: PlatformHal>(
             },
             timeout_ms: 1500,
         };
-        switched += rpc(hal, server_id, "client.perform", &payload).await.is_ok() as usize;
+        switched += usize::from(
+            rpc(hal, server_id, "client.perform", &payload)
+                .await
+                .is_ok(),
+        );
     }
     switched
 }
@@ -297,10 +300,9 @@ pub(crate) async fn open_scrollback<H: PlatformHal>(
         },
     )
     .await
+        && is_alternate_screen(&modes)
     {
-        if is_alternate_screen(&modes) {
-            return Ok(None);
-        }
+        return Ok(None);
     }
     if hal.psram_mut().capacity()
         < SCROLLBACK_PSRAM_BASE + SCROLLBACK_PSRAM_CAP + SCROLLBACK_INDEX_BYTES

@@ -11,8 +11,7 @@ use pico_rex_vt::{CursorShape, Rgb, Terminal, VtError};
 use crate::config::{
     SRV_ACTION_NEW, SRV_ACTION_SAVE_CONNECT, SRV_ACTION_TAILSCALE, SRV_FIELD_KIND,
     SRV_FIELD_LABELS, SRV_LIST_START, ServerConfigState, ThemeMode, WIFI_ACTION_SAVE,
-    WIFI_ACTION_SCAN, WIFI_AP_LIST_START,
-    WIFI_FIELD_LABELS, WIFI_FIELD_PASS, WifiConfigState,
+    WIFI_ACTION_SCAN, WIFI_AP_LIST_START, WIFI_FIELD_LABELS, WifiConfigState,
 };
 use crate::font::{
     FONT_CELL_W, FONT_KERN_MIN_ADV, FONT_LINE_H, FONT_MIN_SPACE_ADV, FONT_SPACE_ADV,
@@ -155,7 +154,7 @@ impl UiPalette {
 
 #[inline]
 fn is_light_rgb(c: Rgb) -> bool {
-    let luma = (c.r as u16) * 3 + (c.g as u16) * 6 + (c.b as u16);
+    let luma = u16::from(c.r) * 3 + u16::from(c.g) * 6 + u16::from(c.b);
     luma >= 1280
 }
 
@@ -174,6 +173,7 @@ impl Default for StripRenderer {
 }
 
 impl StripRenderer {
+    #[must_use]
     pub const fn new() -> Self {
         Self {
             buf: [0u16; SCREEN_W * LINE_H],
@@ -186,6 +186,7 @@ impl StripRenderer {
         self.theme = theme;
     }
 
+    #[must_use]
     pub const fn theme(&self) -> ThemeMode {
         self.theme
     }
@@ -270,13 +271,12 @@ impl StripRenderer {
             return;
         }
         let bit_w = max_w.min(16);
-        for row in 0..LINE_H {
+        for (row, &bits) in rows.iter().enumerate() {
             let base = row * SCREEN_W + px;
             if underline && row == LINE_H - 1 {
                 self.buf[base..base + max_w].fill(fg);
                 continue;
             }
-            let bits = rows[row];
             if bits == 0 {
                 self.buf[base..base + max_w].fill(bg);
                 continue;
@@ -706,7 +706,10 @@ impl StripRenderer {
 
         for y in 0..max_rows {
             let cursor_look = if cursor.visible && cursor.y == y {
-                1 << 63 | (cursor.shape as u64) << 32 | (cursor_color as u64) << 16 | cursor.x as u64
+                1 << 63
+                    | (cursor.shape as u64) << 32
+                    | u64::from(cursor_color) << 16
+                    | u64::from(cursor.x)
             } else {
                 0
             };
@@ -872,14 +875,14 @@ impl StripRenderer {
                 let gap_len = j - i;
 
                 // Render cursor if it sits inside this blank run
-                for k in i..j {
-                    if cells[k].is_cursor {
-                        let cx = if k == i && gap_len == 1 && cells[k].col > 0 {
+                for cell in &cells[i..j] {
+                    if cell.is_cursor {
+                        let cx = if gap_len == 1 && cell.col > 0 {
                             pen_x.min(max_x)
                         } else {
-                            (TERM_ORIGIN_X + (cells[k].col as usize) * CELL_W).min(max_x)
+                            (TERM_ORIGIN_X + (cell.col as usize) * CELL_W).min(max_x)
                         };
-                        let cw = if gap_len == 1 && cells[k].col > 0 {
+                        let cw = if gap_len == 1 && cell.col > 0 {
                             FONT_SPACE_ADV as usize
                         } else {
                             CELL_W
@@ -920,11 +923,10 @@ impl StripRenderer {
             let seg_start = i;
             let mut seg_end = i + 1;
             while seg_end < cells.len() {
-                if is_plain_text(&cells[seg_end]) {
-                    seg_end += 1;
-                } else if is_blank_space(&cells[seg_end])
-                    && seg_end + 1 < cells.len()
-                    && is_plain_text(&cells[seg_end + 1])
+                if is_plain_text(&cells[seg_end])
+                    || (is_blank_space(&cells[seg_end])
+                        && seg_end + 1 < cells.len()
+                        && is_plain_text(&cells[seg_end + 1]))
                 {
                     seg_end += 1;
                 } else {
@@ -1080,6 +1082,7 @@ impl StripRenderer {
 const MAX_ROW_CELLS: usize = 80;
 
 #[derive(Clone, Copy)]
+#[expect(clippy::struct_excessive_bools, reason = "independent text attributes")]
 struct RowCell {
     col: u16,
     ch: char,
@@ -1131,6 +1134,7 @@ fn push_blanks(
 
 /// Active ANSI SGR style tracked while rendering `format: "vt"` scrollback lines.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools, reason = "independent text attributes")]
 struct AnsiStyle {
     fg: Option<Rgb>,
     bg: Option<Rgb>,
@@ -1202,7 +1206,7 @@ fn apply_sgr_params(style: &mut AnsiStyle, params_str: &str, light_theme: bool) 
     // Parse semicolon/colon-separated numeric tokens into a small fixed stack buffer.
     let mut nums = [0u16; 16];
     let mut count = 0usize;
-    for tok in params_str.split(|c| c == ';' || c == ':') {
+    for tok in params_str.split([';', ':']) {
         if count >= nums.len() {
             break;
         }
@@ -1279,10 +1283,11 @@ fn advance_ansi_style(line: &str, style: &mut AnsiStyle, light_theme: bool) {
                     while j < bytes.len() && !(0x40..=0x7E).contains(&bytes[j]) {
                         j += 1;
                     }
-                    if j < bytes.len() && bytes[j] == b'm' {
-                        if let Ok(params) = core::str::from_utf8(&bytes[start..j]) {
-                            apply_sgr_params(style, params, light_theme);
-                        }
+                    if j < bytes.len()
+                        && bytes[j] == b'm'
+                        && let Ok(params) = core::str::from_utf8(&bytes[start..j])
+                    {
+                        apply_sgr_params(style, params, light_theme);
                     }
                     i = (j + 1).min(bytes.len());
                     continue;
@@ -1317,6 +1322,7 @@ impl StripRenderer {
     /// Renders a read-only colored scrollback viewport read from PSRAM (`format: "vt"`),
     /// preserving ANSI 16/256/TrueColor SGR styles, box/block graphics, and dynamic text
     /// alignment, with a 2px right-edge scrollbar thumb.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_scrollback<D: DisplaySink>(
         &mut self,
         sink: &mut D,
@@ -1493,7 +1499,7 @@ impl StripRenderer {
     /// Renders the Wi-Fi configuration page (`W`):
     /// Row 0 header, Row 1 Wi-Fi status, Row 2 divider,
     /// Rows 3..4 SSID/Pass, Rows 5..6 Save/Scan, Row 7 feedback, Row 8 AP header,
-    /// Rows 9..(SCREEN_ROWS - 1) scrollable scanned Wi-Fi APs, last row bottom status bar.
+    /// Rows `9..(SCREEN_ROWS - 1)` scrollable scanned Wi-Fi APs, last row bottom status bar.
     pub fn draw_wifi_config<D: DisplaySink>(
         &mut self,
         sink: &mut D,
@@ -1538,7 +1544,7 @@ impl StripRenderer {
         // Rows 3..4: Wi-Fi SSID & Password
         let colon_x = if LINE_H >= 10 { 80 } else { 74 };
         let val_x = colon_x + 8;
-        for idx in 0..=WIFI_FIELD_PASS {
+        for (idx, label) in WIFI_FIELD_LABELS.iter().enumerate() {
             let y = ((3 + idx) * LINE_H) as u16;
             let is_sel = state.selected == idx;
             let is_edit = is_sel && state.editing;
@@ -1555,7 +1561,7 @@ impl StripRenderer {
 
             let marker = if is_edit { "*" } else if is_sel { ">" } else { " " };
             self.draw_ui_str(marker, 2, 12, lfg, rbg);
-            self.draw_ui_str(WIFI_FIELD_LABELS[idx], 10, colon_x, lfg, rbg);
+            self.draw_ui_str(label, 10, colon_x, lfg, rbg);
             self.draw_ui_str(":", colon_x, val_x - 2, lfg, rbg);
 
             let raw = state.field_value(idx);
@@ -1669,7 +1675,7 @@ impl StripRenderer {
     /// Renders the Rex Server Connection & Alias page (`C`):
     /// Row 0 header, Row 1 active server, Row 2 divider,
     /// Rows 3..7 Alias/Host/SSH User/SSH Pass/Server, Rows 8..10 Save/New/Tailscale, Row 11 feedback,
-    /// Row 12 Saved Servers header, Rows 13..(SCREEN_ROWS - 1) saved servers, last row bottom bar.
+    /// Row 12 Saved Servers header, Rows `13..(SCREEN_ROWS - 1)` saved servers, last row bottom bar.
     pub fn draw_server_config<D: DisplaySink>(
         &mut self,
         sink: &mut D,
@@ -1719,7 +1725,7 @@ impl StripRenderer {
         // Rows 3..7: Alias, Host, SSH User, SSH Pass, Server
         let colon_x = if LINE_H >= 10 { 80 } else { 74 };
         let val_x = colon_x + 8;
-        for idx in 0..=SRV_FIELD_KIND {
+        for (idx, label) in SRV_FIELD_LABELS.iter().enumerate() {
             let y = ((3 + idx) * LINE_H) as u16;
             let is_sel = state.selected == idx;
             let is_edit = is_sel && state.editing;
@@ -1736,7 +1742,7 @@ impl StripRenderer {
 
             let marker = if is_edit { "*" } else if is_sel { ">" } else { " " };
             self.draw_ui_str(marker, 2, 12, lfg, rbg);
-            self.draw_ui_str(SRV_FIELD_LABELS[idx], 10, colon_x, lfg, rbg);
+            self.draw_ui_str(label, 10, colon_x, lfg, rbg);
             self.draw_ui_str(":", colon_x, val_x - 2, lfg, rbg);
 
             let raw = state.field_value(idx);
@@ -1884,7 +1890,7 @@ impl StripRenderer {
 
     /// Renders the Tailscale page: either the QR code to log in with, or
     /// Row 0 header, Row 1 status, Row 2 divider, Rows 3..5 actions, Row 6 what went wrong,
-    /// Row 7 device list header, Rows 8..(SCREEN_ROWS - 1) devices, last row bottom bar.
+    /// Row 7 device list header, Rows `8..(SCREEN_ROWS - 1)` devices, last row bottom bar.
     pub fn draw_tailscale<D: DisplaySink>(
         &mut self,
         sink: &mut D,
@@ -2109,7 +2115,7 @@ pub mod tests {
             assert_eq!(ime.handle_key(Key::Char(c)), ImeAction::Consumed);
         }
         let view = ime.bar_view().expect("IME bar view");
-        assert!(!view.candidates.is_empty());
+        assert_ne!(view.candidates.len(), 0);
 
         let mut renderer = StripRenderer::new();
         let mut sink = BarSink {
@@ -2154,7 +2160,7 @@ pub mod tests {
         ] {
             assert!(draw(moves) == draw(spaces), "{moves:?} looks different from {spaces:?}");
         }
-        assert!(draw("\x1b[6Cfn") != draw("fn"));
+        assert_ne!(draw("\x1b[6Cfn"), draw("fn"));
     }
 
     fn right_aligned_segment_pulls_into_blank_gap_without_clipping() {

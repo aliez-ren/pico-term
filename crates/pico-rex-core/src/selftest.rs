@@ -21,12 +21,14 @@ pub const TESTS: &[&[Test]] = &[
 ];
 
 /// Tests that need more of the board than its processor.
-pub const BOARD_TESTS: &[&[Test<fn(&Board)>]] = &[
+pub const BOARD_TESTS: &[&[BoardTest]] = &[
     crate::psram::tests::BOARD_TESTS,
     crate::ime::tests::BOARD_TESTS,
     crate::snapshot_stream::tests::BOARD_TESTS,
     crate::app::tests::BOARD_TESTS,
 ];
+
+pub type BoardTest = Test<fn(&Board)>;
 
 pub struct Board {
     pub psram: Rc<RefCell<dyn PsramStore>>,
@@ -37,6 +39,10 @@ pub struct Board {
 
 impl Board {
     /// The first `capacity` bytes of the PSRAM.
+    ///
+    /// # Panics
+    /// If the PSRAM is smaller or missing.
+    #[must_use]
     pub fn psram(&self, capacity: usize) -> BoardPsram {
         assert!(capacity <= self.psram.borrow().capacity(), "PSRAM not found");
         BoardPsram {

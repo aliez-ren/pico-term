@@ -89,5 +89,5 @@ static VTABLE: GhosttyAllocatorVtable = GhosttyAllocatorVtable {
 /// Global `GhosttyAllocator` backed by Rust's `#[global_allocator]`.
 pub static RUST_ALLOCATOR: GhosttyAllocator = GhosttyAllocator {
     ctx: ptr::null_mut(),
-    vtable: &VTABLE,
+    vtable: &raw const VTABLE,
 };

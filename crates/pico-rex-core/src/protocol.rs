@@ -113,6 +113,8 @@ pub enum ControlIncoming {
 }
 
 /// Encodes the initial `rex.control.v1` HELLO frame.
+#[expect(clippy::missing_panics_doc, reason = "strings and numbers always serialize")]
+#[must_use]
 pub fn encode_control_hello(
     platform: &str,
     label: Option<&str>,
@@ -203,6 +205,7 @@ pub struct SessionCreatePayload<'a> {
     pub initial_windows: [InitialWindowSpec<'a>; 1],
 }
 
+#[must_use]
 pub fn session_create_shell_payload() -> SessionCreatePayload<'static> {
     SessionCreatePayload {
         initial_windows: [InitialWindowSpec {
@@ -273,6 +276,7 @@ pub struct TerminalSetThemeArgs {
 }
 
 impl TerminalSetThemeArgs {
+    #[must_use]
     pub const fn for_mode(mode: ThemeMode) -> Self {
         match mode {
             ThemeMode::Dark => Self {
@@ -368,6 +372,7 @@ fn truncate_summary(s: &str, max_chars: usize) -> String {
 
 /// What to tell the user about a program that reported its status with OSC 7501. Nothing unless
 /// it is done or needs them.
+#[must_use]
 pub fn status_summary(state: &str, kind: &str, title: &str, msg: &str) -> Option<String> {
     if !matches!(state, "done" | "blocked" | "error") {
         return None;
@@ -379,7 +384,6 @@ pub fn status_summary(state: &str, kind: &str, title: &str, msg: &str) -> Option
         truncate_summary(title, 40)
     } else {
         String::from(match (state, kind) {
-            ("done", _) => "Done",
             ("blocked", "permission") => "Permission",
             ("blocked", "question") => "Question",
             ("blocked", "auth") => "Auth",
@@ -393,6 +397,7 @@ pub fn status_summary(state: &str, kind: &str, title: &str, msg: &str) -> Option
 /// Parses a `rex.control.v1` `ControlIncoming::Event.payload` for terminal completion /
 /// attention notifications (`desktop_notification` or `program_status_changed` with
 /// state `done`, `blocked`, or `error`).
+#[must_use]
 pub fn parse_rex_notification(server_id: &str, event_payload: &Value) -> Option<RexNotification> {
     let ev_type = event_payload.get("type").and_then(|v| v.as_str())?;
     let (session_id, block_ev) = if ev_type == "session_event" {
@@ -455,6 +460,7 @@ pub fn parse_rex_notification(server_id: &str, event_payload: &Value) -> Option<
 
 /// Extracts connected non-`pico-rex` Rex app client IDs from a `client.list` response
 /// so appearance changes (`client.appearance.switch_mode`) can be synced to desktop/mobile Rex apps.
+#[must_use]
 pub fn parse_other_app_client_ids(val: &Value) -> Vec<String> {
     let mut out = Vec::new();
     let Some(arr) = val.get("clients").and_then(|v| v.as_array()) else {
@@ -521,7 +527,7 @@ pub fn parse_terminal_title_resp(val: &Value, meta: &mut TerminalBlockMeta) {
     meta.title_owner_pid = val
         .get("owner")
         .and_then(|o| o.get("pid"))
-        .and_then(|p| p.as_u64())
+        .and_then(serde_json::Value::as_u64)
         .map(|p| p as u32);
 }
 
@@ -531,7 +537,10 @@ pub fn parse_terminal_process_resp(val: &Value, meta: &mut TerminalBlockMeta) {
         if let Some(name) = fg.get("name").and_then(|v| v.as_str()) {
             meta.fg_name = name.trim().to_string();
         }
-        meta.fg_pid = fg.get("pid").and_then(|p| p.as_u64()).map(|p| p as u32);
+        meta.fg_pid = fg
+            .get("pid")
+            .and_then(serde_json::Value::as_u64)
+            .map(|p| p as u32);
         if let Some(cwd) = fg.get("cwd").and_then(|v| v.as_str()) {
             meta.cwd = shorten_home(cwd, home);
         }
@@ -554,15 +563,17 @@ fn shorten_home(path: &str, home: &str) -> String {
 /// Returns true if `window.label` is Rex's auto-generated placeholder `"Window <id_suffix>"`.
 fn is_default_window_label(window_id: &str, label: &str) -> bool {
     let raw = window_id.rsplit(':').next().unwrap_or(window_id);
-    if let Some(rest) = label.strip_prefix("Window ") {
-        if rest.len() == 8 && raw.ends_with(rest) {
-            return true;
-        }
+    if let Some(rest) = label.strip_prefix("Window ")
+        && rest.len() == 8
+        && raw.ends_with(rest)
+    {
+        return true;
     }
     label.is_empty() || label == window_id
 }
 
 /// Formats a human-friendly pane title from its Rex block label + live OSC title + foreground process.
+#[must_use]
 pub fn format_pane_display_title(raw_label: &str, meta: &TerminalBlockMeta) -> String {
     let custom_label = !raw_label.is_empty() && raw_label != "shell";
     if custom_label {
@@ -601,10 +612,10 @@ pub fn format_pane_display_title(raw_label: &str, meta: &TerminalBlockMeta) -> S
     if !meta.cwd.is_empty() {
         return meta.cwd.clone();
     }
-    if !raw_label.is_empty() {
-        raw_label.to_string()
-    } else {
+    if raw_label.is_empty() {
         String::from("shell")
+    } else {
+        raw_label.to_string()
     }
 }
 
@@ -635,6 +646,7 @@ pub fn refresh_window_titles(session: &mut SessionNode) {
 
 /// Returns true if `com.superlogical.terminal.modes` reports the alternate screen
 /// (e.g. `vim`, `less`, `htop`, full-screen TUI apps).
+#[must_use]
 pub fn is_alternate_screen(modes_resp: &Value) -> bool {
     modes_resp
         .get("screen")
@@ -846,6 +858,7 @@ impl SessionNode {
 }
 
 impl WindowNode {
+    #[must_use]
     pub fn pane_count(&self) -> usize {
         self.layers
             .iter()
@@ -884,11 +897,7 @@ fn parse_layout_tree(value: &Value) -> Option<LayoutTree> {
             .and_then(|v| v.as_str())
             .unwrap_or("split")
             .to_string();
-        let horizontal = split
-            .get("direction")
-            .and_then(|v| v.as_str())
-            .map(|d| d != "vertical")
-            .unwrap_or(true);
+        let horizontal = split.get("direction").and_then(|v| v.as_str()) != Some("vertical");
         let before = parse_layout_tree(split.get("before")?)?;
         let after = parse_layout_tree(split.get("after")?)?;
         return Some(LayoutTree::Split {
@@ -940,8 +949,7 @@ pub fn parse_session_view(value: &Value) -> Option<SessionNode> {
                     let layer_id = layer
                         .get("layer_id")
                         .and_then(|v| v.as_str())
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| format!("{window_id}:layer:{li}"));
+                        .map_or_else(|| format!("{window_id}:layer:{li}"), ToString::to_string);
                     let kind = layer
                         .get("kind")
                         .and_then(|v| v.as_str())
@@ -1085,6 +1093,7 @@ fn push_block_row(
 }
 
 /// Collects all terminal panes across `sessions` for one server in deterministic tree order.
+#[must_use]
 pub fn collect_ordered_panes(server_id: &str, sessions: &[SessionNode]) -> Vec<PaneEntry> {
     fn walk_layout(
         out: &mut Vec<PaneEntry>,
@@ -1152,6 +1161,7 @@ pub fn collect_ordered_panes(server_id: &str, sessions: &[SessionNode]) -> Vec<P
 
 /// Collects all terminal panes across ALL connected servers in deterministic tree order
 /// (matching the dynamic cross-server `F2..=F10` hotkey assignment: slot `i` -> `F(i + 2)`).
+#[must_use]
 pub fn collect_ordered_panes_multi(servers: &[ServerNode]) -> Vec<PaneEntry> {
     let mut out = Vec::new();
     for srv in servers {
@@ -1264,6 +1274,7 @@ fn walk_layout_rows(
 /// Builds the flat visible tree rows for the multi-server hierarchical
 /// `Server -> Session -> Tab/Window -> Layer/Split -> Block/Pane` picker.
 /// All connected servers can be expanded simultaneously.
+#[must_use]
 pub fn build_picker_rows(servers: &[ServerNode], collapsed_ids: &[String]) -> Vec<PickerRow> {
     let ordered_pane_ids: Vec<String> = collect_ordered_panes_multi(servers)
         .into_iter()
@@ -1507,6 +1518,7 @@ fn layout_contains_block(node: &LayoutTree, block_id: &str) -> bool {
 
 /// Finds the best initial row to select in the tree picker:
 /// first focused terminal pane -> first terminal pane -> `+ New Shell Session` -> row 0.
+#[must_use]
 pub fn default_picker_selection(rows: &[PickerRow]) -> usize {
     if let Some(i) = rows
         .iter()
@@ -1546,6 +1558,7 @@ impl Default for TreePickerState {
 }
 
 impl TreePickerState {
+    #[must_use]
     pub fn new() -> Self {
         Self {
             servers: Vec::new(),
@@ -1568,8 +1581,7 @@ impl TreePickerState {
             let sessions = if state == ServerConnState::Connected {
                 old.iter()
                     .find(|s| s.server_id == server_id)
-                    .map(|s| s.sessions.clone())
-                    .unwrap_or_default()
+                    .map_or_default(|s| s.sessions.clone())
             } else {
                 Vec::new()
             };
@@ -1605,6 +1617,7 @@ impl TreePickerState {
         }
     }
 
+    #[must_use]
     pub fn total_sessions(&self) -> usize {
         self.servers
             .iter()
@@ -1613,10 +1626,12 @@ impl TreePickerState {
             .sum()
     }
 
+    #[must_use]
     pub fn total_panes(&self) -> usize {
         self.ordered_panes.len()
     }
 
+    #[must_use]
     pub fn connected_server_count(&self) -> usize {
         self.servers
             .iter()
@@ -1625,6 +1640,7 @@ impl TreePickerState {
     }
 
     /// Returns the `server_id` owning the currently selected row (or first connected server).
+    #[must_use]
     pub fn selected_server_id(&self) -> Option<&str> {
         let mut idx = self.selected;
         while let Some(row) = self.rows.get(idx) {
@@ -1649,6 +1665,7 @@ impl TreePickerState {
     }
 
     /// Resolves dynamic hotkey `F2..=F10` (`f_num` in `2..=10`) across ALL connected servers.
+    #[must_use]
     pub fn pane_for_hotkey(&self, f_num: u8) -> Option<PaneEntry> {
         if !(2..=10).contains(&f_num) {
             return None;
@@ -1657,6 +1674,7 @@ impl TreePickerState {
     }
 
     /// Returns the display title of a known terminal pane, if present in the tree.
+    #[must_use]
     pub fn pane_title(&self, server_id: &str, block_id: &str) -> Option<&str> {
         self.ordered_panes
             .iter()
@@ -1664,11 +1682,13 @@ impl TreePickerState {
             .map(|p| p.title.as_str())
     }
 
+    #[must_use]
     pub fn has_pane(&self, server_id: &str, block_id: &str) -> bool {
         self.pane_title(server_id, block_id).is_some()
     }
 
     /// Returns the dynamic hotkey number (`2..=10`) for a given `(server_id, block_id)`.
+    #[must_use]
     pub fn hotkey_for_pane(&self, server_id: &str, block_id: &str) -> Option<u8> {
         let idx = self
             .ordered_panes
@@ -1681,6 +1701,7 @@ impl TreePickerState {
         }
     }
 
+    #[must_use]
     pub fn pane_row_id(server_id: &str, block_id: &str) -> String {
         scoped_row_id(server_id, block_id)
     }
@@ -1691,11 +1712,11 @@ impl TreePickerState {
             .or_else(|| self.rows.get(self.selected).map(|r| r.id.clone()));
         self.ordered_panes = collect_ordered_panes_multi(&self.servers);
         self.rows = build_picker_rows(&self.servers, &self.collapsed_ids);
-        if let Some(id) = prev_id {
-            if let Some(idx) = self.rows.iter().position(|r| r.id == id) {
-                self.selected = idx;
-                return;
-            }
+        if let Some(id) = prev_id
+            && let Some(idx) = self.rows.iter().position(|r| r.id == id)
+        {
+            self.selected = idx;
+            return;
         }
         self.selected = default_picker_selection(&self.rows);
     }
@@ -1772,12 +1793,14 @@ impl TreePickerState {
         true
     }
 
+    #[must_use]
     pub fn selected_row(&self) -> Option<&PickerRow> {
         self.rows.get(self.selected)
     }
 }
 
 /// Parses `session.list` response (`{"sessions": [...]}`) into session summaries.
+#[must_use]
 pub fn parse_session_list(value: &Value) -> Vec<SessionSummary> {
     let mut sessions = Vec::new();
     if let Some(arr) = value.get("sessions").and_then(|v| v.as_array()) {
@@ -1797,6 +1820,7 @@ pub fn parse_session_list(value: &Value) -> Vec<SessionSummary> {
 }
 
 /// Parses `session.bootstrap` response into session summaries and initial terminal panes.
+#[must_use]
 pub fn parse_bootstrap_response(value: &Value) -> (Vec<SessionSummary>, Vec<PaneEntry>) {
     let mut sessions = Vec::new();
     if let Some(arr) = value
@@ -1926,6 +1950,7 @@ pub fn encode_data_hello(ticket_b64url: &str) -> Result<[u8; 17], ProtocolError>
 }
 
 /// Encodes the 25-byte `/api/data` RESUME frame (`[0x02, token[16], offset: u64le]`).
+#[must_use]
 pub fn encode_data_resume(token: &[u8; 16], offset: u64) -> [u8; 25] {
     let mut out = [0u8; 25];
     out[0] = 0x02;

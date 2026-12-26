@@ -13,6 +13,7 @@ use crate::config::{SRV_FIELD_USER, RexServerProfile, ServerConfigState};
 use crate::key::Key;
 
 /// Whether Tailscale gives out this address (100.64.0.0/10).
+#[must_use]
 pub fn is_tailscale_address(address: Ipv4Addr) -> bool {
     let [a, b, ..] = address.octets();
     a == 100 && b & 0xC0 == 64
@@ -85,6 +86,7 @@ pub struct TailscalePage {
 }
 
 impl TailscalePage {
+    #[must_use]
     pub fn new(back: ServerConfigState) -> Self {
         Self {
             back,
@@ -108,10 +110,12 @@ impl TailscalePage {
         self.selected = self.selected.min(self.total_items() - 1);
     }
 
+    #[must_use]
     pub fn is_on(&self) -> bool {
         self.back.cfg.tailscale
     }
 
+    #[must_use]
     pub fn total_items(&self) -> usize {
         if self.is_on() {
             TS_LIST_START + self.view.devices.len()
@@ -172,6 +176,7 @@ impl TailscalePage {
 
 impl RexServerProfile {
     /// The address of a host that is reached through Tailscale.
+    #[must_use]
     pub fn tailscale_address(&self) -> Option<Ipv4Addr> {
         let host = self.ws_addr().unwrap_or(self.host.trim());
         let host = host.split(':').next().unwrap_or(host);
@@ -213,6 +218,7 @@ impl Qr {
     /// Enough for 271 bytes.
     const MAX: Version = Version::new(10);
 
+    #[must_use]
     pub fn new(text: &str) -> Option<Self> {
         let mut work = vec![0; Self::MAX.buffer_len()];
         let mut out = vec![0; Self::MAX.buffer_len()];
@@ -227,10 +233,12 @@ impl Qr {
             true,
         )
         .ok()?;
-        let size = code.size() as usize;
+        let side = code.size();
+        let size = usize::try_from(side).ok()?;
         let mut bits = vec![0; (size * size).div_ceil(8)].into_boxed_slice();
-        for at in 0..size * size {
-            if code.get_module((at % size) as i32, (at / size) as i32) {
+        let modules = (0..side).flat_map(|row| (0..side).map(move |col| (col, row)));
+        for (at, (col, row)) in modules.enumerate() {
+            if code.get_module(col, row) {
                 bits[at / 8] |= 1 << (at % 8);
             }
         }
@@ -238,6 +246,7 @@ impl Qr {
     }
 
     /// Whether a module is dark; those around the code are not.
+    #[must_use]
     pub fn dark(&self, col: usize, row: usize) -> bool {
         let at = row.wrapping_mul(self.size).wrapping_add(col);
         col < self.size && row < self.size && self.bits[at / 8] >> (at % 8) & 1 != 0

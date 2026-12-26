@@ -135,7 +135,7 @@ impl Dir {
     }
 
     /// Inverse of [`Dir::to_up`].
-    fn from_up(self, dx: f32, dy: f32) -> (f32, f32) {
+    fn turn_from_up(self, dx: f32, dy: f32) -> (f32, f32) {
         match self {
             Self::Up => (dx, dy),
             Self::Down => (-dx, -dy),
@@ -170,8 +170,8 @@ impl KeyShape {
         match *self {
             Self::Rect(b) => b,
             Self::Dpad(dir) => {
-                let (ax, ay) = dir.from_up(-26.0, -34.5);
-                let (bx, by) = dir.from_up(26.0, -4.9);
+                let (ax, ay) = dir.turn_from_up(-26.0, -34.5);
+                let (bx, by) = dir.turn_from_up(26.0, -4.9);
                 let (cx, cy) = DPAD_CENTER;
                 (
                     cx + ax.min(bx),
@@ -253,6 +253,7 @@ pub struct PicoCalcChassis {
 
 /// Buffer size in pixels when each LCD pixel covers `lcd_scale` buffer pixels.
 /// Kept even so a 2x (Retina) window maps 1:1 onto physical pixels.
+#[must_use]
 pub fn buffer_size(lcd_scale: usize) -> (usize, usize) {
     let u = units_to_px(lcd_scale);
     let even = |v: f32| (v.ceil() as usize).next_multiple_of(2);
@@ -267,6 +268,7 @@ fn units_to_px(lcd_scale: usize) -> f32 {
 }
 
 impl PicoCalcChassis {
+    #[must_use]
     pub fn new(lcd_scale: usize) -> Self {
         let fonts = Fonts::load();
         let keys = build_picocalc_keys();
@@ -305,11 +307,13 @@ impl PicoCalcChassis {
     }
 
     /// Frame buffer size in pixels.
+    #[must_use]
     pub fn size(&self) -> (usize, usize) {
         (self.painter.w, self.painter.h)
     }
 
     /// Top left pixel of the LCD in the frame buffer.
+    #[must_use]
     pub fn lcd_origin(&self) -> (usize, usize) {
         self.lcd_px
     }
@@ -417,6 +421,7 @@ impl PicoCalcChassis {
 // Key table
 // ---------------------------------------------------------------------------
 
+#[expect(clippy::too_many_lines, reason = "a table")]
 fn build_picocalc_keys() -> Vec<KeyDef> {
     let mut keys = Vec::with_capacity(67);
 
@@ -580,8 +585,8 @@ fn build_picocalc_keys() -> Vec<KeyDef> {
 // ---------------------------------------------------------------------------
 
 fn sd_round_rect((x0, y0, x1, y1): Bounds, r: f32, x: f32, y: f32) -> f32 {
-    let qx = (x - (x0 + x1) / 2.0).abs() - (x1 - x0) / 2.0 + r;
-    let qy = (y - (y0 + y1) / 2.0).abs() - (y1 - y0) / 2.0 + r;
+    let qx = (x - f32::midpoint(x0, x1)).abs() - (x1 - x0) / 2.0 + r;
+    let qy = (y - f32::midpoint(y0, y1)).abs() - (y1 - y0) / 2.0 + r;
     qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
 }
 
@@ -716,7 +721,7 @@ impl GlyphBitmap {
             // `x`/`y` are in the padded bitmap; wrapping makes the border fail the test.
             let (x, y) = (x.wrapping_sub(1), y.wrapping_sub(1));
             if x < self.w && y < self.h {
-                self.coverage[y * self.w + x] as f32
+                f32::from(self.coverage[y * self.w + x])
             } else {
                 0.0
             }
@@ -919,7 +924,7 @@ impl Painter {
     fn blend_px(&mut self, x: i32, y: i32, col: u32, cov: u8) {
         if cov > 0 && x >= 0 && y >= 0 && (x as usize) < self.w && (y as usize) < self.h {
             let dst = &mut self.buf[y as usize * self.w + x as usize];
-            *dst = mix(*dst, col, cov as f32 / 255.0);
+            *dst = mix(*dst, col, f32::from(cov) / 255.0);
         }
     }
 
@@ -1136,11 +1141,12 @@ fn draw_key(p: &mut Painter, fonts: &Fonts, k: &KeyDef, v: KeyVisual) {
     draw_legend(p, fonts, k, b, dy, v.pressed);
 }
 
+#[expect(clippy::too_many_lines, reason = "one arm for each legend")]
 fn draw_legend(p: &mut Painter, fonts: &Fonts, k: &KeyDef, b: Bounds, dy: f32, pressed: bool) {
     /// Helvetica cap height relative to the em size.
     const CAP: f32 = 0.72;
     let f = &fonts.label;
-    let (cx, cy) = ((b.0 + b.2) / 2.0, (b.1 + b.3) / 2.0 + dy);
+    let (cx, cy) = (f32::midpoint(b.0, b.2), f32::midpoint(b.1, b.3) + dy);
     let (x0, y0) = (b.0, b.1 + dy);
     let white = if pressed { 0xFFFFFF } else { COL_WHITE };
     let centered = |size: f32| cy + size * CAP / 2.0;
@@ -1148,7 +1154,7 @@ fn draw_legend(p: &mut Painter, fonts: &Fonts, k: &KeyDef, b: Bounds, dy: f32, p
     match k.legend {
         Legend::Arrow(dir) => {
             let at = |d: f32| {
-                let (ox, oy) = dir.from_up(0.0, d);
+                let (ox, oy) = dir.turn_from_up(0.0, d);
                 (DPAD_CENTER.0 + ox, DPAD_CENTER.1 + oy + dy)
             };
             p.arrow(at(-13.0), at(-29.0), 2.8, (6.2, 5.2), white);
@@ -1236,15 +1242,15 @@ fn draw_legend(p: &mut Painter, fonts: &Fonts, k: &KeyDef, b: Bounds, dy: f32, p
         Legend::Back => {
             const SIZE: f32 = 8.4;
             let w = f.measure("Back") * SIZE;
-            let x = cx - (w + 10.4) / 2.0;
+            let x = cx - f32::midpoint(w, 10.4);
             p.arrow((x + 9.4, cy), (x, cy), 2.2, (5.6, 4.6), white);
             p.text(f, "Back", x + 10.4, centered(SIZE), SIZE, white);
         }
         Legend::Enter => {
+            const SIZE: f32 = 8.4;
             let y = y0 + 27.0;
             p.round_rect((x0 + 19.6, y - 8.6, x0 + 21.8, y + 1.1), 0.1, white);
             p.arrow((x0 + 21.8, y), (x0 + 4.8, y), 2.2, (7.0, 5.2), white);
-            const SIZE: f32 = 8.4;
             p.text(
                 f,
                 "Enter",
@@ -1288,7 +1294,9 @@ mod tests {
     fn click(ch: &mut PicoCalcChassis, key: u8, down: bool) -> Vec<(u8, bool)> {
         let shape = ch.keys.iter().find(|k| k.code == key).unwrap().shape;
         let (x0, y0, x1, y1) = shape.bounds();
-        let (px, py) = ch.painter.to_px((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+        let (px, py) = ch
+            .painter
+            .to_px(f32::midpoint(x0, x1), f32::midpoint(y0, y1));
         ch.mouse(px, py, down)
             .into_iter()
             .map(|e| (e.key, e.pressed))
@@ -1300,7 +1308,7 @@ mod tests {
         let keys = build_picocalc_keys();
         assert_eq!(keys.len(), 67);
         let mut codes: Vec<_> = keys.iter().map(|k| k.code).collect();
-        codes.sort();
+        codes.sort_unstable();
         codes.dedup();
         assert_eq!(codes.len(), 67, "every key has a code of its own");
 
@@ -1383,11 +1391,11 @@ mod tests {
 
         ch.show_key(code::UP, true);
         ch.show_key(code::LEFT, true);
-        assert!(ch.draw().expect("keys lit") != idle);
+        assert_ne!(ch.draw().expect("keys lit"), idle);
         assert!(ch.draw().is_none());
 
         ch.show_key(code::UP, false);
         ch.show_key(code::LEFT, false);
-        assert!(ch.draw().expect("keys idle again") == idle);
+        assert_eq!(ch.draw().expect("keys idle again"), idle);
     }
 }

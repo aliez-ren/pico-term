@@ -40,7 +40,7 @@ static CRC32C: [u32; 256] = crc32c_table();
 
 fn crc32c_update(mut crc: u32, bytes: &[u8]) -> u32 {
     for &b in bytes {
-        crc = CRC32C[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+        crc = CRC32C[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
     }
     crc
 }
@@ -107,6 +107,7 @@ pub struct PageSpill {
 
 impl PageSpill {
     /// `header` is the record header that announced the payload. The record is stored at `addr`.
+    #[must_use]
     pub fn new(header: &[u8; RECORD_HEADER_LEN], addr: usize) -> Self {
         Self {
             addr: addr + RECORD_HEADER_LEN,
@@ -117,10 +118,12 @@ impl PageSpill {
         }
     }
 
+    #[must_use]
     pub fn is_complete(&self) -> bool {
         self.written == self.len
     }
 
+    #[must_use]
     pub fn written(&self) -> usize {
         self.written
     }

@@ -153,7 +153,7 @@ async fn net_task(mut runner: embassy_net::Runner<'static, cyw43::NetDriver<'sta
 
 async fn scan_cyw43_aps(control: &mut cyw43::Control<'_>) -> Vec<WifiAp> {
     let mut aps = Vec::new();
-    let mut scanner = control.scan(Default::default()).await;
+    let mut scanner = control.scan(cyw43::ScanOptions::default()).await;
     let deadline = Instant::now() + Duration::from_secs(5);
     while aps.len() < 32 {
         let now = Instant::now();
@@ -202,15 +202,11 @@ impl HwCtx<'_> {
     fn save_config(&mut self, cfg: &PicoConfig) -> bool {
         *self.cfg = cfg.clone();
         self.tailscale.configure(cfg);
-        self.sd
-            .map(|sd| sd.borrow_mut().save_config(cfg))
-            .unwrap_or(false)
+        self.sd.is_some_and(|sd| sd.borrow_mut().save_config(cfg))
     }
 
     fn load_ssh_key(&self) -> String {
-        self.sd
-            .map(|sd| sd.borrow_mut().load_ssh_key())
-            .unwrap_or_default()
+        self.sd.map_or_default(|sd| sd.borrow_mut().load_ssh_key())
     }
 
     async fn poll_key(&mut self) -> Option<Key> {
@@ -251,7 +247,8 @@ struct OfflineConfigHal<'a, 'b> {
     hw: &'a mut HwCtx<'b>,
 }
 
-impl<'a, 'b> PlatformHal for OfflineConfigHal<'a, 'b> {
+#[expect(clippy::unused_async_trait_impl, reason = "the trait is async for those that do wait")]
+impl PlatformHal for OfflineConfigHal<'_, '_> {
     type Display = PicoCalcDisplay;
     type Psram = SharedPsram;
 
@@ -317,8 +314,7 @@ impl<'a, 'b> PlatformHal for OfflineConfigHal<'a, 'b> {
     fn save_userdb(&mut self, bytes: &[u8]) -> bool {
         self.hw
             .sd
-            .map(|sd| sd.borrow_mut().save_userdb(bytes))
-            .unwrap_or(false)
+            .is_some_and(|sd| sd.borrow_mut().save_userdb(bytes))
     }
 
     fn load_config(&mut self) -> PicoConfig {
@@ -333,7 +329,7 @@ impl<'a, 'b> PlatformHal for OfflineConfigHal<'a, 'b> {
         self.hw.net_status.clone()
     }
 
-    fn storage_tag(&self) -> &str {
+    fn storage_tag(&self) -> &'static str {
         if self.hw.sd.is_some() { "SD" } else { "RAM" }
     }
 
@@ -400,7 +396,7 @@ struct MultiServerHal<'a, 'b> {
     link_down_since: Option<Instant>,
 }
 
-impl<'a, 'b> MultiServerHal<'a, 'b> {
+impl MultiServerHal<'_, '_> {
     fn sync_pool_with_config(&self, cfg: &PicoConfig) {
         // Disconnect any slot whose profile was removed from `cfg.servers`, and update aliases in-place.
         for idx in 0..MAX_CONCURRENT_SERVERS {
@@ -551,7 +547,8 @@ impl<'a, 'b> MultiServerHal<'a, 'b> {
     }
 }
 
-impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
+#[expect(clippy::unused_async_trait_impl, reason = "the trait is async for those that do wait")]
+impl PlatformHal for MultiServerHal<'_, '_> {
     type Display = PicoCalcDisplay;
     type Psram = SharedPsram;
 
@@ -653,10 +650,10 @@ impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
         }
         Timer::after(Duration::from_millis(4)).await;
         let second = collect();
-        if !second.is_empty() {
-            self.hw.mark_active().await;
-        } else {
+        if second.is_empty() {
             self.hw.maybe_enter_power_save().await;
+        } else {
+            self.hw.mark_active().await;
         }
         second
     }
@@ -779,8 +776,7 @@ impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
     fn save_userdb(&mut self, bytes: &[u8]) -> bool {
         self.hw
             .sd
-            .map(|sd| sd.borrow_mut().save_userdb(bytes))
-            .unwrap_or(false)
+            .is_some_and(|sd| sd.borrow_mut().save_userdb(bytes))
     }
 
     fn load_config(&mut self) -> PicoConfig {
@@ -796,7 +792,7 @@ impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
         self.hw.net_status.clone()
     }
 
-    fn storage_tag(&self) -> &str {
+    fn storage_tag(&self) -> &'static str {
         if self.hw.sd.is_some() { "SD" } else { "RAM" }
     }
 
@@ -930,12 +926,13 @@ fn init_ime_and_app(
     static mut APP_SLOT: MaybeUninit<PicoRexApp<FirmwareDictSource>> = MaybeUninit::uninit();
     assert!(!APP_TAKEN.swap(true, Ordering::AcqRel));
 
-    let userdb = sd_storage
-        .map(|sd| {
+    let userdb = sd_storage.map_or_else(
+        || UserDb::new(256),
+        |sd| {
             let bytes = sd.borrow_mut().load_userdb();
             UserDb::from_bytes(&bytes, 256)
-        })
-        .unwrap_or_else(|| UserDb::new(256));
+        },
+    );
 
     // Upper PSRAM (4 MB..8 MB): 4 KiB page cache (1024 slots, 2 KiB of SRAM for their tags).
     // With half the slots, familiar words need about twice as many TF card reads.
@@ -958,7 +955,7 @@ fn init_ime_and_app(
     };
 
     let dict_tag = ime.dict_tag();
-    let mut app = PicoRexApp::new(ime, AppConfig::rp2350()).unwrap();
+    let mut app = PicoRexApp::new(ime, AppConfig::rp2350());
     app.set_theme(theme);
     let app_ref = unsafe { (&mut *core::ptr::addr_of_mut!(APP_SLOT)).write(app) };
     (app_ref, dict_tag)
@@ -967,7 +964,7 @@ fn init_ime_and_app(
 #[embassy_executor::main(executor = "embassy_rp::executor::Executor", entry = "cortex_m_rt::entry")]
 async fn main(spawner: Spawner) {
     heap::init();
-    let p = embassy_rp::init(Default::default());
+    let p = embassy_rp::init(embassy_rp::config::Config::default());
 
     // 1. Initialize 320x320 SPI1 LCD and offload 75 MHz SPI1 blitting to RP2350 Core 1
     let mut display_hw = PicoCalcDisplayHw::new(
@@ -1001,14 +998,13 @@ async fn main(spawner: Spawner) {
 
     let mut cfg = sd_storage
         .as_ref()
-        .map(|sd| sd.borrow_mut().load_config())
-        .unwrap_or_default();
+        .map_or_default(|sd| sd.borrow_mut().load_config());
 
     let (app, dict_tag) = init_ime_and_app(sd_storage.as_ref(), &psram, cfg.theme);
 
     app.draw_status_screen(
         &mut display,
-        &format!("PICO-REX  PSRAM {}MB  IME:{}", psram_mb, dict_tag),
+        &format!("PICO-REX  PSRAM {psram_mb}MB  IME:{dict_tag}"),
         "Starting CYW43439 Wi-Fi...",
     );
     app.draw_status_bar(&mut display, "Initializing Wi-Fi...", "CYW43439");
@@ -1047,7 +1043,7 @@ async fn main(spawner: Spawner) {
     let seed = Instant::now().as_ticks() ^ 0x51A7_9023_u64;
     let (stack, net_runner) = embassy_net::new(
         net_device,
-        NetConfig::dhcpv4(Default::default()),
+        NetConfig::dhcpv4(embassy_net::DhcpConfig::default()),
         init_net_resources(),
         seed,
     );
@@ -1212,10 +1208,10 @@ async fn main(spawner: Spawner) {
             }
         }
 
-        let ip_str = stack
-            .config_v4()
-            .map(|c| format!("{}", c.address.address()))
-            .unwrap_or_else(|| String::from("0.0.0.0"));
+        let ip_str = stack.config_v4().map_or_else(
+            || String::from("0.0.0.0"),
+            |c| format!("{}", c.address.address()),
+        );
         net_status = format!("{} ({})", cfg.wifi_ssid, ip_str);
 
         // 3. Ensure at least one Rex server profile is configured
@@ -1247,8 +1243,7 @@ async fn main(spawner: Spawner) {
         let primary_sid = primary_profile.server_id();
         let ssh_key = sd_storage
             .as_ref()
-            .map(|sd| sd.borrow_mut().load_ssh_key())
-            .unwrap_or_default();
+            .map_or_default(|sd| sd.borrow_mut().load_ssh_key());
         let sd_mounted = sd_storage.is_some();
 
         app.draw_status_screen(
@@ -1350,7 +1345,6 @@ async fn main(spawner: Spawner) {
             while app.step(&mut hal).await {}
             app.shutdown(&mut hal).await;
         } else {
-            drop(hal);
             run_offline_server_config(app, &mut hw, "Rex session bootstrap failed").await;
         }
 

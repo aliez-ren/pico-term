@@ -156,6 +156,7 @@ pub struct SnapshotAssembler {
 }
 
 impl SnapshotAssembler {
+    #[must_use]
     pub fn new(
         max_bytes: usize,
         max_history_pages: Option<usize>,
@@ -379,6 +380,7 @@ pub mod tests {
     use crate::selftest::Board;
     use alloc::format;
     use alloc::string::String;
+    use core::fmt::Write;
     use pico_rex_vt::{Test, test_list};
 
     pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
@@ -426,11 +428,21 @@ pub mod tests {
             let mut line = String::new();
             for col in 0..12 {
                 let k = if unique_styles { i * 12 + col } else { col };
-                line.push_str(&format!("\x1b[38;2;{};{};90m测{:02}", k % 256, k / 256 % 256, col));
+                write!(
+                    line,
+                    "\x1b[38;2;{};{};90m测{col:02}",
+                    k % 256,
+                    k / 256 % 256
+                )
+                .unwrap();
             }
             // Graphemes and hyperlinks take the page's other tables.
             line.push_str("\x1b[0me\u{301}👩\u{200d}💻");
-            line.push_str(&format!("\x1b]8;;http://x/{i}\x1b\\L\x1b]8;id=a{i};http://y\x1b\\M\x1b]8;;\x1b\\"));
+            write!(
+                line,
+                "\x1b]8;;http://x/{i}\x1b\\L\x1b]8;id=a{i};http://y\x1b\\M\x1b]8;;\x1b\\"
+            )
+            .unwrap();
             line.push_str("\r\n");
             term.vt_write(line.as_bytes());
         }
@@ -497,11 +509,14 @@ pub mod tests {
         let mut psram = board.psram(4 * 1024 * 1024);
         let mut asm = SnapshotAssembler::new(160 * 1024, Some(0), 0..4 * 1024 * 1024);
         let middle = PAGE_400_ROWS.len() / 2 / 4096;
-        let result = PAGE_400_ROWS.chunks(4096).enumerate().find_map(|(i, chunk)| {
-            let mut chunk = chunk.to_vec();
-            chunk[0] ^= (i == middle) as u8;
-            asm.push(&mut psram, &chunk).transpose()
-        });
+        let result = PAGE_400_ROWS
+            .chunks(4096)
+            .enumerate()
+            .find_map(|(i, chunk)| {
+                let mut chunk = chunk.to_vec();
+                chunk[0] ^= u8::from(i == middle);
+                asm.push(&mut psram, &chunk).transpose()
+            });
         assert!(matches!(result, Some(Err(SnapshotError::InvalidEnvelope))));
     }
 

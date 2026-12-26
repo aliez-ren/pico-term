@@ -37,7 +37,11 @@ impl Console {
     /// Works after a crash too, whatever had UART0 before.
     fn new() -> Self {
         let (uart, pin) = unsafe { (UART0::steal(), PIN_0::steal()) };
-        Self(UartTx::new_blocking(uart, pin, Default::default()))
+        Self(UartTx::new_blocking(
+            uart,
+            pin,
+            embassy_rp::uart::Config::default(),
+        ))
     }
 }
 
@@ -50,7 +54,7 @@ impl Write for Console {
 #[entry]
 fn main() -> ! {
     heap::init();
-    let p = embassy_rp::init(Default::default());
+    let p = embassy_rp::init(embassy_rp::config::Config::default());
     let mut console = Console::new();
 
     let pio1 = Pio::new(p.PIO1, Irqs);

@@ -25,6 +25,7 @@ pub enum ThemeMode {
 }
 
 impl ThemeMode {
+    #[must_use]
     pub const fn toggle(self) -> Self {
         match self {
             Self::Dark => Self::Light,
@@ -32,6 +33,7 @@ impl ThemeMode {
         }
     }
 
+    #[must_use]
     pub const fn as_scheme(self) -> &'static str {
         match self {
             Self::Dark => "dark",
@@ -39,6 +41,7 @@ impl ThemeMode {
         }
     }
 
+    #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Dark => "Dark",
@@ -58,6 +61,7 @@ pub enum ServerKind {
 }
 
 impl ServerKind {
+    #[must_use]
     pub const fn toggle(self) -> Self {
         match self {
             Self::Rex => Self::HerdrCore,
@@ -65,6 +69,7 @@ impl ServerKind {
         }
     }
 
+    #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Rex => "Rex",
@@ -73,6 +78,7 @@ impl ServerKind {
     }
 
     /// The kind of server that has this [`RexServerProfile::server_id`].
+    #[must_use]
     pub fn of_server_id(server_id: &str) -> Self {
         if server_id.starts_with(HERDR_CORE_ID_PREFIX) {
             Self::HerdrCore
@@ -108,6 +114,7 @@ pub struct RexServerProfile {
 
 impl RexServerProfile {
     /// Stable key identifying a server endpoint (preserved across alias edits & list reorders).
+    #[must_use]
     pub fn server_id(&self) -> String {
         let prefix = match self.kind {
             ServerKind::Rex => "",
@@ -121,14 +128,17 @@ impl RexServerProfile {
         )
     }
 
+    #[must_use]
     pub fn is_valid(&self) -> bool {
         !self.host.trim().is_empty()
     }
 
+    #[must_use]
     pub fn is_ws(&self) -> bool {
         self.host.trim().starts_with("ws://")
     }
 
+    #[must_use]
     pub fn ws_addr(&self) -> Option<&str> {
         self.host
             .trim()
@@ -137,6 +147,7 @@ impl RexServerProfile {
             .filter(|s| !s.is_empty())
     }
 
+    #[must_use]
     pub fn display_name(&self) -> &str {
         let a = self.alias.trim();
         if !a.is_empty() {
@@ -150,6 +161,7 @@ impl RexServerProfile {
     }
 
     /// Compact address summary (e.g. `user@192.168.1.50`, with ` [hc]` for herdr-core, or `ws://...`).
+    #[must_use]
     pub fn endpoint_label(&self) -> String {
         let h = self.host.trim();
         if self.is_ws() {
@@ -168,6 +180,7 @@ impl RexServerProfile {
     }
 
     /// Label shown on the Server node in the homepage tree (`Alias · user@host` or `user@host`).
+    #[must_use]
     pub fn tree_label(&self) -> String {
         let ep = self.endpoint_label();
         let a = self.alias.trim();
@@ -211,6 +224,7 @@ pub struct PicoConfig {
 }
 
 impl PicoConfig {
+    #[must_use]
     pub fn from_json_bytes(bytes: &[u8]) -> Self {
         let mut cfg: Self = serde_json::from_slice(bytes).unwrap_or_default();
         cfg.migrate_legacy();
@@ -254,14 +268,17 @@ impl PicoConfig {
         }
     }
 
+    #[must_use]
     pub fn to_json_bytes(&self) -> Vec<u8> {
         serde_json::to_vec_pretty(self).unwrap_or_default()
     }
 
+    #[must_use]
     pub fn has_wifi(&self) -> bool {
         !self.wifi_ssid.trim().is_empty()
     }
 
+    #[must_use]
     pub fn active_profile(&self) -> Option<&RexServerProfile> {
         self.servers
             .get(self.active_server)
@@ -269,6 +286,7 @@ impl PicoConfig {
             .filter(|p| p.is_valid())
     }
 
+    #[must_use]
     pub fn has_rex_target(&self) -> bool {
         self.active_profile().is_some()
     }
@@ -279,18 +297,16 @@ impl PicoConfig {
         profile.host = profile.host.trim().to_string();
         profile.user = profile.user.trim().to_string();
 
-        if let Some(idx) = edit_idx {
-            if let Some(slot) = self.servers.get_mut(idx) {
-                *slot = profile;
-                self.active_server = idx;
-                return idx;
-            }
-        }
-        if let Some(existing) = self
-            .servers
-            .iter()
-            .position(|s| s.host == profile.host && s.user == profile.user && s.kind == profile.kind)
+        if let Some(idx) = edit_idx
+            && let Some(slot) = self.servers.get_mut(idx)
         {
+            *slot = profile;
+            self.active_server = idx;
+            return idx;
+        }
+        if let Some(existing) = self.servers.iter().position(|s| {
+            s.host == profile.host && s.user == profile.user && s.kind == profile.kind
+        }) {
             self.servers[existing] = profile;
             self.active_server = existing;
             return existing;
@@ -367,10 +383,12 @@ impl WifiConfigState {
         }
     }
 
+    #[must_use]
     pub fn total_items(&self) -> usize {
         WIFI_AP_LIST_START + self.scanned_aps.len()
     }
 
+    #[must_use]
     pub fn field_value(&self, idx: usize) -> &str {
         match idx {
             WIFI_FIELD_SSID => &self.cfg.wifi_ssid,
@@ -387,6 +405,7 @@ impl WifiConfigState {
         }
     }
 
+    #[must_use]
     pub fn is_secret_field(idx: usize) -> bool {
         idx == WIFI_FIELD_PASS
     }
@@ -458,10 +477,10 @@ impl WifiConfigState {
                     return WifiConfigAction::Redraw;
                 }
                 Key::Char(c) if !c.is_control() => {
-                    if let Some(s) = self.field_value_mut(self.selected) {
-                        if s.len() < 64 {
-                            s.push(c);
-                        }
+                    if let Some(s) = self.field_value_mut(self.selected)
+                        && s.len() < 64
+                    {
+                        s.push(c);
                     }
                     return WifiConfigAction::Redraw;
                 }
@@ -523,10 +542,10 @@ impl WifiConfigState {
             }
             Key::Char(c) if !c.is_control() && self.selected <= WIFI_FIELD_PASS => {
                 self.editing = true;
-                if let Some(s) = self.field_value_mut(self.selected) {
-                    if s.len() < 64 {
-                        s.push(c);
-                    }
+                if let Some(s) = self.field_value_mut(self.selected)
+                    && s.len() < 64
+                {
+                    s.push(c);
                 }
                 WifiConfigAction::Redraw
             }
@@ -605,10 +624,12 @@ impl ServerConfigState {
         }
     }
 
+    #[must_use]
     pub fn total_items(&self) -> usize {
         SRV_LIST_START + self.cfg.servers.len()
     }
 
+    #[must_use]
     pub fn field_value(&self, idx: usize) -> &str {
         match idx {
             SRV_FIELD_ALIAS => &self.draft.alias,
@@ -630,6 +651,7 @@ impl ServerConfigState {
         }
     }
 
+    #[must_use]
     pub fn is_secret_field(idx: usize) -> bool {
         idx == SRV_FIELD_PASS
     }
@@ -693,10 +715,10 @@ impl ServerConfigState {
                     return ServerConfigAction::Redraw;
                 }
                 Key::Char(c) if !c.is_control() => {
-                    if let Some(s) = self.field_value_mut(self.selected) {
-                        if s.len() < 64 {
-                            s.push(c);
-                        }
+                    if let Some(s) = self.field_value_mut(self.selected)
+                        && s.len() < 64
+                    {
+                        s.push(c);
                     }
                     return ServerConfigAction::Redraw;
                 }
@@ -738,11 +760,11 @@ impl ServerConfigState {
                     ServerConfigAction::Redraw
                 }
                 SRV_ACTION_SAVE_CONNECT => {
-                    if !self.draft.is_valid() {
+                    if self.draft.is_valid() {
+                        ServerConfigAction::SaveAndConnect
+                    } else {
                         self.status_msg = String::from("Host cannot be empty");
                         ServerConfigAction::Redraw
-                    } else {
-                        ServerConfigAction::SaveAndConnect
                     }
                 }
                 SRV_ACTION_NEW => {
@@ -760,7 +782,7 @@ impl ServerConfigState {
                 }
                 _ => ServerConfigAction::None,
             },
-            Key::Char('e') | Key::Char('E') if self.selected >= SRV_LIST_START => {
+            Key::Char('e' | 'E') if self.selected >= SRV_LIST_START => {
                 let srv_idx = self.selected - SRV_LIST_START;
                 if srv_idx < self.cfg.servers.len() {
                     self.load_server_into_form(srv_idx);
@@ -769,7 +791,7 @@ impl ServerConfigState {
                     ServerConfigAction::None
                 }
             }
-            Key::Char('d') | Key::Char('D') | Key::Delete if self.selected >= SRV_LIST_START => {
+            Key::Char('d' | 'D') | Key::Delete if self.selected >= SRV_LIST_START => {
                 let srv_idx = self.selected - SRV_LIST_START;
                 if srv_idx < self.cfg.servers.len() {
                     ServerConfigAction::DeleteSaved(srv_idx)
@@ -777,7 +799,7 @@ impl ServerConfigState {
                     ServerConfigAction::None
                 }
             }
-            Key::Char('w') | Key::Char('W') if self.selected >= SRV_ACTION_SAVE_CONNECT => {
+            Key::Char('w' | 'W') if self.selected >= SRV_ACTION_SAVE_CONNECT => {
                 ServerConfigAction::OpenWifi
             }
             Key::Backspace if self.selected <= SRV_FIELD_PASS => {
@@ -789,10 +811,10 @@ impl ServerConfigState {
             }
             Key::Char(c) if !c.is_control() && self.selected <= SRV_FIELD_PASS => {
                 self.editing = true;
-                if let Some(s) = self.field_value_mut(self.selected) {
-                    if s.len() < 64 {
-                        s.push(c);
-                    }
+                if let Some(s) = self.field_value_mut(self.selected)
+                    && s.len() < 64
+                {
+                    s.push(c);
                 }
                 ServerConfigAction::Redraw
             }

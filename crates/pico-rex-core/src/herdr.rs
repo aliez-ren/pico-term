@@ -41,6 +41,7 @@ const HEADER: usize = 9;
 
 /// Returns whether herdr-core accepted [`HELLO`], or `None` if `line` is something else, such as
 /// what a login script printed.
+#[must_use]
 pub fn hello_accepted(line: &[u8]) -> Option<bool> {
     #[derive(Deserialize)]
     struct Hello {
@@ -57,6 +58,7 @@ pub fn hello_accepted(line: &[u8]) -> Option<bool> {
     Some(hello.result.is_some_and(|result| result.framed))
 }
 
+#[must_use]
 pub fn encode_frame(channel: u32, kind: u8, payload: &[u8]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(HEADER + payload.len());
     frame.extend_from_slice(&channel.to_le_bytes());
@@ -67,6 +69,7 @@ pub fn encode_frame(channel: u32, kind: u8, payload: &[u8]) -> Vec<u8> {
 }
 
 /// `params` is JSON.
+#[must_use]
 pub fn encode_request(id: u32, method: &str, params: &str) -> Vec<u8> {
     let request =
         format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"{method}\",\"params\":{params}}}");
@@ -106,12 +109,22 @@ impl FrameDecoder {
                 if self.header_len < HEADER {
                     return None;
                 }
-                self.left = u32::from_le_bytes(self.header[5..].try_into().unwrap()) as usize;
+                self.left = u32::from_le_bytes([
+                    self.header[5],
+                    self.header[6],
+                    self.header[7],
+                    self.header[8],
+                ]) as usize;
                 self.message = Vec::new();
                 self.skip = self.left > MAX_MESSAGE
                     || self.is_message() && self.message.try_reserve_exact(self.left).is_err();
             }
-            let channel = u32::from_le_bytes(self.header[..4].try_into().unwrap());
+            let channel = u32::from_le_bytes([
+                self.header[0],
+                self.header[1],
+                self.header[2],
+                self.header[3],
+            ]);
             let bytes = take(input, input.len().min(self.left));
             self.left -= bytes.len();
             if self.left == 0 {
@@ -166,15 +179,18 @@ struct OpenedChannel {
 }
 
 impl ResponseHead {
+    #[must_use]
     pub fn parse(message: &[u8]) -> Self {
         serde_json::from_slice(message).unwrap_or_default()
     }
 
+    #[must_use]
     pub fn is_ok(&self) -> bool {
         self.result.is_some() && self.error.is_none()
     }
 
     /// The stream that the call opened.
+    #[must_use]
     pub fn channel(&self) -> Option<u32> {
         self.result.as_ref()?.channel
     }
@@ -199,6 +215,7 @@ pub struct Event {
 }
 
 /// Parses a line of the stream that `events.subscribe` opens.
+#[must_use]
 pub fn parse_event(server_id: &str, line: &[u8]) -> Event {
     #[derive(Deserialize)]
     struct Line {
@@ -388,29 +405,28 @@ pub(crate) async fn fetch_sessions<H: PlatformHal>(
         let title = format_pane_display_title(info.name.as_deref().unwrap_or(""), &meta);
         let machine = machine(&info.address);
         let id = session_id(machine);
-        let session = match sessions.iter().position(|s| s.session_id == id) {
-            Some(i) => &mut sessions[i],
-            None => {
-                sessions.push(SessionNode {
-                    session_id: id,
-                    label: session_label(machine),
-                    active_window_id: None,
-                    // There are no tabs.
-                    windows: vec![WindowNode {
-                        window_id: String::new(),
-                        label: String::new(),
-                        active: false,
-                        focused_block_id: None,
-                        layers: vec![LayerNode {
-                            layer_id: String::new(),
-                            kind: String::from("tiled"),
-                            layout: None,
-                            blocks: Vec::new(),
-                        }],
+        let session = if let Some(i) = sessions.iter().position(|s| s.session_id == id) {
+            &mut sessions[i]
+        } else {
+            sessions.push(SessionNode {
+                session_id: id,
+                label: session_label(machine),
+                active_window_id: None,
+                // There are no tabs.
+                windows: vec![WindowNode {
+                    window_id: String::new(),
+                    label: String::new(),
+                    active: false,
+                    focused_block_id: None,
+                    layers: vec![LayerNode {
+                        layer_id: String::new(),
+                        kind: String::from("tiled"),
+                        layout: None,
+                        blocks: Vec::new(),
                     }],
-                });
-                sessions.last_mut().unwrap()
-            }
+                }],
+            });
+            sessions.last_mut().unwrap()
         };
         session.windows[0].layers[0].blocks.push(BlockNode {
             block_id: info.address,
@@ -692,13 +708,13 @@ pub mod tests {
                     Incoming::TooLong => events.push(b"too long".to_vec()),
                     Incoming::Stream { channel, bytes } => {
                         assert_eq!(channel, 7);
-                        assert!(!bytes.is_empty());
+                        assert_ne!(bytes, b"");
                         stream.extend_from_slice(bytes);
                     }
                     Incoming::Close { channel } => events.push(format!("close {channel}").into_bytes()),
                 }
             }
-            assert!(piece.is_empty());
+            assert_eq!(piece, b"");
         }
         (events, stream)
     }
@@ -736,7 +752,7 @@ pub mod tests {
         input.resize(HEADER + MAX_MESSAGE + 1, b'x');
         input.extend(encode_frame(7, DATA, b"next"));
         let (events, stream) = decode(&input, 2048);
-        assert!(events == [b"too long"]);
+        assert_eq!(events, [b"too long"]);
         assert_eq!(stream, b"next");
     }
 

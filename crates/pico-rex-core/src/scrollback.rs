@@ -27,7 +27,7 @@ pub(crate) const SCROLLBACK_CONTEXT_LINES: usize = 4;
 /// Older lines are fetched in the background while fewer than this many remain above the view.
 pub(crate) const SCROLLBACK_LOOKAHEAD_LINES: usize = 4 * SCROLLBACK_PAGE_STEP;
 
-/// Scrollback text fetched on demand, newest part first: PageUp shows a screen after a few KiB
+/// Scrollback text fetched on demand, newest part first: `PageUp` shows a screen after a few KiB
 /// however long the history is, and older text follows as the user scrolls towards it. Both the
 /// text and its line index live in PSRAM, so browsing costs no heap beyond the lines on screen.
 pub struct PsramScrollback {

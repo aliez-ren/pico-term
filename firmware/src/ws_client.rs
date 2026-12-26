@@ -291,7 +291,7 @@ impl<S: Read + Write> WsClient<S> {
 
         let mut tmp = [0u8; 512];
         match with_timeout(dur, self.stream.read(&mut tmp)).await {
-            Ok(Ok(0)) => Err(NetError::Io),
+            Ok(Ok(0) | Err(_)) => Err(NetError::Io),
             Ok(Ok(n)) => {
                 self.decoder
                     .try_push_bytes(&tmp[..n])
@@ -310,7 +310,6 @@ impl<S: Read + Write> WsClient<S> {
                     Err(_) => Err(NetError::Protocol),
                 }
             }
-            Ok(Err(_)) => Err(NetError::Io),
             Err(_) => Ok(None),
         }
     }

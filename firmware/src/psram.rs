@@ -114,7 +114,7 @@ done:
         for &b in tx_bytes {
             while tx.full() {}
             // Left-shifted 8-bit threshold expects byte in top 8 bits of 32-bit FIFO word
-            tx.push((b as u32) << 24);
+            tx.push(u32::from(b) << 24);
         }
         for slot in rx_bytes.iter_mut() {
             while rx.empty() {}
@@ -129,11 +129,11 @@ impl PsramStore for PioPsram<'_> {
     }
 
     fn read(&mut self, mut addr: usize, mut dst: &mut [u8]) -> bool {
+        // 4-byte chunked fast-read matches verified PicoCalc PIO timing reliability
+        const MAX_CHUNK: usize = 4;
         if addr.saturating_add(dst.len()) > self.detected_bytes {
             return false;
         }
-        // 4-byte chunked fast-read matches verified PicoCalc PIO timing reliability
-        const MAX_CHUNK: usize = 4;
         while !dst.is_empty() {
             let n = dst.len().min(MAX_CHUNK);
             let cmd = [
@@ -153,10 +153,10 @@ impl PsramStore for PioPsram<'_> {
     }
 
     fn write(&mut self, mut addr: usize, mut src: &[u8]) -> bool {
+        const MAX_CHUNK: usize = 24;
         if addr.saturating_add(src.len()) > self.detected_bytes {
             return false;
         }
-        const MAX_CHUNK: usize = 24;
         while !src.is_empty() {
             let n = src.len().min(MAX_CHUNK);
             let mut cmd = [0u8; 6 + MAX_CHUNK];

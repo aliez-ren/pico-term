@@ -137,7 +137,7 @@ pub struct SshTunnel<'c, 'buf> {
     session_opened: &'c Signal<NoopRawMutex, ()>,
 }
 
-impl<'c, 'buf> SshTunnel<'c, 'buf> {
+impl<'c> SshTunnel<'c, '_> {
     /// Opens a fresh `rex __internal dial-stdio` exec channel over the existing
     /// encrypted SSH connection.
     pub async fn open_dial_stdio(&self) -> Result<ChanInOut<'c>, NetError> {

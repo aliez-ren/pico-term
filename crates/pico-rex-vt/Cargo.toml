@@ -10,3 +10,6 @@ description = "no_std Rust bindings to libghostty-vt for pico-rex"
 selftest = []
 
 [dependencies]
+
+[lints]
+workspace = true

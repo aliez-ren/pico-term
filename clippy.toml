@@ -1,0 +1,4 @@
+# `use super::*` in the test modules, which are not under `#[cfg(test)]`: they run on the board.
+allowed-wildcard-imports = ["super"]
+# Names, not code.
+doc-valid-idents = ["AppleDouble", "BoutiqueBitmap", "ChillBitmap", "ClockworkPi", "PicoCalc", "WebSockets", "WireGuard", ".."]

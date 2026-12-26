@@ -155,13 +155,13 @@ pub async fn serve_herdr_slot<C: Read + Write>(
                 if pending_history.is_empty() {
                     core::future::pending::<()>().await;
                 }
-                core::future::poll_fn(|cx| pool.history_ch.poll_ready_to_send(cx)).await
+                core::future::poll_fn(|cx| pool.history_ch.poll_ready_to_send(cx)).await;
             },
             async {
                 if live.is_none() {
                     core::future::pending::<()>().await;
                 }
-                pool.live_credit.wait().await
+                pool.live_credit.wait().await;
             },
         );
         match select4(slot.cmd_ch.receive(), read, app_took_something, Timer::at(wake_at)).await {

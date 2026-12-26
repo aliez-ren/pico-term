@@ -199,6 +199,10 @@
             CFLAGS = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin "-Wno-error=unguarded-availability -mmacosx-version-min=14.0";
 
             shellHook = ''
+              # .githooks/pre-commit runs clippy.
+              if [ -e .githooks ] && command -v git >/dev/null; then
+                git config core.hooksPath .githooks || true
+              fi
               echo "pico-rex devShell ready:"
               echo "  rustc: $(rustc --version)"
             '';

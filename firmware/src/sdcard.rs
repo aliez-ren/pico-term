@@ -89,12 +89,12 @@ impl SdCardStorage {
                         .position(|c| sfn_str.eq_ignore_ascii_case(c))
                 });
 
-            if let Some(idx) = match_idx {
-                if best.map_or(true, |(best_idx, _)| idx < best_idx) {
-                    best = Some((idx, de.name));
-                    if idx == 0 {
-                        return ControlFlow::Break(());
-                    }
+            if let Some(idx) = match_idx
+                && best.is_none_or(|(best_idx, _)| idx < best_idx)
+            {
+                best = Some((idx, de.name));
+                if idx == 0 {
+                    return ControlFlow::Break(());
                 }
             }
             ControlFlow::Continue(())
@@ -190,9 +190,8 @@ impl SdCardStorage {
         let mut done = 0usize;
         while done < out.len() {
             match self.mgr.read(file, &mut out[done..]) {
-                Ok(0) => return false,
+                Ok(0) | Err(_) => return false,
                 Ok(n) => done += n,
-                Err(_) => return false,
             }
         }
         true
@@ -211,9 +210,8 @@ impl SdCardStorage {
         let mut done = 0usize;
         while done < len {
             match self.mgr.read(file, &mut buf[done..]) {
-                Ok(0) => break,
+                Ok(0) | Err(_) => break,
                 Ok(n) => done += n,
-                Err(_) => break,
             }
         }
         buf.truncate(done);
@@ -277,9 +275,8 @@ impl SdCardStorage {
         let mut done = 0usize;
         while done < len {
             match self.mgr.read(file, &mut buf[done..]) {
-                Ok(0) => break,
+                Ok(0) | Err(_) => break,
                 Ok(n) => done += n,
-                Err(_) => break,
             }
         }
         buf.truncate(done);

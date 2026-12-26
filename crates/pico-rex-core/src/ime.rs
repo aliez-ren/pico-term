@@ -127,7 +127,7 @@ impl<B: DictSource, P: PsramStore> DictSource for PsramCachedDict<B, P> {
             let chunk = (CACHE_PAGE_SIZE - in_page).min(out.len() - written);
             let first = (page_idx as usize) % (self.tags.len() / 2) * 2;
             let hit = (0..2).find(|way| self.tags[first + way] & !NEWER_WAY == page_idx);
-            let way = hit.unwrap_or((self.tags[first] & NEWER_WAY == 0) as usize);
+            let way = hit.unwrap_or(usize::from(self.tags[first] & NEWER_WAY == 0));
             let slot = first + way;
             let psram_page_addr = self.base_addr + slot * CACHE_PAGE_SIZE;
 
@@ -451,7 +451,7 @@ impl<S: DictSource> PrdbDict<S> {
             }
             idx += 1;
         }
-        out.sort_by(|a, b| b.1.cmp(&a.1));
+        out.sort_by_key(|&(_, weight)| core::cmp::Reverse(weight));
         out
     }
 }
@@ -473,6 +473,7 @@ pub struct UserDb {
 }
 
 impl UserDb {
+    #[must_use]
     pub fn new(max_entries: usize) -> Self {
         Self {
             entries: Vec::new(),
@@ -482,6 +483,7 @@ impl UserDb {
         }
     }
 
+    #[must_use]
     pub fn is_dirty(&self) -> bool {
         self.dirty
     }
@@ -490,10 +492,12 @@ impl UserDb {
         self.dirty = false;
     }
 
+    #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -535,6 +539,7 @@ impl UserDb {
     }
 
     /// Returns user-boosted words for `key`, sorted by `(count desc, recency desc)`.
+    #[must_use]
     pub fn lookup(&self, key: &str) -> Vec<&UserDbEntry> {
         let mut hits: Vec<&UserDbEntry> = self.entries.iter().filter(|e| e.key == key).collect();
         hits.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| b.last_seq.cmp(&a.last_seq)));
@@ -542,6 +547,7 @@ impl UserDb {
     }
 
     /// Serializes `UserDb` into compact `PRUD` v1 binary bytes for TF card / host disk.
+    #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(12 + self.entries.len() * 24);
         out.extend_from_slice(PRUD_MAGIC);
@@ -565,6 +571,7 @@ impl UserDb {
     }
 
     /// Loads `UserDb` from `PRUD` v1 binary bytes (corrupt/empty input returns empty DB).
+    #[must_use]
     pub fn from_bytes(data: &[u8], max_entries: usize) -> Self {
         let mut db = Self::new(max_entries);
         if data.len() < 12 || &data[0..4] != PRUD_MAGIC {
@@ -639,6 +646,7 @@ fn is_valid_syllable(s: &str) -> bool {
 
 /// Splits raw pinyin input (e.g. `"zhongwen"` or `"xi'an"`) into syllable byte ranges
 /// using DP minimizing syllable count (tie-breaking on longer first syllable).
+#[must_use]
 pub fn segment_pinyin(input: &str) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let bytes = input.as_bytes();
@@ -711,7 +719,7 @@ pub struct ImeCandidate {
     pub text: String,
     /// Number of leading bytes of `preedit` consumed if this candidate is picked.
     pub consumed_bytes: usize,
-    /// Normalized pinyin key corresponding to this candidate (for UserDb recording).
+    /// Normalized pinyin key corresponding to this candidate (for `UserDb` recording).
     pub pinyin_key: String,
 }
 
@@ -758,6 +766,10 @@ pub struct PinyinIme<S: DictSource> {
 
 impl PinyinIme<SliceDictSource> {
     /// Creates an IME backed by the built-in RP2350 Flash dictionary (Tier A).
+    ///
+    /// # Panics
+    /// If the firmware was built with a damaged dictionary.
+    #[must_use]
     pub fn new_builtin(userdb: UserDb) -> Self {
         let dict = PrdbDict::open(SliceDictSource(BUILTIN_DICT_BYTES))
             .expect("built-in PRDB dictionary header must be valid");
@@ -824,12 +836,14 @@ impl<S: DictSource> PinyinIme<S> {
     }
 
     fn normalized_key(raw: &str) -> String {
-        raw.chars().filter(|c| c.is_ascii_lowercase()).collect()
+        raw.chars().filter(char::is_ascii_lowercase).collect()
     }
 
     /// Formats `committed_prefix + segmented preedit` (e.g. `"zhong'wen"`),
     /// trimmed from the left to fit cleanly in the 320px status bar.
     fn format_preedit_display(&self) -> String {
+        // Keep preedit compact so candidates always get >= 210 px of the 320 px bar.
+        const MAX_PREEDIT_PX: usize = 92;
         let segs = segment_pinyin(&self.preedit);
         let mut out = String::new();
         if !self.committed_prefix.is_empty() {
@@ -841,8 +855,6 @@ impl<S: DictSource> PinyinIme<S> {
             }
             out.push_str(&self.preedit[s..e]);
         }
-        // Keep preedit compact so candidates always get >= 210 px of the 320 px bar.
-        const MAX_PREEDIT_PX: usize = 92;
         if measure_str_px(&out) <= MAX_PREEDIT_PX {
             return out;
         }
@@ -1047,7 +1059,7 @@ impl<S: DictSource> PinyinIme<S> {
         }
 
         // 6. Prefix completion in full table (e.g. "zhongg" -> "中国", "中共")
-        if cands.len() < 10 && norm.len() >= 1 {
+        if cands.len() < 10 && !norm.is_empty() {
             let pref_hits = self.dict.lookup_prefix(&norm, 8, 3);
             for (w, _) in pref_hits {
                 push_unique(w, total_len, norm.clone(), &mut cands);
@@ -1140,35 +1152,18 @@ impl<S: DictSource> PinyinIme<S> {
                     return ImeAction::Commit(raw);
                 }
                 return ImeAction::Consumed;
-            } else {
-                self.enabled = true;
-                return ImeAction::Consumed;
             }
+            self.enabled = true;
+            return ImeAction::Consumed;
         }
 
         if !self.enabled {
             return ImeAction::PassThrough;
         }
 
-        if !self.is_composing() {
+        if self.is_composing() {
             match key {
-                Key::Char(c @ 'a'..='z') => {
-                    self.preedit.push(c);
-                    self.refresh_candidates();
-                    ImeAction::Consumed
-                }
-                Key::Char(c) => {
-                    if let Some(p) = self.map_punctuation(c) {
-                        ImeAction::Commit(p.to_string())
-                    } else {
-                        ImeAction::PassThrough
-                    }
-                }
-                _ => ImeAction::PassThrough,
-            }
-        } else {
-            match key {
-                Key::Char(c @ 'a'..='z') | Key::Char(c @ '\'') => {
+                Key::Char(c @ ('a'..='z' | '\'')) => {
                     if self.preedit.len() < 32 {
                         self.preedit.push(c);
                         self.refresh_candidates();
@@ -1176,15 +1171,15 @@ impl<S: DictSource> PinyinIme<S> {
                     ImeAction::Consumed
                 }
                 Key::Backspace => {
-                    if !self.preedit.is_empty() {
+                    if self.preedit.is_empty() {
+                        self.clear();
+                    } else {
                         self.preedit.pop();
                         if self.preedit.is_empty() && !self.committed_prefix.is_empty() {
                             self.committed_prefix.clear();
                             self.committed_pinyin.clear();
                         }
                         self.refresh_candidates();
-                    } else {
-                        self.clear();
                     }
                     ImeAction::Consumed
                 }
@@ -1212,14 +1207,14 @@ impl<S: DictSource> PinyinIme<S> {
                     let slot = (d as u8 - b'1') as usize;
                     self.commit_candidate_at_page_slot(slot)
                 }
-                Key::Char('=') | Key::Char('.') | Key::Down | Key::PageDown => {
+                Key::Char('=' | '.') | Key::Down | Key::PageDown => {
                     if self.current_page + 1 < self.page_starts.len() {
                         self.current_page += 1;
                         self.page_cursor = 0;
                     }
                     ImeAction::Consumed
                 }
-                Key::Char('-') | Key::Char(',') | Key::Up | Key::PageUp => {
+                Key::Char('-' | ',') | Key::Up | Key::PageUp => {
                     if self.current_page > 0 {
                         self.current_page -= 1;
                         self.page_cursor = 0;
@@ -1247,6 +1242,22 @@ impl<S: DictSource> PinyinIme<S> {
                     ImeAction::Consumed
                 }
                 _ => ImeAction::Consumed,
+            }
+        } else {
+            match key {
+                Key::Char(c @ 'a'..='z') => {
+                    self.preedit.push(c);
+                    self.refresh_candidates();
+                    ImeAction::Consumed
+                }
+                Key::Char(c) => {
+                    if let Some(p) = self.map_punctuation(c) {
+                        ImeAction::Commit(p.to_string())
+                    } else {
+                        ImeAction::PassThrough
+                    }
+                }
+                _ => ImeAction::PassThrough,
             }
         }
     }
@@ -1375,7 +1386,7 @@ pub mod tests {
     fn two_pages_of_the_same_slot_stay_cached_together(board: &Board) {
         let backing = CountingSource(SliceDictSource(BUILTIN_DICT_BYTES), 0);
         let mut cache = PsramCachedDict::new(backing, board.psram(64 * 1024), 0, 8);
-        let mut read = |page: usize| {
+        let read = |page: usize| {
             let before = cache.backing.1;
             let mut out = [0u8; 16];
             assert!(cache.read_at(page * CACHE_PAGE_SIZE + 100, &mut out));
@@ -1383,7 +1394,7 @@ pub mod tests {
             cache.backing.1 > before
         };
         // Pages 1, 5 and 9 share a slot pair. The one used longest ago makes room.
-        let loads = [1, 5, 1, 5, 1, 9, 1, 9, 5, 9, 1].map(|page| read(page));
+        let loads = [1, 5, 1, 5, 1, 9, 1, 9, 5, 9, 1].map(read);
         assert_eq!(
             loads,
             [true, true, false, false, false, true, false, false, true, false, true]
@@ -1412,7 +1423,8 @@ pub mod tests {
                 let rec = dict.read_record(dict.hdr.full_index_off, i).unwrap();
                 let mut key = [0u8; 32];
                 let len = dict.read_key_bytes(rec, &mut key).unwrap();
-                keys += (len > prefix.len() && key[..len].starts_with(prefix.as_bytes())) as usize;
+                keys +=
+                    usize::from(len > prefix.len() && key[..len].starts_with(prefix.as_bytes()));
             }
             assert_eq!(hits.len(), keys, "{prefix}");
         }

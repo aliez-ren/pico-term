@@ -123,8 +123,11 @@ impl Tailscale {
     }
 
     pub fn configure(&self, cfg: &PicoConfig) {
-        *self.wanted.borrow_mut() =
-            cfg.servers.iter().filter_map(|server| server.tailscale_address()).collect();
+        *self.wanted.borrow_mut() = cfg
+            .servers
+            .iter()
+            .filter_map(pico_rex_core::config::RexServerProfile::tailscale_address)
+            .collect();
         if self.on.replace(cfg.tailscale) != cfg.tailscale {
             self.changed.signal(());
         }
@@ -258,7 +261,7 @@ pub async fn tailscale_task(
                 Timer::after_millis(100).await;
             }
         };
-        let result = match try_boxed(|| session(this, stack, &card)) {
+        let result = match try_boxed(|| session(this, stack, card.as_ref())) {
             Some(session) => select(session, off).await,
             None => Either::First(Err(NO_MEMORY.to_string())),
         };
@@ -285,7 +288,7 @@ fn has_room(bytes: usize) -> bool {
 async fn session(
     this: &'static Tailscale,
     stack: Stack<'static>,
-    card: &Option<Rc<RefCell<SdCardStorage>>>,
+    card: Option<&Rc<RefCell<SdCardStorage>>>,
 ) -> Result<(), String> {
     let starting = |doing: &str| this.show(TailscaleState::Starting(doing.to_string()));
     starting("Waiting for Wi-Fi...");
@@ -300,7 +303,7 @@ async fn session(
     }
     let mut udp_buffers = UdpBuffers::new();
     let network = udp_buffers.open(stack)?;
-    let identity = Identity(card.clone());
+    let identity = Identity(card.cloned());
     let config = config();
     let mut node: Box<Node> = runtime::restore(&config, &network, &identity)
         .map_err(|error| match error {
@@ -309,7 +312,11 @@ async fn session(
         })?;
     let runtime = try_boxed(|| Runtime::new(config, &mut node, &network, &identity));
     let runtime = runtime.ok_or(NO_MEMORY)?;
-    let runtime = runtime.as_ref().get_ref().as_ref().map_err(|error| error.to_string())?;
+    let runtime = runtime
+        .as_ref()
+        .get_ref()
+        .as_ref()
+        .map_err(alloc::string::ToString::to_string)?;
     let mut buffers = try_boxed(LinkBuffers::new).ok_or(NO_MEMORY)?;
     let run = try_boxed(|| runtime.run(this.tcp, &mut buffers)).ok_or(NO_MEMORY)?;
     match select(run, follow(this, stack, runtime, card.is_some())).await {
@@ -375,7 +382,10 @@ async fn follow(
             }
             let address = stack.config_v4().map(|config| config.address);
             let moved = async {
-                while !stack.config_v4().is_some_and(|config| Some(config.address) != address) {
+                while stack
+                    .config_v4()
+                    .is_none_or(|config| Some(config.address) == address)
+                {
                     Timer::after_secs(2).await;
                 }
             };
@@ -476,7 +486,7 @@ async fn seed(trng: Peri<'static, TRNG>) {
     // picocalc-sim has no TRNG.
     let _ = with_timeout(
         Duration::from_millis(500),
-        Trng::new(trng, crate::Irqs, Default::default()).fill_bytes(&mut entropy),
+        Trng::new(trng, crate::Irqs, embassy_rp::trng::Config::default()).fill_bytes(&mut entropy),
     )
     .await;
     let mut noise = [0; 1024];

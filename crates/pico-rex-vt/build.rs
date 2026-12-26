@@ -2,9 +2,10 @@ use std::env;
 
 fn main() {
     let target = env::var("TARGET").unwrap();
-    if target != "thumbv8m.main-none-eabihf" {
-        panic!("This crate is only for the RP2350, not {target}. ./scripts/test.sh runs its tests.");
-    }
+    assert!(
+        target == "thumbv8m.main-none-eabihf",
+        "This crate is only for the RP2350, not {target}. ./scripts/test.sh runs its tests."
+    );
 
     // The devShell sets this to the libghostty-vt package in flake.nix.
     let var = "LIBGHOSTTY_VT";

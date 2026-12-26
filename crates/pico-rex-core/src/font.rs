@@ -8,6 +8,9 @@
 //! so `CELL_W * TERM_COLS == 320` fills the display edge-to-edge while right-aligned TUI labels
 //! and wide ASCII runs never clip past `320 px`.
 
+// Glyphs that look the same stay on lines of their own, in the order of their code points.
+#![allow(clippy::match_same_arms)]
+
 #[cfg(feature = "font-boutique9")]
 pub const FONT_NAME: &str = "BoutiqueBitmap 9x9";
 #[cfg(not(feature = "font-boutique9"))]
@@ -155,7 +158,7 @@ fn lookup_atlas(ch: char) -> Option<Glyph> {
         return Some(SPACE_GLYPH);
     }
     let cp = ch as u32;
-    if cp < 0x20 || cp > 0xFFFF {
+    if !(0x20..=0xFFFF).contains(&cp) {
         return None;
     }
     let target = cp as u16;
@@ -165,12 +168,10 @@ fn lookup_atlas(ch: char) -> Option<Glyph> {
     while lo < hi {
         let mid = lo + ((hi - lo) >> 1);
         let mid_cp = atlas_codepoint(mid);
-        if mid_cp < target {
-            lo = mid + 1;
-        } else if mid_cp > target {
-            hi = mid;
-        } else {
-            return Some(atlas_glyph(mid));
+        match mid_cp.cmp(&target) {
+            core::cmp::Ordering::Less => lo = mid + 1,
+            core::cmp::Ordering::Greater => hi = mid,
+            core::cmp::Ordering::Equal => return Some(atlas_glyph(mid)),
         }
     }
     None
@@ -180,14 +181,14 @@ fn lookup_atlas(ch: char) -> Option<Glyph> {
 #[inline]
 fn lift_4x8_to_grid(rows: [u8; 8]) -> [u16; FONT_LINE_H] {
     [
-        (rows[0] as u16) << 8,
-        (rows[1] as u16) << 8,
-        (rows[2] as u16) << 8,
-        (rows[3] as u16) << 8,
-        (rows[4] as u16) << 8,
-        (rows[5] as u16) << 8,
-        (rows[6] as u16) << 8,
-        (rows[7] as u16) << 8,
+        u16::from(rows[0]) << 8,
+        u16::from(rows[1]) << 8,
+        u16::from(rows[2]) << 8,
+        u16::from(rows[3]) << 8,
+        u16::from(rows[4]) << 8,
+        u16::from(rows[5]) << 8,
+        u16::from(rows[6]) << 8,
+        u16::from(rows[7]) << 8,
     ]
 }
 
@@ -201,10 +202,10 @@ fn lift_4x8_to_grid(rows: [u8; 8]) -> [u16; FONT_LINE_H] {
 fn lift_4x8_to_grid(rows: [u8; 8]) -> [u16; FONT_LINE_H] {
     #[inline]
     fn h5(b: u8) -> u16 {
-        let b3 = ((b >> 7) & 1) as u16;
-        let b2 = ((b >> 6) & 1) as u16;
-        let b1 = ((b >> 5) & 1) as u16;
-        let b0 = ((b >> 4) & 1) as u16;
+        let b3 = u16::from((b >> 7) & 1);
+        let b2 = u16::from((b >> 6) & 1);
+        let b1 = u16::from((b >> 5) & 1);
+        let b0 = u16::from((b >> 4) & 1);
         (b3 << 15) | ((b3 & b2) << 14) | (b2 << 13) | (b1 << 12) | (b0 << 11)
     }
     let r = [
@@ -237,14 +238,14 @@ fn lift_symbol_8px(advance: u8, rows: [u8; 8]) -> Glyph {
     Glyph {
         advance,
         rows: [
-            (rows[0] as u16) << 8,
-            (rows[1] as u16) << 8,
-            (rows[2] as u16) << 8,
-            (rows[3] as u16) << 8,
-            (rows[4] as u16) << 8,
-            (rows[5] as u16) << 8,
-            (rows[6] as u16) << 8,
-            (rows[7] as u16) << 8,
+            u16::from(rows[0]) << 8,
+            u16::from(rows[1]) << 8,
+            u16::from(rows[2]) << 8,
+            u16::from(rows[3]) << 8,
+            u16::from(rows[4]) << 8,
+            u16::from(rows[5]) << 8,
+            u16::from(rows[6]) << 8,
+            u16::from(rows[7]) << 8,
         ],
     }
 }
@@ -256,14 +257,14 @@ fn lift_symbol_8px(advance: u8, rows: [u8; 8]) -> Glyph {
         advance: advance.min(FONT_WIDE_W),
         rows: [
             0,
-            (rows[0] as u16) << 8,
-            (rows[1] as u16) << 8,
-            (rows[2] as u16) << 8,
-            (rows[3] as u16) << 8,
-            (rows[4] as u16) << 8,
-            (rows[5] as u16) << 8,
-            (rows[6] as u16) << 8,
-            (rows[7] as u16) << 8,
+            u16::from(rows[0]) << 8,
+            u16::from(rows[1]) << 8,
+            u16::from(rows[2]) << 8,
+            u16::from(rows[3]) << 8,
+            u16::from(rows[4]) << 8,
+            u16::from(rows[5]) << 8,
+            u16::from(rows[6]) << 8,
+            u16::from(rows[7]) << 8,
             0,
         ],
     }
@@ -271,6 +272,7 @@ fn lift_symbol_8px(advance: u8, rows: [u8; 8]) -> Glyph {
 
 /// Returns true for Powerline & Powerline Extra separator glyphs (`U+E0B0..=U+E0D7`).
 #[inline]
+#[must_use]
 pub fn is_powerline_sep(ch: char) -> bool {
     matches!(
         ch as u32,
@@ -285,6 +287,7 @@ pub fn is_powerline_sep(ch: char) -> bool {
 /// Legacy Computing block/box graphics) that must snap to the `FONT_CELL_W x FONT_LINE_H`
 /// terminal grid so borders, git commit graphs, Powerline pills, trees, and charts align seamlessly.
 #[inline]
+#[must_use]
 pub fn is_grid_graphic(ch: char) -> bool {
     let cp = ch as u32;
     if cp < 0x2308 {
@@ -580,25 +583,25 @@ fn render_git_branch_5x10(cp: u32) -> [u16; 10] {
             }
             if (m & GB_ARC_BR) != 0 {
                 r[4] |= 0x1800;
-                for y in 5..10 {
-                    r[y] |= 0x2000;
+                for row in &mut r[5..] {
+                    *row |= 0x2000;
                 }
             }
             if (m & GB_ARC_BL) != 0 {
                 r[4] |= 0xC000;
-                for y in 5..10 {
-                    r[y] |= 0x2000;
+                for row in &mut r[5..] {
+                    *row |= 0x2000;
                 }
             }
             if (m & GB_ARC_TR) != 0 {
-                for y in 0..4 {
-                    r[y] |= 0x2000;
+                for row in &mut r[..4] {
+                    *row |= 0x2000;
                 }
                 r[4] |= 0x1800;
             }
             if (m & GB_ARC_TL) != 0 {
-                for y in 0..4 {
-                    r[y] |= 0x2000;
+                for row in &mut r[..4] {
+                    *row |= 0x2000;
                 }
                 r[4] |= 0xC000;
             }
@@ -661,25 +664,25 @@ fn render_git_branch_4x8(cp: u32) -> [u8; 8] {
             }
             if (m & GB_ARC_BR) != 0 {
                 r[3] |= 0x30;
-                for y in 4..8 {
-                    r[y] |= 0x40;
+                for row in &mut r[4..] {
+                    *row |= 0x40;
                 }
             }
             if (m & GB_ARC_BL) != 0 {
                 r[3] |= 0x80;
-                for y in 4..8 {
-                    r[y] |= 0x40;
+                for row in &mut r[4..] {
+                    *row |= 0x40;
                 }
             }
             if (m & GB_ARC_TR) != 0 {
-                for y in 0..3 {
-                    r[y] |= 0x40;
+                for row in &mut r[..3] {
+                    *row |= 0x40;
                 }
                 r[3] |= 0x30;
             }
             if (m & GB_ARC_TL) != 0 {
-                for y in 0..3 {
-                    r[y] |= 0x40;
+                for row in &mut r[..3] {
+                    *row |= 0x40;
                 }
                 r[3] |= 0x80;
             }
@@ -726,9 +729,7 @@ fn render_block_element_4x8(cp: u32) -> [u8; 8] {
         0x2581..=0x2588 => {
             // ▁▂▃▄▅▆▇█ Lower 1/8 .. 8/8 block
             let h = (cp - 0x2580) as usize;
-            for row in (8 - h)..8 {
-                r[row] = FULL;
-            }
+            r[8 - h..].fill(FULL);
         }
         0x2589..=0x258F => {
             // ▉▊▋▌▍▎▏ Left 7/8 .. 1/8 mapped cleanly onto 4px width
@@ -948,16 +949,40 @@ fn render_box_drawing_4x8(cp: u32) -> [u8; 8] {
 
     // Up arm (rows 0..=3): light=col1 (0x40), heavy=cols1..2 (0x60), double=cols0,2 (0xA0)
     match u {
-        1 => for row in 0..=3 { r[row] |= 0x40; },
-        2 => for row in 0..=3 { r[row] |= 0x60; },
-        3 => for row in 0..=3 { r[row] |= 0xA0; },
+        1 => {
+            for row in &mut r[..=3] {
+                *row |= 0x40;
+            }
+        }
+        2 => {
+            for row in &mut r[..=3] {
+                *row |= 0x60;
+            }
+        }
+        3 => {
+            for row in &mut r[..=3] {
+                *row |= 0xA0;
+            }
+        }
         _ => {}
     }
     // Down arm (rows 3..8)
     match d {
-        1 => for row in 3..8 { r[row] |= 0x40; },
-        2 => for row in 3..8 { r[row] |= 0x60; },
-        3 => for row in 3..8 { r[row] |= 0xA0; },
+        1 => {
+            for row in &mut r[3..] {
+                *row |= 0x40;
+            }
+        }
+        2 => {
+            for row in &mut r[3..] {
+                *row |= 0x60;
+            }
+        }
+        3 => {
+            for row in &mut r[3..] {
+                *row |= 0xA0;
+            }
+        }
         _ => {}
     }
     // Left arm (cols 0..=1 = 0xC0)
@@ -1126,9 +1151,7 @@ fn render_legacy_computing_4x8(cp: u32) -> [u8; 8] {
                 0x1FB85 => 6, // 🮅
                 _ => 7,       // 🮆
             };
-            for row in 0..h {
-                r[row] = FULL;
-            }
+            r[..h].fill(FULL);
         }
 
         // Right partial blocks (2/8, 3/8, 5/8, 6/8, 7/8) mapped onto 4px width
@@ -1476,6 +1499,7 @@ fn lookup_extra_symbol(ch: char) -> Option<Glyph> {
 
 /// Looks up a glyph with its natural dynamic advance width for the compiled font.
 /// Used identically for both UI text and dynamic-width terminal text runs.
+#[must_use]
 pub fn lookup_glyph(ch: char) -> Glyph {
     if let Some(g) = ascii_glyph(ch) {
         return *g;
@@ -1501,6 +1525,7 @@ pub fn lookup_glyph(ch: char) -> Glyph {
 /// - Wide (CJK/fullwidth): exact `FONT_WIDE_W x FONT_LINE_H` (8x8 or 10x10)
 /// - Latin/ASCII/Symbols: native dynamic proportional advance width
 #[inline]
+#[must_use]
 pub fn lookup_terminal_glyph(ch: char, is_wide: bool) -> Glyph {
     // ASCII is never wide.
     if let Some(g) = ascii_glyph(ch) {
@@ -1530,6 +1555,7 @@ pub fn lookup_terminal_glyph(ch: char, is_wide: bool) -> Glyph {
 
 /// Advance of [`lookup_terminal_glyph`].
 #[inline]
+#[must_use]
 pub fn terminal_advance(ch: char, is_wide: bool) -> u8 {
     match ascii_glyph(ch) {
         Some(g) => g.advance,
@@ -1538,6 +1564,7 @@ pub fn terminal_advance(ch: char, is_wide: bool) -> u8 {
 }
 
 /// Returns the proportional pixel width of a string rendered with ChillBitmap 7px.
+#[must_use]
 pub fn measure_str_px(s: &str) -> usize {
     let mut w = 0usize;
     for ch in s.chars() {
@@ -1548,6 +1575,7 @@ pub fn measure_str_px(s: &str) -> usize {
 
 /// Returns true for East Asian Wide / Fullwidth / Emoji characters occupying 2 terminal columns (8px).
 #[inline]
+#[must_use]
 pub fn is_wide_char(ch: char) -> bool {
     let cp = ch as u32;
     if cp < 0x1100 {
@@ -1614,13 +1642,13 @@ pub mod tests {
     fn lookup_finds_exactly_the_atlas_characters() {
         let parts = |g: Glyph| (g.advance, g.rows);
         // A space has its own advance.
-        let mut next = (atlas_codepoint(0) == 0x20) as usize;
+        let mut next = usize::from(atlas_codepoint(0) == 0x20);
         for cp in 0x21..=0xFFFFu32 {
             let Some(ch) = char::from_u32(cp) else { continue };
-            let listed = next < GLYPH_COUNT && atlas_codepoint(next) as u32 == cp;
+            let listed = next < GLYPH_COUNT && u32::from(atlas_codepoint(next)) == cp;
             let expected = listed.then(|| parts(atlas_glyph(next)));
             assert_eq!(lookup_atlas(ch).map(parts), expected, "U+{cp:04X}");
-            next += listed as usize;
+            next += usize::from(listed);
         }
         assert_eq!(next, GLYPH_COUNT, "atlas must be sorted for the search");
     }

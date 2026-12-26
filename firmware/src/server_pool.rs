@@ -359,7 +359,7 @@ struct SshDataOpener<'t, 'c, 'buf> {
     tunnel: &'t SshTunnel<'c, 'buf>,
 }
 
-impl<'c, 'buf> DataOpener for SshDataOpener<'_, 'c, 'buf> {
+impl<'c> DataOpener for SshDataOpener<'_, 'c, '_> {
     type Stream = ChanInOut<'c>;
     const SHARES_TRANSPORT: bool = true;
 
@@ -427,7 +427,7 @@ pub async fn pending_data_can_move(slot: &ServerSlot, pending_data: &VecDeque<Da
     if pending_data.is_empty() {
         core::future::pending::<()>().await;
     }
-    core::future::poll_fn(|cx| slot.data_ch.poll_ready_to_send(cx)).await
+    core::future::poll_fn(|cx| slot.data_ch.poll_ready_to_send(cx)).await;
 }
 
 enum RpcError {
@@ -463,7 +463,7 @@ async fn exec_control_rpc<C: Read + Write, D: DataOpener>(
                 .map_err(|_| RpcError::ControlLost)?
             {
                 Some(WsMessage::Ping(p)) => ctrl_ws.send_pong(&p).await,
-                Some(WsMessage::Text(txt)) => match decode_control_incoming(&txt) {
+                Some(WsMessage::Text(text)) => match decode_control_incoming(&text) {
                     Ok(ControlIncoming::Response {
                         id: resp_id,
                         payload,
@@ -615,6 +615,13 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
     mut ctrl_ws: WsClient<C>,
     opener: &mut D,
 ) -> Result<Option<WorkerCmd>, SshFailReason> {
+    enum Step {
+        Cmd(WorkerCmd),
+        CtrlRead(Result<usize, NetError>),
+        DataRead(Result<usize, NetError>),
+        DataFlushed,
+    }
+
     let hello = encode_control_hello("other", Some("picocalc"), None);
     if ctrl_ws.send_text(&hello).await.is_err() {
         return Err(SshFailReason::RexHelloFailed);
@@ -685,13 +692,6 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
         }
 
         // Select concurrently across: commands, control WS, and (data WS or data_ch backpressure).
-        enum Step {
-            Cmd(WorkerCmd),
-            CtrlRead(Result<usize, NetError>),
-            DataRead(Result<usize, NetError>),
-            DataFlushed,
-        }
-
         let step = if !pending_data.is_empty() {
             match select3(
                 slot.cmd_ch.receive(),
@@ -724,7 +724,6 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
         };
 
         match step {
-            Step::DataFlushed => {}
             Step::CtrlRead(Ok(_)) => loop {
                 {
                     let msg = match ctrl_ws.try_pop_message() {
@@ -834,7 +833,7 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
                 close_active_data(&mut data_ws, opener, &mut pending_data).await;
                 slot.close_data_done.signal(());
             }
-            Step::Cmd(WorkerCmd::Write(_)) => {}
+            Step::DataFlushed | Step::Cmd(WorkerCmd::Write(_)) => {}
             Step::Cmd(WorkerCmd::OpenHistory { .. }) => slot.rpc_resp.signal(Err(())),
         }
     }

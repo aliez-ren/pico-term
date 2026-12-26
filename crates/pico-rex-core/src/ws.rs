@@ -32,6 +32,7 @@ pub enum WsMessage {
 }
 
 /// Builds an HTTP/1.1 WebSocket upgrade request with a caller-supplied 16-byte nonce.
+#[must_use]
 pub fn build_upgrade_request(
     host_header: &str,
     path: &str,
@@ -70,6 +71,7 @@ pub fn parse_upgrade_response(buf: &[u8]) -> Result<Option<usize>, WsError> {
 }
 
 /// Encodes a single masked RFC 6455 client-to-server frame.
+#[must_use]
 pub fn encode_client_frame(opcode: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
     let len = payload.len();
     let header_len = if len < 126 {
@@ -84,10 +86,10 @@ pub fn encode_client_frame(opcode: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8>
     if len < 126 {
         out.push(0x80 | (len as u8));
     } else if len <= 65535 {
-        out.push(0x80 | 126);
+        out.push(0x80 | 0x7E);
         out.extend_from_slice(&(len as u16).to_be_bytes());
     } else {
-        out.push(0x80 | 127);
+        out.push(0x80 | 0x7F);
         out.extend_from_slice(&(len as u64).to_be_bytes());
     }
     out.extend_from_slice(&mask);
@@ -97,18 +99,22 @@ pub fn encode_client_frame(opcode: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8>
     out
 }
 
+#[must_use]
 pub fn encode_text(text: &str, mask: [u8; 4]) -> Vec<u8> {
     encode_client_frame(OP_TEXT, text.as_bytes(), mask)
 }
 
+#[must_use]
 pub fn encode_binary(data: &[u8], mask: [u8; 4]) -> Vec<u8> {
     encode_client_frame(OP_BINARY, data, mask)
 }
 
+#[must_use]
 pub fn encode_pong(payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
     encode_client_frame(OP_PONG, payload, mask)
 }
 
+#[must_use]
 pub fn encode_close(code: u16, mask: [u8; 4]) -> Vec<u8> {
     encode_client_frame(OP_CLOSE, &code.to_be_bytes(), mask)
 }
@@ -123,6 +129,7 @@ pub struct WsDecoder {
 }
 
 impl WsDecoder {
+    #[must_use]
     pub fn new(max_frame_bytes: usize) -> Self {
         Self {
             buf: Vec::new(),
@@ -159,8 +166,8 @@ impl WsDecoder {
     fn buffered_frame_len(&self) -> usize {
         let len = match self.buf[..] {
             _ if self.stream_bin_remaining > 0 => 0,
-            [_, l, a, b, ..] if l & 0x7F == 126 => 4 + u16::from_be_bytes([a, b]) as usize,
-            [_, l, 0, 0, 0, 0, a, b, c, d, ..] if l & 0x7F == 127 => {
+            [_, len7, a, b, ..] if len7 & 0x7F == 126 => 4 + u16::from_be_bytes([a, b]) as usize,
+            [_, len7, 0, 0, 0, 0, a, b, c, d, ..] if len7 & 0x7F == 127 => {
                 10usize.saturating_add(u32::from_be_bytes([a, b, c, d]) as usize)
             }
             _ => 0,
@@ -205,30 +212,32 @@ impl WsDecoder {
             let len7 = (b1 & 0x7F) as usize;
 
             let mut offset = 2usize;
-            let payload_len = if len7 < 126 {
-                len7
-            } else if len7 == 126 {
-                if self.buf.len() < 4 {
-                    return Ok(None);
+            let payload_len = match len7 {
+                0..=125 => len7,
+                126 => {
+                    if self.buf.len() < 4 {
+                        return Ok(None);
+                    }
+                    offset = 4;
+                    u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize
                 }
-                offset = 4;
-                u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize
-            } else {
-                if self.buf.len() < 10 {
-                    return Ok(None);
+                _ => {
+                    if self.buf.len() < 10 {
+                        return Ok(None);
+                    }
+                    offset = 10;
+                    let len64 = u64::from_be_bytes([
+                        self.buf[2],
+                        self.buf[3],
+                        self.buf[4],
+                        self.buf[5],
+                        self.buf[6],
+                        self.buf[7],
+                        self.buf[8],
+                        self.buf[9],
+                    ]);
+                    usize::try_from(len64).map_err(|_| WsError::FrameTooLarge)?
                 }
-                offset = 10;
-                let len64 = u64::from_be_bytes([
-                    self.buf[2],
-                    self.buf[3],
-                    self.buf[4],
-                    self.buf[5],
-                    self.buf[6],
-                    self.buf[7],
-                    self.buf[8],
-                    self.buf[9],
-                ]);
-                usize::try_from(len64).map_err(|_| WsError::FrameTooLarge)?
             };
 
             if !masked && (opcode == OP_BINARY || opcode == OP_CONT) {
@@ -256,30 +265,32 @@ impl WsDecoder {
             let len7 = (b1 & 0x7F) as usize;
 
             let mut offset = 2usize;
-            let payload_len = if len7 < 126 {
-                len7
-            } else if len7 == 126 {
-                if self.buf.len() < 4 {
-                    return Ok(None);
+            let payload_len = match len7 {
+                0..=125 => len7,
+                126 => {
+                    if self.buf.len() < 4 {
+                        return Ok(None);
+                    }
+                    offset = 4;
+                    u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize
                 }
-                offset = 4;
-                u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize
-            } else {
-                if self.buf.len() < 10 {
-                    return Ok(None);
+                _ => {
+                    if self.buf.len() < 10 {
+                        return Ok(None);
+                    }
+                    offset = 10;
+                    let len64 = u64::from_be_bytes([
+                        self.buf[2],
+                        self.buf[3],
+                        self.buf[4],
+                        self.buf[5],
+                        self.buf[6],
+                        self.buf[7],
+                        self.buf[8],
+                        self.buf[9],
+                    ]);
+                    usize::try_from(len64).map_err(|_| WsError::FrameTooLarge)?
                 }
-                offset = 10;
-                let len64 = u64::from_be_bytes([
-                    self.buf[2],
-                    self.buf[3],
-                    self.buf[4],
-                    self.buf[5],
-                    self.buf[6],
-                    self.buf[7],
-                    self.buf[8],
-                    self.buf[9],
-                ]);
-                usize::try_from(len64).map_err(|_| WsError::FrameTooLarge)?
             };
 
             if payload_len > self.max_frame_bytes {

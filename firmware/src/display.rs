@@ -35,7 +35,7 @@ const LCD_DATA_FREQ_HZ: u32 = 75_000_000;
 
 /// RP2350 PL022 SPI1 hardware registers (exclusively owned by Core 1 after init).
 const SPI1_BASE: usize = 0x4008_8000;
-const SPI_CR0: *mut u32 = (SPI1_BASE + 0x00) as *mut u32;
+const SPI_CR0: *mut u32 = SPI1_BASE as *mut u32;
 const SPI_CR1: *mut u32 = (SPI1_BASE + 0x04) as *mut u32;
 const SPI_DR: *mut u32 = (SPI1_BASE + 0x08) as *mut u32;
 const SPI_SR: *const u32 = (SPI1_BASE + 0x0C) as *const u32;
@@ -102,6 +102,8 @@ impl<'a> PicoCalcDisplayHw<'a> {
         Self { spi, cs, dc, rst }
     }
 
+    // `&mut self`: only the display writes to its registers.
+    #[allow(clippy::unused_self)]
     #[inline]
     fn set_word_bits(&mut self, dss: u32) {
         unsafe {
@@ -114,12 +116,13 @@ impl<'a> PicoCalcDisplayHw<'a> {
         }
     }
 
+    #[allow(clippy::unused_self)]
     #[inline]
     fn write_bytes_fifo(&mut self, data: &[u8]) {
         unsafe {
             for &b in data {
                 while (read_volatile(SPI_SR) & SR_TNF) == 0 {}
-                write_volatile(SPI_DR, b as u32);
+                write_volatile(SPI_DR, u32::from(b));
                 if (read_volatile(SPI_SR) & SR_RNE) != 0 {
                     let _ = read_volatile(SPI_DR);
                 }
@@ -139,7 +142,7 @@ impl<'a> PicoCalcDisplayHw<'a> {
         unsafe {
             for &px in pixels {
                 while (read_volatile(SPI_SR) & SR_TNF) == 0 {}
-                write_volatile(SPI_DR, px as u32);
+                write_volatile(SPI_DR, u32::from(px));
                 if (read_volatile(SPI_SR) & SR_RNE) != 0 {
                     let _ = read_volatile(SPI_DR);
                 }
@@ -317,17 +320,17 @@ impl PicoCalcDisplay {
     #[inline]
     fn hash_strip(pixels: &[u16]) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        let mut chunks = pixels.chunks_exact(4);
-        for c in chunks.by_ref() {
-            let word = (c[0] as u64)
-                | ((c[1] as u64) << 16)
-                | ((c[2] as u64) << 32)
-                | ((c[3] as u64) << 48);
+        let (chunks, rest) = pixels.as_chunks::<4>();
+        for c in chunks {
+            let word = u64::from(c[0])
+                | (u64::from(c[1]) << 16)
+                | (u64::from(c[2]) << 32)
+                | (u64::from(c[3]) << 48);
             h ^= word;
             h = h.wrapping_mul(0x1000_0000_01b3);
         }
-        for &px in chunks.remainder() {
-            h ^= px as u64;
+        for &px in rest {
+            h ^= u64::from(px);
             h = h.wrapping_mul(0x1000_0000_01b3);
         }
         h ^ (h >> 33)
@@ -346,7 +349,7 @@ impl DisplaySink for PicoCalcDisplay {
         let pixels = &rgb565[..px_count];
 
         // Skip unchanged strips right on Core 0 without copying or waking Core 1.
-        if height as usize == LINE_H && (y as usize) % LINE_H == 0 {
+        if height as usize == LINE_H && (y as usize).is_multiple_of(LINE_H) {
             let row_idx = (y as usize) / LINE_H;
             if row_idx < SCREEN_ROWS {
                 let h = Self::hash_strip(pixels);

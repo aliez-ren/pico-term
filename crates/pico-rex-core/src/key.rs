@@ -29,6 +29,7 @@ pub enum Key {
 impl Key {
     /// Encodes a key press into UTF-8 VT escape sequence bytes suitable for
     /// `com.superlogical.terminal.write`.
+    #[must_use]
     pub fn to_vt_string(self) -> Option<String> {
         let mut s = String::new();
         match self {

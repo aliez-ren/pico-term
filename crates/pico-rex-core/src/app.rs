@@ -188,7 +188,7 @@ pub trait PlatformHal {
     }
 
     /// Storage indicator shown in the bottom-right of the config screen (`"SD"`, `"Disk"`, `"RAM"`).
-    fn storage_tag(&self) -> &str {
+    fn storage_tag(&self) -> &'static str {
         "RAM"
     }
 
@@ -247,6 +247,7 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    #[must_use]
     pub const fn rp2350() -> Self {
         Self {
             // Applies only to the up-to-READY active viewport prefix; history records
@@ -306,8 +307,9 @@ pub struct PicoRexApp<D: DictSource> {
 }
 
 impl<D: DictSource> PicoRexApp<D> {
-    pub fn new(ime: PinyinIme<D>, cfg: AppConfig) -> Result<Self, ()> {
-        Ok(Self {
+    #[must_use]
+    pub fn new(ime: PinyinIme<D>, cfg: AppConfig) -> Self {
+        Self {
             renderer: StripRenderer::new(),
             theme: ThemeMode::Dark,
             active_notice: None,
@@ -322,7 +324,7 @@ impl<D: DictSource> PicoRexApp<D> {
             next_live_draw_us: 0,
             ime_bar_dirty: false,
             last_battery: None,
-        })
+        }
     }
 
     pub fn into_ime(self) -> PinyinIme<D> {
@@ -456,12 +458,13 @@ impl<D: DictSource> PicoRexApp<D> {
             {
                 continue;
             }
-            if backend::bootstrap(hal, &info.server_id).await.is_ok() {
-                if let Ok(sessions) = backend::fetch_sessions(hal, &info.server_id).await {
-                    self.bootstrapped_servers.push(info.server_id.clone());
-                    self.tree.set_server_sessions(&info.server_id, sessions, None);
-                    changed = true;
-                }
+            if backend::bootstrap(hal, &info.server_id).await.is_ok()
+                && let Ok(sessions) = backend::fetch_sessions(hal, &info.server_id).await
+            {
+                self.bootstrapped_servers.push(info.server_id.clone());
+                self.tree
+                    .set_server_sessions(&info.server_id, sessions, None);
+                changed = true;
             }
         }
 
@@ -487,6 +490,7 @@ impl<D: DictSource> PicoRexApp<D> {
     }
 
     /// Runs initial multi-server sync & `session.bootstrap` for all currently connected servers.
+    #[expect(clippy::result_unit_err, reason = "it only failed or not; the screen says why")]
     pub async fn init<H: PlatformHal>(&mut self, hal: &mut H) -> Result<(), ()> {
         self.release_terminal_resources();
         self.bootstrapped_servers.clear();
@@ -756,7 +760,7 @@ impl<D: DictSource> PicoRexApp<D> {
 
         for (sid, sess_id, block_id) in &blocks {
             synced_panes +=
-                backend::set_pane_theme(hal, sid, sess_id, block_id, next).await as usize;
+                usize::from(backend::set_pane_theme(hal, sid, sess_id, block_id, next).await);
         }
 
         let done_msg = if synced_apps > 0 {
@@ -839,10 +843,10 @@ impl<D: DictSource> PicoRexApp<D> {
             if self.clear_notice_if_matches(&current_pane.server_id, &current_pane.block_id) {
                 self.ime_bar_dirty = true;
             }
-            if let AppMode::Terminal { scrollback, .. } = &mut self.mode {
-                if scrollback.take().is_some() {
-                    self.need_full_redraw = true;
-                }
+            if let AppMode::Terminal { scrollback, .. } = &mut self.mode
+                && scrollback.take().is_some()
+            {
+                self.need_full_redraw = true;
             }
             return true;
         }
@@ -1029,10 +1033,10 @@ impl<D: DictSource> PicoRexApp<D> {
                     st.cfg.remove_server(idx);
                     if st.editing_server_idx == Some(idx) {
                         st.editing_server_idx = None;
-                    } else if let Some(ei) = st.editing_server_idx {
-                        if idx < ei {
-                            st.editing_server_idx = Some(ei - 1);
-                        }
+                    } else if let Some(ei) = st.editing_server_idx
+                        && idx < ei
+                    {
+                        st.editing_server_idx = Some(ei - 1);
                     }
                     if st.selected >= st.total_items() {
                         st.selected = st.total_items().saturating_sub(1);
@@ -1135,12 +1139,11 @@ impl<D: DictSource> PicoRexApp<D> {
             page.update(hal.tailscale_view(), revision);
             self.need_full_redraw = true;
         }
-        let action = match hal.poll_key().await {
-            Some(key) => page.handle_key(key),
-            None => {
-                hal.idle().await;
-                TailscaleAction::None
-            }
+        let action = if let Some(key) = hal.poll_key().await {
+            page.handle_key(key)
+        } else {
+            hal.idle().await;
+            TailscaleAction::None
         };
         match action {
             TailscaleAction::None => {}
@@ -1201,7 +1204,7 @@ impl<D: DictSource> PicoRexApp<D> {
                         self.need_full_redraw = true;
                     }
                 }
-                Key::Char('w') | Key::Char('W') => {
+                Key::Char('w' | 'W') => {
                     let cfg = hal.load_config();
                     self.mode = AppMode::WifiConfig(WifiConfigState::new(
                         cfg,
@@ -1211,7 +1214,7 @@ impl<D: DictSource> PicoRexApp<D> {
                     self.need_full_redraw = true;
                     return true;
                 }
-                Key::Char('c') | Key::Char('C') => {
+                Key::Char('c' | 'C') => {
                     let cfg = hal.load_config();
                     self.mode = AppMode::ServerConfig(ServerConfigState::new(
                         cfg,
@@ -1221,15 +1224,15 @@ impl<D: DictSource> PicoRexApp<D> {
                     self.need_full_redraw = true;
                     return true;
                 }
-                Key::Char('r') | Key::Char('R') => {
+                Key::Char('r' | 'R') => {
                     self.refresh_all_connected(hal).await;
                     self.need_full_redraw = true;
                 }
-                Key::Char('t') | Key::Char('T') => {
+                Key::Char('t' | 'T') => {
                     self.toggle_theme_and_sync(hal).await;
                     break;
                 }
-                Key::Char('n') | Key::Char('N') => {
+                Key::Char('n' | 'N') => {
                     if let Some(sid) = self.tree.selected_server_id().map(ToString::to_string) {
                         if let Ok(pane) = backend::create_shell_pane(hal, &sid, self.theme).await {
                             if let Ok(sessions) = backend::fetch_sessions(hal, &sid).await {
@@ -1354,13 +1357,13 @@ impl<D: DictSource> PicoRexApp<D> {
             self.need_full_redraw = true;
         }
         for sid in event_servers {
-            if self.bootstrapped_servers.iter().any(|b| b == &sid) {
-                if let Ok(sessions) = backend::fetch_sessions(hal, &sid).await {
-                    self.tree.set_server_sessions(&sid, sessions, None);
-                    self.last_battery = hal.battery_pct().await;
-                    self.prune_stale_notice();
-                    self.need_full_redraw = true;
-                }
+            if self.bootstrapped_servers.iter().any(|b| b == &sid)
+                && let Ok(sessions) = backend::fetch_sessions(hal, &sid).await
+            {
+                self.tree.set_server_sessions(&sid, sessions, None);
+                self.last_battery = hal.battery_pct().await;
+                self.prune_stale_notice();
+                self.need_full_redraw = true;
             }
         }
 
@@ -1409,12 +1412,12 @@ impl<D: DictSource> PicoRexApp<D> {
             sb.to_oldest = !sb.complete && !sb.stalled;
         }
         // The scroll bar and line numbers change for good once everything is loaded.
-        if !sb.wants_older() {
-            self.need_full_redraw = true;
-        } else {
+        if sb.wants_older() {
             let label = sb.position_label();
             self.renderer
                 .draw_status_bar(hal.display_mut(), SCROLLBACK_HINT, &label);
+        } else {
+            self.need_full_redraw = true;
         }
     }
 
@@ -1474,50 +1477,50 @@ impl<D: DictSource> PicoRexApp<D> {
             );
             if in_scrollback {
                 let mut exit_and_forward = false;
-                if let AppMode::Terminal { scrollback, .. } = &mut self.mode {
-                    if let Some(sb) = scrollback.as_mut() {
-                        sb.to_oldest = false;
-                        match key {
-                            Key::PageUp => {
-                                sb.top_line = sb.top_line.saturating_sub(SCROLLBACK_PAGE_STEP);
-                                self.need_full_redraw = true;
-                            }
-                            Key::Up | Key::Char('k') => {
-                                sb.top_line = sb.top_line.saturating_sub(1);
-                                self.need_full_redraw = true;
-                            }
-                            Key::PageDown => {
-                                let max_top = sb.max_top_line();
-                                if sb.top_line + SCROLLBACK_PAGE_STEP >= max_top {
-                                    *scrollback = None;
-                                } else {
-                                    sb.top_line += SCROLLBACK_PAGE_STEP;
-                                }
-                                self.need_full_redraw = true;
-                            }
-                            Key::Down | Key::Char('j') => {
-                                let max_top = sb.max_top_line();
-                                if sb.top_line >= max_top {
-                                    *scrollback = None;
-                                } else {
-                                    sb.top_line += 1;
-                                }
-                                self.need_full_redraw = true;
-                            }
-                            Key::Home | Key::Char('g') => {
-                                sb.top_line = 0;
-                                sb.to_oldest = !sb.complete && !sb.stalled;
-                                self.need_full_redraw = true;
-                            }
-                            Key::End | Key::Esc | Key::Char('q') | Key::Char('G') => {
+                if let AppMode::Terminal { scrollback, .. } = &mut self.mode
+                    && let Some(sb) = scrollback.as_mut()
+                {
+                    sb.to_oldest = false;
+                    match key {
+                        Key::PageUp => {
+                            sb.top_line = sb.top_line.saturating_sub(SCROLLBACK_PAGE_STEP);
+                            self.need_full_redraw = true;
+                        }
+                        Key::Up | Key::Char('k') => {
+                            sb.top_line = sb.top_line.saturating_sub(1);
+                            self.need_full_redraw = true;
+                        }
+                        Key::PageDown => {
+                            let max_top = sb.max_top_line();
+                            if sb.top_line + SCROLLBACK_PAGE_STEP >= max_top {
                                 *scrollback = None;
-                                self.need_full_redraw = true;
+                            } else {
+                                sb.top_line += SCROLLBACK_PAGE_STEP;
                             }
-                            _ => {
+                            self.need_full_redraw = true;
+                        }
+                        Key::Down | Key::Char('j') => {
+                            let max_top = sb.max_top_line();
+                            if sb.top_line >= max_top {
                                 *scrollback = None;
-                                self.need_full_redraw = true;
-                                exit_and_forward = true;
+                            } else {
+                                sb.top_line += 1;
                             }
+                            self.need_full_redraw = true;
+                        }
+                        Key::Home | Key::Char('g') => {
+                            sb.top_line = 0;
+                            sb.to_oldest = !sb.complete && !sb.stalled;
+                            self.need_full_redraw = true;
+                        }
+                        Key::End | Key::Esc | Key::Char('q' | 'G') => {
+                            *scrollback = None;
+                            self.need_full_redraw = true;
+                        }
+                        _ => {
+                            *scrollback = None;
+                            self.need_full_redraw = true;
+                            exit_and_forward = true;
                         }
                     }
                 }
@@ -1563,14 +1566,13 @@ impl<D: DictSource> PicoRexApp<D> {
                     Some(text)
                 }
             };
-            if let Some(seq) = to_send {
-                if backend::write_input(hal, &pane_clone, &seq).await.is_err()
+            if let Some(seq) = to_send
+                && backend::write_input(hal, &pane_clone, &seq).await.is_err()
                 {
                     return self
                         .leave_pane(hal, pane_clone, "Server disconnected", false)
                         .await;
                 }
-            }
         }
 
         // 2. Drain available `/api/data` binary chunks (even while viewing scrollback!)
@@ -1646,12 +1648,12 @@ impl<D: DictSource> PicoRexApp<D> {
                                     tail_vt,
                                     total_bytes,
                                 })) => {
-                                    if let Some(t) = term.as_mut() {
-                                        if !tail_vt.is_empty() {
-                                            t.vt_write(&tail_vt);
-                                            if t.take_bell() {
-                                                bell_rang = true;
-                                            }
+                                    if let Some(t) = term.as_mut()
+                                        && !tail_vt.is_empty()
+                                    {
+                                        t.vt_write(&tail_vt);
+                                        if t.take_bell() {
+                                            bell_rang = true;
                                         }
                                     }
                                     *sync_skipped_bytes = total_bytes;
@@ -1719,8 +1721,9 @@ impl<D: DictSource> PicoRexApp<D> {
 
         // Watchdog: if `/api/data` stays completely silent while waiting for `TAG_READY`,
         // abort back to the picker instead of hanging on "Loading snap..." forever.
-        if close_reason.is_none() && !got_chunk {
-            if let AppMode::Terminal {
+        if close_reason.is_none()
+            && !got_chunk
+            && let AppMode::Terminal {
                 assembler: Some(_),
                 term: None,
                 loading_idle_ticks,
@@ -1732,7 +1735,6 @@ impl<D: DictSource> PicoRexApp<D> {
                     close_reason = Some(String::from("Snap: timeout"));
                 }
             }
-        }
 
         if let Some(reason) = close_reason {
             return self.leave_pane(hal, pane_clone, &reason, false).await;
@@ -1834,7 +1836,7 @@ pub mod tests {
     impl DisplaySink for TestDisplay {
         fn push_strip(&mut self, y: u16, _height: u16, rgb565: &[u16]) {
             self.pixels[y as usize] = rgb565.iter().fold(0, |hash, &pixel| {
-                (hash ^ pixel as u64).wrapping_mul(0x100_0000_01B3)
+                (hash ^ u64::from(pixel)).wrapping_mul(0x100_0000_01B3)
             });
             self.strips += 1;
             self.clock_us += 1000;
@@ -1873,7 +1875,7 @@ pub mod tests {
                 if start < window {
                     return;
                 }
-                let len = end - start - (end > start && last == b'\r') as usize;
+                let len = end - start - usize::from(end > start && last == b'\r');
                 lines.push_back((start, len));
                 if len > 0 {
                     newest_text = skipped + lines.len();
@@ -1965,6 +1967,7 @@ pub mod tests {
         }
     }
 
+    #[expect(clippy::unused_async_trait_impl, reason = "the trait is async for those that do wait")]
     impl PlatformHal for BlobHal {
         type Display = TestDisplay;
         type Psram = BoardPsram;
@@ -2148,7 +2151,7 @@ pub mod tests {
 
     fn test_app() -> TestApp {
         let ime = PinyinIme::new_builtin(crate::ime::UserDb::new(16));
-        PicoRexApp::new(ime, AppConfig::default()).unwrap()
+        PicoRexApp::new(ime, AppConfig::default())
     }
 
     fn test_hal(blob: Blob) -> BlobHal {
@@ -2544,7 +2547,7 @@ pub mod tests {
 
         // A program without history gets the key, and so does one on the alternate screen.
         press(&mut app, &mut hal, Key::Esc);
-        assert!(hal.herdr.input.is_empty());
+        assert_eq!(hal.herdr.input, b"");
         hal.herdr.lines = 20;
         press(&mut app, &mut hal, Key::PageUp);
         assert_eq!(hal.herdr.input, b"\x1b[5~");

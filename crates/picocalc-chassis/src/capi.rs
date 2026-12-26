@@ -9,7 +9,7 @@ const MAX_EVENTS: usize = 8;
 
 /// # Safety
 /// `out` must have room for [`MAX_EVENTS`] events.
-unsafe fn emit(events: Vec<KeyEvent>, out: *mut KeyEvent) -> usize {
+unsafe fn emit(events: &[KeyEvent], out: *mut KeyEvent) -> usize {
     let n = events.len().min(MAX_EVENTS);
     unsafe { ptr::copy_nonoverlapping(events.as_ptr(), out, n) };
     n
@@ -58,7 +58,7 @@ unsafe extern "C" fn picocalc_chassis_mouse(
     down: bool,
     out: *mut KeyEvent,
 ) -> usize {
-    unsafe { emit(c.mouse(x, y, down), out) }
+    unsafe { emit(&c.mouse(x, y, down), out) }
 }
 
 #[unsafe(no_mangle)]
@@ -66,7 +66,7 @@ unsafe extern "C" fn picocalc_chassis_release_latched(
     c: &mut PicoCalcChassis,
     out: *mut KeyEvent,
 ) -> usize {
-    unsafe { emit(c.release_latched(), out) }
+    unsafe { emit(&c.release_latched(), out) }
 }
 
 #[unsafe(no_mangle)]
@@ -74,7 +74,7 @@ unsafe extern "C" fn picocalc_chassis_release_all(
     c: &mut PicoCalcChassis,
     out: *mut KeyEvent,
 ) -> usize {
-    unsafe { emit(c.release_all(), out) }
+    unsafe { emit(&c.release_all(), out) }
 }
 
 #[unsafe(no_mangle)]

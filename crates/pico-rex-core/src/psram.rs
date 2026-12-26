@@ -22,6 +22,7 @@ pub struct PsramQueue {
 }
 
 impl PsramQueue {
+    #[must_use]
     pub fn new(area: core::ops::Range<usize>) -> Self {
         Self {
             area,

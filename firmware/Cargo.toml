@@ -74,6 +74,14 @@ pico-rex-core = { path = "../crates/pico-rex-core" }
 [patch.crates-io]
 wirefeather = { path = "vendor/tailfeather/crates/wirefeather" }
 
+# Not in the workspace of ../Cargo.toml.
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# Coordinates and sizes, which fit, and words cut short on purpose. `try_from` would only add panics.
+cast_possible_truncation = "allow"
+# Matters of taste.
+too_many_lines = "allow"
+
 [profile.release]
 opt-level = "z"
 lto = true

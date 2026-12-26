@@ -1,5 +1,6 @@
 # Runs on ttyS0, where the page's server asks for shells on hvc0 to hvc7:
 #   open N COLS ROWS [PROGRAM]   ->  @exit N   once the shell there has exited
+#   close N            ends the shell
 #   size N COLS ROWS
 #   seen N 0|1         whether a client shows it, for programs that only draw
 #   info N             ->  @info N PID COMMAND DIRECTORY
@@ -28,6 +29,7 @@ while read -r cmd n cols rows program; do
       echo "@exit $n"
     ) &
     ;;
+  close) kill -9 "$(cat /run/shell$n)" ;;
   size) stty -F /dev/hvc$n cols "$cols" rows "$rows" ;;
   seen) if [ "$cols" = 1 ]; then : >/run/seen$n; else rm -f /run/seen$n; fi ;;
   info)

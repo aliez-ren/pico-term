@@ -165,6 +165,8 @@ pub struct GhosttyTerminalModeConfig {
     pub mode: u16,
     pub value: bool,
 }
+/// DECCKM: cursor keys send other sequences.
+pub const GHOSTTY_MODE_CURSOR_KEYS: u16 = 1;
 /// DECSCNM: swaps the default foreground and background.
 pub const GHOSTTY_MODE_REVERSE_COLORS: u16 = 5;
 /// Characters that belong together share their cells.

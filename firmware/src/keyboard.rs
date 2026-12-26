@@ -17,6 +17,20 @@ use pico_rex_core::key::Key;
 static KEY_CH: Channel<CriticalSectionRawMutex, Key, 16> = Channel::new();
 /// Cached battery percentage (`0..=100`), or `0xFF` if not yet read.
 static BATTERY_PCT: AtomicU8 = AtomicU8::new(0xFF);
+/// Brightness of the screen and the keys to set, from 0 to 255.
+static LIGHTS: [AtomicU8; 2] = [AtomicU8::new(178), AtomicU8::new(51)];
+
+/// How often a key that is held down is pressed again, and for how long at most: if the keyboard
+/// loses the event that ends it, it should not go on forever.
+const REPEAT_EVERY: Duration = Duration::from_millis(50);
+const REPEAT_MAX: Duration = Duration::from_secs(15);
+
+/// Sets the brightness in percent.
+pub fn set_lights(screen: u8, keys: u8) {
+    for (light, percent) in LIGHTS.iter().zip([screen, keys]) {
+        light.store((u16::from(percent.min(100)) * 255 / 100) as u8, Ordering::Relaxed);
+    }
+}
 
 /// Instant non-blocking key dequeue (0 us vs ~5 ms for a 10 kHz I2C poll).
 #[inline]
@@ -39,15 +53,54 @@ pub async fn kbd_task(mut kbd: PicoCalcKeyboard<'static>) -> ! {
         BATTERY_PCT.store(pct.min(100), Ordering::Relaxed);
     }
     let mut last_bat = Instant::now();
+    let mut lights = [None; 2];
+    // Code and key that is held down, since when, and when it was sent last.
+    let mut held: Option<(u8, Key, Instant, Instant)> = None;
 
     loop {
         if let Some((state, code)) = kbd.poll_event().await {
-            if let Some(key) = kbd.key(state, code) {
-                let _ = KEY_CH.try_send(key);
+            let key = kbd.key(state, code);
+            match key {
+                // The keyboard says so once.
+                Some(key) if state == STATE_HOLD => {
+                    if key.repeats() {
+                        let _ = KEY_CH.try_send(key);
+                        let now = Instant::now();
+                        held = Some((code, key, now, now));
+                    }
+                }
+                Some(key) => {
+                    let _ = KEY_CH.try_send(key);
+                    held = None;
+                }
+                // Another key that is let go changes nothing, unless it is Shift, Ctrl or Alt.
+                None if held.is_some_and(|held| held.0 != code)
+                    && !(MOD_ALT..=MOD_CTRL).contains(&code) => {}
+                None => held = None,
             }
             // Keep draining immediately while there is something in the STM32 FIFO: after Shift, or
             // a key that was let go, comes the one that was just pressed.
             continue;
+        }
+        if let Some((_, key, since, sent)) = &mut held {
+            if since.elapsed() >= REPEAT_MAX {
+                held = None;
+            } else if sent.elapsed() >= REPEAT_EVERY && KEY_CH.is_empty() {
+                // Only as fast as the app keeps up, so that it stops when the key does.
+                let _ = KEY_CH.try_send(*key);
+                *sent = Instant::now();
+            }
+        }
+        for (at, light) in lights.iter_mut().enumerate() {
+            let level = LIGHTS[at].load(Ordering::Relaxed);
+            if *light != Some(level) {
+                *light = Some(level);
+                if at == 0 {
+                    kbd.set_lcd_backlight(level).await;
+                } else {
+                    kbd.set_kbd_backlight(level).await;
+                }
+            }
         }
         if last_bat.elapsed() >= Duration::from_secs(10) {
             if let Some(pct) = kbd.battery_pct().await {
@@ -175,7 +228,7 @@ impl<'a> PicoCalcKeyboard<'a> {
             return None;
         }
 
-        match code {
+        let key = match code {
             0x08 => Some(Key::Backspace),
             0x09 => Some(Key::Tab),
             0x0A => Some(Key::Enter),
@@ -200,8 +253,17 @@ impl<'a> PicoCalcKeyboard<'a> {
             0x88 => Some(Key::F(8)),
             0x89 => Some(Key::F(9)),
             0x90 => Some(Key::F(10)),
+            // Shift with Esc and Enter.
+            0xD0 => Some(Key::Break),
+            0xD1 => Some(Key::ShiftEnter),
             0x20..=0x7E => {
                 let mut ch = code as char;
+                if self.shift && ch.is_ascii_lowercase() {
+                    ch = ch.to_ascii_uppercase();
+                } else if !self.shift && ch.is_ascii_uppercase() {
+                    // CapsLock is dedicated to IME toggling; only Shift produces uppercase.
+                    ch = ch.to_ascii_lowercase();
+                }
                 if self.ctrl {
                     return Some(Key::Ctrl(ch));
                 }
@@ -211,15 +273,10 @@ impl<'a> PicoCalcKeyboard<'a> {
                 if self.shift && ch == ' ' {
                     return Some(Key::ShiftSpace);
                 }
-                if self.shift && ch.is_ascii_lowercase() {
-                    ch = ch.to_ascii_uppercase();
-                } else if !self.shift && ch.is_ascii_uppercase() {
-                    // CapsLock is dedicated to IME toggling; only Shift produces uppercase.
-                    ch = ch.to_ascii_lowercase();
-                }
                 Some(Key::Char(ch))
             }
             _ => None,
-        }
+        };
+        key.map(|key| key.held_with(self.ctrl, self.alt))
     }
 }

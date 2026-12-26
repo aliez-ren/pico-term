@@ -148,10 +148,6 @@ impl ServerSlot {
         }
     }
 
-    pub fn snapshot(&self) -> SlotStatus {
-        self.status.borrow().clone()
-    }
-
     pub fn take_event_flag(&self) -> bool {
         let mut st = self.status.borrow_mut();
         let ev = st.has_event;
@@ -270,13 +266,15 @@ impl ServerPool {
         let idx = self
             .slots
             .iter()
-            .position(|s| {
-                let st = s.status.borrow();
-                st.server_id.is_empty()
-                    || matches!(
-                        st.conn_state,
+            .position(|s| s.status.borrow().server_id.is_empty())
+            // These still say why they are not connected.
+            .or_else(|| {
+                self.slots.iter().position(|s| {
+                    matches!(
+                        s.status.borrow().conn_state,
                         ServerConnState::Disconnected | ServerConnState::Error(_)
                     )
+                })
             })
             .unwrap_or_else(|| {
                 (0..MAX_CONCURRENT_SERVERS)
@@ -755,7 +753,7 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
             },
             Step::CtrlRead(Err(_)) => {
                 close_active_data(&mut data_ws, opener, &mut pending_data).await;
-                return Err(SshFailReason::Detail(String::from("Control stream dropped")));
+                return Err(SshFailReason::Detail(String::from("Connection lost")));
             }
             Step::DataRead(Ok(_)) => {
                 if let Some(dws) = data_ws.as_mut() {

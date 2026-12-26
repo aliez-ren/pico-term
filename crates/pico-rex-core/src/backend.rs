@@ -31,15 +31,31 @@ pub(crate) async fn fetch_sessions<H: PlatformHal>(
     }
 }
 
+/// Starts a shell in a new tab of the session, or in a new session.
 pub(crate) async fn create_shell_pane<H: PlatformHal>(
     hal: &mut H,
     server_id: &str,
+    session_id: Option<&str>,
     theme: ThemeMode,
     font: FontSize,
 ) -> Result<PaneEntry, ()> {
     match ServerKind::of_server_id(server_id) {
-        ServerKind::Rex => rex::create_shell_pane(hal, server_id).await,
+        ServerKind::Rex => rex::create_shell_pane(hal, server_id, session_id).await,
+        // Its sessions are machines, and it runs on one.
         ServerKind::HerdrCore => herdr::create_shell_pane(hal, server_id, theme, font).await,
+    }
+}
+
+/// Whether [`close_pane`] can work.
+pub(crate) fn can_close(pane: &PaneEntry) -> bool {
+    ServerKind::of_server_id(&pane.server_id) == ServerKind::Rex
+}
+
+/// Ends what runs in the pane, and the pane.
+pub(crate) async fn close_pane<H: PlatformHal>(hal: &mut H, pane: &PaneEntry) -> Result<(), ()> {
+    match ServerKind::of_server_id(&pane.server_id) {
+        ServerKind::Rex => rex::close_pane(hal, pane).await,
+        ServerKind::HerdrCore => Err(()),
     }
 }
 

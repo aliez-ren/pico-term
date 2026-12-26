@@ -5,16 +5,13 @@
 
 use pico_rex_vt::{CursorShape, Rgb, Terminal, VtError, char_width, grapheme_width};
 
-use crate::config::{
-    SRV_ACTION_NEW, SRV_ACTION_SAVE_CONNECT, SRV_ACTION_TAILSCALE, SRV_FIELD_KIND,
-    SRV_FIELD_LABELS, SRV_LIST_START, ServerConfigState, ThemeMode, WIFI_ACTION_SAVE,
-    WIFI_ACTION_SCAN, WIFI_AP_LIST_START, WIFI_FIELD_LABELS, WifiConfigState,
-};
+use crate::config::ThemeMode;
 use crate::font::{FontSize, Glyph, MAX_LINE_H, glyph, ui_glyph};
 use crate::ime::ImeBarView;
 use crate::prediction::Prediction;
-use crate::protocol::{PickerRow, PickerRowKind, ServerConnState};
-use crate::tailscale::{TS_LIST_START, TailscalePage, TailscaleState};
+use crate::splash;
+use crate::tailscale::Qr;
+use crate::ui::{Bar, Field, Hint, Row, Tone, View, fit, scroll_to, view_rows};
 
 pub const SCREEN_W: usize = 320;
 pub const SCREEN_H: usize = 320;
@@ -34,25 +31,21 @@ struct UiPalette {
     bar_fg: u16,
     bar_accent: u16,
     sel_bg: u16,
-    edit_bg: u16,
     sel_fg: u16,
     sel_dim_fg: u16,
     tree_fg: u16,
     sess_fg: u16,
     tab_fg: u16,
-    split_fg: u16,
     pane_fg: u16,
-    focus_fg: u16,
+    good_fg: u16,
     dim_fg: u16,
-    new_fg: u16,
-    label_fg: u16,
     divider: u16,
     ime_pre_fg: u16,
     ime_sep_fg: u16,
     ime_num_fg: u16,
     notice_bg: u16,
     notice_fg: u16,
-    notice_accent: u16,
+    warn_fg: u16,
     scroll_track: u16,
     scroll_thumb: u16,
 }
@@ -69,25 +62,21 @@ impl UiPalette {
                 bar_fg: c(225, 235, 248),
                 bar_accent: c(120, 220, 175),
                 sel_bg: c(44, 92, 168),
-                edit_bg: c(34, 112, 84),
                 sel_fg: c(255, 255, 255),
                 sel_dim_fg: c(195, 215, 245),
                 tree_fg: c(84, 100, 126),
                 sess_fg: c(120, 210, 255),
                 tab_fg: c(245, 196, 105),
-                split_fg: c(180, 155, 255),
                 pane_fg: c(232, 238, 248),
-                focus_fg: c(95, 230, 155),
+                good_fg: c(95, 230, 155),
                 dim_fg: c(132, 146, 172),
-                new_fg: c(120, 225, 165),
-                label_fg: c(155, 175, 205),
                 divider: c(42, 52, 72),
                 ime_pre_fg: c(120, 225, 255),
                 ime_sep_fg: c(95, 112, 140),
                 ime_num_fg: c(140, 205, 255),
                 notice_bg: c(230, 168, 46),
                 notice_fg: c(14, 17, 24),
-                notice_accent: c(255, 214, 102),
+                warn_fg: c(255, 214, 102),
                 scroll_track: c(28, 36, 52),
                 scroll_thumb: c(100, 185, 255),
             },
@@ -99,25 +88,21 @@ impl UiPalette {
                 bar_fg: c(24, 32, 46),
                 bar_accent: c(15, 118, 78),
                 sel_bg: c(37, 99, 205),
-                edit_bg: c(21, 128, 61),
                 sel_fg: c(255, 255, 255),
                 sel_dim_fg: c(214, 228, 250),
                 tree_fg: c(148, 163, 184),
                 sess_fg: c(18, 86, 178),
                 tab_fg: c(168, 96, 8),
-                split_fg: c(112, 56, 192),
                 pane_fg: c(24, 32, 46),
-                focus_fg: c(15, 126, 72),
+                good_fg: c(15, 126, 72),
                 dim_fg: c(100, 114, 136),
-                new_fg: c(15, 126, 72),
-                label_fg: c(71, 85, 105),
                 divider: c(203, 213, 225),
                 ime_pre_fg: c(18, 86, 178),
                 ime_sep_fg: c(148, 163, 184),
                 ime_num_fg: c(29, 78, 216),
                 notice_bg: c(217, 119, 6),
                 notice_fg: c(255, 255, 255),
-                notice_accent: c(180, 83, 9),
+                warn_fg: c(180, 83, 9),
                 scroll_track: c(226, 232, 240),
                 scroll_thumb: c(59, 130, 246),
             },
@@ -375,46 +360,6 @@ impl StripRenderer {
         self.push_row(sink, self.font.screen_rows() - 1);
     }
 
-    /// Reuses the bottom status bar (the last line) to highlight a Rex server
-    /// notification with its quick-jump `F2..F10` badge.
-    pub fn draw_notice_status_bar<D: DisplaySink>(
-        &mut self,
-        sink: &mut D,
-        badge: &str,
-        message: &str,
-        right: &str,
-    ) {
-        let p = self.palette();
-        self.fill_strip(p.bar_bg);
-
-        let right_w = if right.is_empty() {
-            0
-        } else {
-            self.font.text_w(right)
-        };
-        let right_x = SCREEN_W.saturating_sub(right_w + 3);
-        let msg_limit = if right_w > 0 {
-            right_x.saturating_sub(4)
-        } else {
-            SCREEN_W - 2
-        };
-
-        let badge_w = self.font.text_w(badge);
-        let pill_end = (badge_w + 5).min(msg_limit);
-        self.fill_rect_x(1, pill_end, p.notice_bg);
-        let _ = self.draw_ui_str(badge, 3, pill_end, p.notice_fg, p.notice_bg);
-
-        let msg_x = pill_end + 4;
-        if msg_x < msg_limit {
-            self.draw_ui_str(message, msg_x, msg_limit, p.bar_fg, p.bar_bg);
-        }
-        if right_w > 0 && right_w + 6 < SCREEN_W {
-            self.draw_ui_str(right, right_x, SCREEN_W - 2, p.notice_accent, p.bar_bg);
-        }
-
-        self.push_row(sink, self.font.screen_rows() - 1);
-    }
-
     /// Reuses the exact same bottom status bar (the last line) to display
     /// active Chinese Pinyin preedit + pixel-fitted candidates (`1词 2词 ...`).
     pub fn draw_ime_status_bar<D: DisplaySink>(&mut self, sink: &mut D, view: &ImeBarView<'_>) {
@@ -480,8 +425,45 @@ impl StripRenderer {
         self.push_row(sink, self.font.screen_rows() - 1);
     }
 
-    /// Renders a clean full-screen status / progress splash (used during RP2350 hardware boot,
-    /// Wi-Fi joining, DHCP, and SSH/WS handshakes) without any spurious picker rows.
+    /// Draws the start screen, with what is going on. The last line is left alone.
+    pub fn draw_splash<D: DisplaySink>(&mut self, sink: &mut D, message: &str) {
+        /// Pixels on the screen for one of the picture.
+        const PX: usize = 4;
+        const LEFT: usize = (SCREEN_W - splash::WIDTH * PX) / 2;
+        const TOP: usize = 84;
+        let p = self.palette();
+        let line_h = self.font.line_h();
+        let name_row = (TOP + splash::HEIGHT * PX).div_ceil(line_h) + 2;
+        for row in 0..self.font.screen_rows() - 1 {
+            self.fill_strip(p.bg);
+            for line in 0..line_h {
+                let y = (row * line_h + line).wrapping_sub(TOP) / PX;
+                let Some(pixels) = splash::PIXELS.get(y) else {
+                    continue;
+                };
+                for (x, &letter) in pixels.iter().enumerate() {
+                    if let Some(color) = splash::color(letter) {
+                        let start = line * SCREEN_W + LEFT + x * PX;
+                        self.buf[start..start + PX].fill(color.to_rgb565());
+                    }
+                }
+            }
+            if row == name_row {
+                self.draw_centered("pico-rex", p.pane_fg, p.bg);
+            } else if row == name_row + 2 {
+                self.draw_centered(message, p.dim_fg, p.bg);
+            }
+            self.push_row(sink, row);
+        }
+    }
+
+    fn draw_centered(&mut self, text: &str, fg: u16, bg: u16) {
+        let text = fit(text, SCREEN_W / self.font.cell_w() - 2, self.font);
+        let x = (SCREEN_W - self.font.text_w(&text)) / 2;
+        self.draw_ui_str(&text, x, SCREEN_W, fg, bg);
+    }
+
+    /// Draws a screen of text with a header, such as the report of a crash.
     pub fn draw_status_screen<D: DisplaySink>(&mut self, sink: &mut D, header: &str, message: &str) {
         let p = self.palette();
         let bg = p.bg;
@@ -504,187 +486,6 @@ impl StripRenderer {
                 self.draw_ui_str(line, 6, SCREEN_W - 4, msg_fg, bg);
             }
             self.push_row(sink, 1 + row);
-        }
-    }
-
-    /// Renders the hierarchical tree picker (`Session -> Tab/Window -> Layer/Split -> Block/Pane`)
-    /// above the status bar.
-    pub fn draw_tree_picker<D: DisplaySink>(
-        &mut self,
-        sink: &mut D,
-        header: &str,
-        status_msg: &str,
-        rows: &[PickerRow],
-        selected: usize,
-    ) {
-        let p = self.palette();
-        let bg = p.bg;
-        let hdr_bg = p.hdr_bg;
-        let hdr_fg = p.hdr_fg;
-        let sel_bg = p.sel_bg;
-        let sel_fg = p.sel_fg;
-        let tree_fg = p.tree_fg;
-        let sess_fg = p.sess_fg;
-        let tab_fg = p.tab_fg;
-        let split_fg = p.split_fg;
-        let pane_fg = p.pane_fg;
-        let focus_fg = p.focus_fg;
-        let dim_fg = p.dim_fg;
-        let new_fg = p.new_fg;
-
-        // Row 0: Header
-        self.fill_strip(hdr_bg);
-        self.draw_ui_str(header, 3, SCREEN_W - 2, hdr_fg, hdr_bg);
-        self.push_row(sink, 0);
-
-        // Rows 1..(screen_rows - 1): Tree
-        let visible_rows = self.font.screen_rows() - 2;
-        let selected = if rows.is_empty() {
-            0
-        } else {
-            selected.min(rows.len() - 1)
-        };
-        let scroll = if selected >= visible_rows {
-            selected - visible_rows + 1
-        } else {
-            0
-        };
-
-        let cell_w = self.font.cell_w();
-        for vis_r in 0..visible_rows {
-            let idx = scroll + vis_r;
-            if let Some(row) = rows.get(idx) {
-                let is_sel = idx == selected;
-                let rbg = if is_sel { sel_bg } else { bg };
-                let branch_col = if is_sel { sel_fg } else { tree_fg };
-                let badge_col = if is_sel {
-                    sel_fg
-                } else if matches!(row.kind, PickerRowKind::Pane(_)) && row.badge.starts_with('F') {
-                    focus_fg
-                } else {
-                    dim_fg
-                };
-                self.fill_strip(rbg);
-
-                // Right-aligned badge (counts / active star / flavor + short block id)
-                let badge_w = if row.badge.is_empty() {
-                    0
-                } else {
-                    self.font.text_w(&row.badge) + 4
-                };
-                let right_limit = SCREEN_W.saturating_sub(badge_w + 2);
-                if !row.badge.is_empty() && badge_w + 16 < SCREEN_W {
-                    let bx = SCREEN_W - self.font.text_w(&row.badge) - 3;
-                    self.draw_ui_str(&row.badge, bx, SCREEN_W - 2, badge_col, rbg);
-                }
-
-                // The tree connectors are full-width, so vertical `│` bars align across rows.
-                let indent_px = self.font.line_h();
-                let mut x = 2usize;
-                for &cont in &row.ancestor_cont {
-                    if cont && x + indent_px <= right_limit {
-                        let g = ui_glyph('│', self.font).rows;
-                        self.draw_bitmap(&g, x, indent_px, branch_col, rbg, false);
-                    }
-                    x += indent_px;
-                }
-                if row.depth > 0 && x + indent_px <= right_limit {
-                    let corner = if row.is_last { '└' } else { '├' };
-                    let g = ui_glyph(corner, self.font).rows;
-                    self.draw_bitmap(&g, x, indent_px, branch_col, rbg, false);
-                    x += indent_px;
-                }
-
-                // Fold chevron for expandable nodes (`▾` expanded / `▸` collapsed)
-                let chev_step = 2 * cell_w;
-                if row.has_children && x + chev_step <= right_limit {
-                    let chev = if row.collapsed { "▸" } else { "▾" };
-                    let ccol = if is_sel { sel_fg } else { dim_fg };
-                    self.draw_ui_str(chev, x, right_limit, ccol, rbg);
-                    x += chev_step;
-                }
-
-                // Type badge + label styled by Rex hierarchy level
-                match &row.kind {
-                    PickerRowKind::Server { state, .. } => {
-                        let (icon, icon_col, text_col) = match state {
-                            ServerConnState::Connected => (
-                                "◆",
-                                if is_sel { sel_fg } else { focus_fg },
-                                if is_sel { sel_fg } else { hdr_fg },
-                            ),
-                            ServerConnState::Connecting => (
-                                "◈",
-                                if is_sel { sel_fg } else { sess_fg },
-                                if is_sel { sel_fg } else { sess_fg },
-                            ),
-                            ServerConnState::Disconnected => (
-                                "◇",
-                                if is_sel { sel_fg } else { dim_fg },
-                                if is_sel { sel_fg } else { dim_fg },
-                            ),
-                            ServerConnState::Error(_) => (
-                                "◇",
-                                if is_sel { sel_fg } else { tab_fg },
-                                if is_sel { sel_fg } else { dim_fg },
-                            ),
-                        };
-                        let nx = self.draw_ui_str(icon, x, right_limit, icon_col, rbg);
-                        self.draw_ui_str(&row.label, nx, right_limit, text_col, rbg);
-                    }
-                    PickerRowKind::Session { .. } => {
-                        let fg = if is_sel { sel_fg } else { sess_fg };
-                        let nx = self.draw_ui_str("S", x, right_limit, fg, rbg);
-                        self.draw_ui_str(&row.label, nx + 3, right_limit, fg, rbg);
-                    }
-                    PickerRowKind::Tab { active, .. } => {
-                        let fg = if is_sel { sel_fg } else { tab_fg };
-                        let tag = if *active { "T*" } else { "T" };
-                        let nx = self.draw_ui_str(tag, x, right_limit, fg, rbg);
-                        self.draw_ui_str(&row.label, nx + 3, right_limit, fg, rbg);
-                    }
-                    PickerRowKind::Layer { kind, .. } => {
-                        let fg = if is_sel { sel_fg } else { split_fg };
-                        let tag = if kind == "tiled" { "L" } else { "F" };
-                        let nx = self.draw_ui_str(tag, x, right_limit, fg, rbg);
-                        self.draw_ui_str(&row.label, nx + 3, right_limit, fg, rbg);
-                    }
-                    PickerRowKind::Split { horizontal, .. } => {
-                        let fg = if is_sel { sel_fg } else { split_fg };
-                        let tag = if *horizontal { "H" } else { "V" };
-                        let nx = self.draw_ui_str(tag, x, right_limit, fg, rbg);
-                        self.draw_ui_str(&row.label, nx + 3, right_limit, fg, rbg);
-                    }
-                    PickerRowKind::Pane(pane) => {
-                        let dot_col = if is_sel {
-                            sel_fg
-                        } else if pane.focused {
-                            focus_fg
-                        } else {
-                            dim_fg
-                        };
-                        let text_col = if is_sel { sel_fg } else { pane_fg };
-                        let dot = if pane.focused { "●" } else { "○" };
-                        let nx = self.draw_ui_str(dot, x, right_limit, dot_col, rbg);
-                        self.draw_ui_str(&row.label, nx, right_limit, text_col, rbg);
-                    }
-                    PickerRowKind::Block { .. } => {
-                        let fg = if is_sel { sel_fg } else { dim_fg };
-                        let nx = self.draw_ui_str("·", x, right_limit, fg, rbg);
-                        self.draw_ui_str(&row.label, nx + 2, right_limit, fg, rbg);
-                    }
-                    PickerRowKind::NewShell { .. } => {
-                        let fg = if is_sel { sel_fg } else { new_fg };
-                        self.draw_ui_str(&row.label, x + 2, right_limit, fg, rbg);
-                    }
-                }
-            } else {
-                self.fill_strip(bg);
-                if vis_r == 2 && !status_msg.is_empty() && rows.len() <= 1 {
-                    self.draw_ui_str(status_msg, 6, SCREEN_W - 2, dim_fg, bg);
-                }
-            }
-            self.push_row(sink, 1 + vis_r);
         }
     }
 
@@ -1276,556 +1077,286 @@ impl StripRenderer {
 
         self.render_row(&row_cells[..n_cells], default_bg, CursorShape::Block, 0);
     }
+}
 
-    /// Where the colons after the labels of a form are.
-    fn colon_x(&self, labels: &[&str]) -> usize {
-        10 + labels.iter().map(|label| self.font.text_w(label)).max().unwrap_or(0) + 2
+/// The screens described in [`ui`](crate::ui). Text begins one cell from the edge.
+impl StripRenderer {
+    const fn tone(p: &UiPalette, tone: Tone) -> u16 {
+        match tone {
+            Tone::Text => p.pane_fg,
+            Tone::Dim => p.dim_fg,
+            Tone::Title => p.hdr_fg,
+            Tone::Session => p.sess_fg,
+            Tone::Tab => p.tab_fg,
+            Tone::Good => p.good_fg,
+            Tone::Warn => p.warn_fg,
+        }
     }
 
-    /// Renders the Wi-Fi configuration page (`W`):
-    /// Row 0 header, Row 1 Wi-Fi status, Row 2 divider,
-    /// Rows 3..4 SSID/Pass, Rows 5..6 Save/Scan, Row 7 feedback, Row 8 AP header,
-    /// Rows `9..(screen_rows - 1)` scrollable scanned Wi-Fi APs, last row bottom status bar.
-    pub fn draw_wifi_config<D: DisplaySink>(
-        &mut self,
-        sink: &mut D,
-        state: &WifiConfigState,
-        net_status: &str,
-        storage_tag: &str,
-    ) {
-        let p = self.palette();
-        let bg = p.bg;
-        let hdr_bg = p.hdr_bg;
-        let hdr_fg = p.hdr_fg;
-        let sel_bg = p.sel_bg;
-        let edit_bg = p.edit_bg;
-        let sel_fg = p.sel_fg;
-        let label_fg = p.label_fg;
-        let val_fg = p.pane_fg;
-        let dim_fg = p.dim_fg;
-        let sel_dim_fg = p.sel_dim_fg;
-        let save_fg = p.new_fg;
-        let scan_fg = p.sess_fg;
-        let warn_fg = p.tab_fg;
-        let divider = p.divider;
-
-        // Row 0: Header
-        self.fill_strip(hdr_bg);
-        self.draw_ui_str("WIFI CONFIGURATION", 3, SCREEN_W - 2, hdr_fg, hdr_bg);
-        self.push_row(sink, 0);
-
-        // Row 1: Current Wi-Fi status
-        self.fill_strip(bg);
-        let x = self.draw_ui_str("Wi-Fi:", 4, SCREEN_W - 2, label_fg, bg);
-        self.draw_ui_str(net_status, x + 4, SCREEN_W - 2, scan_fg, bg);
-        self.push_row(sink, 1);
-
-        // Row 2: Thin horizontal divider
-        self.fill_strip(bg);
-        for px in 4..(SCREEN_W - 4) {
-            self.set_px(px, self.font.line_h() / 2, divider);
-        }
-        self.push_row(sink, 2);
-
-        // Rows 3..4: Wi-Fi SSID & Password
-        let colon_x = self.colon_x(&WIFI_FIELD_LABELS);
-        let val_x = colon_x + 8;
-        for (idx, label) in WIFI_FIELD_LABELS.iter().enumerate() {
-            let is_sel = state.selected == idx;
-            let is_edit = is_sel && state.editing;
-            let rbg = if is_edit {
-                edit_bg
-            } else if is_sel {
-                sel_bg
-            } else {
-                bg
-            };
-            let lfg = if is_sel { sel_fg } else { label_fg };
-            let vfg = if is_sel { sel_fg } else { val_fg };
-            self.fill_strip(rbg);
-
-            let marker = if is_edit { "*" } else if is_sel { ">" } else { " " };
-            self.draw_ui_str(marker, 2, 12, lfg, rbg);
-            self.draw_ui_str(label, 10, colon_x, lfg, rbg);
-            self.draw_ui_str(":", colon_x, val_x - 2, lfg, rbg);
-
-            let raw = state.field_value(idx);
-            let display_val: alloc::string::String = if raw.is_empty() && !is_edit {
-                alloc::string::String::from("(empty)")
-            } else if WifiConfigState::is_secret_field(idx) && !is_edit {
-                alloc::string::String::from("*").repeat(raw.chars().count().min(20))
-            } else if is_edit {
-                alloc::format!("{raw}_")
-            } else {
-                alloc::string::String::from(raw)
-            };
-            let val_col = if raw.is_empty() && !is_edit {
-                if is_sel { sel_dim_fg } else { dim_fg }
-            } else {
-                vfg
-            };
-            self.draw_ui_str(&display_val, val_x, SCREEN_W - 3, val_col, rbg);
-            self.push_row(sink, 3 + idx);
-        }
-
-        // Row 5: [ Save & Connect Wi-Fi ]
-        {
-            let is_sel = state.selected == WIFI_ACTION_SAVE;
-            let rbg = if is_sel { sel_bg } else { bg };
-            let fg = if is_sel { sel_fg } else { save_fg };
-            self.fill_strip(rbg);
-            let marker = if is_sel { ">" } else { " " };
-            self.draw_ui_str(marker, 2, 12, fg, rbg);
-            self.draw_ui_str("[ Save & Connect Wi-Fi ]", 12, SCREEN_W - 2, fg, rbg);
-            self.push_row(sink, 5);
-        }
-
-        // Row 6: [ Scan Wi-Fi Networks ]
-        {
-            let is_sel = state.selected == WIFI_ACTION_SCAN;
-            let rbg = if is_sel { sel_bg } else { bg };
-            let fg = if is_sel { sel_fg } else { scan_fg };
-            self.fill_strip(rbg);
-            let marker = if is_sel { ">" } else { " " };
-            self.draw_ui_str(marker, 2, 12, fg, rbg);
-            self.draw_ui_str("[ Scan Wi-Fi Networks ]", 12, SCREEN_W - 2, fg, rbg);
-            self.push_row(sink, 6);
-        }
-
-        // Row 7: Feedback / status message
-        self.fill_strip(bg);
-        if !state.status_msg.is_empty() {
-            self.draw_ui_str(&state.status_msg, 4, SCREEN_W - 2, warn_fg, bg);
-        }
-        self.push_row(sink, 7);
-
-        // Row 8: Nearby Wi-Fi section header
-        self.fill_strip(bg);
-        let ap_hdr = if state.scanned_aps.is_empty() {
-            "Nearby Wi-Fi: (select Scan above)"
-        } else {
-            "Nearby Wi-Fi (Enter to fill SSID):"
-        };
-        self.draw_ui_str(ap_hdr, 4, SCREEN_W - 2, dim_fg, bg);
-        self.push_row(sink, 8);
-
-        // Rows 9..(screen_rows - 1): scrollable scanned AP rows (30 on 8px, 22 on 10px)
-        let ap_visible = self.font.screen_rows() - 10;
-        let ap_sel = state.selected.checked_sub(WIFI_AP_LIST_START);
-        let ap_scroll = match ap_sel {
-            Some(i) if i >= ap_visible => i - ap_visible + 1,
-            _ => 0,
-        };
-        for r in 0..ap_visible {
-            let ap_idx = ap_scroll + r;
-            if let Some(ap) = state.scanned_aps.get(ap_idx) {
-                let is_sel = ap_sel == Some(ap_idx);
-                let rbg = if is_sel { sel_bg } else { bg };
-                let fg = if is_sel { sel_fg } else { val_fg };
-                let rssi_fg = if is_sel {
-                    sel_fg
-                } else if ap.rssi >= -60 {
-                    save_fg
-                } else if ap.rssi >= -75 {
-                    warn_fg
-                } else {
-                    dim_fg
-                };
-                self.fill_strip(rbg);
-                let rssi_txt = alloc::format!("{}dBm", ap.rssi);
-                let rssi_w = self.font.text_w(&rssi_txt);
-                let rssi_x = SCREEN_W.saturating_sub(rssi_w + 3);
-                let marker = if is_sel { ">" } else { " " };
-                self.draw_ui_str(marker, 4, 14, fg, rbg);
-                self.draw_ui_str(&ap.ssid, 14, rssi_x.saturating_sub(4), fg, rbg);
-                self.draw_ui_str(&rssi_txt, rssi_x, SCREEN_W - 2, rssi_fg, rbg);
-            } else {
-                self.fill_strip(bg);
-            }
-            self.push_row(sink, 9 + r);
-        }
-
-        // Last row: Bottom status bar
-        let left_hint = if state.editing {
-            "Type text  Ent:Next  Ctrl+U:Clr  Esc:Done"
-        } else if state.mandatory {
-            "Ent:Edit/Run  ↑↓:Move  (Save to join Wi-Fi)"
-        } else {
-            "Ent:Edit/Run  Esc:Back  ↑↓:Move"
-        };
-        self.draw_status_bar(sink, left_hint, storage_tag);
+    /// Draws the text so that it ends at `end`, and returns where it begins.
+    fn draw_right(&mut self, text: &str, end: usize, fg: u16, bg: u16) -> usize {
+        let start = end.saturating_sub(self.font.text_w(text));
+        self.draw_ui_str(text, start, end, fg, bg);
+        start
     }
 
-    /// Renders the Rex Server Connection & Alias page (`C`):
-    /// Row 0 header, Row 1 active server, Row 2 divider,
-    /// Rows 3..7 Alias/Host/SSH User/SSH Pass/Server, Rows 8..10 Save/New/Tailscale, Row 11 feedback,
-    /// Row 12 Saved Servers header, Rows `13..(screen_rows - 1)` saved servers, last row bottom bar.
-    pub fn draw_server_config<D: DisplaySink>(
-        &mut self,
-        sink: &mut D,
-        state: &ServerConfigState,
-        current_server: &str,
-        storage_tag: &str,
-    ) {
-        let p = self.palette();
-        let bg = p.bg;
-        let hdr_bg = p.hdr_bg;
-        let hdr_fg = p.hdr_fg;
-        let sel_bg = p.sel_bg;
-        let edit_bg = p.edit_bg;
-        let sel_fg = p.sel_fg;
-        let label_fg = p.label_fg;
-        let val_fg = p.pane_fg;
-        let dim_fg = p.dim_fg;
-        let sel_dim_fg = p.sel_dim_fg;
-        let save_fg = p.new_fg;
-        let scan_fg = p.sess_fg;
-        let warn_fg = p.tab_fg;
-        let divider = p.divider;
-
-        // Row 0: Header
-        self.fill_strip(hdr_bg);
-        let hdr = if state.editing_server_idx.is_some() {
-            "REX SERVER CONFIG (EDIT)"
-        } else {
-            "REX SERVER CONFIG (NEW)"
-        };
-        self.draw_ui_str(hdr, 3, SCREEN_W - 2, hdr_fg, hdr_bg);
-        self.push_row(sink, 0);
-
-        // Row 1: Active server status
-        self.fill_strip(bg);
-        let x = self.draw_ui_str("Current:", 4, SCREEN_W - 2, label_fg, bg);
-        self.draw_ui_str(current_server, x + 4, SCREEN_W - 2, scan_fg, bg);
-        self.push_row(sink, 1);
-
-        // Row 2: Thin horizontal divider
-        self.fill_strip(bg);
-        for px in 4..(SCREEN_W - 4) {
-            self.set_px(px, self.font.line_h() / 2, divider);
-        }
-        self.push_row(sink, 2);
-
-        // Rows 3..7: Alias, Host, SSH User, SSH Pass, Server
-        let colon_x = self.colon_x(&SRV_FIELD_LABELS);
-        let val_x = colon_x + 8;
-        for (idx, label) in SRV_FIELD_LABELS.iter().enumerate() {
-            let is_sel = state.selected == idx;
-            let is_edit = is_sel && state.editing;
-            let rbg = if is_edit {
-                edit_bg
-            } else if is_sel {
-                sel_bg
-            } else {
-                bg
-            };
-            let lfg = if is_sel { sel_fg } else { label_fg };
-            let vfg = if is_sel { sel_fg } else { val_fg };
-            self.fill_strip(rbg);
-
-            let marker = if is_edit { "*" } else if is_sel { ">" } else { " " };
-            self.draw_ui_str(marker, 2, 12, lfg, rbg);
-            self.draw_ui_str(label, 10, colon_x, lfg, rbg);
-            self.draw_ui_str(":", colon_x, val_x - 2, lfg, rbg);
-
-            let raw = state.field_value(idx);
-            let display_val: alloc::string::String = if raw.is_empty() && !is_edit {
-                let placeholder = match idx {
-                    0 => "(optional alias)",
-                    1 => "(IP[:port] / ws://...)",
-                    _ => "(empty)",
-                };
-                alloc::string::String::from(placeholder)
-            } else if ServerConfigState::is_secret_field(idx) && !is_edit {
-                alloc::string::String::from("*").repeat(raw.chars().count().min(20))
-            } else if is_edit {
-                alloc::format!("{raw}_")
-            } else {
-                alloc::string::String::from(raw)
-            };
-            let val_col = if raw.is_empty() && !is_edit {
-                if is_sel { sel_dim_fg } else { dim_fg }
-            } else {
-                vfg
-            };
-            self.draw_ui_str(&display_val, val_x, SCREEN_W - 3, val_col, rbg);
-            self.push_row(sink, 3 + idx);
-        }
-
-        // Row 8: [ Save & Connect ]
-        {
-            let is_sel = state.selected == SRV_ACTION_SAVE_CONNECT;
-            let rbg = if is_sel { sel_bg } else { bg };
-            let fg = if is_sel { sel_fg } else { save_fg };
-            self.fill_strip(rbg);
-            let marker = if is_sel { ">" } else { " " };
-            self.draw_ui_str(marker, 2, 12, fg, rbg);
-            self.draw_ui_str("[ Save & Connect ]", 12, SCREEN_W - 2, fg, rbg);
-            self.push_row(sink, 8);
-        }
-
-        // Row 9: [ + New Server ]
-        {
-            let is_sel = state.selected == SRV_ACTION_NEW;
-            let rbg = if is_sel { sel_bg } else { bg };
-            let fg = if is_sel { sel_fg } else { scan_fg };
-            self.fill_strip(rbg);
-            let marker = if is_sel { ">" } else { " " };
-            self.draw_ui_str(marker, 2, 12, fg, rbg);
-            self.draw_ui_str("[ + New Server ]", 12, SCREEN_W - 2, fg, rbg);
-            self.push_row(sink, 9);
-        }
-
-        // Row 10: [ Tailscale ]
-        {
-            let is_sel = state.selected == SRV_ACTION_TAILSCALE;
-            let rbg = if is_sel { sel_bg } else { bg };
-            let fg = if is_sel { sel_fg } else { scan_fg };
-            self.fill_strip(rbg);
-            let marker = if is_sel { ">" } else { " " };
-            self.draw_ui_str(marker, 2, 12, fg, rbg);
-            let label = if state.cfg.tailscale {
-                "[ Tailscale: On ]"
-            } else {
-                "[ Tailscale: Off ]"
-            };
-            self.draw_ui_str(label, 12, SCREEN_W - 2, fg, rbg);
-            self.push_row(sink, 10);
-        }
-
-        // Row 11: Feedback / status message
-        self.fill_strip(bg);
-        if !state.status_msg.is_empty() {
-            self.draw_ui_str(&state.status_msg, 4, SCREEN_W - 2, warn_fg, bg);
-        }
-        self.push_row(sink, 11);
-
-        // Row 12: Saved Servers header
-        self.fill_strip(bg);
-        let list_hdr = if state.cfg.servers.is_empty() {
-            "Saved Servers: (none yet — save above)"
-        } else {
-            "Saved Servers (Ent:Connect  E:Edit  D:Del):"
-        };
-        self.draw_ui_str(list_hdr, 4, SCREEN_W - 2, dim_fg, bg);
-        self.push_row(sink, 12);
-
-        // Rows 13..(screen_rows - 1): scrollable saved server rows (26 on 8px, 18 on 10px)
-        let srv_visible = self.font.screen_rows() - 14;
-        let srv_sel = state.selected.checked_sub(SRV_LIST_START);
-        let srv_scroll = match srv_sel {
-            Some(i) if i >= srv_visible => i - srv_visible + 1,
-            _ => 0,
-        };
-        for r in 0..srv_visible {
-            let srv_idx = srv_scroll + r;
-            if let Some(srv) = state.cfg.servers.get(srv_idx) {
-                let is_sel = srv_sel == Some(srv_idx);
-                let is_active = srv_idx == state.cfg.active_server;
-                let rbg = if is_sel { sel_bg } else { bg };
-                let fg = if is_sel { sel_fg } else { val_fg };
-                let icon_col = if is_sel {
-                    sel_fg
-                } else if is_active {
-                    save_fg
-                } else {
-                    dim_fg
-                };
-                let ep_col = if is_sel { sel_dim_fg } else { dim_fg };
-                self.fill_strip(rbg);
-
-                let ep = srv.endpoint_label();
-                let ep_w = self.font.text_w(&ep);
-                let ep_x = SCREEN_W.saturating_sub(ep_w + 3);
-                let marker = if is_sel { ">" } else { " " };
-                let icon = if is_active { "◆" } else { "◇" };
-                self.draw_ui_str(marker, 2, 10, fg, rbg);
-                let nx = self.draw_ui_str(icon, 10, 20, icon_col, rbg);
-                self.draw_ui_str(srv.display_name(), nx, ep_x.saturating_sub(4), fg, rbg);
-                if ep_w + 24 < SCREEN_W {
-                    self.draw_ui_str(&ep, ep_x, SCREEN_W - 2, ep_col, rbg);
-                }
-            } else {
-                self.fill_strip(bg);
-            }
-            self.push_row(sink, 13 + r);
-        }
-
-        // Last row: Bottom status bar
-        let left_hint = if state.editing {
-            "Type text  Ent:Next  Ctrl+U:Clr  Esc:Done"
-        } else if state.selected == SRV_FIELD_KIND {
-            "Ent:Rex / herdr-core  ↑↓:Move"
-        } else if state.selected >= SRV_LIST_START {
-            if state.mandatory {
-                "Ent:Conn  E:Edit  D:Del  W:WiFi"
-            } else {
-                "Ent:Conn  E:Edit  D:Del  Esc:Back"
-            }
-        } else if state.mandatory {
-            "Ent:Edit/Run  W:WiFi  ↑↓:Move"
-        } else {
-            "Ent:Edit/Run  Esc:Back  ↑↓:Move"
-        };
-        self.draw_status_bar(sink, left_hint, storage_tag);
+    /// Draws the text, shortened if it does not fit before `max_x`. Returns where it ends.
+    fn draw_fitted(&mut self, text: &str, px: usize, max_x: usize, fg: u16, bg: u16) -> usize {
+        let cells = max_x.saturating_sub(px) / self.font.cell_w();
+        self.draw_ui_str(&fit(text, cells, self.font), px, max_x, fg, bg)
     }
 
-    /// Renders the Tailscale page: either the QR code to log in with, or
-    /// Row 0 header, Row 1 status, Row 2 divider, Rows 3..5 actions, Row 6 what went wrong,
-    /// Row 7 device list header, Rows `8..(screen_rows - 1)` devices, last row bottom bar.
-    pub fn draw_tailscale<D: DisplaySink>(
-        &mut self,
-        sink: &mut D,
-        page: &TailscalePage,
-        storage_tag: &str,
-    ) {
-        let p = self.palette();
-        let bg = p.bg;
-        let mut row = 0;
-        let mut push = |this: &mut Self| {
-            this.push_row(sink, row);
-            row += 1;
-        };
-        let line_h = self.font.line_h();
-        let screen_rows = self.font.screen_rows();
+    /// Draws a list with its header, explanation and keys. `top` is its first visible row, which
+    /// follows the selected one.
+    pub fn draw_view<D: DisplaySink>(&mut self, sink: &mut D, view: &View<'_>, top: &mut usize) {
+        let visible = view_rows(self.font);
+        let total = view.rows.len();
+        match view.selected {
+            Some(selected) => scroll_to(top, selected, visible, total),
+            None => *top = (*top).min(total.saturating_sub(visible)),
+        }
+        self.draw_header(sink, &view.title, &view.status, view.status_tone);
 
+        let p = self.palette();
+        let cell_w = self.font.cell_w();
+        let folds = view.rows.iter().any(|row| row.tree.is_none() && row.collapsed.is_some());
+        let labels = view.rows.iter().filter(|row| row.field.is_some());
+        let label_w = labels.map(|row| self.font.text_w(&row.label)).max().unwrap_or(0);
+        // Between it and the label is room for an arrow.
+        let field_x = label_w + 5 * cell_w;
+        let thumb = (visible * visible).checked_div(total).unwrap_or(0).max(1);
+        let thumb_at = (*top * (visible - thumb.min(visible)))
+            .checked_div(total.saturating_sub(visible))
+            .unwrap_or(0);
+        for at in 0..visible {
+            let idx = *top + at;
+            if let Some(row) = view.rows.get(idx) {
+                let folds = folds && row.tree.is_none() && row.field.is_none();
+                self.draw_view_row(row, view.selected == Some(idx), folds, field_x);
+            } else {
+                self.fill_strip(p.bg);
+            }
+            if total > visible {
+                let is_thumb = (thumb_at..thumb_at + thumb).contains(&at);
+                let color = if is_thumb { p.scroll_thumb } else { p.scroll_track };
+                self.fill_rect_x(SCREEN_W - 2, SCREEN_W, color);
+            }
+            self.push_row(sink, 1 + at);
+        }
+
+        self.fill_strip(p.bg);
+        let info_fg = Self::tone(&p, view.info_tone);
+        self.draw_fitted(&view.info, cell_w, SCREEN_W - cell_w, info_fg, p.bg);
+        // Above the text, whose line has a free pixel there.
+        self.buf[..SCREEN_W].fill(p.divider);
+        self.push_row(sink, self.font.screen_rows() - 2);
+        self.draw_hints(sink, view.hints);
+    }
+
+    fn draw_header<D: DisplaySink>(&mut self, sink: &mut D, title: &str, status: &str, tone: Tone) {
+        let p = self.palette();
+        let cell_w = self.font.cell_w();
         self.fill_strip(p.hdr_bg);
-        self.draw_ui_str("TAILSCALE", 3, SCREEN_W - 2, p.hdr_fg, p.hdr_bg);
-        push(self);
+        let end = self.draw_ui_str(title, cell_w, SCREEN_W - cell_w, p.hdr_fg, p.hdr_bg);
+        let room = (SCREEN_W - cell_w).saturating_sub(end + 2 * cell_w) / cell_w;
+        let status = fit(status, room, self.font);
+        self.draw_right(&status, SCREEN_W - cell_w, Self::tone(&p, tone), p.hdr_bg);
+        self.push_row(sink, 0);
+    }
 
-        let (status, status_fg) = match &page.view.state {
-            _ if !page.is_on() => ("Off", p.dim_fg),
-            TailscaleState::Off => ("Starting...", p.sess_fg),
-            TailscaleState::Starting(doing) => (doing.as_str(), p.sess_fg),
-            TailscaleState::Login(_) => ("Scan this to approve the device", p.tab_fg),
-            TailscaleState::Approval => ("Logged in. An administrator has to approve it", p.tab_fg),
-            TailscaleState::Ready(address) => (address.as_str(), p.focus_fg),
-            TailscaleState::Failed(error) => (error.as_str(), p.tab_fg),
+    fn draw_view_row(&mut self, row: &Row<'_>, selected: bool, folds: bool, field_x: usize) {
+        let p = self.palette();
+        let cell_w = self.font.cell_w();
+        let bg = if selected { p.sel_bg } else { p.bg };
+        let color = |tone: Tone| match tone {
+            Tone::Dim if selected => p.sel_dim_fg,
+            _ if selected => p.sel_fg,
+            _ => Self::tone(&p, tone),
         };
         self.fill_strip(bg);
-        let x = self.draw_ui_str("Status:", 4, SCREEN_W - 2, p.label_fg, bg);
-        self.draw_ui_str(status, x + 4, SCREEN_W - 2, status_fg, bg);
-        push(self);
-
-        self.fill_strip(bg);
-        for px in 4..(SCREEN_W - 4) {
-            self.set_px(px, self.font.line_h() / 2, p.divider);
+        let mut limit = SCREEN_W - cell_w;
+        if !row.badge.is_empty() {
+            limit = self.draw_right(&row.badge, limit, color(row.badge_tone), bg) - cell_w;
         }
-        push(self);
 
-        if let (true, Some(qr), TailscaleState::Login(url)) = (page.is_on(), &page.qr, &page.view.state) {
-            // Phones want four light modules on each side.
-            let modules = qr.size + 8;
-            let area = (screen_rows - 7) * line_h;
-            let scale = area / modules;
-            let left = (SCREEN_W - modules * scale) / 2;
-            for strip in 0..screen_rows - 7 {
-                self.fill_strip(bg);
-                for y in 0..line_h {
-                    let module_y = (strip * line_h + y) / scale;
-                    if module_y >= modules {
-                        break;
-                    }
-                    for x in 0..modules * scale {
-                        let dark = qr.dark((x / scale).wrapping_sub(4), module_y.wrapping_sub(4));
-                        self.set_px(left + x, y, if dark { 0x0000 } else { 0xFFFF });
-                    }
-                }
-                push(self);
+        let mut x = cell_w;
+        if let Some((above, is_last)) = row.tree {
+            // The lines are full-width, so that they meet those of the rows above and below.
+            let tree_fg = if selected { p.sel_dim_fg } else { p.tree_fg };
+            let lines = above.iter().map(|&goes_on| if goes_on { '│' } else { ' ' });
+            for line in lines.chain([if is_last { '└' } else { '├' }]) {
+                let g = ui_glyph(line, self.font).rows;
+                self.draw_bitmap(&g, x, 2 * cell_w, tree_fg, bg, false);
+                x += 2 * cell_w;
             }
-            // The link is longer than a line only for a control server of one's own.
-            let split = url
-                .char_indices()
-                .map(|(at, _)| at)
-                .take_while(|&at| self.font.text_w(&url[..at]) <= SCREEN_W - 8)
-                .last()
-                .filter(|_| self.font.text_w(url) > SCREEN_W - 8)
-                .unwrap_or(url.len());
-            for text in [&url[..split], &url[split..], ""] {
-                self.fill_strip(bg);
-                self.draw_ui_str(text, 4, SCREEN_W - 2, p.dim_fg, bg);
-                push(self);
+        }
+        if let Some(collapsed) = row.collapsed {
+            let chevron = if collapsed { "▸" } else { "▾" };
+            self.draw_ui_str(chevron, x, limit, color(Tone::Dim), bg);
+        }
+        if folds || row.collapsed.is_some() {
+            x += 2 * cell_w;
+        }
+        if let Some((icon, tone)) = row.icon {
+            let mut text = [0; 5];
+            let len = icon.encode_utf8(&mut text).len();
+            // Icons that can be two cells wide take the blank.
+            text[len] = b' ';
+            let text = core::str::from_utf8(&text[..=len]).unwrap_or_default();
+            self.draw_ui_str(text, x, limit, color(tone), bg);
+            x += 2 * cell_w;
+        }
+        if x > cell_w {
+            x += cell_w;
+        }
+        x = self.draw_fitted(&row.label, x, limit, color(row.tone), bg);
+        if let Some(field) = &row.field {
+            self.draw_field(field, selected, field_x, limit);
+        } else if !row.detail.is_empty() && x + 6 * cell_w <= limit {
+            self.draw_fitted(&row.detail, x + 2 * cell_w, limit, color(Tone::Dim), bg);
+        }
+    }
+
+    fn draw_field(&mut self, field: &Field<'_>, selected: bool, x: usize, limit: usize) {
+        let p = self.palette();
+        let cell_w = self.font.cell_w();
+        let Some(cursor) = field.cursor else {
+            let (fg, bg) = if selected { (p.sel_fg, p.sel_bg) } else { (p.pane_fg, p.bg) };
+            let limit = if field.fixed { limit } else { limit - 3 * cell_w };
+            let end = self.draw_fitted(&field.value, x, limit, fg, bg);
+            if selected && !field.fixed {
+                self.draw_ui_str("←", x - 3 * cell_w, x, fg, bg);
+                self.draw_ui_str("→", end + cell_w, SCREEN_W, fg, bg);
             }
-            self.draw_status_bar(sink, "Esc:Back (goes on)  X:Turn off", storage_tag);
             return;
-        }
-
-        let actions = [
-            (
-                if page.is_on() { "[ Turn Off ]" } else { "[ Turn On ]" },
-                p.new_fg,
-            ),
-            (
-                if matches!(page.view.state, TailscaleState::Failed(_)) {
-                    "[ Try Again ]"
-                } else {
-                    "[ Refresh Devices ]"
-                },
-                p.sess_fg,
-            ),
-            (
-                if page.confirming {
-                    "[ Enter again: forget this login ]"
-                } else {
-                    "[ Log In as a New Device ]"
-                },
-                if page.confirming { p.tab_fg } else { p.sess_fg },
-            ),
-        ];
-        for (idx, (label, color)) in actions.into_iter().enumerate() {
-            let is_sel = page.selected == idx;
-            let rbg = if is_sel { p.sel_bg } else { bg };
-            let fg = if is_sel { p.sel_fg } else { color };
-            self.fill_strip(rbg);
-            if idx < page.total_items() {
-                self.draw_ui_str(if is_sel { ">" } else { " " }, 2, 12, fg, rbg);
-                self.draw_ui_str(label, 12, SCREEN_W - 2, fg, rbg);
-            }
-            push(self);
-        }
-
-        self.fill_strip(bg);
-        if page.is_on() {
-            self.draw_ui_str(&page.view.note, 4, SCREEN_W - 2, p.tab_fg, bg);
-        }
-        push(self);
-
-        self.fill_strip(bg);
-        let list_hdr = if !page.is_on() {
-            "Reach servers anywhere, as 100.x.y.z"
-        } else if page.view.devices.is_empty() {
-            "Devices: (none yet)"
-        } else {
-            "Devices (Enter to add a server):"
         };
-        self.draw_ui_str(list_hdr, 4, SCREEN_W - 2, p.dim_fg, bg);
-        push(self);
 
-        let visible = screen_rows - 9;
-        let selected = page.selected.checked_sub(TS_LIST_START);
-        let scroll = selected.map_or(0, |i| (i + 1).saturating_sub(visible));
-        for r in scroll..scroll + visible {
-            let is_sel = selected == Some(r);
-            let rbg = if is_sel { p.sel_bg } else { bg };
-            self.fill_strip(rbg);
-            if let Some(device) = page.view.devices.get(r).filter(|_| page.is_on()) {
-                let (fg, dot_fg) = match (is_sel, device.online) {
-                    (true, _) => (p.sel_fg, p.sel_fg),
-                    (_, true) => (p.pane_fg, p.focus_fg),
-                    (_, false) => (p.dim_fg, p.dim_fg),
-                };
-                let address = alloc::format!("{}", device.address);
-                let address_x = SCREEN_W.saturating_sub(self.font.text_w(&address) + 3);
-                self.draw_ui_str(if is_sel { ">" } else { " " }, 2, 10, fg, rbg);
-                let icon = if device.online { "◆" } else { "◇" };
-                let x = self.draw_ui_str(icon, 10, 20, dot_fg, rbg);
-                self.draw_ui_str(&device.name, x, address_x.saturating_sub(4), fg, rbg);
-                let address_fg = if is_sel { p.sel_dim_fg } else { p.dim_fg };
-                self.draw_ui_str(&address, address_x, SCREEN_W - 2, address_fg, rbg);
-            }
-            push(self);
+        // What is typed is on the background of the page. Its end is in view, or the cursor.
+        self.fill_rect_x(x - cell_w, SCREEN_W, p.bg);
+        if field.value.is_empty() {
+            self.draw_fitted(field.placeholder, x, limit, p.dim_fg, p.bg);
         }
-        self.draw_status_bar(sink, "Ent:Run/Use  Esc:Back  ↑↓:Move", storage_tag);
+        let char_w = |ch| self.font.char_w(ch);
+        let widths = || field.value.chars().map(char_w);
+        let mut left: usize = widths().take(cursor + 1).sum();
+        let mut hidden = 0;
+        for width in widths() {
+            if left + cell_w <= limit - x {
+                break;
+            }
+            left -= width;
+            hidden += 1;
+        }
+        let mut px = x;
+        for (at, ch) in field.value.chars().chain([' ']).enumerate().skip(hidden) {
+            let width = self.font.char_w(ch);
+            let is_cursor = at == cursor;
+            if px + width > limit || at > cursor && ch == ' ' && at == field.value.chars().count() {
+                break;
+            }
+            let (fg, bg) = if is_cursor { (p.bg, p.pane_fg) } else { (p.pane_fg, p.bg) };
+            // An empty field shows its placeholder behind the cursor.
+            let ch = if field.value.is_empty() { field.placeholder.chars().next().unwrap_or(' ') } else { ch };
+            let g = ui_glyph(ch, self.font).rows;
+            self.draw_bitmap(&g, px, width, fg, bg, false);
+            px += width;
+        }
+    }
+
+    /// Draws the keys and what they do in the last line, as many as fit.
+    fn draw_hints<D: DisplaySink>(&mut self, sink: &mut D, hints: &[Hint<'_>]) {
+        let p = self.palette();
+        let cell_w = self.font.cell_w();
+        self.fill_strip(p.bar_bg);
+        let mut x = cell_w;
+        for (key, does) in hints {
+            let width = self.font.text_w(key) + cell_w + self.font.text_w(does);
+            if x + width > SCREEN_W - cell_w {
+                continue;
+            }
+            x = self.draw_ui_str(key, x, SCREEN_W, p.bar_accent, p.bar_bg) + cell_w;
+            x = self.draw_ui_str(does, x, SCREEN_W, p.bar_fg, p.bar_bg) + 2 * cell_w;
+        }
+        self.push_row(sink, self.font.screen_rows() - 1);
+    }
+
+    /// Draws the status bar of a terminal in the last line.
+    pub fn draw_bar<D: DisplaySink>(&mut self, sink: &mut D, bar: &Bar<'_>) {
+        let p = self.palette();
+        let cell_w = self.font.cell_w();
+        self.fill_strip(p.bar_bg);
+        let mut x = cell_w;
+        if !bar.chip.is_empty() {
+            let (fg, bg) = match bar.chip_tone {
+                Tone::Warn => (p.notice_fg, p.notice_bg),
+                _ => (p.sel_fg, p.sel_bg),
+            };
+            let end = 2 * cell_w + self.font.text_w(bar.chip);
+            self.fill_rect_x(0, end, bg);
+            self.draw_ui_str(bar.chip, cell_w, end, fg, bg);
+            x = end + cell_w;
+        }
+        let mut limit = SCREEN_W - cell_w;
+        for (text, tone) in bar.right {
+            let start = limit.saturating_sub(self.font.text_w(text));
+            // The text keeps a third of the line.
+            if text.is_empty() || start < x + SCREEN_W / 3 {
+                continue;
+            }
+            let fg = if *tone == Tone::Text { p.bar_fg } else { Self::tone(&p, *tone) };
+            self.draw_right(text, limit, fg, p.bar_bg);
+            limit = start - 2 * cell_w;
+        }
+        self.draw_fitted(bar.text, x, limit, p.bar_fg, p.bar_bg);
+        self.push_row(sink, self.font.screen_rows() - 1);
+    }
+
+    /// Draws a QR code between a header and the link it stands for.
+    pub fn draw_qr<D: DisplaySink>(
+        &mut self,
+        sink: &mut D,
+        (title, status): (&str, &str),
+        (qr, url): (&Qr, &str),
+        hints: &[Hint<'_>],
+    ) {
+        let p = self.palette();
+        let line_h = self.font.line_h();
+        let cell_w = self.font.cell_w();
+        // Below it are two lines for the link, and the keys.
+        let lines = self.font.screen_rows() - 4;
+        self.draw_header(sink, title, status, Tone::Tab);
+
+        // Phones want four light modules on each side.
+        let modules = qr.size + 8;
+        let area = lines * line_h;
+        let scale = area / modules;
+        let left = (SCREEN_W - modules * scale) / 2;
+        let above = (area - modules * scale) / 2;
+        for line in 0..lines {
+            self.fill_strip(p.bg);
+            for y in 0..line_h {
+                let Some(module_y) = (line * line_h + y).checked_sub(above).map(|y| y / scale) else {
+                    continue;
+                };
+                if module_y >= modules {
+                    break;
+                }
+                for x in 0..modules * scale {
+                    let dark = qr.dark((x / scale).wrapping_sub(4), module_y.wrapping_sub(4));
+                    self.set_px(left + x, y, if dark { 0x0000 } else { 0xFFFF });
+                }
+            }
+            self.push_row(sink, 1 + line);
+        }
+        // The link is longer than a line only for a control server of one's own.
+        let mut rest = url;
+        for row in 1 + lines..3 + lines {
+            self.fill_strip(p.bg);
+            let text = take_line(&mut rest, SCREEN_W - 2 * cell_w, self.font);
+            self.draw_ui_str(text, cell_w, SCREEN_W, p.dim_fg, p.bg);
+            self.push_row(sink, row);
+        }
+        self.draw_hints(sink, hints);
     }
 }
 
@@ -1847,6 +1378,8 @@ pub mod tests {
         widths_are_those_of_the_terminal,
         theme_mode_switches_picker_and_status_bar_palette,
         message_breaks_at_newlines_and_the_edge,
+        views_keep_to_the_grid,
+        fields_scroll_to_the_cursor,
     ];
 
     fn message_breaks_at_newlines_and_the_edge() {
@@ -2069,5 +1602,117 @@ pub mod tests {
             light_sink.row0[SCREEN_W - 1],
             Rgb { r: 226, g: 234, b: 244 }.to_rgb565()
         );
+    }
+
+    /// Keeps the first lines of the screen: all of it would not fit in memory.
+    struct Screen(Vec<u16>);
+
+    impl Screen {
+        /// The background and what else is in a cell of the line.
+        fn cell(&self, font: FontSize, line: usize, cell: usize) -> Vec<u16> {
+            let (cell_w, line_h) = (font.cell_w(), font.line_h());
+            let row = |y: usize| {
+                let start = (line * line_h + y) * SCREEN_W + cell * cell_w;
+                &self.0[start..start + cell_w]
+            };
+            (0..line_h).flat_map(row).copied().collect()
+        }
+
+        fn is_blank(&self, font: FontSize, line: usize, cell: usize) -> bool {
+            let pixels = self.cell(font, line, cell);
+            pixels.iter().all(|&pixel| pixel == pixels[0])
+        }
+    }
+
+    impl DisplaySink for Screen {
+        fn push_strip(&mut self, y: u16, height: u16, rgb565: &[u16]) {
+            assert_eq!(rgb565.len(), usize::from(height) * SCREEN_W);
+            let start = usize::from(y) * SCREEN_W;
+            if let Some(kept) = self.0.get_mut(start..start + rgb565.len()) {
+                kept.copy_from_slice(rgb565);
+            }
+        }
+    }
+
+    fn draw(font: FontSize, view: &View<'_>, top: &mut usize) -> Screen {
+        let mut screen = Screen(alloc::vec![0; SCREEN_W * 5 * font.line_h()]);
+        renderer(font).draw_view(&mut screen, view, top);
+        screen
+    }
+
+    fn view(rows: Vec<Row<'_>>, selected: Option<usize>) -> View<'_> {
+        View {
+            title: "T".into(),
+            status: "".into(),
+            status_tone: Tone::Dim,
+            rows,
+            selected,
+            info: "".into(),
+            info_tone: Tone::Dim,
+            hints: &[],
+        }
+    }
+
+    fn views_keep_to_the_grid() {
+        for font in FontSize::ALL {
+            let last = SCREEN_W / font.cell_w() - 2;
+            let long = "x".repeat(200);
+            let rows = alloc::vec![
+                Row { tree: Some((&[true, false], true)), ..Row::new("x").icon('●', Tone::Good) },
+                Row::new(long.as_str()).badge("F2", Tone::Good),
+                Row { collapsed: Some(false), ..Row::new("x").detail("y").badge("z", Tone::Dim) },
+                Row::new("x"),
+            ];
+            let screen = draw(font, &view(rows, Some(3)), &mut 0);
+            // A line down, a gap, a corner, a dot, then the label.
+            let blank: Vec<_> = (0..13).map(|cell| screen.is_blank(font, 1, cell)).collect();
+            assert!(blank[0] && !blank[1] && blank[3] && blank[4] && !blank[5]);
+            assert!(!blank[7] && blank[9] && !blank[10] && blank[11] && blank[12]);
+            // Long labels leave a gap before what is on the right.
+            assert!(!screen.is_blank(font, 2, last) && screen.is_blank(font, 2, last - 2));
+            assert!(screen.is_blank(font, 2, last + 1));
+            assert_eq!(screen.cell(font, 3, 4), screen.cell(font, 2, 4));
+            assert!(screen.is_blank(font, 3, 6) && !screen.is_blank(font, 3, 7));
+            // Without a chevron of its own, the label is still in line. It is selected.
+            assert_ne!(screen.cell(font, 4, 4), screen.cell(font, 3, 4));
+            assert!(screen.is_blank(font, 4, 1) && !screen.is_blank(font, 4, 4));
+
+            let mut top = 0;
+            let rows = (0..200).map(|i| Row::new(alloc::format!("{i}"))).collect();
+            draw(font, &view(rows, Some(150)), &mut top);
+            assert_eq!(top, 152 - view_rows(font));
+        }
+    }
+
+    fn fields_scroll_to_the_cursor() {
+        for font in FontSize::ALL {
+            let text = "a".repeat(150) + "b";
+            let shown = |text: &str, cursor: usize| {
+                let field = Field {
+                    value: text.into(),
+                    placeholder: "hint",
+                    cursor: Some(cursor),
+                    fixed: false,
+                };
+                let row = Row { field: Some(field), ..Row::new("Host") };
+                let screen = draw(font, &view(alloc::vec![row], Some(0)), &mut 0);
+                // The label takes four cells, and five are around it.
+                let cells = 9..SCREEN_W / font.cell_w() - 1;
+                cells.map(|cell| screen.cell(font, 1, cell)).collect::<Vec<_>>()
+            };
+            let background = renderer(font).palette().bg;
+            let is_blank = |cell: &Vec<u16>| cell.iter().all(|&pixel| pixel == background);
+            let at_end = shown(&text, 151);
+            let end = at_end.iter().rposition(|cell| !is_blank(cell)).unwrap();
+            // The cursor is a full cell after the last character.
+            assert!(at_end[end].iter().all(|&pixel| pixel == at_end[end][0]));
+            assert_ne!(at_end[end - 1], at_end[end - 2]);
+            let at_start = shown(&text, 0);
+            assert_ne!(at_start[0], at_start[1]);
+            assert_eq!(at_start[1], at_start[2]);
+            // The hint is there until something is typed.
+            assert!(!is_blank(&shown("", 0)[3]));
+            assert!(is_blank(&shown("x", 1)[3]));
+        }
     }
 }

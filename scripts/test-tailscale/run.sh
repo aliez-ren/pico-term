@@ -263,8 +263,10 @@ card() { # SERVERS TAILSCALE
   rm files/PICO-REX/SSH.KEY
 }
 server() { echo '{"alias":"T'"$1"'","host":"'"$2"'","user":"'"$(id -un)"'"}'; }
-# From the first start, which goes to the server page.
-open_page() { sleep 9; shot servers; key down down down down down down down enter; sleep 0.5; shot page; }
+# From the list.
+tailscale_page() { say 'type c' 'wait 300' 'type t' 'wait 500'; }
+# From the first start, which asks for a server.
+open_page() { sleep 9; shot form; key esc; sleep 0.5; tailscale_page; sleep 0.5; shot page; }
 
 source "$HERE/scenarios.sh"
 exit $result

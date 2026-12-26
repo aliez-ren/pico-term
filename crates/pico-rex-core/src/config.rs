@@ -1,11 +1,5 @@
-//! `#![no_std]` runtime Wi-Fi & Rex server configuration (`PicoConfig`),
-//! plus interactive 8px-aligned screen state machines for:
-//! - **`W` — Wi-Fi Configuration (`WifiConfigState`)**: SSID, password, CYW43/host AP scan.
-//! - **`C` — Rex Server Configuration (`ServerConfigState`)**: server alias, host/SSH/WS
-//!   credentials, and multi-server profile list.
-//!
-//! Persisted as JSON at `/PICO-REX/CONFIG.JSON` on PicoCalc's TF card, with zero
-//! compile-time credential environment variables.
+//! What the user set: Wi-Fi, servers, and how things look and sound. It is kept as JSON on the TF
+//! card at `/PICO-REX/CONFIG.JSN`. The pages that change it are in [`pages`](crate::pages).
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -13,10 +7,8 @@ use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
 use crate::font::FontSize;
-use crate::key::Key;
 
-/// UI & Rex terminal color scheme (`Dark` or `Light`), toggled with `T` on the homepage
-/// and persisted in `CONFIG.JSON`.
+/// UI & Rex terminal color scheme (`Dark` or `Light`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeMode {
@@ -197,36 +189,78 @@ impl RexServerProfile {
     }
 }
 
-/// Persisted Wi-Fi and Rex server configuration (JSON on TF card / host disk).
+/// A Wi-Fi network that was joined before.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WifiNetwork {
+    pub ssid: String,
+    #[serde(default)]
+    pub pass: String,
+}
+
+/// Everything that is kept, in the JSON file on the TF card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PicoConfig {
-    #[serde(default)]
     pub wifi_ssid: String,
-    #[serde(default)]
     pub wifi_pass: String,
-    #[serde(default)]
     pub servers: Vec<RexServerProfile>,
-    #[serde(default)]
     pub active_server: usize,
-    #[serde(default)]
     pub theme: ThemeMode,
-    #[serde(default)]
     pub font: FontSize,
     /// Whether servers at Tailscale's addresses (100.64.0.0/10) are reached through Tailscale.
-    #[serde(default)]
     pub tailscale: bool,
+    /// Networks joined before, the last one first.
+    pub known_wifi: Vec<WifiNetwork>,
+    /// Brightness in percent.
+    pub screen_light: u8,
+    pub key_light: u8,
+    /// Whether bells and notifications make a sound.
+    pub sound: bool,
     // Legacy single-server fields (auto-migrated into `servers` on load).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub ssh_host: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub ssh_user: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub ssh_pass: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub ws_server: String,
 }
 
+impl Default for PicoConfig {
+    fn default() -> Self {
+        Self {
+            wifi_ssid: String::new(),
+            wifi_pass: String::new(),
+            servers: Vec::new(),
+            active_server: 0,
+            theme: ThemeMode::default(),
+            font: FontSize::default(),
+            tailscale: false,
+            known_wifi: Vec::new(),
+            screen_light: 70,
+            key_light: 20,
+            sound: true,
+            ssh_host: String::new(),
+            ssh_user: String::new(),
+            ssh_pass: String::new(),
+            ws_server: String::new(),
+        }
+    }
+}
+
 impl PicoConfig {
+    /// More than anyone needs, and little on the card.
+    const MAX_KNOWN_WIFI: usize = 8;
+
+    /// Notes that the network could be joined.
+    pub fn remember_wifi(&mut self) {
+        let network = WifiNetwork { ssid: self.wifi_ssid.clone(), pass: self.wifi_pass.clone() };
+        self.known_wifi.retain(|known| known.ssid != network.ssid);
+        self.known_wifi.insert(0, network);
+        self.known_wifi.truncate(Self::MAX_KNOWN_WIFI);
+    }
+
     #[must_use]
     pub fn from_json_bytes(bytes: &[u8]) -> Self {
         let mut cfg: Self = serde_json::from_slice(bytes).unwrap_or_default();
@@ -289,11 +323,6 @@ impl PicoConfig {
             .filter(|p| p.is_valid())
     }
 
-    #[must_use]
-    pub fn has_rex_target(&self) -> bool {
-        self.active_profile().is_some()
-    }
-
     /// Inserts or updates a server profile and marks it active.
     pub fn upsert_server(&mut self, edit_idx: Option<usize>, mut profile: RexServerProfile) -> usize {
         profile.alias = profile.alias.trim().to_string();
@@ -342,574 +371,52 @@ pub struct WifiAp {
     pub rssi: i16,
 }
 
-// ============================================================================
-// Page 1 (`W`): Wi-Fi Configuration
-// ============================================================================
-
-pub const WIFI_FIELD_SSID: usize = 0;
-pub const WIFI_FIELD_PASS: usize = 1;
-pub const WIFI_ACTION_SAVE: usize = 2;
-pub const WIFI_ACTION_SCAN: usize = 3;
-pub const WIFI_AP_LIST_START: usize = 4;
-
-pub const WIFI_FIELD_LABELS: [&str; 2] = ["Wi-Fi SSID", "Wi-Fi Pass"];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WifiConfigAction {
-    None,
-    Redraw,
-    Back,
-    ScanWifi,
-    SaveAndConnect,
-}
-
-/// Stateful controller for the 8px-aligned Wi-Fi configuration page (`W`).
-pub struct WifiConfigState {
-    pub cfg: PicoConfig,
-    pub selected: usize,
-    pub editing: bool,
-    pub scanned_aps: Vec<WifiAp>,
-    pub status_msg: String,
-    /// When true, `Esc`/`F1` is disabled because Wi-Fi is required before connecting.
-    pub mandatory: bool,
-}
-
-impl WifiConfigState {
-    pub fn new(cfg: PicoConfig, status_msg: impl Into<String>, mandatory: bool) -> Self {
-        Self {
-            cfg,
-            selected: WIFI_FIELD_SSID,
-            editing: false,
-            scanned_aps: Vec::new(),
-            status_msg: status_msg.into(),
-            mandatory,
-        }
-    }
-
-    #[must_use]
-    pub fn total_items(&self) -> usize {
-        WIFI_AP_LIST_START + self.scanned_aps.len()
-    }
-
-    #[must_use]
-    pub fn field_value(&self, idx: usize) -> &str {
-        match idx {
-            WIFI_FIELD_SSID => &self.cfg.wifi_ssid,
-            WIFI_FIELD_PASS => &self.cfg.wifi_pass,
-            _ => "",
-        }
-    }
-
-    fn field_value_mut(&mut self, idx: usize) -> Option<&mut String> {
-        match idx {
-            WIFI_FIELD_SSID => Some(&mut self.cfg.wifi_ssid),
-            WIFI_FIELD_PASS => Some(&mut self.cfg.wifi_pass),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub fn is_secret_field(idx: usize) -> bool {
-        idx == WIFI_FIELD_PASS
-    }
-
-    pub fn set_scanned_aps(&mut self, mut aps: Vec<WifiAp>) {
-        aps.sort_by(|a, b| b.rssi.cmp(&a.rssi).then_with(|| a.ssid.cmp(&b.ssid)));
-        let mut dedup: Vec<WifiAp> = Vec::new();
-        for ap in aps {
-            if ap.ssid.is_empty() {
-                continue;
-            }
-            if !dedup.iter().any(|x| x.ssid == ap.ssid) {
-                dedup.push(ap);
-                if dedup.len() >= 24 {
-                    break;
-                }
-            }
-        }
-        let n = dedup.len();
-        self.scanned_aps = dedup;
-        self.status_msg = if n == 0 {
-            String::from("No Wi-Fi networks found")
-        } else {
-            format!("Found {n} Wi-Fi network(s)")
-        };
-        if self.selected >= self.total_items() {
-            self.selected = self.total_items().saturating_sub(1);
-        }
-    }
-
-    pub fn handle_key(&mut self, key: Key) -> WifiConfigAction {
-        if self.editing {
-            match key {
-                Key::Esc => {
-                    self.editing = false;
-                    return WifiConfigAction::Redraw;
-                }
-                Key::Enter | Key::Tab => {
-                    self.editing = false;
-                    if self.selected < WIFI_ACTION_SAVE {
-                        self.selected += 1;
-                    }
-                    return WifiConfigAction::Redraw;
-                }
-                Key::Up => {
-                    self.editing = false;
-                    if self.selected > 0 {
-                        self.selected -= 1;
-                    }
-                    return WifiConfigAction::Redraw;
-                }
-                Key::Down => {
-                    self.editing = false;
-                    if self.selected + 1 < self.total_items() {
-                        self.selected += 1;
-                    }
-                    return WifiConfigAction::Redraw;
-                }
-                Key::Backspace => {
-                    if let Some(s) = self.field_value_mut(self.selected) {
-                        s.pop();
-                    }
-                    return WifiConfigAction::Redraw;
-                }
-                Key::Ctrl('u') => {
-                    if let Some(s) = self.field_value_mut(self.selected) {
-                        s.clear();
-                    }
-                    return WifiConfigAction::Redraw;
-                }
-                Key::Char(c) if !c.is_control() => {
-                    if let Some(s) = self.field_value_mut(self.selected)
-                        && s.len() < 64
-                    {
-                        s.push(c);
-                    }
-                    return WifiConfigAction::Redraw;
-                }
-                _ => return WifiConfigAction::None,
-            }
-        }
-
-        match key {
-            Key::Esc | Key::F(1) => {
-                if self.mandatory {
-                    WifiConfigAction::None
-                } else {
-                    WifiConfigAction::Back
-                }
-            }
-            Key::Up => {
-                if self.selected > 0 {
-                    self.selected -= 1;
-                    WifiConfigAction::Redraw
-                } else {
-                    WifiConfigAction::None
-                }
-            }
-            Key::Down | Key::Tab => {
-                if self.selected + 1 < self.total_items() {
-                    self.selected += 1;
-                    WifiConfigAction::Redraw
-                } else {
-                    WifiConfigAction::None
-                }
-            }
-            Key::Enter => match self.selected {
-                WIFI_FIELD_SSID..=WIFI_FIELD_PASS => {
-                    self.editing = true;
-                    WifiConfigAction::Redraw
-                }
-                WIFI_ACTION_SAVE => WifiConfigAction::SaveAndConnect,
-                WIFI_ACTION_SCAN => WifiConfigAction::ScanWifi,
-                idx if idx >= WIFI_AP_LIST_START => {
-                    let ap_idx = idx - WIFI_AP_LIST_START;
-                    if let Some(ap) = self.scanned_aps.get(ap_idx) {
-                        self.cfg.wifi_ssid = ap.ssid.clone();
-                        self.status_msg = format!("Selected SSID: {}", ap.ssid);
-                        self.selected = WIFI_FIELD_PASS;
-                        self.editing = true;
-                        WifiConfigAction::Redraw
-                    } else {
-                        WifiConfigAction::None
-                    }
-                }
-                _ => WifiConfigAction::None,
-            },
-            Key::Backspace if self.selected <= WIFI_FIELD_PASS => {
-                self.editing = true;
-                if let Some(s) = self.field_value_mut(self.selected) {
-                    s.pop();
-                }
-                WifiConfigAction::Redraw
-            }
-            Key::Char(c) if !c.is_control() && self.selected <= WIFI_FIELD_PASS => {
-                self.editing = true;
-                if let Some(s) = self.field_value_mut(self.selected)
-                    && s.len() < 64
-                {
-                    s.push(c);
-                }
-                WifiConfigAction::Redraw
-            }
-            _ => WifiConfigAction::None,
-        }
-    }
-}
-
-// ============================================================================
-// Page 2 (`C`): Rex Server Connection & Alias Manager
-// ============================================================================
-
-pub const SRV_FIELD_ALIAS: usize = 0;
-pub const SRV_FIELD_HOST: usize = 1;
-pub const SRV_FIELD_USER: usize = 2;
-pub const SRV_FIELD_PASS: usize = 3;
-/// Not typed: `Enter`, `←` and `→` switch it.
-pub const SRV_FIELD_KIND: usize = 4;
-pub const SRV_ACTION_SAVE_CONNECT: usize = 5;
-pub const SRV_ACTION_NEW: usize = 6;
-pub const SRV_ACTION_TAILSCALE: usize = 7;
-pub const SRV_LIST_START: usize = 8;
-
-pub const SRV_FIELD_LABELS: [&str; 5] = ["Alias", "Host", "SSH User", "SSH Pass", "Server"];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ServerConfigAction {
-    None,
-    Redraw,
-    Back,
-    /// Save `draft` into `cfg.servers` (updating `editing_server_idx` or adding new) and connect.
-    SaveAndConnect,
-    /// Switch directly to saved server at `idx` and connect.
-    ConnectSaved(usize),
-    /// Delete saved server at `idx` and persist config.
-    DeleteSaved(usize),
-    /// Jump to Wi-Fi configuration page (useful while offline).
-    OpenWifi,
-    OpenTailscale,
-}
-
-/// Stateful controller for the 8px-aligned Rex Server configuration page (`C`).
-pub struct ServerConfigState {
-    pub cfg: PicoConfig,
-    /// Draft server being edited in the top form.
-    pub draft: RexServerProfile,
-    /// Index in `cfg.servers` being edited, or `None` when adding a brand-new server.
-    pub editing_server_idx: Option<usize>,
-    pub selected: usize,
-    pub editing: bool,
-    pub status_msg: String,
-    /// When true, `Esc`/`F1` is disabled because no Rex server is connected yet.
-    pub mandatory: bool,
-}
-
-impl ServerConfigState {
-    pub fn new(cfg: PicoConfig, status_msg: impl Into<String>, mandatory: bool) -> Self {
-        let (editing_server_idx, draft) = if let Some(p) = cfg.active_profile() {
-            let idx = if cfg.active_server < cfg.servers.len() {
-                cfg.active_server
-            } else {
-                0
-            };
-            (Some(idx), p.clone())
-        } else {
-            (None, RexServerProfile::default())
-        };
-        Self {
-            cfg,
-            draft,
-            editing_server_idx,
-            selected: SRV_FIELD_ALIAS,
-            editing: false,
-            status_msg: status_msg.into(),
-            mandatory,
-        }
-    }
-
-    #[must_use]
-    pub fn total_items(&self) -> usize {
-        SRV_LIST_START + self.cfg.servers.len()
-    }
-
-    #[must_use]
-    pub fn field_value(&self, idx: usize) -> &str {
-        match idx {
-            SRV_FIELD_ALIAS => &self.draft.alias,
-            SRV_FIELD_HOST => &self.draft.host,
-            SRV_FIELD_USER => &self.draft.user,
-            SRV_FIELD_PASS => &self.draft.pass,
-            SRV_FIELD_KIND => self.draft.kind.label(),
-            _ => "",
-        }
-    }
-
-    fn field_value_mut(&mut self, idx: usize) -> Option<&mut String> {
-        match idx {
-            SRV_FIELD_ALIAS => Some(&mut self.draft.alias),
-            SRV_FIELD_HOST => Some(&mut self.draft.host),
-            SRV_FIELD_USER => Some(&mut self.draft.user),
-            SRV_FIELD_PASS => Some(&mut self.draft.pass),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub fn is_secret_field(idx: usize) -> bool {
-        idx == SRV_FIELD_PASS
-    }
-
-    pub fn load_server_into_form(&mut self, idx: usize) {
-        if let Some(p) = self.cfg.servers.get(idx).cloned() {
-            self.status_msg = format!("Editing: {}", p.display_name());
-            self.draft = p;
-            self.editing_server_idx = Some(idx);
-            self.selected = SRV_FIELD_ALIAS;
-            self.editing = false;
-        }
-    }
-
-    pub fn start_new_server(&mut self) {
-        self.draft = RexServerProfile::default();
-        self.editing_server_idx = None;
-        self.selected = SRV_FIELD_ALIAS;
-        self.editing = true;
-        self.status_msg = String::from("New server: enter Alias & Host");
-    }
-
-    pub fn handle_key(&mut self, key: Key) -> ServerConfigAction {
-        if self.editing {
-            match key {
-                Key::Esc => {
-                    self.editing = false;
-                    return ServerConfigAction::Redraw;
-                }
-                Key::Enter | Key::Tab => {
-                    self.editing = false;
-                    if self.selected < SRV_ACTION_SAVE_CONNECT {
-                        self.selected += 1;
-                    }
-                    return ServerConfigAction::Redraw;
-                }
-                Key::Up => {
-                    self.editing = false;
-                    if self.selected > 0 {
-                        self.selected -= 1;
-                    }
-                    return ServerConfigAction::Redraw;
-                }
-                Key::Down => {
-                    self.editing = false;
-                    if self.selected + 1 < self.total_items() {
-                        self.selected += 1;
-                    }
-                    return ServerConfigAction::Redraw;
-                }
-                Key::Backspace => {
-                    if let Some(s) = self.field_value_mut(self.selected) {
-                        s.pop();
-                    }
-                    return ServerConfigAction::Redraw;
-                }
-                Key::Ctrl('u') => {
-                    if let Some(s) = self.field_value_mut(self.selected) {
-                        s.clear();
-                    }
-                    return ServerConfigAction::Redraw;
-                }
-                Key::Char(c) if !c.is_control() => {
-                    if let Some(s) = self.field_value_mut(self.selected)
-                        && s.len() < 64
-                    {
-                        s.push(c);
-                    }
-                    return ServerConfigAction::Redraw;
-                }
-                _ => return ServerConfigAction::None,
-            }
-        }
-
-        match key {
-            Key::Esc | Key::F(1) => {
-                if self.mandatory {
-                    ServerConfigAction::None
-                } else {
-                    ServerConfigAction::Back
-                }
-            }
-            Key::Up => {
-                if self.selected > 0 {
-                    self.selected -= 1;
-                    ServerConfigAction::Redraw
-                } else {
-                    ServerConfigAction::None
-                }
-            }
-            Key::Down | Key::Tab => {
-                if self.selected + 1 < self.total_items() {
-                    self.selected += 1;
-                    ServerConfigAction::Redraw
-                } else {
-                    ServerConfigAction::None
-                }
-            }
-            Key::Enter | Key::Left | Key::Right if self.selected == SRV_FIELD_KIND => {
-                self.draft.kind = self.draft.kind.toggle();
-                ServerConfigAction::Redraw
-            }
-            Key::Enter => match self.selected {
-                SRV_FIELD_ALIAS..=SRV_FIELD_PASS => {
-                    self.editing = true;
-                    ServerConfigAction::Redraw
-                }
-                SRV_ACTION_SAVE_CONNECT => {
-                    if self.draft.is_valid() {
-                        ServerConfigAction::SaveAndConnect
-                    } else {
-                        self.status_msg = String::from("Host cannot be empty");
-                        ServerConfigAction::Redraw
-                    }
-                }
-                SRV_ACTION_NEW => {
-                    self.start_new_server();
-                    ServerConfigAction::Redraw
-                }
-                SRV_ACTION_TAILSCALE => ServerConfigAction::OpenTailscale,
-                idx if idx >= SRV_LIST_START => {
-                    let srv_idx = idx - SRV_LIST_START;
-                    if srv_idx < self.cfg.servers.len() {
-                        ServerConfigAction::ConnectSaved(srv_idx)
-                    } else {
-                        ServerConfigAction::None
-                    }
-                }
-                _ => ServerConfigAction::None,
-            },
-            Key::Char('e' | 'E') if self.selected >= SRV_LIST_START => {
-                let srv_idx = self.selected - SRV_LIST_START;
-                if srv_idx < self.cfg.servers.len() {
-                    self.load_server_into_form(srv_idx);
-                    ServerConfigAction::Redraw
-                } else {
-                    ServerConfigAction::None
-                }
-            }
-            Key::Char('d' | 'D') | Key::Delete if self.selected >= SRV_LIST_START => {
-                let srv_idx = self.selected - SRV_LIST_START;
-                if srv_idx < self.cfg.servers.len() {
-                    ServerConfigAction::DeleteSaved(srv_idx)
-                } else {
-                    ServerConfigAction::None
-                }
-            }
-            Key::Char('w' | 'W') if self.selected >= SRV_ACTION_SAVE_CONNECT => {
-                ServerConfigAction::OpenWifi
-            }
-            Key::Backspace if self.selected <= SRV_FIELD_PASS => {
-                self.editing = true;
-                if let Some(s) = self.field_value_mut(self.selected) {
-                    s.pop();
-                }
-                ServerConfigAction::Redraw
-            }
-            Key::Char(c) if !c.is_control() && self.selected <= SRV_FIELD_PASS => {
-                self.editing = true;
-                if let Some(s) = self.field_value_mut(self.selected)
-                    && s.len() < 64
-                {
-                    s.push(c);
-                }
-                ServerConfigAction::Redraw
-            }
-            _ => ServerConfigAction::None,
-        }
-    }
-}
-
 /// Runs on the board. See `scripts/test.sh`.
 #[cfg(feature = "selftest")]
 pub mod tests {
     use super::*;
     use pico_rex_vt::{Test, test_list};
 
-    pub const TESTS: &[Test] = &test_list![
-        wifi_and_server_config_roundtrip_and_profiles,
-    ];
+    pub const TESTS: &[Test] = &test_list![config_survives_the_card, old_configs_still_work];
 
-    fn wifi_and_server_config_roundtrip_and_profiles() {
-        // 1. Wi-Fi page editing + AP selection
-        let mut wst = WifiConfigState::new(PicoConfig::default(), "Init", false);
-        for c in "HomeWiFi".chars() {
-            assert_eq!(wst.handle_key(Key::Char(c)), WifiConfigAction::Redraw);
-        }
-        assert!(wst.editing);
-        assert_eq!(wst.handle_key(Key::Enter), WifiConfigAction::Redraw);
-        assert_eq!(wst.selected, WIFI_FIELD_PASS);
-        for c in "pass123".chars() {
-            wst.handle_key(Key::Char(c));
-        }
-        wst.handle_key(Key::Enter);
-        assert_eq!(wst.cfg.wifi_ssid, "HomeWiFi");
-        assert_eq!(wst.cfg.wifi_pass, "pass123");
-
-        wst.set_scanned_aps(alloc::vec![
-            WifiAp { ssid: "Weak".into(), rssi: -80 },
-            WifiAp { ssid: "Strong".into(), rssi: -42 },
-            WifiAp { ssid: "Strong".into(), rssi: -55 },
-        ]);
-        assert_eq!(wst.scanned_aps.len(), 2);
-        assert_eq!(wst.scanned_aps[0].ssid, "Strong");
-        wst.selected = WIFI_AP_LIST_START;
-        wst.editing = false;
-        assert_eq!(wst.handle_key(Key::Enter), WifiConfigAction::Redraw);
-        assert_eq!(wst.cfg.wifi_ssid, "Strong");
-        assert_eq!(wst.selected, WIFI_FIELD_PASS);
-        assert!(wst.editing);
-
-        // 2. Server page alias + multi-server upsert + JSON roundtrip
-        let mut sst = ServerConfigState::new(wst.cfg.clone(), "Init", false);
-        for c in "MacBook".chars() {
-            sst.handle_key(Key::Char(c));
-        }
-        sst.handle_key(Key::Enter); // moves to Host
-        for c in "192.168.1.50".chars() {
-            sst.handle_key(Key::Char(c));
-        }
-        sst.handle_key(Key::Enter); // moves to User
-        for c in "user".chars() {
-            sst.handle_key(Key::Char(c));
-        }
-        sst.handle_key(Key::Enter); // moves to Pass
-        sst.handle_key(Key::Down); // moves to Server
-        assert_eq!(sst.field_value(SRV_FIELD_KIND), "Rex");
-        let rex_id = sst.draft.server_id();
-        assert_eq!(sst.handle_key(Key::Char('x')), ServerConfigAction::None);
-        assert_eq!(sst.handle_key(Key::Enter), ServerConfigAction::Redraw);
-        assert_eq!(sst.field_value(SRV_FIELD_KIND), "herdr-core");
-        assert_ne!(sst.draft.server_id(), rex_id);
-        for id in [&rex_id, &sst.draft.server_id()] {
+    fn config_survives_the_card() {
+        let mut cfg = PicoConfig {
+            wifi_ssid: String::from("Home"),
+            theme: ThemeMode::Light,
+            font: FontSize::Px10,
+            screen_light: 30,
+            sound: false,
+            ..PicoConfig::default()
+        };
+        let profile = RexServerProfile {
+            alias: String::from(" MacBook "),
+            host: String::from("192.168.1.50"),
+            user: String::from("user"),
+            pass: String::new(),
+            kind: ServerKind::HerdrCore,
+        };
+        let rex_id = RexServerProfile { kind: ServerKind::Rex, ..profile.clone() }.server_id();
+        assert_ne!(profile.server_id(), rex_id);
+        for id in [&rex_id, &profile.server_id()] {
             assert_eq!(ServerKind::of_server_id(id) == ServerKind::Rex, *id == rex_id);
         }
-        sst.handle_key(Key::Down); // moves to Save & Connect
-        assert_eq!(sst.selected, SRV_ACTION_SAVE_CONNECT);
-        assert_eq!(sst.handle_key(Key::Enter), ServerConfigAction::SaveAndConnect);
-
-        let idx = sst.cfg.upsert_server(sst.editing_server_idx, sst.draft.clone());
-        assert_eq!(idx, 0);
+        assert_eq!(cfg.upsert_server(None, profile), 0);
         assert_eq!(
-            sst.cfg.active_profile().unwrap().tree_label(),
+            cfg.active_profile().unwrap().tree_label(),
             "MacBook · user@192.168.1.50 [hc]"
         );
 
-        sst.cfg.theme = ThemeMode::Light;
-        sst.cfg.font = FontSize::Px10;
-        let json = sst.cfg.to_json_bytes();
-        let parsed = PicoConfig::from_json_bytes(&json);
-        assert_eq!(parsed, sst.cfg);
-        assert_eq!(parsed.servers[0].kind, ServerKind::HerdrCore);
-        assert_eq!(parsed.theme, ThemeMode::Light);
+        for ssid in ["Home", "Phone", "Home"] {
+            cfg.wifi_ssid = String::from(ssid);
+            cfg.remember_wifi();
+        }
+        let known: Vec<_> = cfg.known_wifi.iter().map(|known| known.ssid.as_str()).collect();
+        assert_eq!(known, ["Home", "Phone"]);
+        assert_eq!(PicoConfig::from_json_bytes(&cfg.to_json_bytes()), cfg);
+    }
 
-        // 3. Legacy single-server JSON migrates cleanly into `servers[0]` (default Dark theme)
+    fn old_configs_still_work() {
+        // Legacy single-server JSON migrates cleanly into `servers[0]` (default Dark theme)
         let legacy = br#"{"wifi_ssid":"Net","ssh_host":"10.0.0.5","ssh_user":"bob"}"#;
         let migrated = PicoConfig::from_json_bytes(legacy);
         assert_eq!(migrated.servers.len(), 1);
@@ -919,5 +426,6 @@ pub mod tests {
         let old = PicoConfig::from_json_bytes(br#"{"servers":[{"host":"10.0.0.5"}]}"#);
         assert_eq!(old.servers[0].kind, ServerKind::Rex);
         assert_eq!((migrated.theme, migrated.font), (ThemeMode::Dark, FontSize::Px8));
+        assert_eq!((migrated.screen_light, migrated.sound), (70, true));
     }
 }

@@ -32,10 +32,10 @@ use_shell() { # COLORS
 log_in() { # SERVERS
   card "$1" true
   start sd.img
-  # The first server is waited for, but cannot be reached before the login.
+  # The servers cannot be reached before the login.
   sleep 14
   shot start
-  key down down down down down down down enter
+  tailscale_page
   login_link
   approve
   sleep 8
@@ -58,10 +58,11 @@ case "$KIND" in
     key down down down enter
     sleep 0.5
     say "type $(id -un)" 'wait 300' 'screenshot form.png'
-    key enter down down enter
+    # Over the password, the name and what the server runs, to the button.
+    key down down down down enter
     connected "new server" 1 60
     sleep 3; shot tree
-    key enter; sleep 3; shot shell
+    key f2; sleep 3; shot shell
     typing "typing" 10
     memory "with one server"
     stop
@@ -70,8 +71,8 @@ case "$KIND" in
     connected "started again" 2 60
     sleep 3; key enter; sleep 3
     typing "typing after the start" 10
-    # Refresh, then off and on again, from the server page over the tree.
-    key esc f1; sleep 1; say 'type c' 'wait 500'; key down down down down down down down enter; sleep 1
+    # Refresh, then off and on again.
+    key f1; sleep 1; tailscale_page; sleep 1
     key down enter; sleep 9; shot refreshed
     key up enter; sleep 3; shot off
     memory "turned off"
@@ -111,7 +112,7 @@ case "$KIND" in
         # The emulator's random numbers repeat: a new identity is the same as the old one.
         hs nodes list -o json | python3 -I -c 'import json, sys; [print(n["id"]) for n in json.load(sys.stdin) if n["name"] == "picocalc"]' |
           while read -r id; do hs nodes delete -i "$id" --force >>delete.log 2>&1; done
-        key down down down down down down down enter down down enter enter
+        tailscale_page; key down down enter enter
         login_link
         approve
         sleep 8; shot repaired
@@ -125,7 +126,7 @@ case "$KIND" in
       while read -r id; do hs nodes delete -i "$id" --force >>delete.log 2>&1; done
     start sd.img
     sleep 20; shot forgotten
-    key down down down down down down down enter; sleep 1; shot page
+    tailscale_page; sleep 1; shot page
     stop
     ;;
   ws)

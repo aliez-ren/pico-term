@@ -77,7 +77,7 @@
 
     // A shell exited: its pane goes, with the window and the session if that was the last one. The client
     // learns it from the end of the data stream, and an event has it read the sessions again.
-    remove({ id: block, session, term }) {
+    remove({ id: block, session, term, gone }) {
       this.blocks.delete(block);
       term.free();
       for (const w of session.windows) w.blocks = w.blocks.filter((b) => b !== block);
@@ -91,6 +91,7 @@
       }
       this.pace();
       this.event({ type: "session_event", payload: { session_id: session.id, event: { type: "block_removed", payload: { block_id: block } } } });
+      gone?.();
     }
 
     event(payload) {
@@ -207,8 +208,24 @@
         return this.view(s);
       }
       case "session.create": {
-        if (this.blocks.size >= this.ttys) throw new Error(`the demo stops at ${this.ttys} terminals`);
+        this.makeRoom();
         return { session_id: this.addSession(`shell ${++this.created}`, [["shell", ["shell"]]]).id };
+      }
+      case "session.new_window": {
+        const s = this.sessions.find((x) => x.id === p.session_id);
+        if (!s) throw new Error("no such session");
+        this.makeRoom();
+        const window = { id: this.id("window"), title: "shell", blocks: [this.addBlock(s, "shell")] };
+        s.windows.push(window);
+        return { window_id: window.id };
+      }
+      case "block.close": {
+        if (!block) throw new Error("no such block");
+        const gone = new Promise((resolve) => { block.gone = resolve; });
+        this.linux.pause(false); // it cannot end while it is stopped
+        this.linux.close(block.tty);
+        await gone;
+        return {};
       }
       case "client.list": return { clients: [] };
       case "data.connect": {
@@ -248,6 +265,10 @@
       }
       default: return {}; // bootstrap, own_block, disown_block and client.perform
       }
+    }
+
+    makeRoom() {
+      if (this.blocks.size >= this.ttys) throw new Error(`the demo stops at ${this.ttys} terminals`);
     }
 
     // Text from a byte range that does not end inside a character.

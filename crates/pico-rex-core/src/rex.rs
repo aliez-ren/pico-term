@@ -10,9 +10,10 @@ use crate::font::FontSize;
 use crate::app::PlatformHal;
 use crate::config::ThemeMode;
 use crate::protocol::{
-    BootstrapPayload, ClientPerformPayload, DATA_SUBPROTOCOL, DataConnectPayload,
-    DataConnectResponse, EmptyPayload, PaneEntry, SessionAttachPayload, SessionDisownBlockPayload,
-    SessionNode, SessionOwnBlockPayload, SwitchAppearanceArgs, TERMINAL_DATA_REF,
+    BlockClosePayload, BootstrapPayload, ClientPerformPayload, DATA_SUBPROTOCOL,
+    DataConnectPayload, DataConnectResponse, EmptyPayload, PaneEntry, SHELL_LAYOUT,
+    SessionAttachPayload, SessionDisownBlockPayload, SessionNewWindowPayload, SessionNode,
+    SessionOwnBlockPayload, SwitchAppearanceArgs, TERMINAL_DATA_REF,
     TerminalBlobReadArgs, TerminalBlobReadPayload, TerminalBlobReadResponse, TerminalBlockMeta,
     TerminalFormatArgs, TerminalFormatPayload, TerminalFormatResponse, TerminalModesPayload,
     TerminalProcessPayload, TerminalResizeArgs, TerminalResizePayload, TerminalSetThemeArgs,
@@ -123,21 +124,22 @@ async fn enrich_session_titles<H: PlatformHal>(
     refresh_window_titles(session);
 }
 
+/// Starts a shell in a new tab of the session, or in a new session.
 pub(crate) async fn create_shell_pane<H: PlatformHal>(
     hal: &mut H,
     server_id: &str,
+    session_id: Option<&str>,
 ) -> Result<PaneEntry, ()> {
-    let created = rpc(
-        hal,
-        server_id,
-        "session.create",
-        &session_create_shell_payload(),
-    )
-    .await?;
-    let session_id = created
-        .get("session_id")
-        .and_then(|v| v.as_str())
-        .ok_or(())?;
+    let created = match session_id {
+        Some(session_id) => {
+            let payload = SessionNewWindowPayload { session_id, layout: SHELL_LAYOUT };
+            rpc(hal, server_id, "session.new_window", &payload).await?
+        }
+        None => rpc(hal, server_id, "session.create", &session_create_shell_payload()).await?,
+    };
+    let text = |key: &str| created.get(key).and_then(Value::as_str);
+    let session_id = session_id.or(text("session_id")).ok_or(())?;
+    let window_id = text("window_id");
     let view = rpc(
         hal,
         server_id,
@@ -145,9 +147,18 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
         &SessionAttachPayload { session_id },
     )
     .await?;
-    let mut new_panes = Vec::new();
-    extract_panes_from_view(server_id, &view, &mut new_panes);
-    new_panes.into_iter().next().ok_or(())
+    let mut panes = Vec::new();
+    extract_panes_from_view(server_id, &view, &mut panes);
+    panes
+        .into_iter()
+        .find(|pane| window_id.is_none_or(|id| pane.window_id == id))
+        .ok_or(())
+}
+
+/// Ends what runs in the pane, and the pane.
+pub(crate) async fn close_pane<H: PlatformHal>(hal: &mut H, pane: &PaneEntry) -> Result<(), ()> {
+    let payload = BlockClosePayload { session_id: &pane.session_id, block_id: &pane.block_id };
+    rpc(hal, &pane.server_id, "block.close", &payload).await.map(|_| ())
 }
 
 /// Takes the pane over at our screen size and colors.

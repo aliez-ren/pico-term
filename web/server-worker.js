@@ -47,6 +47,7 @@ class Linux {
   }
 
   open(tty, cols, rows, program = "") { this.ready.then(() => this.control(`open ${tty} ${cols} ${rows} ${program}`)); }
+  close(tty) { this.ready.then(() => this.control(`close ${tty}`)); }
   seen(tty, on) { this.ready.then(() => this.control(`seen ${tty} ${on ? 1 : 0}`)); }
   // Not with the console's own resize message: v86 and Linux disagree on which number is first.
   resize(tty, cols, rows) { this.ready.then(() => this.control(`size ${tty} ${cols} ${rows}`)); }

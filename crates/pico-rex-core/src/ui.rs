@@ -1,0 +1,307 @@
+//! What all screens but the terminal are made of: a header, a list of rows, a line that explains the
+//! selected one, and the keys at the bottom. Everything keeps to the cells of the font.
+
+use alloc::borrow::Cow;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::font::FontSize;
+
+/// What a text is, which decides its color.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Tone {
+    #[default]
+    Text,
+    Dim,
+    /// Servers and headings.
+    Title,
+    Session,
+    Tab,
+    Good,
+    Warn,
+}
+
+/// A text that can be edited, or a value that can be changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Field<'a> {
+    pub value: Cow<'a, str>,
+    /// Shown instead of an empty value.
+    pub placeholder: &'a str,
+    /// The character that the cursor is on, if this is a text being edited.
+    pub cursor: Option<usize>,
+    /// Whether the value can only be read here.
+    pub fixed: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Row<'a> {
+    /// For each level above the row, whether the tree goes on below it; then whether the row is the
+    /// last one of its own level.
+    pub tree: Option<(&'a [bool], bool)>,
+    /// Whether what belongs to the row is hidden, if there is anything.
+    pub collapsed: Option<bool>,
+    pub icon: Option<(char, Tone)>,
+    pub label: Cow<'a, str>,
+    pub tone: Tone,
+    /// Follows the label, if there is room.
+    pub detail: Cow<'a, str>,
+    /// On the right.
+    pub badge: Cow<'a, str>,
+    pub badge_tone: Tone,
+    pub field: Option<Field<'a>>,
+}
+
+impl<'a> Row<'a> {
+    pub fn new(label: impl Into<Cow<'a, str>>) -> Self {
+        Self { label: label.into(), ..Self::default() }
+    }
+
+    pub fn heading(label: impl Into<Cow<'a, str>>) -> Self {
+        Self::new(label).tone(Tone::Title)
+    }
+
+    #[must_use]
+    pub fn tone(mut self, tone: Tone) -> Self {
+        self.tone = tone;
+        self
+    }
+
+    #[must_use]
+    pub fn icon(mut self, icon: char, tone: Tone) -> Self {
+        self.icon = Some((icon, tone));
+        self
+    }
+
+    #[must_use]
+    pub fn detail(mut self, detail: impl Into<Cow<'a, str>>) -> Self {
+        self.detail = detail.into();
+        self
+    }
+
+    #[must_use]
+    pub fn badge(mut self, badge: impl Into<Cow<'a, str>>, tone: Tone) -> Self {
+        (self.badge, self.badge_tone) = (badge.into(), tone);
+        self
+    }
+
+    /// A value that `←` and `→` change, or `Enter`.
+    #[must_use]
+    pub fn value(mut self, value: impl Into<Cow<'a, str>>) -> Self {
+        self.field = Some(Field { value: value.into(), ..Field::default() });
+        self
+    }
+
+    /// A value in line with those that can be changed.
+    #[must_use]
+    pub fn fixed(mut self, value: impl Into<Cow<'a, str>>) -> Self {
+        self.field = Some(Field { value: value.into(), fixed: true, ..Field::default() });
+        self
+    }
+}
+
+/// A key and what it does.
+pub type Hint<'a> = (&'a str, &'a str);
+
+pub struct View<'a> {
+    pub title: Cow<'a, str>,
+    /// At the right of the header.
+    pub status: Cow<'a, str>,
+    pub status_tone: Tone,
+    pub rows: Vec<Row<'a>>,
+    pub selected: Option<usize>,
+    pub info: Cow<'a, str>,
+    pub info_tone: Tone,
+    /// The most important ones first: those that do not fit are left out.
+    pub hints: &'a [Hint<'a>],
+}
+
+/// The status bar under a terminal.
+pub struct Bar<'a> {
+    /// In front, on a background of its own.
+    pub chip: &'a str,
+    pub chip_tone: Tone,
+    pub text: &'a str,
+    /// From right to left. Those that leave no room for the text are left out.
+    pub right: &'a [(&'a str, Tone)],
+}
+
+/// Rows of a [`View`]: all but the header, the explanation and the keys.
+#[must_use]
+pub const fn view_rows(font: FontSize) -> usize {
+    font.screen_rows() - 3
+}
+
+/// Moves the first visible row so that the selected one is visible, with one next to it.
+pub fn scroll_to(top: &mut usize, selected: usize, visible: usize, total: usize) {
+    let margin = usize::from(visible > 2);
+    *top = (*top)
+        .min(selected.saturating_sub(margin))
+        .max((selected + margin + 1).saturating_sub(visible))
+        .min(total.saturating_sub(visible));
+}
+
+/// As much of `text` as fits in `cells`, with `…` if that is not all.
+#[must_use]
+pub fn fit(text: &str, cells: usize, font: FontSize) -> Cow<'_, str> {
+    let cell_w = font.cell_w();
+    if font.text_w(text) <= cells * cell_w {
+        return Cow::Borrowed(text);
+    }
+    let Some(room) = (cells * cell_w).checked_sub(font.char_w('…')) else {
+        return Cow::Borrowed("");
+    };
+    let mut width = 0;
+    let end = text.char_indices().find(|&(_, ch)| {
+        width += font.char_w(ch);
+        width > room
+    });
+    let mut short = String::from(text[..end.map_or(text.len(), |(at, _)| at)].trim_end());
+    short.push('…');
+    Cow::Owned(short)
+}
+
+/// A line of text with a cursor.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TextInput {
+    text: String,
+    /// In bytes.
+    cursor: usize,
+}
+
+impl TextInput {
+    /// Longer than any host, name or password.
+    const MAX_LEN: usize = 64;
+
+    /// With the cursor at the end.
+    #[must_use]
+    pub fn new(text: &str) -> Self {
+        Self { text: String::from(text), cursor: text.len() }
+    }
+
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    fn char_before(&self) -> Option<char> {
+        self.text[..self.cursor].chars().next_back()
+    }
+
+    /// Edits the text. Returns whether it knows the key.
+    pub fn handle_key(&mut self, key: crate::key::Key) -> bool {
+        use crate::key::Key;
+        match key {
+            Key::Char(c) if !c.is_control() => self.insert(c),
+            Key::ShiftSpace => self.insert(' '),
+            Key::Backspace => {
+                if let Some(c) = self.char_before() {
+                    self.cursor -= c.len_utf8();
+                    self.text.remove(self.cursor);
+                }
+            }
+            Key::Delete => {
+                if self.cursor < self.text.len() {
+                    self.text.remove(self.cursor);
+                }
+            }
+            Key::Left => self.cursor -= self.char_before().map_or(0, char::len_utf8),
+            Key::Right => {
+                self.cursor += self.text[self.cursor..].chars().next().map_or(0, char::len_utf8);
+            }
+            Key::Home | Key::Ctrl('a') => self.cursor = 0,
+            Key::End | Key::Ctrl('e') => self.cursor = self.text.len(),
+            Key::Ctrl('u') => *self = Self::default(),
+            _ => return false,
+        }
+        true
+    }
+
+    fn insert(&mut self, c: char) {
+        if self.text.len() + c.len_utf8() <= Self::MAX_LEN {
+            self.text.insert(self.cursor, c);
+            self.cursor += c.len_utf8();
+        }
+    }
+
+    /// The field, with the cursor if it is `selected`. A `secret` can only be read while it is.
+    #[must_use]
+    pub fn field<'a>(&'a self, placeholder: &'a str, selected: bool, secret: bool) -> Field<'a> {
+        let value = if secret && !selected {
+            Cow::Owned("•".repeat(self.text.chars().count().min(16)))
+        } else {
+            Cow::Borrowed(self.text.as_str())
+        };
+        let cursor = selected.then(|| self.text[..self.cursor].chars().count());
+        Field { value, placeholder, cursor, fixed: false }
+    }
+}
+
+/// Runs on the board. See `scripts/test.sh`.
+#[cfg(feature = "selftest")]
+pub mod tests {
+    use super::*;
+    use crate::key::Key;
+    use pico_rex_vt::{Test, test_list};
+
+    pub const TESTS: &[Test] = &test_list![
+        text_is_edited_at_the_cursor,
+        lists_scroll_only_when_they_have_to,
+        long_text_ends_with_an_ellipsis,
+    ];
+
+    fn text_is_edited_at_the_cursor() {
+        let mut input = TextInput::new("10.0.5");
+        for key in [Key::Left, Key::Left, Key::Char('0'), Key::Char('.'), Key::Backspace] {
+            assert!(input.handle_key(key));
+        }
+        assert_eq!(input.text(), "10.00.5");
+        assert_eq!(input.field("", true, false).cursor, Some(5));
+        input.handle_key(Key::Home);
+        input.handle_key(Key::Left);
+        input.handle_key(Key::Backspace);
+        input.handle_key(Key::Delete);
+        input.handle_key(Key::Char('你'));
+        assert_eq!(input.text(), "你0.00.5");
+        input.handle_key(Key::Right);
+        input.handle_key(Key::Left);
+        input.handle_key(Key::Left);
+        input.handle_key(Key::Delete);
+        assert_eq!(input.text(), "0.00.5");
+        assert!(!input.handle_key(Key::Up));
+
+        assert_eq!(input.field("", false, true).value, "••••••");
+        assert_eq!(input.field("", true, true).value, "0.00.5");
+        for _ in 0..99 {
+            input.handle_key(Key::Char('x'));
+        }
+        assert_eq!(input.text().len(), TextInput::MAX_LEN);
+        input.handle_key(Key::Ctrl('u'));
+        assert_eq!(input, TextInput::default());
+    }
+
+    fn lists_scroll_only_when_they_have_to() {
+        let mut top = 0;
+        let mut select = |selected, total| {
+            scroll_to(&mut top, selected, 10, total);
+            top
+        };
+        assert_eq!(select(8, 30), 0);
+        assert_eq!(select(9, 30), 1);
+        // Going back up moves the selection first, not the list.
+        assert_eq!(select(3, 30), 1);
+        assert_eq!(select(1, 30), 0);
+        assert_eq!(select(29, 30), 20);
+        assert_eq!(select(4, 5), 0);
+        assert_eq!(select(0, 0), 0);
+    }
+
+    fn long_text_ends_with_an_ellipsis() {
+        for font in FontSize::ALL {
+            assert_eq!(fit("0123456789", 10, font), "0123456789");
+            let short = fit("0123456789", 9, font);
+            assert!(short.ends_with('…') && font.text_w(&short) <= 9 * font.cell_w());
+            assert!(font.text_w(&fit("测试测试测试", 9, font)) <= 9 * font.cell_w());
+            assert_eq!(fit("0123", 0, font), "");
+        }
+    }
+}

@@ -4,30 +4,36 @@
 //! this application core, which keeps the features, keybindings, tree picker, Chinese IME,
 //! status bar, and terminal lifecycle testable on the host.
 
+use alloc::borrow::Cow;
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::fmt::Write;
 
 use pico_rex_vt::{Rgb, Terminal, VtError, memory_stats};
 use serde_json::Value;
 
 use crate::backend;
-use crate::config::{
-    PicoConfig, ServerConfigAction, ServerConfigState, ThemeMode, WifiAp, WifiConfigAction,
-    WifiConfigState,
-};
+use crate::config::{PicoConfig, RexServerProfile, ThemeMode, WifiAp};
 use crate::font::FontSize;
 use crate::ime::{DictSource, ImeAction, PinyinIme};
 use crate::key::Key;
+use crate::pages::{
+    FormAction, HelpPage, ServerForm, ServersAction, ServersPage, SettingsAction, SettingsPage,
+    WifiAction, WifiPage, server_look,
+};
 use crate::prediction::Prediction;
 use crate::protocol::{
-    PaneEntry, PickerRowKind, RexNotification, ServerConnState, TreePickerState,
+    PaneEntry, PickerRow, PickerRowKind, RexNotification, ServerConnState, ServerNode,
+    TreePickerState,
 };
 use crate::psram::PsramStore;
 use crate::renderer::{DisplaySink, StripRenderer};
 use crate::scrollback::PsramScrollback;
 use crate::snapshot_stream::{SnapshotAssembler, SnapshotError, SnapshotEvent};
 use crate::tailscale::{TailscaleAction, TailscalePage, TailscaleRequest, TailscaleView};
+use crate::ui::{Bar, Hint, Row, Tone, View, view_rows};
 
 /// Result of a non-blocking (or short-timeout) poll on `/api/data`.
 pub enum DataPoll {
@@ -66,21 +72,6 @@ pub trait PlatformHal {
 
     /// Ordered list of all managed / saved Rex servers and their live connection states.
     fn servers(&self) -> Vec<HalServerInfo>;
-
-    /// Summary label shown on the Server Config page (e.g. `"MacBook (+1)"` or `"Offline"`).
-    fn header_label(&self) -> String {
-        let srvs = self.servers();
-        let connected: Vec<&str> = srvs
-            .iter()
-            .filter(|s| s.state == ServerConnState::Connected)
-            .map(|s| s.label.as_str())
-            .collect();
-        match connected.len() {
-            0 => String::from("Offline"),
-            1 => connected[0].to_string(),
-            n => format!("{} (+{})", connected[0], n - 1),
-        }
-    }
 
     /// Monotonic clock in microseconds.
     fn now_us(&self) -> u64;
@@ -184,15 +175,18 @@ pub trait PlatformHal {
         false
     }
 
-    /// Human-readable current Wi-Fi / network status shown on the config screen.
-    fn net_status_label(&self) -> String {
-        String::from("Connected")
+    /// The Wi-Fi network that we are in.
+    fn joined_wifi(&self) -> Option<String> {
+        None
     }
 
-    /// Storage indicator shown in the bottom-right of the config screen (`"SD"`, `"Disk"`, `"RAM"`).
-    fn storage_tag(&self) -> &'static str {
-        "RAM"
+    /// Facts about the device for the settings page.
+    fn about(&self) -> Vec<(&'static str, String)> {
+        Vec::new()
     }
+
+    /// Sets the brightness of the screen and the keys, in percent. `save_config` does, too.
+    fn set_lights(&mut self, _screen: u8, _keys: u8) {}
 
     /// Scans nearby Wi-Fi networks (CYW43439 on RP2350).
     async fn scan_wifi(&mut self) -> Vec<WifiAp> {
@@ -205,18 +199,9 @@ pub trait PlatformHal {
         false
     }
 
-    /// Applies updated Wi-Fi settings (`W` page). Returns `Ok(true)` if the caller should
-    /// reconnect Wi-Fi + Rex sessions, `Ok(false)` to stay on the current connection, or `Err(msg)`.
-    async fn apply_wifi_config(&mut self, _cfg: &PicoConfig) -> Result<bool, String> {
-        Ok(false)
-    }
-
-    /// Applies updated Rex server profile / active server (`C` page). Returns `Ok(true)` if the
-    /// outer loop should tear down & restart (e.g. offline -> online), `Ok(false)` if handled
-    /// in-place in the live multi-server pool, or `Err(msg)`.
-    async fn apply_server_config(&mut self, _cfg: &PicoConfig) -> Result<bool, String> {
-        Ok(false)
-    }
+    /// Notes that the network in `cfg` is the one to join, once the app stops for it. It is worth
+    /// saving only after that worked.
+    fn join_wifi(&mut self, _cfg: &PicoConfig) {}
 
     /// Changes whenever [`Self::tailscale_view`] does. `save_config` turns Tailscale on and off.
     fn tailscale_revision(&self) -> u32 {
@@ -272,15 +257,46 @@ pub const LIVE_DATA_PSRAM_AREA: core::ops::Range<usize> = 2 * 1024 * 1024..3 * 1
 /// Longest pause between two frames of the live screen (usually as long as drawing took).
 const LIVE_DRAW_PAUSE_MAX_US: u64 = 100_000;
 
-const SCROLLBACK_HINT: &str = "SCROLL ↑↓ PgUp/Dn Esc:Live";
+/// How long the app says what it did, and what is new in another pane.
+const TOAST_US: u64 = 4_000_000;
+const NOTICE_US: u64 = 8_000_000;
+/// The list is read again only when no key was pressed for this long, as that takes a while, and
+/// not more often than that.
+const REFRESH_IDLE_US: u64 = 400_000;
+const REFRESH_PAUSE_US: u64 = 1_500_000;
+/// More would not fit on the screen, and nobody would go through them.
+const MAX_NOTICES: usize = 8;
+const LOW_BATTERY: u8 = 10;
 
-enum AppMode {
-    Picker {
-        status: String,
-    },
-    WifiConfig(WifiConfigState),
-    ServerConfig(ServerConfigState),
+enum Page {
+    Settings(SettingsPage),
+    Wifi(WifiPage),
+    Servers(ServersPage),
+    Server(ServerForm),
     Tailscale(TailscalePage),
+    Help(HelpPage),
+}
+
+impl Page {
+    /// The first visible row.
+    fn top(&mut self) -> &mut usize {
+        match self {
+            Self::Settings(page) => &mut page.selection.top,
+            Self::Wifi(page) => &mut page.selection.top,
+            Self::Servers(page) => &mut page.selection.top,
+            Self::Server(page) => &mut page.selection.top,
+            Self::Tailscale(page) => &mut page.selection.top,
+            Self::Help(page) => &mut page.top,
+        }
+    }
+}
+
+#[expect(clippy::large_enum_variant, reason = "there is only one, in the app")]
+enum AppMode {
+    /// The list of panes.
+    Picker,
+    /// The last one is visible, and returns to the one before.
+    Pages(Vec<Page>),
     Terminal {
         pane: PaneEntry,
         assembler: Option<SnapshotAssembler>,
@@ -291,11 +307,169 @@ enum AppMode {
     },
 }
 
+/// The newest notice, as the key of its pane and what it says.
+fn notice_text(tree: &TreePickerState, notices: &[RexNotification]) -> Option<(String, String)> {
+    let notice = notices.last()?;
+    let chip = match tree.hotkey_for_pane(&notice.server_id, &notice.block_id) {
+        Some(f) => format!("★F{f}"),
+        None => String::from("★"),
+    };
+    let pane = tree.find_pane(&notice.server_id, &notice.block_id);
+    let text = match pane {
+        Some(pane) if notice.summary.is_empty() => pane.title.clone(),
+        Some(pane) => format!("{}: {}", pane.title, notice.summary),
+        None => notice.summary.clone(),
+    };
+    Some((chip, text))
+}
+
+/// What the list of panes shows.
+struct Picker<'a> {
+    tree: &'a TreePickerState,
+    /// Servers whose sessions were read.
+    known: &'a [String],
+    notices: &'a [RexNotification],
+    closing: Option<&'a PaneEntry>,
+    toast: Option<&'a (String, Tone, u64)>,
+}
+
+impl<'a> Picker<'a> {
+    fn row(&self, row: &'a PickerRow) -> Row<'a> {
+        let mut out = Row::new(row.label.as_str()).detail(row.detail.as_str());
+        out.tree = (row.depth > 0).then_some((row.ancestor_cont.as_slice(), row.is_last));
+        out.collapsed = row.has_children.then_some(row.collapsed);
+        match &row.kind {
+            PickerRowKind::Server { state, .. } => {
+                let (icon, _, tone) = server_look(state);
+                let is_connected = *state == ServerConnState::Connected;
+                let is_known = self.known.contains(&row.server_id);
+                let badge = if is_connected && !is_known { "Loading…" } else { &row.badge };
+                out.icon(icon, tone)
+                    .tone(if is_connected { Tone::Title } else { Tone::Dim })
+                    .badge(badge, if is_connected { Tone::Dim } else { tone })
+            }
+            PickerRowKind::Session => out.tone(Tone::Session).badge(row.badge.as_str(), Tone::Dim),
+            PickerRowKind::Tab => out.tone(Tone::Tab).badge(row.badge.as_str(), Tone::Dim),
+            PickerRowKind::Pane(pane) => {
+                let is_it = |n: &&RexNotification| {
+                    n.server_id == pane.server_id && n.block_id == pane.block_id
+                };
+                if let Some(notice) = self.notices.iter().find(is_it) {
+                    out.icon('★', Tone::Warn)
+                        .detail(notice.summary.as_str())
+                        .badge(row.badge.as_str(), Tone::Warn)
+                } else {
+                    let (icon, tone) = if pane.focused { ('●', Tone::Good) } else { ('○', Tone::Dim) };
+                    out.icon(icon, tone).badge(row.badge.as_str(), Tone::Good)
+                }
+            }
+            PickerRowKind::Block => {
+                out.icon('·', Tone::Dim).tone(Tone::Dim).badge(row.badge.as_str(), Tone::Dim)
+            }
+            PickerRowKind::NewSession => out.icon('＋', Tone::Good).tone(Tone::Good),
+        }
+    }
+
+    fn hints(&self) -> &'static [Hint<'static>] {
+        const MORE: [Hint<'_>; 3] = [("/", "Find"), ("S", "Settings"), ("?", "Keys")];
+        if self.closing.is_some() {
+            return &[("Enter", "Close it"), ("Esc", "Keep")];
+        }
+        if self.tree.filter.is_some() {
+            return &[("Enter", "Open"), ("↑↓", "Move"), ("Esc", "Show all")];
+        }
+        let Some(row) = self.tree.selected_row() else {
+            return &[("C", "Servers"), ("S", "Settings"), ("?", "Keys")];
+        };
+        match &row.kind {
+            PickerRowKind::Pane(_) => {
+                &[("Enter", "Open"), ("N", "New"), ("X", "Close"), MORE[0], MORE[1], MORE[2]]
+            }
+            PickerRowKind::NewSession => &[("Enter", "Create"), MORE[0], MORE[1], MORE[2]],
+            PickerRowKind::Server { state: ServerConnState::Connecting, .. } => {
+                &[("C", "Servers"), MORE[0], MORE[1], MORE[2]]
+            }
+            PickerRowKind::Server { .. } if !row.has_children => {
+                &[("Enter", "Connect"), ("C", "Servers"), MORE[1], MORE[2]]
+            }
+            _ if row.collapsed => &[("Enter", "Unfold"), ("N", "New"), MORE[0], MORE[1], MORE[2]],
+            PickerRowKind::Block => &[("N", "New"), MORE[0], MORE[1], MORE[2]],
+            _ => &[("Enter", "Fold"), ("N", "New"), MORE[0], MORE[1], MORE[2]],
+        }
+    }
+
+    fn info(&self) -> (Cow<'a, str>, Tone) {
+        if let Some(pane) = self.closing {
+            let text = format!("Close {}? What runs in it ends", pane.title);
+            return (Cow::Owned(text), Tone::Warn);
+        }
+        if let Some(query) = &self.tree.filter {
+            return (Cow::Owned(format!("Find: {query}_")), Tone::Text);
+        }
+        if let Some((text, tone, _)) = self.toast {
+            return (Cow::Borrowed(text), *tone);
+        }
+        if let Some(PickerRowKind::Server { state: ServerConnState::Error(error), .. }) =
+            self.tree.selected_row().map(|row| &row.kind)
+        {
+            return (Cow::Borrowed(error), Tone::Warn);
+        }
+        if let Some((_, text)) = notice_text(self.tree, self.notices) {
+            return (Cow::Owned(format!("Shift+Esc  {text}")), Tone::Warn);
+        }
+        (Cow::Borrowed(""), Tone::Dim)
+    }
+
+    fn view(&self, status: String, status_tone: Tone) -> View<'a> {
+        let tree = self.tree;
+        let mut rows: Vec<Row<'a>> = tree.rows.iter().map(|row| self.row(row)).collect();
+        let selected = (!rows.is_empty()).then_some(tree.selected);
+        if rows.is_empty() {
+            let text = match &tree.filter {
+                Some(_) => "No pane has that in its name",
+                None => "There are no servers yet: press C",
+            };
+            rows.push(Row::new(text).tone(Tone::Dim));
+        }
+        let (info, info_tone) = self.info();
+        View {
+            title: Cow::Borrowed("pico-rex"),
+            status: Cow::Owned(status),
+            status_tone,
+            rows,
+            selected,
+            info,
+            info_tone,
+            hints: self.hints(),
+        }
+    }
+}
+
 /// Single shared `#![no_std]` application core for PicoCalc `pico-rex`.
 pub struct PicoRexApp<D: DictSource> {
     renderer: StripRenderer,
     theme: ThemeMode,
-    active_notice: Option<RexNotification>,
+    /// Whether there is any sound.
+    sound: bool,
+    /// What other panes reported, the newest last.
+    notices: Vec<RexNotification>,
+    /// Until then, the newest one has the status bar of a terminal.
+    notice_until_us: u64,
+    /// What the app did, and until when to say so.
+    toast: Option<(String, Tone, u64)>,
+    /// The pane to close if this is confirmed.
+    closing: Option<Box<PaneEntry>>,
+    /// Server and block of the pane that was opened last, and of the one before.
+    last_pane: Option<(String, String)>,
+    previous_pane: Option<(String, String)>,
+    /// The pane that a lost network closed.
+    resume: Option<(String, String)>,
+    /// Servers whose sessions changed since they were read.
+    stale_servers: Vec<String>,
+    next_refresh_us: u64,
+    /// Attempts to read a server that connected.
+    bootstraps: usize,
+    last_key_us: u64,
     ime: PinyinIme<D>,
     tree: TreePickerState,
     bootstrapped_servers: Vec<String>,
@@ -315,13 +489,22 @@ impl<D: DictSource> PicoRexApp<D> {
         Self {
             renderer: StripRenderer::new(),
             theme: ThemeMode::Dark,
-            active_notice: None,
+            sound: true,
+            notices: Vec::new(),
+            notice_until_us: 0,
+            toast: None,
+            closing: None,
+            last_pane: None,
+            previous_pane: None,
+            resume: None,
+            stale_servers: Vec::new(),
+            next_refresh_us: 0,
+            bootstraps: 0,
+            last_key_us: 0,
             ime,
             tree: TreePickerState::new(),
             bootstrapped_servers: Vec::new(),
-            mode: AppMode::Picker {
-                status: String::from("Press Enter to create shell"),
-            },
+            mode: AppMode::Picker,
             cfg,
             need_full_redraw: true,
             prediction: Prediction::default(),
@@ -358,15 +541,10 @@ impl<D: DictSource> PicoRexApp<D> {
         self.ime.set_font(font);
     }
 
-    /// Reuses the app's single `StripRenderer` for boot / Wi-Fi / SSH splash screens
+    /// Reuses the app's single `StripRenderer` for the start screen
     /// (avoiding a duplicate 6.25 KiB strip buffer in firmware `main`).
-    pub fn draw_status_screen<S: DisplaySink>(
-        &mut self,
-        display: &mut S,
-        header: &str,
-        message: &str,
-    ) {
-        self.renderer.draw_status_screen(display, header, message);
+    pub fn draw_splash<S: DisplaySink>(&mut self, display: &mut S, message: &str) {
+        self.renderer.draw_splash(display, message);
     }
 
     /// Reuses the app's single `StripRenderer` to draw the bottom status bar.
@@ -379,183 +557,220 @@ impl<D: DictSource> PicoRexApp<D> {
     /// opening another pane or switching servers.
     fn release_terminal_resources(&mut self) {
         if matches!(self.mode, AppMode::Terminal { .. }) {
-            self.mode = AppMode::Picker {
-                status: String::new(),
-            };
+            self.mode = AppMode::Picker;
         }
     }
 
-    /// Initializes the app directly on the Wi-Fi configuration page (`W`).
+    fn apply_config(&mut self, cfg: &PicoConfig) {
+        self.set_theme(cfg.theme);
+        self.set_font(cfg.font);
+        self.sound = cfg.sound;
+    }
+
+    /// Initializes the app on the Wi-Fi page, which it leaves only to join a network.
     pub fn init_wifi_config<H: PlatformHal>(
         &mut self,
         hal: &mut H,
-        status_msg: impl Into<String>,
-        mandatory: bool,
+        message: impl Into<String>,
+        wrong_password: bool,
     ) {
         self.release_terminal_resources();
         self.ime.clear();
         self.ime_bar_dirty = false;
         let cfg = hal.load_config();
-        self.set_theme(cfg.theme);
-        self.set_font(cfg.font);
-        self.mode = AppMode::WifiConfig(WifiConfigState::new(cfg, status_msg, mandatory));
+        self.apply_config(&cfg);
+        let mut page = WifiPage::new(cfg, message, true);
+        if wrong_password {
+            page.correct_password();
+        }
+        self.mode = AppMode::Pages(alloc::vec![Page::Wifi(page)]);
         self.need_full_redraw = true;
     }
 
-    /// Initializes the app directly on the Rex Server configuration page (`C`).
-    pub fn init_server_config<H: PlatformHal>(
-        &mut self,
-        hal: &mut H,
-        status_msg: impl Into<String>,
-        mandatory: bool,
-    ) {
-        self.release_terminal_resources();
-        self.ime.clear();
-        self.ime_bar_dirty = false;
-        let cfg = hal.load_config();
-        self.set_theme(cfg.theme);
-        self.set_font(cfg.font);
-        self.mode = AppMode::ServerConfig(ServerConfigState::new(cfg, status_msg, mandatory));
-        self.need_full_redraw = true;
-    }
-
-    /// Synchronizes server list & connection states from the HAL, bootstraps any newly
-    /// connected servers in the background, and updates the multi-server tree.
-    /// Returns `true` if any server state or session tree changed.
-    async fn sync_servers_and_bootstrap<H: PlatformHal>(
-        &mut self,
-        hal: &mut H,
-        prefer_id: Option<&str>,
-    ) -> bool {
-        let infos = hal.servers();
-        let mut changed = infos.len() != self.tree.servers.len()
-            || infos.iter().zip(self.tree.servers.iter()).any(|(a, b)| {
-                a.server_id != b.server_id
-                    || a.label != b.label
-                    || a.config_idx != b.config_idx
-                    || a.state != b.state
-            });
-
-        // Drop bootstrap markers for any server that disconnected or restarted.
-        self.bootstrapped_servers.retain(|sid| {
-            infos
-                .iter()
-                .any(|i| i.server_id == *sid && i.state == ServerConnState::Connected)
-        });
-
-        if changed {
-            let specs: Vec<_> = infos
-                .iter()
-                .map(|i| {
-                    (
-                        i.server_id.clone(),
-                        i.label.clone(),
-                        i.config_idx,
-                        i.state.clone(),
-                    )
-                })
-                .collect();
-            self.tree.sync_servers(specs, prefer_id);
-        }
-
-        // Bootstrap & load sessions for every newly connected server.
-        for info in &infos {
-            if info.state != ServerConnState::Connected {
-                continue;
-            }
-            if self
-                .bootstrapped_servers
-                .iter()
-                .any(|sid| sid == &info.server_id)
-            {
-                continue;
-            }
-            if backend::bootstrap(hal, &info.server_id).await.is_ok()
-                && let Ok(sessions) = backend::fetch_sessions(hal, &info.server_id).await
-            {
-                self.bootstrapped_servers.push(info.server_id.clone());
-                self.tree
-                    .set_server_sessions(&info.server_id, sessions, None);
-                changed = true;
-            }
-        }
-
-        changed
-    }
-
-    /// Refreshes sessions on all currently connected servers.
-    async fn refresh_all_connected<H: PlatformHal>(&mut self, hal: &mut H) {
-        let _ = self.sync_servers_and_bootstrap(hal, None).await;
-        let connected_ids: Vec<String> = self
-            .tree
-            .servers
-            .iter()
-            .filter(|s| s.state == ServerConnState::Connected)
-            .map(|s| s.server_id.clone())
-            .collect();
-        for sid in connected_ids {
-            if let Ok(sessions) = backend::fetch_sessions(hal, &sid).await {
-                self.tree.set_server_sessions(&sid, sessions, None);
-            }
-        }
-        self.last_battery = hal.battery_pct().await;
-    }
-
-    /// Runs initial multi-server sync & `session.bootstrap` for all currently connected servers.
-    #[expect(clippy::result_unit_err, reason = "it only failed or not; the screen says why")]
-    pub async fn init<H: PlatformHal>(&mut self, hal: &mut H) -> Result<(), ()> {
+    /// Initializes the app on the list of panes. Servers show up in it as they connect.
+    pub fn init<H: PlatformHal>(&mut self, hal: &mut H) {
         self.release_terminal_resources();
         self.bootstrapped_servers.clear();
+        self.stale_servers.clear();
+        self.notices.clear();
         self.ime.clear();
         self.ime_bar_dirty = false;
-        let saved_cfg = hal.load_config();
-        self.set_theme(saved_cfg.theme);
-        self.set_font(saved_cfg.font);
-        self.active_notice = None;
-        self.mode = AppMode::Picker {
-            status: String::from("Press Enter to create shell"),
+        let cfg = hal.load_config();
+        self.apply_config(&cfg);
+        self.mode = if cfg.servers.is_empty() {
+            // Without one there is nothing else to do.
+            let form = ServerForm::new(None, RexServerProfile::default());
+            AppMode::Pages(alloc::vec![Page::Server(form)])
+        } else {
+            AppMode::Picker
         };
-        self.sync_servers_and_bootstrap(hal, None).await;
-        if self.tree.connected_server_count() == 0
-            && !self
-                .tree
-                .servers
-                .iter()
-                .any(|s| s.state == ServerConnState::Connecting)
-        {
-            return Err(());
-        }
-        self.last_battery = hal.battery_pct().await;
+        self.sync_servers(hal);
         self.need_full_redraw = true;
-        Ok(())
     }
 
     /// Cleanly closes any open data stream and returns block ownership to Rex before exit.
     pub async fn shutdown<H: PlatformHal>(&mut self, hal: &mut H) {
-        let leaving = match &self.mode {
-            AppMode::Terminal { pane, .. } => Some(pane.clone()),
-            _ => None,
-        };
-        self.release_terminal_resources();
+        self.close_terminal(hal).await;
         self.bootstrapped_servers.clear();
-        self.tree = TreePickerState::new();
-        if let Some(leaving) = leaving {
-            hal.close_data_stream().await;
-            backend::release_pane(hal, &leaving).await;
+        self.tree.set_filter(None);
+        self.tree.sync_servers(Vec::new(), None);
+    }
+
+    /// Says what was done, for a while.
+    fn say<H: PlatformHal>(&mut self, hal: &H, text: impl Into<String>, tone: Tone) {
+        self.toast = Some((text.into(), tone, hal.now_us() + TOAST_US));
+        self.need_full_redraw |= !matches!(self.mode, AppMode::Terminal { .. });
+        self.ime_bar_dirty = true;
+    }
+
+    /// Says at once what is being done, before something that takes a while.
+    fn say_now<H: PlatformHal>(&mut self, hal: &mut H, text: impl Into<String>) {
+        self.say(hal, text, Tone::Dim);
+        self.draw_list(hal);
+    }
+
+    /// Takes over the servers and their connection states from the HAL. Returns whether anything
+    /// changed.
+    fn sync_servers<H: PlatformHal>(&mut self, hal: &mut H) -> bool {
+        let infos = hal.servers();
+        let is_same = infos.len() == self.tree.servers.len()
+            && infos.iter().zip(&self.tree.servers).all(|(new, old)| {
+                new.server_id == old.server_id
+                    && new.label == old.label
+                    && new.config_idx == old.config_idx
+                    && new.state == old.state
+            });
+        if is_same {
+            return false;
+        }
+        let is_connected = |id: &String| {
+            infos.iter().any(|i| i.server_id == *id && i.state == ServerConnState::Connected)
+        };
+        // Those that connect again are read again.
+        self.bootstrapped_servers.retain(is_connected);
+        self.stale_servers.retain(is_connected);
+        let failed = infos.iter().find_map(|new| match &new.state {
+            ServerConnState::Error(error) => {
+                let old = self.tree.servers.iter().find(|old| old.server_id == new.server_id);
+                let is_news = old.is_some_and(|old| old.state != new.state);
+                let name = new.label.split(" · ").next().unwrap_or_default();
+                is_news.then(|| format!("{name}: {error}"))
+            }
+            _ => None,
+        });
+        let specs = infos.into_iter().map(|i| (i.server_id, i.label, i.config_idx, i.state));
+        self.tree.sync_servers(specs.collect(), None);
+        self.prune_notices();
+        if let Some(failed) = failed {
+            self.say(hal, failed, Tone::Warn);
+        }
+        true
+    }
+
+    fn is_connected(&self, server_id: &str) -> bool {
+        self.tree
+            .servers
+            .iter()
+            .any(|s| s.server_id == server_id && s.state == ServerConnState::Connected)
+    }
+
+    fn mark_stale(&mut self, server_id: &str) {
+        if !self.stale_servers.iter().any(|id| id == server_id) {
+            self.stale_servers.push(String::from(server_id));
+        }
+    }
+
+    /// Reads the sessions of one server that just connected or changed, unless the user is busy.
+    /// Keys wait meanwhile.
+    async fn refresh_one_server<H: PlatformHal>(&mut self, hal: &mut H) {
+        let new: Vec<&str> = self
+            .tree
+            .servers
+            .iter()
+            .filter(|s| s.state == ServerConnState::Connected)
+            .map(|s| s.server_id.as_str())
+            .filter(|id| !self.bootstrapped_servers.iter().any(|known| known == id))
+            .collect();
+        let (server_id, is_new) = if new.is_empty() {
+            if self.stale_servers.is_empty() {
+                return;
+            }
+            (self.stale_servers.remove(0), false)
+        } else {
+            // One that does not answer does not keep the others waiting.
+            self.bootstraps = self.bootstraps.wrapping_add(1);
+            (String::from(new[self.bootstraps % new.len()]), true)
+        };
+        if is_new && backend::bootstrap(hal, &server_id).await.is_err() {
+            self.next_refresh_us = hal.now_us() + REFRESH_PAUSE_US;
+            return;
+        }
+        let read = self.read_server(hal, &server_id).await;
+        if is_new && read {
+            self.bootstrapped_servers.push(server_id);
+        }
+        // The next one that connected does not have to wait.
+        if !(is_new && read) {
+            self.next_refresh_us = hal.now_us() + REFRESH_PAUSE_US;
+        }
+    }
+
+    async fn read_server<H: PlatformHal>(&mut self, hal: &mut H, server_id: &str) -> bool {
+        self.stale_servers.retain(|id| id != server_id);
+        let Ok(sessions) = backend::fetch_sessions(hal, server_id).await else {
+            return false;
+        };
+        self.tree.set_server_sessions(server_id, sessions, None);
+        self.prune_notices();
+        self.need_full_redraw = true;
+        true
+    }
+
+    // ------------------------------------------------------------------------
+    // Opening and leaving panes
+    // ------------------------------------------------------------------------
+
+    /// Closes the terminal, if there is one, and gives its pane back.
+    async fn close_terminal<H: PlatformHal>(&mut self, hal: &mut H) {
+        let AppMode::Terminal { pane, .. } = &self.mode else {
+            return;
+        };
+        let pane = pane.clone();
+        // Free its memory before the RPC.
+        self.release_terminal_resources();
+        self.ime.clear();
+        self.ime_bar_dirty = false;
+        hal.close_data_stream().await;
+        backend::release_pane(hal, &pane).await;
+    }
+
+    /// Opens the pane instead of what is there now, or says why that failed.
+    async fn enter_pane<H: PlatformHal>(&mut self, hal: &mut H, pane: PaneEntry) {
+        self.close_terminal(hal).await;
+        self.mode = AppMode::Picker;
+        self.closing = None;
+        self.resume = None;
+        self.tree.set_filter(None);
+        self.tree.select_pane(&pane);
+        let (server_id, title) = (pane.server_id.clone(), pane.title.clone());
+        if self.open_pane(hal, pane).await.is_err() {
+            self.mode = AppMode::Picker;
+            self.say(hal, format!("Could not open {title}"), Tone::Warn);
+            self.mark_stale(&server_id);
+            self.next_refresh_us = 0;
         }
     }
 
     async fn open_pane<H: PlatformHal>(&mut self, hal: &mut H, pane: PaneEntry) -> Result<(), ()> {
-        // Free any previous Terminal BEFORE allocating RPC JSON or snapshots.
-        self.release_terminal_resources();
-        self.clear_notice_if_matches(&pane.server_id, &pane.block_id);
-
-        let open_msg = format!("Opening {}/{}...", pane.session_label, pane.title);
-        self.renderer
-            .draw_status_bar(hal.display_mut(), &open_msg, "Resize + Ticket");
-
+        self.clear_notice(&pane.server_id, &pane.block_id);
+        self.toast = None;
+        self.draw_opening_bar(hal, &pane);
         backend::claim_pane(hal, &pane, self.theme, self.renderer.font()).await;
+        let id = Some((pane.server_id.clone(), pane.block_id.clone()));
         self.open_stream(hal, pane).await?;
+        if self.last_pane != id {
+            self.previous_pane = core::mem::replace(&mut self.last_pane, id);
+        }
         self.ime.clear();
         self.ime_bar_dirty = false;
         Ok(())
@@ -566,10 +781,6 @@ impl<D: DictSource> PicoRexApp<D> {
         self.release_terminal_resources();
         self.prediction.reset();
         let term = backend::open_stream(hal, &pane, self.theme, self.renderer.font()).await?;
-
-        let open_msg = format!("Opening {}/{}...", pane.session_label, pane.title);
-        self.renderer
-            .draw_status_bar(hal.display_mut(), &open_msg, "Loading snap...");
         self.mode = AppMode::Terminal {
             pane,
             assembler: term.is_none().then(|| {
@@ -588,141 +799,263 @@ impl<D: DictSource> PicoRexApp<D> {
         Ok(())
     }
 
-    async fn leave_pane<H: PlatformHal>(
-        &mut self,
-        hal: &mut H,
-        leaving_pane: PaneEntry,
-        status: &str,
-        restore_selection: bool,
-    ) -> bool {
-        // Release Terminal FIRST so SRAM is clean before RPCs & fetch_sessions.
+    /// Returns to the list, which is there at once and up to date a bit later. `problem` is why, if
+    /// it was not the user.
+    async fn leave_pane<H: PlatformHal>(&mut self, hal: &mut H, pane: PaneEntry, problem: Option<&str>) {
         self.release_terminal_resources();
         self.ime.clear();
         self.ime_bar_dirty = false;
+        self.toast = None;
+        if self.tree.find_pane(&pane.server_id, &pane.block_id).is_some() {
+            self.tree.select_pane(&pane);
+        }
+        if let Some(problem) = problem {
+            self.say(hal, format!("{}: {problem}", pane.title), Tone::Warn);
+        }
+        self.sync_servers(hal);
+        self.draw_list(hal);
         hal.close_data_stream().await;
-        backend::release_pane(hal, &leaving_pane).await;
-
-        self.mode = AppMode::Picker {
-            status: status.to_string(),
-        };
-        let prefer = if restore_selection {
-            Some((leaving_pane.server_id.as_str(), leaving_pane.block_id.as_str()))
-        } else {
-            None
-        };
-        let _ = self.sync_servers_and_bootstrap(hal, None).await;
-        if let Ok(sessions) = backend::fetch_sessions(hal, &leaving_pane.server_id).await {
-            self.tree
-                .set_server_sessions(&leaving_pane.server_id, sessions, prefer);
-        }
-        self.last_battery = hal.battery_pct().await;
-        self.need_full_redraw = true;
-        true
+        backend::release_pane(hal, &pane).await;
+        self.mark_stale(&pane.server_id);
+        self.next_refresh_us = 0;
     }
 
-    fn clear_notice_if_matches(&mut self, server_id: &str, block_id: &str) -> bool {
-        if self
-            .active_notice
-            .as_ref()
-            .is_some_and(|n| n.server_id == server_id && n.block_id == block_id)
+    fn pane_by_id(&self, (server_id, block_id): &(String, String)) -> Option<PaneEntry> {
+        self.tree.find_pane(server_id, block_id).cloned()
+    }
+
+    /// Opens the pane of `F2` to `F10`, as the list had them when it was last on the screen.
+    async fn open_hotkey<H: PlatformHal>(&mut self, hal: &mut H, f_num: u8) {
+        let Some(pane) = self.tree.pane_for_hotkey(f_num) else {
+            self.say(hal, format!("There is no pane for F{f_num}"), Tone::Dim);
+            return;
+        };
+        if let AppMode::Terminal { pane: current, scrollback, .. } = &mut self.mode
+            && (&current.server_id, &current.block_id) == (&pane.server_id, &pane.block_id)
         {
-            self.active_notice = None;
-            true
+            // Already there: back to the live screen.
+            self.need_full_redraw |= scrollback.take().is_some();
+            return;
+        }
+        self.enter_pane(hal, pane).await;
+    }
+
+    /// Opens the pane that has something new, or else goes back and forth between the last two.
+    async fn open_next<H: PlatformHal>(&mut self, hal: &mut H) {
+        let pane = if let Some(notice) = self.notices.last() {
+            let known = self.tree.find_pane(&notice.server_id, &notice.block_id).cloned();
+            // The list may not have it yet.
+            Some(known.unwrap_or_else(|| PaneEntry {
+                server_id: notice.server_id.clone(),
+                session_id: notice.session_id.clone(),
+                session_label: String::new(),
+                window_id: String::new(),
+                window_label: String::new(),
+                block_id: notice.block_id.clone(),
+                creator_name: String::new(),
+                title: notice.summary.clone(),
+                focused: true,
+            }))
         } else {
-            false
+            let in_pane = matches!(self.mode, AppMode::Terminal { .. });
+            let id = if in_pane { &self.previous_pane } else { &self.last_pane };
+            id.as_ref().and_then(|id| self.pane_by_id(id))
+        };
+        match pane {
+            Some(pane) => self.enter_pane(hal, pane).await,
+            None => self.say(hal, "There is no other pane to go back to", Tone::Dim),
         }
     }
 
-    fn prune_stale_notice(&mut self) {
-        if let Some(n) = &self.active_notice {
-            let srv_connected = self
-                .tree
-                .servers
-                .iter()
-                .any(|s| s.server_id == n.server_id && s.state == ServerConnState::Connected);
-            if !srv_connected || !self.tree.has_pane(&n.server_id, &n.block_id) {
-                self.active_notice = None;
+    /// Starts a shell in the session, or in a new one, and opens it.
+    async fn new_shell<H: PlatformHal>(&mut self, hal: &mut H, server_id: &str, session_id: Option<&str>) {
+        self.say_now(hal, "Starting a shell…");
+        let font = self.renderer.font();
+        let made = backend::create_shell_pane(hal, server_id, session_id, self.theme, font).await;
+        self.mark_stale(server_id);
+        let Ok(pane) = made else {
+            self.say(hal, "Could not start a shell", Tone::Warn);
+            return;
+        };
+        self.tree.insert_pane(&pane);
+        self.enter_pane(hal, pane).await;
+    }
+
+    async fn close_pane<H: PlatformHal>(&mut self, hal: &mut H, pane: &PaneEntry) {
+        self.say_now(hal, format!("Closing {}…", pane.title));
+        if backend::close_pane(hal, pane).await.is_ok() {
+            self.tree.remove_pane(&pane.server_id, &pane.block_id);
+            self.say(hal, format!("Closed {}", pane.title), Tone::Dim);
+        } else {
+            self.say(hal, format!("Could not close {}", pane.title), Tone::Warn);
+        }
+        self.mark_stale(&pane.server_id);
+    }
+
+    // ------------------------------------------------------------------------
+    // Notifications
+    // ------------------------------------------------------------------------
+
+    fn clear_notice(&mut self, server_id: &str, block_id: &str) {
+        self.notices.retain(|n| n.server_id != server_id || n.block_id != block_id);
+    }
+
+    /// Forgets what panes reported that are gone.
+    fn prune_notices(&mut self) {
+        let tree = &self.tree;
+        let known = &self.bootstrapped_servers;
+        self.notices.retain(|n| {
+            !known.contains(&n.server_id) || tree.find_pane(&n.server_id, &n.block_id).is_some()
+        });
+    }
+
+    fn ingest_notifications<H: PlatformHal>(&mut self, hal: &mut H, new: Vec<RexNotification>) {
+        if new.is_empty() {
+            return;
+        }
+        if self.sound {
+            hal.notify_sound();
+        }
+        for notice in new {
+            self.clear_notice(&notice.server_id, &notice.block_id);
+            // What is on the screen is no news.
+            let is_open = matches!(&self.mode, AppMode::Terminal { pane, .. }
+                if pane.server_id == notice.server_id && pane.block_id == notice.block_id);
+            if !is_open {
+                self.notices.push(notice);
+                self.notice_until_us = hal.now_us() + NOTICE_US;
             }
         }
+        let extra = self.notices.len().saturating_sub(MAX_NOTICES);
+        self.notices.drain(..extra);
+        self.need_full_redraw |= matches!(self.mode, AppMode::Picker);
+        self.ime_bar_dirty = true;
     }
 
-    /// Records newly arrived Rex server notifications into the status bar banner and plays
-    /// the notification chime.
-    fn ingest_notifications<H: PlatformHal>(&mut self, hal: &mut H, notifs: Vec<RexNotification>) {
-        if notifs.is_empty() {
+    // ------------------------------------------------------------------------
+    // Drawing
+    // ------------------------------------------------------------------------
+
+    /// Draws the list of panes, or the page that is open.
+    fn draw_list<H: PlatformHal>(&mut self, hal: &mut H) {
+        self.need_full_redraw = false;
+        let toast = self.toast.as_ref().map(|(text, tone, _)| (text.as_str(), *tone));
+        let joined = hal.joined_wifi();
+        let page = match &mut self.mode {
+            AppMode::Pages(pages) => pages.last_mut(),
+            _ => None,
+        };
+        let Some(page) = page else {
+            self.draw_picker(hal, joined);
+            return;
+        };
+        if let Page::Tailscale(page) = page
+            && let Some((qr, url)) = page.login()
+        {
+            let header = ("Tailscale", "Scan this to approve the device");
+            let hints: &[Hint<'_>] = &[("X", "Turn off"), ("Esc", "Back, which goes on")];
+            self.renderer.draw_qr(hal.display_mut(), header, (qr, url), hints);
             return;
         }
-        for n in notifs {
-            self.active_notice = Some(n);
+        let mut top = *page.top();
+        let servers = &self.tree.servers;
+        let state = |idx| servers.iter().find(|s| s.config_idx == Some(idx)).map(|s| s.state.clone());
+        let mut view = match &*page {
+            Page::Settings(page) => page.view(),
+            Page::Wifi(page) => page.view(joined.as_deref()),
+            Page::Servers(page) => page.view(state),
+            Page::Server(page) => page.view(),
+            Page::Tailscale(page) => page.view(),
+            Page::Help(page) => page.view(),
+        };
+        // Questions and mistakes are more important.
+        if let Some((text, tone)) = toast
+            && view.info_tone != Tone::Warn
+        {
+            (view.info, view.info_tone) = (Cow::Borrowed(text), tone);
         }
-        hal.notify_sound();
-        match self.mode {
-            AppMode::Picker { .. } => self.need_full_redraw = true,
-            AppMode::Terminal { .. } => self.ime_bar_dirty = true,
-            _ => {}
-        }
+        self.renderer.draw_view(hal.display_mut(), &view, &mut top);
+        drop(view);
+        *page.top() = top;
     }
 
-    fn draw_active_notice_bar<H: PlatformHal>(&mut self, hal: &mut H) -> bool {
-        let Some(notice) = self.active_notice.clone() else {
-            return false;
+    fn draw_picker<H: PlatformHal>(&mut self, hal: &mut H, joined: Option<String>) {
+        let mut status = joined.unwrap_or_default();
+        let mut status_tone = Tone::Dim;
+        if let Some(battery) = self.last_battery {
+            let _ = write!(status, "  {battery}%");
+            if battery <= LOW_BATTERY {
+                status_tone = Tone::Warn;
+            }
+        }
+        let picker = Picker {
+            tree: &self.tree,
+            known: &self.bootstrapped_servers,
+            notices: &self.notices,
+            closing: self.closing.as_deref(),
+            toast: self.toast.as_ref(),
         };
-        let hotkey = self.tree.hotkey_for_pane(&notice.server_id, &notice.block_id);
-        let pane_name = self
-            .tree
-            .pane_title(&notice.server_id, &notice.block_id)
-            .unwrap_or("pane");
-        let badge = match hotkey {
-            Some(f) => format!("★F{f}"),
-            None => String::from("★"),
-        };
-        let msg = if notice.summary.is_empty() {
-            pane_name.to_string()
-        } else {
-            format!("{pane_name}: {}", notice.summary)
-        };
-        let right = match hotkey {
-            Some(f) => format!("→F{f}"),
-            None => String::new(),
-        };
-        self.renderer
-            .draw_notice_status_bar(hal.display_mut(), &badge, &msg, &right);
-        true
+        let view = picker.view(status, status_tone);
+        let mut top = self.tree.top;
+        self.renderer.draw_view(hal.display_mut(), &view, &mut top);
+        drop(view);
+        self.tree.top = top;
     }
 
-    fn draw_picker_screen<H: PlatformHal>(&mut self, hal: &mut H, status: &str) {
-        let header = format!("PICO-REX  {}", hal.net_status_label());
-        let right = match self.last_battery {
-            Some(bat) => format!(
-                "{}s {}p {}%",
-                self.tree.total_sessions(),
-                self.tree.total_panes(),
-                bat
-            ),
-            None => format!(
-                "{}s {}p",
-                self.tree.total_sessions(),
-                self.tree.total_panes()
-            ),
-        };
-        self.renderer.draw_tree_picker(
-            hal.display_mut(),
-            &header,
-            status,
-            &self.tree.rows,
-            self.tree.selected,
-        );
-        if self.draw_active_notice_bar(hal) {
+    fn pane_chip(&self, pane: &PaneEntry) -> String {
+        let hotkey = self.tree.hotkey_for_pane(&pane.server_id, &pane.block_id);
+        hotkey.map_or_else(String::new, |f| format!("F{f}"))
+    }
+
+    fn draw_opening_bar<H: PlatformHal>(&mut self, hal: &mut H, pane: &PaneEntry) {
+        let chip = self.pane_chip(pane);
+        let text = format!("Opening {}…", pane.title);
+        let bar = Bar { chip: &chip, chip_tone: Tone::Session, text: &text, right: &[] };
+        self.renderer.draw_bar(hal.display_mut(), &bar);
+    }
+
+    fn draw_term_bar<H: PlatformHal>(&mut self, hal: &mut H, pane: &PaneEntry) {
+        if let Some(view) = self.ime.bar_view() {
+            self.renderer.draw_ime_status_bar(hal.display_mut(), &view);
             return;
         }
-        let left = if status.is_empty() || status == "Press Enter to create shell" {
-            "W:WiFi C:Srv T:Theme F:Font F2-10"
-        } else {
-            status
+        let mut loading = String::new();
+        if let AppMode::Terminal { assembler: Some(_), term, sync_skipped_bytes, .. } = &self.mode {
+            if term.is_none() {
+                self.draw_opening_bar(hal, pane);
+                return;
+            }
+            loading = format!("{} KB", *sync_skipped_bytes / 1024);
+        }
+        let now = hal.now_us();
+        let battery = self.last_battery.map_or_else(String::new, |b| format!("{b}%"));
+        let is_low = self.last_battery.is_some_and(|b| b <= LOW_BATTERY);
+        let battery = (battery.as_str(), if is_low { Tone::Warn } else { Tone::Dim });
+        let ime = (if self.ime.is_enabled() { "中" } else { "" }, Tone::Good);
+        let own_chip = self.pane_chip(pane);
+        let (chip, news) = notice_text(&self.tree, &self.notices).unwrap_or_default();
+        if !news.is_empty() && now < self.notice_until_us {
+            let bar = Bar {
+                chip: &chip,
+                chip_tone: Tone::Warn,
+                text: &news,
+                right: &[("Shift+Esc Go", Tone::Dim), ime],
+            };
+            self.renderer.draw_bar(hal.display_mut(), &bar);
+            return;
+        }
+        let bar = Bar {
+            chip: &own_chip,
+            chip_tone: Tone::Session,
+            text: self.toast.as_ref().map_or(&pane.title, |toast| &toast.0),
+            right: &[("F1 List", Tone::Dim), battery, ime, (&chip, Tone::Warn), (&loading, Tone::Dim)],
         };
-        self.renderer
-            .draw_status_bar(hal.display_mut(), left, &right);
+        self.renderer.draw_bar(hal.display_mut(), &bar);
     }
+
+    // ------------------------------------------------------------------------
+    // Settings that have a key of their own
+    // ------------------------------------------------------------------------
 
     fn toggle_font<H: PlatformHal>(&mut self, hal: &mut H) {
         let next = self.renderer.font().toggle();
@@ -730,10 +1063,8 @@ impl<D: DictSource> PicoRexApp<D> {
         let mut cfg = hal.load_config();
         cfg.font = next;
         let _ = hal.save_config(&cfg);
-        if let AppMode::Picker { status } = &mut self.mode {
-            *status = format!("Font: {} ({}x{})", next.label(), next.cols(), next.rows());
-        }
-        self.need_full_redraw = true;
+        let text = format!("Text size: {} ({}×{})", next.label(), next.cols(), next.rows());
+        self.say(hal, text, Tone::Dim);
     }
 
     /// Toggles Dark/Light mode locally (UI + persisted config) and syncs the new scheme
@@ -749,663 +1080,506 @@ impl<D: DictSource> PicoRexApp<D> {
         cfg.theme = next;
         let _ = hal.save_config(&cfg);
 
-        let syncing = format!("Theme: {} (syncing...)", next.label());
-        self.draw_picker_screen(hal, &syncing);
+        let panes = self.tree.ordered_panes.clone();
+        if panes.is_empty() {
+            self.say(hal, format!("Theme: {}", next.label()), Tone::Dim);
+            return;
+        }
+        self.say_now(hal, format!("Theme: {}, telling the servers…", next.label()));
+        let mut apps = 0;
+        for server_id in self.bootstrapped_servers.clone() {
+            apps += backend::switch_app_themes(hal, &server_id, next).await;
+        }
+        let mut synced = 0;
+        for pane in &panes {
+            let (server, session, block) = (&pane.server_id, &pane.session_id, &pane.block_id);
+            synced += usize::from(backend::set_pane_theme(hal, server, session, block, next).await);
+        }
+        let text = match (synced, apps) {
+            (0, 0) => format!("Theme: {}", next.label()),
+            (_, 0) => format!("Theme: {}, also in {synced} panes", next.label()),
+            _ => format!("Theme: {}, also in {synced} panes and {apps} apps", next.label()),
+        };
+        self.say(hal, text, Tone::Dim);
+    }
 
-        // Snapshot targets across all currently connected servers.
-        let mut server_ids: Vec<String> = Vec::new();
-        let mut blocks: Vec<(String, String, String)> = Vec::new();
-        for srv in &self.tree.servers {
-            if srv.state != ServerConnState::Connected {
-                continue;
+    // ------------------------------------------------------------------------
+    // Steps
+    // ------------------------------------------------------------------------
+
+    /// Executes one frame/tick of the application loop.
+    /// Returns `true` to continue running, or `false` if the network is lost or another one is to
+    /// be joined.
+    pub async fn step<H: PlatformHal>(&mut self, hal: &mut H) -> bool {
+        if !matches!(self.mode, AppMode::Pages(_)) && hal.is_network_lost() {
+            if let AppMode::Terminal { pane, .. } = &self.mode {
+                self.resume = Some((pane.server_id.clone(), pane.block_id.clone()));
             }
-            server_ids.push(srv.server_id.clone());
-            for sess in &srv.sessions {
-                for win in &sess.windows {
-                    for layer in &win.layers {
-                        for blk in &layer.blocks {
-                            if blk.is_terminal {
-                                blocks.push((
-                                    srv.server_id.clone(),
-                                    sess.session_id.clone(),
-                                    blk.block_id.clone(),
-                                ));
-                            }
-                        }
-                    }
+            return false;
+        }
+        let notices = hal.poll_notifications();
+        self.ingest_notifications(hal, notices);
+        let now = hal.now_us();
+        let battery = hal.battery_pct().await;
+        if battery != self.last_battery {
+            let was_fine = self.last_battery.is_none_or(|b| b > LOW_BATTERY);
+            self.last_battery = battery;
+            self.need_full_redraw |= matches!(self.mode, AppMode::Picker);
+            self.ime_bar_dirty = true;
+            if let Some(battery) = battery.filter(|&b| b <= LOW_BATTERY && was_fine) {
+                self.say(hal, format!("The battery is low: {battery}%"), Tone::Warn);
+                if self.sound {
+                    hal.beep();
                 }
             }
         }
-
-        let mut synced_apps = 0usize;
-        let mut synced_panes = 0usize;
-
-        for sid in &server_ids {
-            synced_apps += backend::switch_app_themes(hal, sid, next).await;
+        if self.toast.as_ref().is_some_and(|toast| now >= toast.2) {
+            self.toast = None;
+            self.need_full_redraw |= !matches!(self.mode, AppMode::Terminal { .. });
+            self.ime_bar_dirty = true;
         }
-
-        for (sid, sess_id, block_id) in &blocks {
-            synced_panes +=
-                usize::from(backend::set_pane_theme(hal, sid, sess_id, block_id, next).await);
+        if self.notice_until_us != 0 && now >= self.notice_until_us {
+            self.notice_until_us = 0;
+            self.ime_bar_dirty = true;
         }
+        match &self.mode {
+            AppMode::Picker => self.step_picker(hal).await,
+            AppMode::Pages(_) => return self.step_pages(hal).await,
+            AppMode::Terminal { .. } => return self.step_terminal(hal).await,
+        }
+        true
+    }
 
-        let done_msg = if synced_apps > 0 {
-            format!("Theme: {} ({}p +{}app)", next.label(), synced_panes, synced_apps)
-        } else if synced_panes > 0 {
-            format!("Theme: {} ({}p synced)", next.label(), synced_panes)
-        } else {
-            format!("Theme: {}", next.label())
+    async fn step_picker<H: PlatformHal>(&mut self, hal: &mut H) {
+        while let Some(key) = hal.poll_key().await {
+            self.last_key_us = hal.now_us();
+            self.resume = None;
+            // On the heap, as the memory for these is only needed now and then.
+            Box::pin(self.picker_key(hal, key)).await;
+            if !matches!(self.mode, AppMode::Picker) {
+                return;
+            }
+        }
+        for server_id in hal.poll_control_events().await {
+            self.mark_stale(&server_id);
+        }
+        self.need_full_redraw |= self.sync_servers(hal);
+        if self.need_full_redraw {
+            self.draw_list(hal);
+        }
+        if hal.now_us() >= self.next_refresh_us.max(self.last_key_us + REFRESH_IDLE_US) {
+            Box::pin(self.refresh_one_server(hal)).await;
+        }
+        if let Some(pane) = self.resume.as_ref().and_then(|id| self.pane_by_id(id)) {
+            Box::pin(self.enter_pane(hal, pane)).await;
+        }
+    }
+
+    async fn picker_key<H: PlatformHal>(&mut self, hal: &mut H, key: Key) {
+        self.need_full_redraw |= self.toast.take().is_some();
+        if let Some(pane) = self.closing.take() {
+            self.need_full_redraw = true;
+            if matches!(key, Key::Enter | Key::Char('y' | 'Y')) {
+                self.close_pane(hal, &pane).await;
+            }
+            return;
+        }
+        let page = view_rows(self.renderer.font()).cast_signed() - 1;
+        let moved = match key {
+            Key::Up => self.tree.move_by(-1),
+            Key::Down | Key::Tab => self.tree.move_by(1),
+            Key::PageUp => self.tree.move_by(-page),
+            Key::PageDown => self.tree.move_by(page),
+            Key::Home => self.tree.move_by(isize::MIN),
+            Key::End => self.tree.move_by(isize::MAX),
+            Key::Left => self.tree.handle_left(),
+            Key::Right => self.tree.handle_right(),
+            Key::Enter => {
+                self.open_selected(hal).await;
+                false
+            }
+            Key::F(1) => {
+                match self.last_pane.as_ref().and_then(|id| self.pane_by_id(id)) {
+                    Some(pane) => self.enter_pane(hal, pane).await,
+                    None => self.say(hal, "No pane was open yet", Tone::Dim),
+                }
+                false
+            }
+            Key::F(f @ 2..=10) => {
+                self.open_hotkey(hal, f).await;
+                false
+            }
+            Key::Break => {
+                self.open_next(hal).await;
+                false
+            }
+            _ if self.tree.filter.is_some() => self.filter_key(key),
+            Key::Char(c) => {
+                self.picker_command(hal, c.to_ascii_lowercase()).await;
+                false
+            }
+            _ => false,
         };
-        if let AppMode::Picker { status } = &mut self.mode {
-            *status = done_msg;
+        self.need_full_redraw |= moved;
+    }
+
+    /// Changes what to find. Returns whether the key did.
+    fn filter_key(&mut self, key: Key) -> bool {
+        let mut query = self.tree.filter.clone().unwrap_or_default();
+        let next = match key {
+            Key::Esc => None,
+            Key::Backspace if query.is_empty() => None,
+            Key::Backspace => {
+                query.pop();
+                Some(query)
+            }
+            Key::Ctrl('u' | 'U') => Some(String::new()),
+            Key::Char(c) if query.len() < 32 => {
+                query.push(c);
+                Some(query)
+            }
+            _ => return false,
+        };
+        self.tree.set_filter(next);
+        true
+    }
+
+    async fn picker_command<H: PlatformHal>(&mut self, hal: &mut H, command: char) {
+        match command {
+            '/' => {
+                self.tree.set_filter(Some(String::new()));
+                self.need_full_redraw = true;
+            }
+            'n' => {
+                let place = self.tree.selected_place();
+                let place = place.map(|(server, session)| (server.to_string(), session.map(String::from)));
+                match place {
+                    Some((server, session)) => self.new_shell(hal, &server, session.as_deref()).await,
+                    None => self.say(hal, "No server is connected", Tone::Warn),
+                }
+            }
+            'x' => match self.tree.selected_row().map(|row| &row.kind) {
+                Some(PickerRowKind::Pane(pane)) if backend::can_close(pane) => {
+                    self.closing = Some(Box::new(pane.clone()));
+                    self.need_full_redraw = true;
+                }
+                Some(PickerRowKind::Pane(_)) => {
+                    self.say(hal, "herdr-core closes it when its program ends", Tone::Dim);
+                }
+                _ => self.say(hal, "Select a pane to close", Tone::Dim),
+            },
+            'r' => {
+                let connected = |s: &&ServerNode| s.state == ServerConnState::Connected;
+                let servers = self.tree.servers.iter().filter(connected);
+                self.stale_servers = servers.map(|s| s.server_id.clone()).collect();
+                self.next_refresh_us = 0;
+                self.say(hal, "Reading the list again…", Tone::Dim);
+            }
+            's' => {
+                let page = SettingsPage::new(hal.load_config(), hal.about());
+                self.open_page(Page::Settings(page));
+            }
+            'c' => self.open_page(Page::Servers(ServersPage::new(hal.load_config()))),
+            'w' => self.open_page(Page::Wifi(WifiPage::new(hal.load_config(), "", false))),
+            '?' | 'h' => self.open_page(Page::Help(HelpPage { top: 0 })),
+            't' => self.toggle_theme_and_sync(hal).await,
+            'f' => self.toggle_font(hal),
+            _ => {}
+        }
+    }
+
+    async fn open_selected<H: PlatformHal>(&mut self, hal: &mut H) {
+        let Some(row) = self.tree.selected_row() else {
+            return;
+        };
+        let server_id = row.server_id.clone();
+        match &row.kind {
+            PickerRowKind::Pane(pane) => {
+                let pane = pane.clone();
+                self.enter_pane(hal, pane).await;
+            }
+            PickerRowKind::NewSession => self.new_shell(hal, &server_id, None).await,
+            PickerRowKind::Server { state: ServerConnState::Connecting, .. } => {
+                self.say(hal, "Still connecting…", Tone::Dim);
+            }
+            PickerRowKind::Server {
+                state: ServerConnState::Disconnected | ServerConnState::Error(_),
+                config_idx: Some(idx),
+            } => {
+                let idx = *idx;
+                self.connect(hal, idx).await;
+            }
+            _ => self.need_full_redraw |= self.tree.toggle_selected_fold(),
+        }
+    }
+
+    async fn connect<H: PlatformHal>(&mut self, hal: &mut H, config_idx: usize) {
+        if let Err(problem) = hal.connect_server(config_idx).await {
+            self.say(hal, problem, Tone::Warn);
+        }
+        self.need_full_redraw |= self.sync_servers(hal);
+    }
+
+    // ------------------------------------------------------------------------
+    // Pages
+    // ------------------------------------------------------------------------
+
+    /// Shows the page on top of the current one.
+    fn open_page(&mut self, page: Page) {
+        match &mut self.mode {
+            AppMode::Pages(pages) => pages.push(page),
+            _ => self.mode = AppMode::Pages(alloc::vec![page]),
+        }
+        self.toast = None;
+        self.need_full_redraw = true;
+    }
+
+    fn close_page<H: PlatformHal>(&mut self, hal: &mut H) {
+        if let AppMode::Pages(pages) = &mut self.mode {
+            pages.pop();
+            // What is below may show what was changed.
+            match pages.last_mut() {
+                Some(Page::Settings(page)) => page.cfg = hal.load_config(),
+                Some(Page::Servers(page)) => page.cfg = hal.load_config(),
+                Some(_) => {}
+                None => self.mode = AppMode::Picker,
+            }
         }
         self.need_full_redraw = true;
     }
 
-    fn draw_term_status_bar<H: PlatformHal>(&mut self, hal: &mut H, pane: &PaneEntry) {
-        let (live, _) = memory_stats();
-        let left = match self.tree.hotkey_for_pane(&pane.server_id, &pane.block_id) {
-            Some(f) => format!("F1:List F{f} {}", pane.title),
-            None => format!("F1:List | {}", pane.title),
-        };
-        let sync_kb = match &self.mode {
-            AppMode::Terminal {
-                assembler: Some(_),
-                term: Some(_),
-                sync_skipped_bytes,
-                ..
-            } => Some(*sync_skipped_bytes / 1024),
-            _ => None,
-        };
-        if let Some(view) = self.ime.bar_view() {
-            self.renderer.draw_ime_status_bar(hal.display_mut(), &view);
-        } else if self.draw_active_notice_bar(hal) {
-            // Highlighted Rex notification with quick-jump F-key badge.
-        } else if let Some(kb) = sync_kb {
-            self.renderer
-                .draw_status_bar(hal.display_mut(), &left, &format!("Sync {kb}K"));
-        } else if self.ime.is_enabled() {
-            self.renderer.draw_status_bar(
-                hal.display_mut(),
-                &left,
-                &format!("中[{}] {}K", self.ime.dict_tag(), live / 1024),
-            );
-        } else {
-            self.renderer.draw_status_bar(
-                hal.display_mut(),
-                &left,
-                &format!("VT {}KB", live / 1024),
-            );
-        }
+    /// Leaves all pages for the list, with this server selected.
+    fn show_server<H: PlatformHal>(&mut self, hal: &mut H, server_id: &str) {
+        self.mode = AppMode::Picker;
+        self.sync_servers(hal);
+        self.tree.rebuild_rows(Some(server_id));
+        self.need_full_redraw = true;
     }
 
-    /// Switches directly from an active pane to the pane assigned to `F2..=F10`
-    /// (seamlessly supporting panes on DIFFERENT already-connected servers!).
-    async fn switch_pane_by_hotkey<H: PlatformHal>(
-        &mut self,
-        hal: &mut H,
-        current_pane: &PaneEntry,
-        f_num: u8,
-    ) -> bool {
-        // Refresh any servers that received control events or if hotkey slot isn't populated yet.
-        let events = hal.poll_control_events().await;
-        if !events.is_empty() || self.tree.pane_for_hotkey(f_num).is_none() {
-            let _ = self.sync_servers_and_bootstrap(hal, None).await;
-            for sid in events {
-                if let Ok(sessions) = backend::fetch_sessions(hal, &sid).await {
-                    self.tree.set_server_sessions(
-                        &sid,
-                        sessions,
-                        Some((&current_pane.server_id, &current_pane.block_id)),
-                    );
-                }
-            }
-        }
-        let Some(target) = self.tree.pane_for_hotkey(f_num) else {
-            return true;
-        };
-        if target.server_id == current_pane.server_id && target.block_id == current_pane.block_id {
-            // Already on this pane: dismiss its notification and exit scrollback if active.
-            if self.clear_notice_if_matches(&current_pane.server_id, &current_pane.block_id) {
-                self.ime_bar_dirty = true;
-            }
-            if let AppMode::Terminal { scrollback, .. } = &mut self.mode
-                && scrollback.take().is_some()
-            {
-                self.need_full_redraw = true;
-            }
-            return true;
-        }
-
-        // Release current pane's Terminal FIRST, then close stream & disown.
-        self.release_terminal_resources();
-        self.ime.clear();
-        self.ime_bar_dirty = false;
-        hal.close_data_stream().await;
-        backend::release_pane(hal, current_pane).await;
-
-        let target_row_id = TreePickerState::pane_row_id(&target.server_id, &target.block_id);
-        self.tree.rebuild_rows(Some(&target_row_id));
-        if self.open_pane(hal, target.clone()).await.is_ok() {
-            true
-        } else {
-            // Target pane may have just exited; fall back to updated picker tree.
-            self.mode = AppMode::Picker {
-                status: String::from("Target pane closed"),
-            };
-            if let Ok(sessions) = backend::fetch_sessions(hal, &target.server_id).await {
-                self.tree
-                    .set_server_sessions(&target.server_id, sessions, None);
-            }
-            self.need_full_redraw = true;
-            true
-        }
-    }
-
-    /// Executes one frame/tick of the application loop.
-    /// Returns `true` to continue running, or `false` if the control connection dropped
-    /// or a reconnect was requested after saving new Wi-Fi or Rex server settings.
-    pub async fn step<H: PlatformHal>(&mut self, hal: &mut H) -> bool {
-        if matches!(self.mode, AppMode::Picker { .. } | AppMode::Terminal { .. })
-            && hal.is_network_lost()
-        {
-            return false;
-        }
-        match &self.mode {
-            AppMode::Picker { .. } => self.step_picker(hal).await,
-            AppMode::WifiConfig(_) => self.step_wifi_config(hal).await,
-            AppMode::ServerConfig(_) => self.step_server_config(hal).await,
-            AppMode::Tailscale(_) => self.step_tailscale(hal).await,
-            AppMode::Terminal { .. } => self.step_terminal(hal).await,
-        }
-    }
-
-    async fn step_wifi_config<H: PlatformHal>(&mut self, hal: &mut H) -> bool {
-        let mut pending_action = WifiConfigAction::None;
+    async fn step_pages<H: PlatformHal>(&mut self, hal: &mut H) -> bool {
+        // The servers page shows how they are doing.
+        self.need_full_redraw |= self.sync_servers(hal);
         while let Some(key) = hal.poll_key().await {
-            if let AppMode::WifiConfig(st) = &mut self.mode {
-                match st.handle_key(key) {
-                    WifiConfigAction::None => {}
-                    WifiConfigAction::Redraw => self.need_full_redraw = true,
-                    other => {
-                        pending_action = other;
-                        break;
-                    }
-                }
+            self.last_key_us = hal.now_us();
+            self.need_full_redraw |= self.toast.take().is_some();
+            if !Box::pin(self.page_key(hal, key)).await {
+                return false;
             }
-        }
-
-        match pending_action {
-            WifiConfigAction::Back => {
-                self.mode = AppMode::Picker {
-                    status: String::from("Press Enter to create shell"),
-                };
-                self.need_full_redraw = true;
+            if !matches!(self.mode, AppMode::Pages(_)) {
                 return true;
             }
-            WifiConfigAction::ScanWifi => {
-                if let AppMode::WifiConfig(st) = &mut self.mode {
-                    st.status_msg = String::from("Scanning Wi-Fi...");
+        }
+        let AppMode::Pages(pages) = &mut self.mode else {
+            return true;
+        };
+        match pages.last_mut() {
+            Some(Page::Tailscale(page)) => {
+                let revision = hal.tailscale_revision();
+                if page.revision != Some(revision) {
+                    page.update(hal.tailscale_view(), revision);
+                    self.need_full_redraw = true;
                 }
-                self.draw_wifi_config_screen(hal);
-                let aps = hal.scan_wifi().await;
-                if let AppMode::WifiConfig(st) = &mut self.mode {
-                    st.set_scanned_aps(aps);
+            }
+            Some(Page::Wifi(page)) if page.scanning => {
+                self.draw_list(hal);
+                let networks = hal.scan_wifi().await;
+                if let AppMode::Pages(pages) = &mut self.mode
+                    && let Some(Page::Wifi(page)) = pages.last_mut()
+                {
+                    page.set_networks(networks);
                 }
                 self.need_full_redraw = true;
             }
-            WifiConfigAction::SaveAndConnect => {
-                let cfg = match &self.mode {
-                    AppMode::WifiConfig(st) => st.cfg.clone(),
-                    _ => return true,
-                };
-                let saved = hal.save_config(&cfg);
-                if let AppMode::WifiConfig(st) = &mut self.mode {
-                    st.status_msg = if saved {
-                        String::from("Saved! Connecting Wi-Fi...")
-                    } else {
-                        String::from("Saved (RAM). Connecting...")
-                    };
-                }
-                self.draw_wifi_config_screen(hal);
-                match hal.apply_wifi_config(&cfg).await {
-                    Ok(true) => {
-                        return false;
-                    }
-                    Ok(false) => {
-                        if let AppMode::WifiConfig(st) = &mut self.mode {
-                            st.status_msg = if saved {
-                                String::from("Wi-Fi saved to config!")
-                            } else {
-                                String::from("Wi-Fi updated in RAM")
-                            };
-                        }
-                        self.need_full_redraw = true;
-                    }
-                    Err(msg) => {
-                        if let AppMode::WifiConfig(st) = &mut self.mode {
-                            st.status_msg = msg;
-                        }
-                        self.need_full_redraw = true;
-                    }
-                }
-            }
-            WifiConfigAction::None | WifiConfigAction::Redraw => hal.idle().await,
+            _ => {}
         }
-
         if self.need_full_redraw {
-            self.draw_wifi_config_screen(hal);
-            self.need_full_redraw = false;
+            self.draw_list(hal);
+        }
+        hal.idle().await;
+        true
+    }
+
+    /// Returns whether to go on, or else to join another network.
+    async fn page_key<H: PlatformHal>(&mut self, hal: &mut H, key: Key) -> bool {
+        let visible = view_rows(self.renderer.font());
+        let AppMode::Pages(pages) = &mut self.mode else {
+            return true;
+        };
+        match pages.last_mut() {
+            None => self.mode = AppMode::Picker,
+            Some(Page::Help(page)) => match page.handle_key(key, visible) {
+                Some(true) => self.close_page(hal),
+                Some(false) => self.need_full_redraw = true,
+                None => {}
+            },
+            Some(Page::Settings(page)) => {
+                let action = page.handle_key(key);
+                if action == SettingsAction::Changed {
+                    self.sound = page.cfg.sound;
+                    hal.set_lights(page.cfg.screen_light, page.cfg.key_light);
+                    self.need_full_redraw = true;
+                } else if !matches!(action, SettingsAction::None | SettingsAction::Redraw)
+                    && core::mem::take(&mut page.unsaved)
+                {
+                    // Not for each step of the brightness.
+                    hal.save_config(&page.cfg);
+                }
+                self.settings_action(hal, action).await;
+            }
+            Some(Page::Wifi(page)) => match page.handle_key(key) {
+                WifiAction::None => {}
+                // `step_pages` scans.
+                WifiAction::Redraw | WifiAction::Scan => self.need_full_redraw = true,
+                WifiAction::Back => self.close_page(hal),
+                WifiAction::Join => {
+                    let mut cfg = hal.load_config();
+                    page.apply(&mut cfg);
+                    hal.join_wifi(&cfg);
+                    return false;
+                }
+            },
+            Some(Page::Servers(page)) => {
+                let action = page.handle_key(key);
+                self.servers_action(hal, action).await;
+            }
+            Some(Page::Server(page)) => match page.handle_key(key) {
+                FormAction::None => {}
+                FormAction::Redraw => self.need_full_redraw = true,
+                FormAction::Back => self.close_page(hal),
+                FormAction::Save(profile) => {
+                    let index = page.index;
+                    let mut cfg = hal.load_config();
+                    let idx = cfg.upsert_server(index, profile);
+                    let saved = hal.save_config(&cfg);
+                    self.connect_and_show(hal, &cfg, idx).await;
+                    if !saved {
+                        self.say(hal, "Without a TF card, this is lost when turned off", Tone::Warn);
+                    }
+                }
+            },
+            Some(Page::Tailscale(page)) => {
+                let action = page.handle_key(key);
+                let on = page.on;
+                self.tailscale_action(hal, action, on);
+            }
         }
         true
     }
 
-    fn draw_wifi_config_screen<H: PlatformHal>(&mut self, hal: &mut H) {
-        let net_status = hal.net_status_label();
-        let storage_tag = hal.storage_tag().to_string();
-        if let AppMode::WifiConfig(st) = &self.mode {
-            self.renderer
-                .draw_wifi_config(hal.display_mut(), st, &net_status, &storage_tag);
+    async fn settings_action<H: PlatformHal>(&mut self, hal: &mut H, action: SettingsAction) {
+        match action {
+            SettingsAction::None | SettingsAction::Changed => {}
+            SettingsAction::Redraw => self.need_full_redraw = true,
+            SettingsAction::Back => self.close_page(hal),
+            SettingsAction::Theme | SettingsAction::Font => {
+                if action == SettingsAction::Theme {
+                    self.toggle_theme_and_sync(hal).await;
+                } else {
+                    self.toggle_font(hal);
+                }
+                if let AppMode::Pages(pages) = &mut self.mode
+                    && let Some(Page::Settings(page)) = pages.last_mut()
+                {
+                    page.cfg = hal.load_config();
+                }
+            }
+            SettingsAction::Wifi => {
+                self.open_page(Page::Wifi(WifiPage::new(hal.load_config(), "", false)));
+            }
+            SettingsAction::Servers => {
+                self.open_page(Page::Servers(ServersPage::new(hal.load_config())));
+            }
+            SettingsAction::Tailscale => {
+                self.open_page(Page::Tailscale(TailscalePage::new(hal.load_config().tailscale)));
+            }
+            SettingsAction::Help => self.open_page(Page::Help(HelpPage { top: 0 })),
         }
     }
 
-    async fn step_server_config<H: PlatformHal>(&mut self, hal: &mut H) -> bool {
-        let mut pending_action = ServerConfigAction::None;
-        while let Some(key) = hal.poll_key().await {
-            if let AppMode::ServerConfig(st) = &mut self.mode {
-                match st.handle_key(key) {
-                    ServerConfigAction::None => {}
-                    ServerConfigAction::Redraw => self.need_full_redraw = true,
-                    other => {
-                        pending_action = other;
-                        break;
-                    }
+    async fn servers_action<H: PlatformHal>(&mut self, hal: &mut H, action: ServersAction) {
+        match action {
+            ServersAction::None => {}
+            ServersAction::Redraw => self.need_full_redraw = true,
+            ServersAction::Back => self.close_page(hal),
+            ServersAction::New => {
+                let form = ServerForm::new(None, RexServerProfile::default());
+                self.open_page(Page::Server(form));
+            }
+            ServersAction::Edit(idx) => self.edit_server(hal, idx),
+            ServersAction::Tailscale => {
+                self.open_page(Page::Tailscale(TailscalePage::new(hal.load_config().tailscale)));
+            }
+            ServersAction::Open(idx) => {
+                let mut cfg = hal.load_config();
+                cfg.active_server = idx;
+                hal.save_config(&cfg);
+                self.connect_and_show(hal, &cfg, idx).await;
+            }
+            ServersAction::Delete(idx) => {
+                let mut cfg = hal.load_config();
+                let Some(server) = cfg.servers.get(idx) else {
+                    return;
+                };
+                let text = format!("Deleted {}", server.display_name());
+                cfg.remove_server(idx);
+                hal.save_config(&cfg);
+                self.sync_servers(hal);
+                if let AppMode::Pages(pages) = &mut self.mode
+                    && let Some(Page::Servers(page)) = pages.last_mut()
+                {
+                    page.cfg = cfg;
                 }
+                self.say(hal, text, Tone::Dim);
             }
         }
-
-        match pending_action {
-            ServerConfigAction::Back => {
-                let _ = self.sync_servers_and_bootstrap(hal, None).await;
-                self.mode = AppMode::Picker {
-                    status: String::from("Press Enter to create shell"),
-                };
-                self.need_full_redraw = true;
-                return true;
-            }
-            ServerConfigAction::OpenWifi => {
-                let mandatory = matches!(&self.mode, AppMode::ServerConfig(st) if st.mandatory);
-                let cfg = hal.load_config();
-                self.mode = AppMode::WifiConfig(WifiConfigState::new(
-                    cfg,
-                    "Edit Wi-Fi SSID & Pass",
-                    mandatory,
-                ));
-                self.need_full_redraw = true;
-                return true;
-            }
-            ServerConfigAction::OpenTailscale => {
-                // It keeps the server page, with what was typed there.
-                let picker = AppMode::Picker { status: String::new() };
-                self.mode = match core::mem::replace(&mut self.mode, picker) {
-                    AppMode::ServerConfig(st) => AppMode::Tailscale(TailscalePage::new(st)),
-                    other => other,
-                };
-                self.need_full_redraw = true;
-                return true;
-            }
-            ServerConfigAction::DeleteSaved(idx) => {
-                let cfg_opt = if let AppMode::ServerConfig(st) = &mut self.mode {
-                    st.cfg.remove_server(idx);
-                    if st.editing_server_idx == Some(idx) {
-                        st.editing_server_idx = None;
-                    } else if let Some(ei) = st.editing_server_idx
-                        && idx < ei
-                    {
-                        st.editing_server_idx = Some(ei - 1);
-                    }
-                    if st.selected >= st.total_items() {
-                        st.selected = st.total_items().saturating_sub(1);
-                    }
-                    st.status_msg = String::from("Removed saved server");
-                    Some(st.cfg.clone())
-                } else {
-                    None
-                };
-                if let Some(cfg) = cfg_opt {
-                    let _ = hal.save_config(&cfg);
-                    let _ = self.sync_servers_and_bootstrap(hal, None).await;
-                }
-                self.need_full_redraw = true;
-            }
-            ServerConfigAction::ConnectSaved(idx) => {
-                let cfg_opt = if let AppMode::ServerConfig(st) = &mut self.mode {
-                    if idx < st.cfg.servers.len() {
-                        st.cfg.active_server = idx;
-                        st.editing_server_idx = Some(idx);
-                        st.draft = st.cfg.servers[idx].clone();
-                        st.status_msg = format!("Connecting {}...", st.draft.display_name());
-                        Some(st.cfg.clone())
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                if let Some(cfg) = cfg_opt {
-                    let _ = hal.save_config(&cfg);
-                    self.draw_server_config_screen(hal);
-                    match hal.apply_server_config(&cfg).await {
-                        Ok(true) => return false,
-                        Ok(false) => {
-                            let _ = self.sync_servers_and_bootstrap(hal, None).await;
-                            self.mode = AppMode::Picker {
-                                status: String::from("Connecting in background..."),
-                            };
-                            self.need_full_redraw = true;
-                            return true;
-                        }
-                        Err(msg) => {
-                            if let AppMode::ServerConfig(st) = &mut self.mode {
-                                st.status_msg = msg;
-                            }
-                            self.need_full_redraw = true;
-                        }
-                    }
-                }
-            }
-            ServerConfigAction::SaveAndConnect => {
-                let cfg_opt = if let AppMode::ServerConfig(st) = &mut self.mode {
-                    let idx = st.cfg.upsert_server(st.editing_server_idx, st.draft.clone());
-                    st.editing_server_idx = Some(idx);
-                    st.draft = st.cfg.servers[idx].clone();
-                    st.status_msg = format!("Connecting {}...", st.draft.display_name());
-                    Some(st.cfg.clone())
-                } else {
-                    None
-                };
-                if let Some(cfg) = cfg_opt {
-                    let _ = hal.save_config(&cfg);
-                    self.draw_server_config_screen(hal);
-                    match hal.apply_server_config(&cfg).await {
-                        Ok(true) => return false,
-                        Ok(false) => {
-                            let _ = self.sync_servers_and_bootstrap(hal, None).await;
-                            self.mode = AppMode::Picker {
-                                status: String::from("Server updated"),
-                            };
-                            self.need_full_redraw = true;
-                            return true;
-                        }
-                        Err(msg) => {
-                            if let AppMode::ServerConfig(st) = &mut self.mode {
-                                st.status_msg = msg;
-                            }
-                            self.need_full_redraw = true;
-                        }
-                    }
-                }
-            }
-            ServerConfigAction::None | ServerConfigAction::Redraw => hal.idle().await,
-        }
-
-        if self.need_full_redraw {
-            self.draw_server_config_screen(hal);
-            self.need_full_redraw = false;
-        }
-        true
     }
 
-    async fn step_tailscale<H: PlatformHal>(&mut self, hal: &mut H) -> bool {
-        let AppMode::Tailscale(page) = &mut self.mode else {
-            return true;
-        };
-        let revision = hal.tailscale_revision();
-        if page.revision != Some(revision) {
-            page.update(hal.tailscale_view(), revision);
-            self.need_full_redraw = true;
+    fn edit_server<H: PlatformHal>(&mut self, hal: &mut H, idx: usize) {
+        if let Some(server) = hal.load_config().servers.get(idx) {
+            self.open_page(Page::Server(ServerForm::new(Some(idx), server.clone())));
         }
-        let action = if let Some(key) = hal.poll_key().await {
-            page.handle_key(key)
-        } else {
-            hal.idle().await;
-            TailscaleAction::None
+    }
+
+    /// Connects to the server, if it is not, and shows it in the list.
+    async fn connect_and_show<H: PlatformHal>(&mut self, hal: &mut H, cfg: &PicoConfig, idx: usize) {
+        let Some(server_id) = cfg.servers.get(idx).map(RexServerProfile::server_id) else {
+            return;
         };
+        self.sync_servers(hal);
+        if !self.is_connected(&server_id) {
+            self.connect(hal, idx).await;
+        }
+        self.show_server(hal, &server_id);
+    }
+
+    fn tailscale_action<H: PlatformHal>(&mut self, hal: &mut H, action: TailscaleAction, on: bool) {
         match action {
             TailscaleAction::None => {}
             TailscaleAction::Redraw => self.need_full_redraw = true,
-            TailscaleAction::Back => {
-                let picker = AppMode::Picker { status: String::new() };
-                if let AppMode::Tailscale(page) = core::mem::replace(&mut self.mode, picker) {
-                    self.mode = AppMode::ServerConfig(page.back);
-                }
-                self.need_full_redraw = true;
-                return true;
-            }
+            TailscaleAction::Back => self.close_page(hal),
             TailscaleAction::Toggle => {
-                hal.save_config(&page.back.cfg);
+                let mut cfg = hal.load_config();
+                cfg.tailscale = on;
+                hal.save_config(&cfg);
                 self.need_full_redraw = true;
             }
-            TailscaleAction::Request(request) => hal.tailscale_request(request),
-        }
-        if self.need_full_redraw {
-            let storage_tag = hal.storage_tag().to_string();
-            self.renderer
-                .draw_tailscale(hal.display_mut(), page, &storage_tag);
-            self.need_full_redraw = false;
-        }
-        true
-    }
-
-    fn draw_server_config_screen<H: PlatformHal>(&mut self, hal: &mut H) {
-        let current_srv = hal.header_label();
-        let storage_tag = hal.storage_tag().to_string();
-        if let AppMode::ServerConfig(st) = &self.mode {
-            self.renderer
-                .draw_server_config(hal.display_mut(), st, &current_srv, &storage_tag);
-        }
-    }
-
-    async fn step_picker<H: PlatformHal>(&mut self, hal: &mut H) -> bool {
-        // 1. Drain all currently queued keys
-        while let Some(key) = hal.poll_key().await {
-            match key {
-                Key::Up => {
-                    if self.tree.move_up() {
-                        self.need_full_redraw = true;
-                    }
-                }
-                Key::Down => {
-                    if self.tree.move_down() {
-                        self.need_full_redraw = true;
-                    }
-                }
-                Key::Left => {
-                    if self.tree.handle_left() {
-                        self.need_full_redraw = true;
-                    }
-                }
-                Key::Right => {
-                    if self.tree.handle_right() {
-                        self.need_full_redraw = true;
-                    }
-                }
-                Key::Char('w' | 'W') => {
-                    let cfg = hal.load_config();
-                    self.mode = AppMode::WifiConfig(WifiConfigState::new(
-                        cfg,
-                        "Select Scan or edit Wi-Fi",
-                        false,
-                    ));
-                    self.need_full_redraw = true;
-                    return true;
-                }
-                Key::Char('c' | 'C') => {
-                    let cfg = hal.load_config();
-                    self.mode = AppMode::ServerConfig(ServerConfigState::new(
-                        cfg,
-                        "Edit Alias/Host or pick server",
-                        false,
-                    ));
-                    self.need_full_redraw = true;
-                    return true;
-                }
-                Key::Char('r' | 'R') => {
-                    self.refresh_all_connected(hal).await;
-                    self.need_full_redraw = true;
-                }
-                Key::Char('t' | 'T') => {
-                    self.toggle_theme_and_sync(hal).await;
-                    break;
-                }
-                Key::Char('f' | 'F') => self.toggle_font(hal),
-                Key::Char('n' | 'N') => {
-                    if let Some(sid) = self.tree.selected_server_id().map(ToString::to_string) {
-                        let font = self.renderer.font();
-                        if let Ok(pane) = backend::create_shell_pane(hal, &sid, self.theme, font).await {
-                            if let Ok(sessions) = backend::fetch_sessions(hal, &sid).await {
-                                self.tree.set_server_sessions(
-                                    &sid,
-                                    sessions,
-                                    Some((&pane.server_id, &pane.block_id)),
-                                );
-                            }
-                            if self.open_pane(hal, pane).await.is_ok() {
-                                return true;
-                            }
-                            if let AppMode::Picker { status } = &mut self.mode {
-                                *status = String::from("Open pane failed");
-                            }
-                            self.need_full_redraw = true;
-                        } else if let AppMode::Picker { status } = &mut self.mode {
-                            *status = String::from("Create shell failed");
-                            self.need_full_redraw = true;
-                        }
-                    }
-                }
-                Key::F(f @ 2..=10) => {
-                    if let Some(pane) = self.tree.pane_for_hotkey(f) {
-                        let row_id = TreePickerState::pane_row_id(&pane.server_id, &pane.block_id);
-                        self.tree.rebuild_rows(Some(&row_id));
-                        if self.open_pane(hal, pane).await.is_ok() {
-                            return true;
-                        }
-                        if let AppMode::Picker { status } = &mut self.mode {
-                            *status = String::from("Open pane failed");
-                        }
-                        self.need_full_redraw = true;
-                    }
-                }
-                Key::Enter => match self.tree.selected_row().map(|r| r.kind.clone()) {
-                    Some(PickerRowKind::Pane(pane)) => {
-                        if self.open_pane(hal, pane).await.is_ok() {
-                            return true;
-                        }
-                        if let AppMode::Picker { status } = &mut self.mode {
-                            *status = String::from("Open pane failed");
-                        }
-                        self.need_full_redraw = true;
-                    }
-                    Some(PickerRowKind::NewShell { server_id }) => {
-                        let font = self.renderer.font();
-                        if let Ok(pane) = backend::create_shell_pane(hal, &server_id, self.theme, font).await {
-                            if let Ok(sessions) = backend::fetch_sessions(hal, &server_id).await {
-                                self.tree.set_server_sessions(
-                                    &server_id,
-                                    sessions,
-                                    Some((&pane.server_id, &pane.block_id)),
-                                );
-                            }
-                            if self.open_pane(hal, pane).await.is_ok() {
-                                return true;
-                            }
-                            if let AppMode::Picker { status } = &mut self.mode {
-                                *status = String::from("Open pane failed");
-                            }
-                            self.need_full_redraw = true;
-                        } else if let AppMode::Picker { status } = &mut self.mode {
-                            *status = String::from("Create shell failed");
-                            self.need_full_redraw = true;
-                        }
-                    }
-                    Some(PickerRowKind::Server {
-                        state: ServerConnState::Disconnected | ServerConnState::Error(_),
-                        config_idx: Some(idx),
-                        ..
-                    }) => match hal.connect_server(idx).await {
-                        Ok(()) => {
-                            let _ = self.sync_servers_and_bootstrap(hal, None).await;
-                            if let AppMode::Picker { status } = &mut self.mode {
-                                *status = String::from("Connecting server...");
-                            }
-                            self.need_full_redraw = true;
-                        }
-                        Err(msg) => {
-                            if let AppMode::Picker { status } = &mut self.mode {
-                                *status = msg;
-                            }
-                            self.need_full_redraw = true;
-                        }
-                    },
-                    Some(PickerRowKind::Server {
-                        state: ServerConnState::Connecting,
-                        ..
-                    }) => {
-                        if let AppMode::Picker { status } = &mut self.mode {
-                            *status = String::from("Connecting in background...");
-                        }
-                        self.need_full_redraw = true;
-                    }
-                    Some(
-                        PickerRowKind::Server {
-                            state: ServerConnState::Connected,
-                            ..
-                        }
-                        | PickerRowKind::Session { .. }
-                        | PickerRowKind::Tab { .. }
-                        | PickerRowKind::Layer { .. }
-                        | PickerRowKind::Split { .. },
-                    ) => {
-                        if self.tree.toggle_selected_fold() {
-                            self.need_full_redraw = true;
-                        }
-                    }
-                    _ => {}
-                },
-                _ => {}
-            }
-        }
-
-        // 2. Poll live control events, notifications & background server transitions
-        let notifs = hal.poll_notifications();
-        self.ingest_notifications(hal, notifs);
-        let event_servers = hal.poll_control_events().await;
-        if self.sync_servers_and_bootstrap(hal, None).await {
-            self.last_battery = hal.battery_pct().await;
-            self.prune_stale_notice();
-            self.need_full_redraw = true;
-        }
-        for sid in event_servers {
-            if self.bootstrapped_servers.iter().any(|b| b == &sid)
-                && let Ok(sessions) = backend::fetch_sessions(hal, &sid).await
-            {
-                self.tree.set_server_sessions(&sid, sessions, None);
-                self.last_battery = hal.battery_pct().await;
-                self.prune_stale_notice();
+            TailscaleAction::Request(request) => {
+                hal.tailscale_request(request);
                 self.need_full_redraw = true;
             }
+            TailscaleAction::UseDevice(device) => {
+                let cfg = hal.load_config();
+                let is_it = |server: &RexServerProfile| {
+                    server.tailscale_address() == Some(device.address)
+                };
+                if let Some(idx) = cfg.servers.iter().position(is_it) {
+                    self.edit_server(hal, idx);
+                } else {
+                    let form = ServerForm::for_device(&device.name, device.address);
+                    self.open_page(Page::Server(form));
+                }
+            }
         }
-
-        // 3. Render tree picker if dirty
-        if self.need_full_redraw {
-            let status = match &self.mode {
-                AppMode::Picker { status } => status.clone(),
-                _ => String::new(),
-            };
-            self.draw_picker_screen(hal, &status);
-            self.need_full_redraw = false;
-        }
-        true
     }
 
     /// Default `(foreground, background)` of the pane's terminal, and whether it shows the
@@ -1443,8 +1617,7 @@ impl<D: DictSource> PicoRexApp<D> {
         // The scroll bar and line numbers change for good once everything is loaded.
         if sb.wants_older() {
             let label = sb.position_label();
-            self.renderer
-                .draw_status_bar(hal.display_mut(), SCROLLBACK_HINT, &label);
+            self.draw_history_bar(hal, &label);
         } else {
             self.need_full_redraw = true;
         }
@@ -1475,8 +1648,17 @@ impl<D: DictSource> PicoRexApp<D> {
             sb.joins_characters,
         );
         let label = sb.position_label();
-        self.renderer
-            .draw_status_bar(hal.display_mut(), SCROLLBACK_HINT, &label);
+        self.draw_history_bar(hal, &label);
+    }
+
+    fn draw_history_bar<H: PlatformHal>(&mut self, hal: &mut H, position: &str) {
+        let bar = Bar {
+            chip: "History",
+            chip_tone: Tone::Tab,
+            text: "↑↓ PgUp PgDn  Esc Live",
+            right: &[(position, Tone::Dim)],
+        };
+        self.renderer.draw_bar(hal.display_mut(), &bar);
     }
 
     /// Sends what was typed, and leaves the pane and returns false if that fails. All of it is one
@@ -1498,7 +1680,7 @@ impl<D: DictSource> PicoRexApp<D> {
             let _ = self.renderer.draw_terminal(hal.display_mut(), term, &self.prediction, false);
         }
         if backend::write_input(hal, pane, &core::mem::take(typed)).await.is_err() {
-            self.leave_pane(hal, pane.clone(), "Server disconnected", false).await;
+            self.leave_pane(hal, pane.clone(), Some("Lost the connection")).await;
             return false;
         }
         true
@@ -1510,20 +1692,30 @@ impl<D: DictSource> PicoRexApp<D> {
             _ => return true,
         };
 
-        // 1. Drain keyboard events (F1: picker; F2..F10: switch pane; CapsLock: IME; PageUp: scrollback)
+        // 1. Drain keyboard events (F1: picker; F2..F10, Break: switch pane; CapsLock: IME;
+        //    PageUp: scrollback)
         let mut typed = String::new();
         while let Some(key) = hal.poll_key().await {
-            if matches!(key, Key::F(_) | Key::PageUp) && !self.send_typed(hal, &pane_clone, &mut typed).await {
+            self.last_key_us = hal.now_us();
+            if matches!(key, Key::F(_) | Key::Break | Key::PageUp)
+                && !self.send_typed(hal, &pane_clone, &mut typed).await
+            {
                 return true;
             }
-            if key == Key::F(1) {
-                return self.leave_pane(hal, pane_clone, "Returned to picker", true).await;
-            }
-            if let Key::F(f @ 2..=10) = key {
-                return self.switch_pane_by_hotkey(hal, &pane_clone, f).await;
-            }
-            if self.clear_notice_if_matches(&pane_clone.server_id, &pane_clone.block_id) {
-                self.ime_bar_dirty = true;
+            match key {
+                Key::F(1) => {
+                    self.leave_pane(hal, pane_clone, None).await;
+                    return true;
+                }
+                Key::F(f @ 2..=10) => {
+                    Box::pin(self.open_hotkey(hal, f)).await;
+                    return true;
+                }
+                Key::Break => {
+                    Box::pin(self.open_next(hal)).await;
+                    return true;
+                }
+                _ => {}
             }
 
             // If currently browsing PSRAM scrollback history, handle navigation locally
@@ -1613,14 +1805,17 @@ impl<D: DictSource> PicoRexApp<D> {
 
             let to_send: Option<String> = match self.ime.handle_key(key) {
                 ImeAction::PassThrough => {
-                    match (&self.mode, key) {
-                        (AppMode::Terminal { term: Some(term), .. }, Key::Char(ch)) => {
+                    let mut app_cursor = false;
+                    if let AppMode::Terminal { term: Some(term), .. } = &self.mode {
+                        app_cursor = term.app_cursor_keys();
+                        if let Key::Char(ch) = key {
                             let cols = self.renderer.font().cols();
                             self.prediction.type_char(term, cols, ch, hal.now_us());
+                        } else {
+                            self.prediction.reset();
                         }
-                        _ => self.prediction.reset(),
                     }
-                    key.to_vt_string()
+                    key.to_vt_string(app_cursor)
                 }
                 ImeAction::Consumed => {
                     self.ime_bar_dirty = true;
@@ -1662,13 +1857,8 @@ impl<D: DictSource> PicoRexApp<D> {
                     break;
                 }
                 Ok(DataPoll::Closed) | Err(()) => {
-                    close_reason = Some(String::from(
-                        if matches!(self.mode, AppMode::Terminal { term: None, .. }) {
-                            "Data stream closed"
-                        } else {
-                            "Pane closed"
-                        },
-                    ));
+                    close_reason = Some(String::from("Closed"));
+                    self.tree.remove_pane(&pane_clone.server_id, &pane_clone.block_id);
                     break;
                 }
                 Ok(DataPoll::Chunk(bytes)) => {
@@ -1744,26 +1934,17 @@ impl<D: DictSource> PicoRexApp<D> {
                                 Err(err) => {
                                     let (live, peak) = memory_stats();
                                     let msg = match err {
-                                        SnapshotError::TooLarge => String::from("Snap: too large"),
+                                        SnapshotError::TooLarge => String::from("Its screen is too large"),
                                         SnapshotError::InvalidEnvelope => {
-                                            String::from("Snap: bad header")
+                                            String::from("Its screen came damaged")
                                         }
                                         SnapshotError::Vt(VtError::OutOfMemory) => format!(
-                                            "Snap: OOM ({}K/{}K)",
+                                            "Out of memory ({}K/{}K)",
                                             live / 1024,
                                             peak / 1024
                                         ),
-                                        SnapshotError::Vt(VtError::InvalidValue) => {
-                                            String::from("Snap: VT InvalidVal")
-                                        }
-                                        SnapshotError::Vt(VtError::OutOfSpace) => {
-                                            String::from("Snap: VT OutOfSpace")
-                                        }
-                                        SnapshotError::Vt(VtError::Unsupported) => {
-                                            String::from("Snap: VT Unsupported")
-                                        }
                                         SnapshotError::Vt(other) => {
-                                            format!("Snap: VT {other:?}")
+                                            format!("Its screen cannot be shown: {other:?}")
                                         }
                                     };
                                     close_reason = Some(msg);
@@ -1781,13 +1962,9 @@ impl<D: DictSource> PicoRexApp<D> {
             }
         }
 
-        if bell_rang {
+        if bell_rang && self.sound {
             hal.beep();
         }
-
-        // Poll background Rex server notifications across all connected servers (non-blocking).
-        let notifs = hal.poll_notifications();
-        self.ingest_notifications(hal, notifs);
 
         // Watchdog: if `/api/data` stays completely silent while waiting for `TAG_READY`,
         // abort back to the picker instead of hanging on "Loading snap..." forever.
@@ -1802,18 +1979,19 @@ impl<D: DictSource> PicoRexApp<D> {
             {
                 *loading_idle_ticks = loading_idle_ticks.saturating_add(1);
                 if *loading_idle_ticks >= 2500 {
-                    close_reason = Some(String::from("Snap: timeout"));
+                    close_reason = Some(String::from("No answer"));
                 }
             }
 
         if let Some(reason) = close_reason {
-            return self.leave_pane(hal, pane_clone, &reason, false).await;
+            self.leave_pane(hal, pane_clone, Some(&reason)).await;
+            return true;
         }
 
         // Start again from a new snapshot, but not before the user is done with the history.
         if lost && !matches!(self.mode, AppMode::Terminal { scrollback: Some(_), .. }) {
             if self.open_stream(hal, pane_clone.clone()).await.is_err() {
-                return self.leave_pane(hal, pane_clone, "Pane closed", false).await;
+                self.leave_pane(hal, pane_clone, Some("Closed")).await;
             }
             return true;
         }
@@ -1858,10 +2036,11 @@ impl<D: DictSource> PicoRexApp<D> {
             }
         }
         if let Some(msg) = draw_error {
-            return self.leave_pane(hal, pane_clone, &msg, false).await;
+            self.leave_pane(hal, pane_clone, Some(&msg)).await;
+            return true;
         }
         if redrew_bar {
-            self.draw_term_status_bar(hal, &pane_clone);
+            self.draw_term_bar(hal, &pane_clone);
             self.need_full_redraw = false;
             self.ime_bar_dirty = false;
             let now = hal.now_us();
@@ -1869,7 +2048,7 @@ impl<D: DictSource> PicoRexApp<D> {
             self.next_live_draw_us = now + pause;
         }
         if self.ime_bar_dirty && !redrew_bar {
-            self.draw_term_status_bar(hal, &pane_clone);
+            self.draw_term_bar(hal, &pane_clone);
             self.ime_bar_dirty = false;
         }
 
@@ -1887,7 +2066,6 @@ pub mod tests {
     };
     use crate::selftest::{Board, BoardPsram};
     use alloc::collections::VecDeque;
-    use core::fmt::Write;
     use pico_rex_vt::{Test, test_list};
 
     // The tests use this font if they do not say otherwise.
@@ -1902,6 +2080,8 @@ pub mod tests {
         lost_output_is_replaced_by_a_snapshot,
         heap_stays_within_budget,
         config_pages_let_other_tasks_run,
+        settings_are_saved_when_leaving,
+        panes_are_opened_closed_and_found,
         herdr_core_terminals_are_listed_by_machine,
         herdr_core_pane_shows_output_and_takes_input,
         herdr_core_history_grows_behind_the_view,
@@ -2023,6 +2203,33 @@ pub mod tests {
         idles: usize,
         saved: PicoConfig,
         herdr: FakeHerdr,
+        servers: Vec<HalServerInfo>,
+        rex: FakeRex,
+        news: Vec<RexNotification>,
+        chimes: usize,
+        network_lost: bool,
+    }
+
+    /// Id of a Rex server.
+    const REX: &str = "10.0.0.6|me|";
+
+    /// Has one session, with a pane in each tab.
+    #[derive(Default)]
+    struct FakeRex {
+        tabs: Vec<String>,
+    }
+
+    impl FakeRex {
+        fn view(&self) -> Value {
+            let windows = self.tabs.iter().map(|tab| {
+                let creator = crate::protocol::TERMINAL_CREATOR;
+                let block = serde_json::json!({"block_id": tab, "title": tab, "creator_name": creator});
+                let layer = serde_json::json!({"kind": "tiled", "blocks": [block]});
+                serde_json::json!({"window_id": format!("w-{tab}"), "label": tab, "layers": [layer]})
+            });
+            let windows: Vec<Value> = windows.collect();
+            serde_json::json!({"view": {"session_id": "s", "label": "work", "windows": windows}})
+        }
     }
 
     #[derive(Default)]
@@ -2062,7 +2269,16 @@ pub mod tests {
             &mut self.psram
         }
         fn servers(&self) -> Vec<HalServerInfo> {
-            Vec::new()
+            self.servers.clone()
+        }
+        fn is_network_lost(&mut self) -> bool {
+            self.network_lost
+        }
+        fn poll_notifications(&mut self) -> Vec<RexNotification> {
+            core::mem::take(&mut self.news)
+        }
+        fn notify_sound(&mut self) {
+            self.chimes += 1;
         }
         fn now_us(&self) -> u64 {
             self.display.clock_us
@@ -2157,6 +2373,20 @@ pub mod tests {
                     let (data, eof) = self.read(offset, max_bytes);
                     Ok(serde_json::json!({"data": data, "eof": eof}))
                 }
+                "session.bootstrap" => Ok(Value::Null),
+                "session.list" => {
+                    Ok(serde_json::json!({"sessions": [{"session_id": "s", "label": "work"}]}))
+                }
+                "session.attach" => Ok(self.rex.view()),
+                "session.new_window" => {
+                    assert_eq!(payload["session_id"], "s");
+                    self.rex.tabs.push(String::from("new"));
+                    Ok(serde_json::json!({"window_id": "w-new"}))
+                }
+                "block.close" => {
+                    self.rex.tabs.retain(|tab| payload["block_id"] != tab.as_str());
+                    Ok(Value::Null)
+                }
                 "data.connect" => Ok(serde_json::json!({"ticket": "t", "expires_in_ms": 1000})),
                 _ => Err(()),
             }
@@ -2167,6 +2397,9 @@ pub mod tests {
         async fn open_data_stream(&mut self, server_id: &str, request: &str) -> Result<(), ()> {
             if server_id == HERDR {
                 self.herdr.attached.push(serde_json::from_str(request).unwrap());
+                return Ok(());
+            }
+            if server_id == REX {
                 return Ok(());
             }
             self.output = [self.snapshot_after_loss.take().ok_or(())?].into();
@@ -2260,6 +2493,11 @@ pub mod tests {
             idles: 0,
             saved: PicoConfig::default(),
             herdr: FakeHerdr::default(),
+            servers: Vec::new(),
+            rex: FakeRex::default(),
+            news: Vec::new(),
+            chimes: 0,
+            network_lost: false,
         }
     }
 
@@ -2487,9 +2725,7 @@ pub mod tests {
         let mut feed = |app: &mut TestApp, bytes: &[u8]| {
             hal.output.push_back(bytes.to_vec());
             assert!(block_on(app.step(&mut hal)));
-            if let AppMode::Picker { status } = &app.mode {
-                panic!("left the pane: {status}");
-            }
+            assert!(!matches!(app.mode, AppMode::Picker), "left the pane: {:?}", app.toast);
         };
         for chunk in BOTH_SCREENS.chunks(4096) {
             feed(&mut app, chunk);
@@ -2516,15 +2752,154 @@ pub mod tests {
     fn config_pages_let_other_tasks_run(board: &Board) {
         let mut app = test_app();
         let mut hal = test_hal(blob(board, [""]));
-        for key in [None, Some(Key::Down)] {
-            app.mode = AppMode::ServerConfig(ServerConfigState::new(PicoConfig::default(), "", false));
-            hal.keys.extend(key);
-            assert!(block_on(app.step(&mut hal)));
-            app.mode = AppMode::WifiConfig(WifiConfigState::new(PicoConfig::default(), "", false));
-            hal.keys.extend(key);
-            assert!(block_on(app.step(&mut hal)));
+        for command in ['w', 'c', 's', '?'] {
+            app.mode = AppMode::Picker;
+            for key in [Some(Key::Char(command)), None, Some(Key::Down)] {
+                hal.keys.extend(key);
+                assert!(block_on(app.step(&mut hal)));
+            }
+            assert!(matches!(app.mode, AppMode::Pages(_)));
         }
-        assert_eq!(hal.idles, 4);
+        assert_eq!(hal.idles, 8);
+        // Back to where the page was opened.
+        app.mode = AppMode::Picker;
+        hal.keys = [Key::Char('s'), Key::End, Key::Enter].into();
+        (0..2).for_each(|_| assert!(block_on(app.step(&mut hal))));
+        assert!(matches!(&app.mode, AppMode::Pages(pages) if pages.len() == 2));
+        for left in [Some(1), None] {
+            hal.keys.push_back(Key::Esc);
+            assert!(block_on(app.step(&mut hal)));
+            let pages = match &app.mode {
+                AppMode::Pages(pages) => Some(pages.len()),
+                _ => None,
+            };
+            assert_eq!(pages, left);
+        }
+    }
+
+    fn settings_are_saved_when_leaving(board: &Board) {
+        let mut app = test_app();
+        let mut hal = test_hal(blob(board, [""]));
+        app.init(&mut hal);
+        // Without a server, it asks for one.
+        assert!(matches!(&app.mode, AppMode::Pages(pages) if matches!(pages[..], [Page::Server(_)])));
+        let typed = "10.0.0.5".chars().map(Key::Char);
+        hal.keys = typed.chain([Key::Enter, Key::Char('m'), Key::End]).collect();
+        assert!(block_on(app.step(&mut hal)));
+        // `End` belongs to the text.
+        hal.keys = [Key::Down, Key::Down, Key::Down, Key::Down, Key::Enter].into();
+        assert!(block_on(app.step(&mut hal)));
+        assert_eq!(hal.saved.servers[0].endpoint_label(), "m@10.0.0.5");
+        assert!(matches!(app.mode, AppMode::Picker));
+
+        let light = hal.saved.screen_light;
+        hal.keys = [Key::Char('s'), Key::Down, Key::Down, Key::Right, Key::Right].into();
+        (0..2).for_each(|_| assert!(block_on(app.step(&mut hal))));
+        assert_eq!(hal.saved.screen_light, light);
+        hal.keys.push_back(Key::Esc);
+        assert!(block_on(app.step(&mut hal)));
+        assert_eq!(hal.saved.screen_light, light + 20);
+    }
+
+    /// Steps until nothing is left to read, as long as no key is pressed.
+    fn settle(app: &mut TestApp, hal: &mut BlobHal) {
+        for _ in 0..4 {
+            hal.display.clock_us += REFRESH_PAUSE_US;
+            assert!(block_on(app.step(hal)));
+        }
+    }
+
+    fn press(app: &mut TestApp, hal: &mut BlobHal, keys: impl IntoIterator<Item = Key>) {
+        hal.keys.extend(keys);
+        assert!(block_on(app.step(hal)));
+    }
+
+    fn open_block(app: &TestApp) -> Option<&str> {
+        match &app.mode {
+            AppMode::Terminal { pane, .. } => Some(&pane.block_id),
+            _ => None,
+        }
+    }
+
+    fn panes_are_opened_closed_and_found(board: &Board) {
+        let mut app = test_app();
+        let mut hal = test_hal(blob(board, [""]));
+        hal.saved.servers.push(RexServerProfile::default());
+        hal.rex.tabs = alloc::vec![String::from("one"), String::from("two"), String::from("three")];
+        hal.servers = alloc::vec![HalServerInfo {
+            server_id: String::from(REX),
+            label: String::from("Mac"),
+            config_idx: Some(0),
+            state: ServerConnState::Connecting,
+        }];
+        app.init(&mut hal);
+        settle(&mut app, &mut hal);
+        assert_eq!(app.tree.rows.len(), 1);
+        hal.servers[0].state = ServerConnState::Connected;
+        settle(&mut app, &mut hal);
+        assert_eq!(app.tree.ordered_panes.len(), 3);
+
+        // `F1` goes back and forth between the list and the last pane.
+        press(&mut app, &mut hal, [Key::F(3)]);
+        assert_eq!(open_block(&app), Some("two"));
+        press(&mut app, &mut hal, [Key::F(1)]);
+        assert_eq!(app.tree.selected_row().unwrap().label, "two");
+        press(&mut app, &mut hal, [Key::F(1)]);
+        assert_eq!(open_block(&app), Some("two"));
+        // `Break` does between two panes, unless there is something new.
+        press(&mut app, &mut hal, [Key::F(4)]);
+        for block in ["two", "three", "two"] {
+            press(&mut app, &mut hal, [Key::Break]);
+            assert_eq!(open_block(&app), Some(block));
+        }
+        let news = |block: &str| RexNotification {
+            server_id: String::from(REX),
+            session_id: String::from("s"),
+            block_id: String::from(block),
+            summary: String::from("Done"),
+        };
+        hal.news = alloc::vec![news("one"), news("two"), news("one")];
+        press(&mut app, &mut hal, []);
+        assert_eq!((app.notices.len(), hal.chimes), (1, 1));
+        press(&mut app, &mut hal, [Key::Break]);
+        assert_eq!((open_block(&app), app.notices.len()), (Some("one"), 0));
+
+        // Finding shows only what matches, and the keys are letters.
+        press(&mut app, &mut hal, [Key::F(1)]);
+        press(&mut app, &mut hal, "/ThR".chars().map(Key::Char));
+        assert_eq!(app.tree.rows.len(), 1);
+        press(&mut app, &mut hal, [Key::Enter]);
+        assert_eq!((open_block(&app), &app.tree.filter), (Some("three"), &None));
+
+        // Closing needs an answer.
+        press(&mut app, &mut hal, [Key::F(1), Key::Char('x'), Key::Esc]);
+        assert_eq!(hal.rex.tabs.len(), 3);
+        press(&mut app, &mut hal, [Key::Char('x'), Key::Enter]);
+        assert_eq!(hal.rex.tabs, ["one", "two"]);
+        assert_eq!(app.tree.selected_row().unwrap().label, "two");
+
+        // A new shell comes into the selected session.
+        press(&mut app, &mut hal, [Key::Char('n')]);
+        assert_eq!(open_block(&app), Some("new"));
+        assert_eq!(app.tree.hotkey_for_pane(REX, "new"), Some(4));
+        press(&mut app, &mut hal, [Key::F(1)]);
+        settle(&mut app, &mut hal);
+        assert_eq!(app.tree.ordered_panes.len(), 3);
+
+        // A pane comes back by itself after the network does.
+        press(&mut app, &mut hal, [Key::F(2)]);
+        hal.network_lost = true;
+        assert!(!block_on(app.step(&mut hal)));
+        block_on(app.shutdown(&mut hal));
+        hal.network_lost = false;
+        app.init(&mut hal);
+        settle(&mut app, &mut hal);
+        assert_eq!(open_block(&app), Some("one"));
+
+        hal.servers[0].state = ServerConnState::Error(String::from("refused"));
+        press(&mut app, &mut hal, [Key::F(1)]);
+        assert_eq!(app.toast.as_ref().unwrap().0, "Mac: refused");
+        assert_eq!(app.tree.rows.len(), 1);
     }
 
     fn herdr_core_terminals_are_listed_by_machine(board: &Board) {
@@ -2548,11 +2923,11 @@ pub mod tests {
         assert_eq!(
             rows[..6],
             [
-                (0, "T", "2s 3p"),
-                (1, "local", "2p"),
+                (0, "T", ""),
+                (1, "local", ""),
                 (2, "build", "F2"),
                 (2, "zsh · ~/src", "F3"),
-                (1, "rohan", "1p"),
+                (1, "rohan", ""),
                 (2, "claude · Fix it", "F4"),
             ]
         );
@@ -2591,7 +2966,7 @@ pub mod tests {
         let mut app = test_app();
         let mut hal = test_hal(blob(board, [""]));
         for (font, size, cell) in [(FontSize::Px10, (64_u16, 31_u16), [5, 10]), (FontSize::Px8, (80, 39), [4, 8])] {
-            app.mode = AppMode::Picker { status: String::new() };
+            app.mode = AppMode::Picker;
             hal.keys.push_back(Key::Char('f'));
             let before = hal.display.strips;
             assert!(block_on(app.step(&mut hal)));

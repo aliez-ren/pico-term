@@ -12,6 +12,7 @@ pub mod herdr;
 pub mod ime;
 pub mod key;
 pub mod page_trim;
+pub mod pages;
 pub mod prediction;
 pub mod protocol;
 pub mod psram;
@@ -21,5 +22,7 @@ mod scrollback;
 #[cfg(feature = "selftest")]
 pub mod selftest;
 pub mod snapshot_stream;
+pub mod splash;
 pub mod tailscale;
+pub mod ui;
 pub mod ws;

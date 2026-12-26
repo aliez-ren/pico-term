@@ -425,6 +425,12 @@ impl Terminal {
         self.mode(ffi::GHOSTTY_MODE_GRAPHEME_CLUSTER)
     }
 
+    /// Whether the program wants the other sequences for cursor keys (DECCKM).
+    #[must_use]
+    pub fn app_cursor_keys(&self) -> bool {
+        self.mode(ffi::GHOSTTY_MODE_CURSOR_KEYS)
+    }
+
     fn mode(&self, mode: u16) -> bool {
         let mut config = ffi::GhosttyTerminalModeConfig { mode, value: false };
         self.get_into(ffi::GHOSTTY_TERMINAL_DATA_MODE, &mut config);

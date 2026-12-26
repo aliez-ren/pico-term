@@ -1,7 +1,7 @@
 //! pico-rex RP2350 (Raspberry Pi Pico 2 W + ClockworkPi PicoCalc) firmware.
 //!
 //! Zero compile-time credentials: Wi-Fi SSID/password and Rex SSH/WS servers are
-//! configured interactively on the PicoCalc (press `W` / `C` on the tree list, or
+//! configured interactively on the PicoCalc (press `S` in the list of panes, or
 //! automatically on first boot) and persisted to `/PICO-REX/CONFIG.JSN` on the SPI0
 //! TF card (with optional OpenSSH Ed25519 key at `/PICO-REX/SSH.KEY`).
 //!
@@ -28,6 +28,7 @@ mod ssh;
 mod tailscale;
 mod ws_client;
 
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
@@ -53,7 +54,7 @@ use static_cell::StaticCell;
 use pico_rex_core::app::{
     AppConfig, DataPoll, HalServerInfo, HistoryPoll, LIVE_DATA_PSRAM_AREA, PicoRexApp, PlatformHal,
 };
-use pico_rex_core::config::{PicoConfig, WifiAp};
+use pico_rex_core::config::{PicoConfig, RexServerProfile, WifiAp};
 use pico_rex_core::ime::{
     BUILTIN_DICT_BYTES, DictSource, PinyinIme, PrdbDict, PsramCachedDict, SliceDictSource, UserDb,
 };
@@ -69,7 +70,8 @@ use crate::net::Dialer;
 use crate::psram::PioPsram;
 use crate::sdcard::{SdCardStorage, SdRimeSource};
 use crate::server_pool::{
-    HistoryItem, MAX_CONCURRENT_SERVERS, RpcReply, ServerPool, WorkerCmd, server_worker_task,
+    HistoryItem, MAX_CONCURRENT_SERVERS, RpcReply, ServerPool, ServerSlot, WorkerCmd,
+    server_worker_task,
 };
 use crate::tailscale::{Tailscale, tailscale_task};
 
@@ -183,30 +185,130 @@ async fn scan_cyw43_aps(control: &mut cyw43::Control<'_>) -> Vec<WifiAp> {
 /// to `PowerSave` (wakes back to `Performance` immediately on any key, data, or RPC).
 const WIFI_IDLE_POWERSAVE_SECS: u64 = 45;
 
-/// Hardware peripherals shared between offline config pages and online multi-server Rex sessions.
-struct HwCtx<'a> {
-    display: &'a mut PicoCalcDisplay,
-    psram: &'a mut SharedPsram,
-    sd: Option<&'a Rc<RefCell<SdCardStorage>>>,
-    wifi_ctrl: &'a mut cyw43::Control<'static>,
-    cfg: &'a mut PicoConfig,
-    net_status: &'a mut String,
+/// Without a key for this long, the network that could not be joined is tried again.
+const WIFI_RETRY: Duration = Duration::from_secs(20);
+
+/// Servers connect one after another, as that takes most of the processor, but do not wait longer
+/// than this for one that does not answer.
+const CONNECT_STAGGER: Duration = Duration::from_secs(4);
+
+/// What the Wi-Fi page without a network and the app with its servers both use.
+struct HwCtx {
+    display: PicoCalcDisplay,
+    psram: SharedPsram,
+    sd: Option<Rc<RefCell<SdCardStorage>>>,
+    wifi_ctrl: cyw43::Control<'static>,
+    cfg: PicoConfig,
+    /// Empty while there is none.
+    joined_ssid: String,
     tailscale: &'static Tailscale,
-    wifi_reconnect_requested: bool,
-    server_reconnect_requested: bool,
     last_activity: Instant,
     wifi_power_save: bool,
 }
 
-impl HwCtx<'_> {
+impl HwCtx {
     fn save_config(&mut self, cfg: &PicoConfig) -> bool {
-        *self.cfg = cfg.clone();
+        self.cfg = cfg.clone();
+        keyboard::set_lights(cfg.screen_light, cfg.key_light);
         self.tailscale.configure(cfg);
-        self.sd.is_some_and(|sd| sd.borrow_mut().save_config(cfg))
+        self.sd.as_ref().is_some_and(|sd| sd.borrow_mut().save_config(cfg))
+    }
+
+    fn save_userdb(&self, bytes: &[u8]) -> bool {
+        self.sd.as_ref().is_some_and(|sd| sd.borrow_mut().save_userdb(bytes))
     }
 
     fn load_ssh_key(&self) -> String {
-        self.sd.map_or_default(|sd| sd.borrow_mut().load_ssh_key())
+        self.sd.as_ref().map_or_default(|sd| sd.borrow_mut().load_ssh_key())
+    }
+
+    fn joined_wifi(&self) -> Option<String> {
+        (!self.joined_ssid.is_empty()).then(|| self.joined_ssid.clone())
+    }
+
+    fn about(&self) -> Vec<(&'static str, String)> {
+        let psram_mb = self.psram.capacity() / (1024 * 1024);
+        alloc::vec![
+            ("Version", String::from(env!("CARGO_PKG_VERSION"))),
+            ("TF card", String::from(if self.sd.is_some() { "yes" } else { "none: settings are lost" })),
+            ("PSRAM", format!("{psram_mb} MB")),
+        ]
+    }
+
+    async fn scan_wifi(&mut self) -> Vec<WifiAp> {
+        self.mark_active().await;
+        scan_cyw43_aps(&mut self.wifi_ctrl).await
+    }
+
+    /// Leaves the network that we are in, and joins the one in `cfg`. Otherwise returns why that
+    /// failed, and whether it may work later.
+    async fn join_wifi(
+        &mut self,
+        stack: Stack<'static>,
+        app: &mut PicoRexApp<FirmwareDictSource>,
+    ) -> Result<(), (String, bool)> {
+        self.wifi_ctrl
+            .set_power_management(cyw43::PowerManagementMode::Performance)
+            .await;
+        self.wifi_power_save = false;
+        if !self.joined_ssid.is_empty() {
+            let _ = with_timeout(Duration::from_secs(3), self.wifi_ctrl.leave()).await;
+            self.joined_ssid.clear();
+        }
+        let ssid = self.cfg.wifi_ssid.clone();
+        app.draw_splash(&mut self.display, &format!("Joining {ssid}…"));
+        app.draw_status_bar(&mut self.display, "", "");
+
+        let mut join_opts = if self.cfg.wifi_pass.is_empty() {
+            cyw43::JoinOptions::new_open()
+        } else {
+            cyw43::JoinOptions::new(self.cfg.wifi_pass.as_bytes())
+        };
+        let mut problem = None;
+        for attempt in 0..2 {
+            if attempt > 0 {
+                app.draw_status_bar(&mut self.display, "Trying once more…", "");
+            }
+            let join = self.wifi_ctrl.join(&ssid, join_opts.clone());
+            problem = match with_timeout(Duration::from_secs(12), join).await {
+                Ok(Ok(())) => None,
+                Ok(Err(cyw43::JoinError::NetworkNotFound)) => {
+                    Some((format!("{ssid} is not in reach"), true))
+                }
+                Ok(Err(cyw43::JoinError::AuthenticationFailure)) => {
+                    if join_opts.auth == cyw43::JoinAuth::Wpa2Wpa3 {
+                        join_opts.auth = cyw43::JoinAuth::Wpa2;
+                    }
+                    Some((format!("{ssid} did not take the password"), false))
+                }
+                Ok(Err(cyw43::JoinError::JoinFailure(_))) => {
+                    Some((format!("{ssid} did not let us in"), true))
+                }
+                Err(_) => {
+                    let _ = with_timeout(Duration::from_secs(2), self.wifi_ctrl.leave()).await;
+                    Some((format!("{ssid} did not answer"), true))
+                }
+            };
+            if problem.is_none() {
+                break;
+            }
+            Timer::after(Duration::from_millis(300)).await;
+        }
+        if let Some(problem) = problem {
+            return Err(problem);
+        }
+
+        app.draw_status_bar(&mut self.display, "Getting an address…", "");
+        if with_timeout(Duration::from_secs(12), stack.wait_config_up()).await.is_err() {
+            let _ = with_timeout(Duration::from_secs(2), self.wifi_ctrl.leave()).await;
+            return Err((format!("{ssid} gave us no address"), true));
+        }
+        self.joined_ssid = ssid;
+        // Only a network that works is worth keeping.
+        let mut cfg = self.cfg.clone();
+        cfg.remember_wifi();
+        self.save_config(&cfg);
+        Ok(())
     }
 
     async fn poll_key(&mut self) -> Option<Key> {
@@ -242,22 +344,22 @@ impl HwCtx<'_> {
     }
 }
 
-/// Offline HAL used when Wi-Fi is not configured yet or no server could connect on boot.
-struct OfflineConfigHal<'a, 'b> {
-    hw: &'a mut HwCtx<'b>,
+/// HAL for the Wi-Fi page, while there is no network.
+struct OfflineConfigHal<'a> {
+    hw: &'a mut HwCtx,
 }
 
 #[expect(clippy::unused_async_trait_impl, reason = "the trait is async for those that do wait")]
-impl PlatformHal for OfflineConfigHal<'_, '_> {
+impl PlatformHal for OfflineConfigHal<'_> {
     type Display = PicoCalcDisplay;
     type Psram = SharedPsram;
 
     fn display_mut(&mut self) -> &mut Self::Display {
-        self.hw.display
+        &mut self.hw.display
     }
 
     fn psram_mut(&mut self) -> &mut Self::Psram {
-        self.hw.psram
+        &mut self.hw.psram
     }
 
     fn servers(&self) -> Vec<HalServerInfo> {
@@ -312,9 +414,7 @@ impl PlatformHal for OfflineConfigHal<'_, '_> {
     }
 
     fn save_userdb(&mut self, bytes: &[u8]) -> bool {
-        self.hw
-            .sd
-            .is_some_and(|sd| sd.borrow_mut().save_userdb(bytes))
+        self.hw.save_userdb(bytes)
     }
 
     fn load_config(&mut self) -> PicoConfig {
@@ -325,47 +425,12 @@ impl PlatformHal for OfflineConfigHal<'_, '_> {
         self.hw.save_config(cfg)
     }
 
-    fn net_status_label(&self) -> String {
-        self.hw.net_status.clone()
-    }
-
-    fn storage_tag(&self) -> &'static str {
-        if self.hw.sd.is_some() { "SD" } else { "RAM" }
-    }
-
     async fn scan_wifi(&mut self) -> Vec<WifiAp> {
-        self.hw.mark_active().await;
-        scan_cyw43_aps(self.hw.wifi_ctrl).await
+        self.hw.scan_wifi().await
     }
 
-    async fn apply_wifi_config(&mut self, cfg: &PicoConfig) -> Result<bool, String> {
-        if !cfg.has_wifi() {
-            return Err(String::from("Wi-Fi SSID cannot be empty"));
-        }
-        *self.hw.cfg = cfg.clone();
-        self.hw.wifi_reconnect_requested = true;
-        Ok(true)
-    }
-
-    async fn apply_server_config(&mut self, cfg: &PicoConfig) -> Result<bool, String> {
-        if !cfg.has_rex_target() {
-            return Err(String::from("Host cannot be empty"));
-        }
-        *self.hw.cfg = cfg.clone();
-        self.hw.server_reconnect_requested = true;
-        Ok(true)
-    }
-
-    fn tailscale_revision(&self) -> u32 {
-        self.hw.tailscale.revision()
-    }
-
-    fn tailscale_view(&self) -> TailscaleView {
-        self.hw.tailscale.view()
-    }
-
-    fn tailscale_request(&mut self, request: TailscaleRequest) {
-        self.hw.tailscale.request(request);
+    fn join_wifi(&mut self, cfg: &PicoConfig) {
+        self.hw.cfg = cfg.clone();
     }
 }
 
@@ -383,8 +448,11 @@ struct HistoryDownload {
 }
 
 /// Multi-server RP2350 Embassy HAL routing `PicoRexApp` across up to 5 live worker slots.
-struct MultiServerHal<'a, 'b> {
-    hw: &'a mut HwCtx<'b>,
+struct MultiServerHal<'a> {
+    hw: &'a mut HwCtx,
+    /// Ids of the servers to connect once those before them are done.
+    to_connect: VecDeque<String>,
+    last_connect: Instant,
     stack: Stack<'static>,
     pool: &'static ServerPool,
     active_data_slot: Option<usize>,
@@ -396,7 +464,34 @@ struct MultiServerHal<'a, 'b> {
     link_down_since: Option<Instant>,
 }
 
-impl MultiServerHal<'_, '_> {
+impl MultiServerHal<'_> {
+    fn connect_next(&mut self) {
+        if self.to_connect.is_empty() {
+            return;
+        }
+        let is_in = |slot: &ServerSlot, state| slot.status.borrow().conn_state == state;
+        let busy = self.pool.slots.iter().any(|slot| is_in(slot, ServerConnState::Connecting));
+        if busy && self.last_connect.elapsed() < CONNECT_STAGGER {
+            return;
+        }
+        let Some(id) = self.to_connect.pop_front() else {
+            return;
+        };
+        // The user may have connected it meanwhile, or taken all the places.
+        let is_free = self.pool.find_slot_by_id(&id).is_none()
+            && self.pool.slots.iter().any(|slot| is_in(slot, ServerConnState::Disconnected));
+        let profile = self.hw.cfg.servers.iter().find(|p| p.is_valid() && p.server_id() == id);
+        if let (true, Some(profile)) = (is_free, profile.cloned()) {
+            self.start_connect(profile);
+        }
+    }
+
+    fn start_connect(&mut self, profile: RexServerProfile) {
+        let ssh_key = self.hw.load_ssh_key();
+        self.pool.start_connect(profile, ssh_key, self.hw.sd.is_some());
+        self.last_connect = Instant::now();
+    }
+
     fn sync_pool_with_config(&self, cfg: &PicoConfig) {
         // Disconnect any slot whose profile was removed from `cfg.servers`, and update aliases in-place.
         for idx in 0..MAX_CONCURRENT_SERVERS {
@@ -452,7 +547,7 @@ impl MultiServerHal<'_, '_> {
                 match self.active_data_slot {
                     Some(data_idx)
                         if !self.live_queue_closed
-                            && self.live_queue.free(self.hw.psram) >= LIVE_QUEUE_MIN_FREE =>
+                            && self.live_queue.free(&self.hw.psram) >= LIVE_QUEUE_MIN_FREE =>
                     {
                         self.pool.slots[data_idx].data_ch.receive().await
                     }
@@ -463,7 +558,7 @@ impl MultiServerHal<'_, '_> {
             match select3(done.as_mut(), output, history).await {
                 Either3::First(res) => return res,
                 Either3::Second(DataPoll::Chunk(bytes)) => {
-                    self.live_queue.push(self.hw.psram, &bytes);
+                    self.live_queue.push(&mut self.hw.psram, &bytes);
                 }
                 Either3::Second(DataPoll::Closed) => self.live_queue_closed = true,
                 Either3::Second(DataPoll::None | DataPoll::Lost) => {}
@@ -503,7 +598,7 @@ impl MultiServerHal<'_, '_> {
             // The new snapshot will have what this leads to.
             self.live_queue.clear();
         }
-        if let Some(chunk) = self.live_queue.pop(self.hw.psram, 2048) {
+        if let Some(chunk) = self.live_queue.pop(&mut self.hw.psram, 2048) {
             self.hw.last_activity = Instant::now();
             return Ok(DataPoll::Chunk(chunk));
         }
@@ -548,16 +643,16 @@ impl MultiServerHal<'_, '_> {
 }
 
 #[expect(clippy::unused_async_trait_impl, reason = "the trait is async for those that do wait")]
-impl PlatformHal for MultiServerHal<'_, '_> {
+impl PlatformHal for MultiServerHal<'_> {
     type Display = PicoCalcDisplay;
     type Psram = SharedPsram;
 
     fn display_mut(&mut self) -> &mut Self::Display {
-        self.hw.display
+        &mut self.hw.display
     }
 
     fn psram_mut(&mut self) -> &mut Self::Psram {
-        self.hw.psram
+        &mut self.hw.psram
     }
 
     fn servers(&self) -> Vec<HalServerInfo> {
@@ -586,6 +681,7 @@ impl PlatformHal for MultiServerHal<'_, '_> {
     }
 
     async fn poll_key(&mut self) -> Option<Key> {
+        self.connect_next();
         self.hw.poll_key().await
     }
 
@@ -762,21 +858,17 @@ impl PlatformHal for MultiServerHal<'_, '_> {
     async fn connect_server(&mut self, config_idx: usize) -> Result<(), String> {
         self.hw.mark_active().await;
         let Some(prof) = self.hw.cfg.servers.get(config_idx).cloned() else {
-            return Err(String::from("Invalid server index"));
+            return Err(String::from("This server is gone"));
         };
         if !prof.is_valid() {
-            return Err(String::from("Host cannot be empty"));
+            return Err(String::from("This server has no address"));
         }
-        let ssh_key = self.hw.load_ssh_key();
-        self.pool
-            .start_connect(prof, ssh_key, self.hw.sd.is_some());
+        self.start_connect(prof);
         Ok(())
     }
 
     fn save_userdb(&mut self, bytes: &[u8]) -> bool {
-        self.hw
-            .sd
-            .is_some_and(|sd| sd.borrow_mut().save_userdb(bytes))
+        self.hw.save_userdb(bytes)
     }
 
     fn load_config(&mut self) -> PicoConfig {
@@ -788,17 +880,24 @@ impl PlatformHal for MultiServerHal<'_, '_> {
         self.hw.save_config(cfg)
     }
 
-    fn net_status_label(&self) -> String {
-        self.hw.net_status.clone()
+    fn joined_wifi(&self) -> Option<String> {
+        self.hw.joined_wifi()
     }
 
-    fn storage_tag(&self) -> &'static str {
-        if self.hw.sd.is_some() { "SD" } else { "RAM" }
+    fn about(&self) -> Vec<(&'static str, String)> {
+        let mut about = self.hw.about();
+        if let Some(net) = self.stack.config_v4() {
+            about.insert(0, ("Address", format!("{}", net.address.address())));
+        }
+        about
+    }
+
+    fn set_lights(&mut self, screen: u8, keys: u8) {
+        keyboard::set_lights(screen, keys);
     }
 
     async fn scan_wifi(&mut self) -> Vec<WifiAp> {
-        self.hw.mark_active().await;
-        scan_cyw43_aps(self.hw.wifi_ctrl).await
+        self.hw.scan_wifi().await
     }
 
     fn is_network_lost(&mut self) -> bool {
@@ -809,32 +908,15 @@ impl PlatformHal for MultiServerHal<'_, '_> {
         let now = Instant::now();
         let since = *self.link_down_since.get_or_insert(now);
         if now.saturating_duration_since(since) >= Duration::from_secs(2) {
-            self.hw.wifi_reconnect_requested = true;
+            self.hw.joined_ssid.clear();
             return true;
         }
         false
     }
 
-    async fn apply_wifi_config(&mut self, cfg: &PicoConfig) -> Result<bool, String> {
-        if !cfg.has_wifi() {
-            return Err(String::from("Wi-Fi SSID cannot be empty"));
-        }
-        *self.hw.cfg = cfg.clone();
-        self.hw.wifi_reconnect_requested = true;
-        Ok(true)
-    }
-
-    async fn apply_server_config(&mut self, cfg: &PicoConfig) -> Result<bool, String> {
-        let Some(prof) = cfg.active_profile().cloned() else {
-            return Err(String::from("Host cannot be empty"));
-        };
-        *self.hw.cfg = cfg.clone();
-        self.sync_pool_with_config(cfg);
-        let ssh_key = self.hw.load_ssh_key();
-        self.pool
-            .start_connect(prof, ssh_key, self.hw.sd.is_some());
-        // Handled live in the multi-server pool without tearing down other servers!
-        Ok(false)
+    fn join_wifi(&mut self, cfg: &PicoConfig) {
+        self.hw.cfg = cfg.clone();
+        self.hw.joined_ssid.clear();
     }
 
     fn tailscale_revision(&self) -> u32 {
@@ -850,30 +932,22 @@ impl PlatformHal for MultiServerHal<'_, '_> {
     }
 }
 
-/// Runs the shared `PicoRexApp` Wi-Fi configuration page (`W`) offline until saved.
-async fn run_offline_wifi_config(
+/// Runs the Wi-Fi page until there is a network to join, or it is time to try the last one again.
+async fn run_wifi_page(
     app: &mut PicoRexApp<FirmwareDictSource>,
-    hw: &mut HwCtx<'_>,
-    msg: &str,
+    hw: &mut HwCtx,
+    message: &str,
+    retry: bool,
 ) {
-    hw.wifi_reconnect_requested = false;
-    hw.server_reconnect_requested = false;
+    let opened = Instant::now();
     let mut hal = OfflineConfigHal { hw };
-    app.init_wifi_config(&mut hal, msg, true);
-    while app.step(&mut hal).await {}
-}
-
-/// Runs the shared `PicoRexApp` Rex Server configuration page (`C`) offline until saved.
-async fn run_offline_server_config(
-    app: &mut PicoRexApp<FirmwareDictSource>,
-    hw: &mut HwCtx<'_>,
-    msg: &str,
-) {
-    hw.wifi_reconnect_requested = false;
-    hw.server_reconnect_requested = false;
-    let mut hal = OfflineConfigHal { hw };
-    app.init_server_config(&mut hal, msg, true);
-    while app.step(&mut hal).await {}
+    let wrong_password = !retry && hal.hw.cfg.has_wifi();
+    app.init_wifi_config(&mut hal, message, wrong_password);
+    while app.step(&mut hal).await {
+        if retry && hal.hw.last_activity.max(opened).elapsed() >= WIFI_RETRY {
+            break;
+        }
+    }
 }
 
 /// Draws the initial hardware boot splash using a temporary `StripRenderer` in its own
@@ -882,8 +956,8 @@ async fn run_offline_server_config(
 #[inline(never)]
 fn draw_boot_splash(display: &mut PicoCalcDisplay) {
     let mut boot_renderer = StripRenderer::new();
-    boot_renderer.draw_status_screen(display, "PICO-REX (RP2350)", "Booting hardware...");
-    boot_renderer.draw_status_bar(display, "Init I2C + PSRAM + SD...", "Core1 SPI");
+    boot_renderer.draw_splash(display, "Starting…");
+    boot_renderer.draw_status_bar(display, "", "");
 }
 
 /// Shows why the last run ended, if it crashed, until a key is pressed.
@@ -942,7 +1016,7 @@ fn init_ime_and_app(
     sd_storage: Option<&Rc<RefCell<SdCardStorage>>>,
     psram: &SharedPsram,
     cfg: &PicoConfig,
-) -> (&'static mut PicoRexApp<FirmwareDictSource>, &'static str) {
+) -> &'static mut PicoRexApp<FirmwareDictSource> {
     use core::sync::atomic::{AtomicBool, Ordering};
     static APP_TAKEN: AtomicBool = AtomicBool::new(false);
     static mut APP_SLOT: MaybeUninit<PicoRexApp<FirmwareDictSource>> = MaybeUninit::uninit();
@@ -976,12 +1050,10 @@ fn init_ime_and_app(
         PinyinIme::new(dict, userdb, "ROM")
     };
 
-    let dict_tag = ime.dict_tag();
     let mut app = PicoRexApp::new(ime, AppConfig::rp2350());
     app.set_theme(cfg.theme);
     app.set_font(cfg.font);
-    let app_ref = unsafe { (&mut *core::ptr::addr_of_mut!(APP_SLOT)).write(app) };
-    (app_ref, dict_tag)
+    unsafe { (&mut *core::ptr::addr_of_mut!(APP_SLOT)).write(app) }
 }
 
 #[embassy_executor::main(executor = "embassy_rp::executor::Executor", entry = "cortex_m_rt::entry")]
@@ -1012,8 +1084,7 @@ async fn main(spawner: Spawner) {
     // 3. Initialize PicoCalc 8 MB PIO1 PSRAM (APS6404L)
     let pio1 = Pio::new(p.PIO1, Irqs);
     let psram_raw = PioPsram::init(pio1, p.PIN_21, p.PIN_2, p.PIN_3, p.PIN_20);
-    let psram_mb = psram_raw.capacity() / (1024 * 1024);
-    let mut psram = SharedPsram(Rc::new(RefCell::new(psram_raw)));
+    let psram = SharedPsram(Rc::new(RefCell::new(psram_raw)));
 
     // 3b. Mount optional SPI0 TF card (GP16-GP19, GP22) + load runtime config & IME
     let sd_storage = SdCardStorage::try_mount(
@@ -1021,18 +1092,15 @@ async fn main(spawner: Spawner) {
     )
     .map(|s| Rc::new(RefCell::new(s)));
 
-    let mut cfg = sd_storage
+    let cfg = sd_storage
         .as_ref()
         .map_or_default(|sd| sd.borrow_mut().load_config());
 
-    let (app, dict_tag) = init_ime_and_app(sd_storage.as_ref(), &psram, &cfg);
-
-    app.draw_status_screen(
-        &mut display,
-        &format!("PICO-REX  PSRAM {psram_mb}MB  IME:{dict_tag}"),
-        "Starting CYW43439 Wi-Fi...",
-    );
-    app.draw_status_bar(&mut display, "Initializing Wi-Fi...", "CYW43439");
+    keyboard::set_lights(cfg.screen_light, cfg.key_light);
+    let app = init_ime_and_app(sd_storage.as_ref(), &psram, &cfg);
+    // In the colors and the font of the user from here on.
+    app.draw_splash(&mut display, "Starting Wi-Fi…");
+    app.draw_status_bar(&mut display, "", "");
 
     // 4. Initialize CYW43439 Wi-Fi on PIO0
     let fw = aligned_bytes!("../../poc/cyw43-firmware/43439A0.bin");
@@ -1085,278 +1153,45 @@ async fn main(spawner: Spawner) {
     }
     spawner.spawn(keyboard::kbd_task(kbd).unwrap());
 
-    let mut joined_ssid = String::new();
-    let mut net_status = String::from("Not connected");
+    let mut hw = HwCtx {
+        display,
+        psram,
+        sd: sd_storage,
+        wifi_ctrl: control,
+        cfg,
+        joined_ssid: String::new(),
+        tailscale,
+        last_activity: Instant::now(),
+        wifi_power_save: false,
+    };
 
-    // Outer runtime Wi-Fi (`W`) + Multi-Server Rex (`C`) loop
+    // Each round is one network: joining it, then the app with all its servers.
     loop {
-        // 1. Ensure Wi-Fi SSID is configured
-        if !cfg.has_wifi() {
+        if !hw.cfg.has_wifi() {
+            run_wifi_page(app, &mut hw, "Choose the network to join", false).await;
+            continue;
+        }
+        if hw.joined_ssid != hw.cfg.wifi_ssid || !stack.is_config_up() {
             pool.disconnect_all();
-            let mut hw = HwCtx {
-                display: &mut display,
-                psram: &mut psram,
-                sd: sd_storage.as_ref(),
-                wifi_ctrl: &mut control,
-                cfg: &mut cfg,
-                net_status: &mut net_status,
-                tailscale,
-                wifi_reconnect_requested: false,
-                server_reconnect_requested: false,
-                last_activity: Instant::now(),
-                wifi_power_save: false,
-            };
-            run_offline_wifi_config(app, &mut hw, "Select Scan or enter Wi-Fi").await;
-            continue;
-        }
-
-        // 2. Join (or switch) Wi-Fi network if not yet joined to `cfg.wifi_ssid`
-        if joined_ssid != cfg.wifi_ssid || !stack.is_config_up() {
-            pool.disconnect_all();
-            if !joined_ssid.is_empty() {
-                control
-                    .set_power_management(cyw43::PowerManagementMode::Performance)
-                    .await;
-                let _ = with_timeout(Duration::from_secs(3), control.leave()).await;
-                joined_ssid.clear();
-            }
-            app.draw_status_screen(
-                &mut display,
-                "PICO-REX  WIFI",
-                &format!("Joining {}...", cfg.wifi_ssid),
-            );
-            app.draw_status_bar(&mut display, &cfg.wifi_ssid, "Joining 1/2...");
-
-            let mut join_opts = if cfg.wifi_pass.is_empty() {
-                cyw43::JoinOptions::new_open()
-            } else {
-                cyw43::JoinOptions::new(cfg.wifi_pass.as_bytes())
-            };
-
-            let mut joined = false;
-            let mut join_timed_out = false;
-            let mut retry_tag: &str = "";
-            for attempt in 0..2 {
-                if attempt > 0 {
-                    let msg = if retry_tag.is_empty() {
-                        String::from("Joining 2/2...")
-                    } else {
-                        format!("Joining 2/2 ({retry_tag})...")
-                    };
-                    app.draw_status_bar(&mut display, &cfg.wifi_ssid, &msg);
-                }
-                match with_timeout(
-                    Duration::from_secs(12),
-                    control.join(&cfg.wifi_ssid, join_opts.clone()),
-                )
-                .await
-                {
-                    Ok(Ok(())) => {
-                        joined = true;
-                        break;
-                    }
-                    Ok(Err(err)) => {
-                        join_timed_out = false;
-                        retry_tag = match err {
-                            cyw43::JoinError::NetworkNotFound => "NF",
-                            cyw43::JoinError::AuthenticationFailure => "Auth",
-                            cyw43::JoinError::JoinFailure(_) => "Fail",
-                        };
-                        if matches!(err, cyw43::JoinError::AuthenticationFailure)
-                            && join_opts.auth == cyw43::JoinAuth::Wpa2Wpa3
-                        {
-                            join_opts.auth = cyw43::JoinAuth::Wpa2;
-                        }
-                    }
-                    Err(_) => {
-                        join_timed_out = true;
-                        retry_tag = "Tmo";
-                        let _ = with_timeout(Duration::from_secs(2), control.leave()).await;
-                    }
-                }
-                Timer::after(Duration::from_millis(300)).await;
-            }
-            if !joined {
-                let (status, err_msg) = if join_timed_out {
-                    ("Wi-Fi join timeout", "Wi-Fi join timeout! Check 2.4GHz/signal")
-                } else {
-                    ("Wi-Fi join failed", "Wi-Fi join failed! Check SSID/Pass")
-                };
-                net_status = String::from(status);
-                let mut hw = HwCtx {
-                    display: &mut display,
-                    psram: &mut psram,
-                    sd: sd_storage.as_ref(),
-                    wifi_ctrl: &mut control,
-                    cfg: &mut cfg,
-                    net_status: &mut net_status,
-                    tailscale,
-                    wifi_reconnect_requested: false,
-                    server_reconnect_requested: false,
-                    last_activity: Instant::now(),
-                    wifi_power_save: false,
-                };
-                run_offline_wifi_config(app, &mut hw, err_msg).await;
+            if let Err((problem, retry)) = hw.join_wifi(stack, app).await {
+                run_wifi_page(app, &mut hw, &problem, retry).await;
                 continue;
             }
-            joined_ssid = cfg.wifi_ssid.clone();
-
-            app.draw_status_bar(&mut display, "Waiting DHCP IPv4...", &cfg.wifi_ssid);
-            if with_timeout(Duration::from_secs(12), stack.wait_config_up())
-                .await
-                .is_err()
-            {
-                let _ = with_timeout(Duration::from_secs(2), control.leave()).await;
-                joined_ssid.clear();
-                net_status = String::from("DHCP timeout");
-                let mut hw = HwCtx {
-                    display: &mut display,
-                    psram: &mut psram,
-                    sd: sd_storage.as_ref(),
-                    wifi_ctrl: &mut control,
-                    cfg: &mut cfg,
-                    net_status: &mut net_status,
-                    tailscale,
-                    wifi_reconnect_requested: false,
-                    server_reconnect_requested: false,
-                    last_activity: Instant::now(),
-                    wifi_power_save: false,
-                };
-                run_offline_wifi_config(app, &mut hw, "DHCP timeout! Check router/2.4GHz")
-                    .await;
-                continue;
-            }
-
-            // Persist verified Wi-Fi credentials to TF card immediately after DHCP succeeds.
-            if let Some(sd) = sd_storage.as_ref() {
-                let _ = sd.borrow_mut().save_config(&cfg);
-            }
         }
 
-        let ip_str = stack.config_v4().map_or_else(
-            || String::from("0.0.0.0"),
-            |c| format!("{}", c.address.address()),
-        );
-        net_status = format!("{} ({})", cfg.wifi_ssid, ip_str);
-
-        // 3. Ensure at least one Rex server profile is configured
-        let Some(primary_profile) = cfg.active_profile().cloned() else {
-            let mut hw = HwCtx {
-                display: &mut display,
-                psram: &mut psram,
-                sd: sd_storage.as_ref(),
-                wifi_ctrl: &mut control,
-                cfg: &mut cfg,
-                net_status: &mut net_status,
-                tailscale,
-                wifi_reconnect_requested: false,
-                server_reconnect_requested: false,
-                last_activity: Instant::now(),
-                wifi_power_save: false,
-            };
-            run_offline_server_config(app, &mut hw, "Add a Rex Server to connect").await;
-            if hw.wifi_reconnect_requested {
-                joined_ssid.clear();
-            }
-            continue;
-        };
-
-        // 4. Connect primary server first (full CPU for fast SSH KEX), then launch other saved
-        //    servers (up to MAX_CONCURRENT_SERVERS = 3) in the background as soon as it connects.
-        let primary_label = primary_profile.tree_label();
-        let through_tailscale = cfg.tailscale && primary_profile.tailscale_address().is_some();
-        let primary_sid = primary_profile.server_id();
-        let ssh_key = sd_storage
-            .as_ref()
-            .map_or_default(|sd| sd.borrow_mut().load_ssh_key());
-        let sd_mounted = sd_storage.is_some();
-
-        app.draw_status_screen(
-            &mut display,
-            &format!("PICO-REX  {ip_str}"),
-            &format!("Connecting {primary_label}..."),
-        );
-        app.draw_status_bar(&mut display, &primary_label, "SSH/WS Handshake...");
-
-        let primary_slot = pool.start_connect(primary_profile, ssh_key.clone(), sd_mounted);
-        // Tailscale has to start first.
-        let wait = if through_tailscale { 60 } else { 25 };
-        let wait_deadline = Instant::now() + Duration::from_secs(wait);
-        let mut primary_err: Option<String> = None;
-
-        loop {
-            let st = pool.slots[primary_slot].snapshot();
-            match st.conn_state {
-                ServerConnState::Connected => break,
-                ServerConnState::Error(msg) => {
-                    primary_err = Some(msg);
-                    break;
-                }
-                ServerConnState::Disconnected => {
-                    primary_err = Some(String::from("Server disconnected before ready"));
-                    break;
-                }
-                ServerConnState::Connecting => {
-                    if Instant::now() >= wait_deadline {
-                        primary_err = Some(String::from("Connect timeout"));
-                        pool.disconnect_slot(primary_slot);
-                        break;
-                    }
-                    Timer::after(Duration::from_millis(30)).await;
-                }
-            }
+        // The one used last comes first.
+        let servers = || hw.cfg.servers.iter().filter(|p| p.is_valid());
+        let mut to_connect: VecDeque<String> = servers().map(RexServerProfile::server_id).collect();
+        if let Some(first) = hw.cfg.active_profile().map(RexServerProfile::server_id) {
+            to_connect.retain(|id| *id != first);
+            to_connect.push_front(first);
         }
+        to_connect.truncate(MAX_CONCURRENT_SERVERS);
 
-        if let Some(err_msg) = primary_err {
-            let mut hw = HwCtx {
-                display: &mut display,
-                psram: &mut psram,
-                sd: sd_storage.as_ref(),
-                wifi_ctrl: &mut control,
-                cfg: &mut cfg,
-                net_status: &mut net_status,
-                tailscale,
-                wifi_reconnect_requested: false,
-                server_reconnect_requested: false,
-                last_activity: Instant::now(),
-                wifi_power_save: false,
-            };
-            run_offline_server_config(app, &mut hw, &err_msg).await;
-            if hw.wifi_reconnect_requested {
-                joined_ssid.clear();
-            }
-            continue;
-        }
-
-        // Kick off background connections for remaining saved servers (up to MAX_CONCURRENT_SERVERS).
-        let mut started = 1usize;
-        for prof in &cfg.servers {
-            if started >= MAX_CONCURRENT_SERVERS {
-                break;
-            }
-            if !prof.is_valid() || prof.server_id() == primary_sid {
-                continue;
-            }
-            pool.start_connect(prof.clone(), ssh_key.clone(), sd_mounted);
-            started += 1;
-        }
-
-        // 5. Run the unified multi-server `PicoRexApp` session loop.
-        let mut hw = HwCtx {
-            display: &mut display,
-            psram: &mut psram,
-            sd: sd_storage.as_ref(),
-            wifi_ctrl: &mut control,
-            cfg: &mut cfg,
-            net_status: &mut net_status,
-            tailscale,
-            wifi_reconnect_requested: false,
-            server_reconnect_requested: false,
-            last_activity: Instant::now(),
-            wifi_power_save: false,
-        };
         let mut hal = MultiServerHal {
             hw: &mut hw,
+            to_connect,
+            last_connect: Instant::now(),
             stack,
             pool,
             active_data_slot: None,
@@ -1365,24 +1200,14 @@ async fn main(spawner: Spawner) {
             history: HistoryDownload::default(),
             link_down_since: None,
         };
-
-        if app.init(&mut hal).await.is_ok() {
-            while app.step(&mut hal).await {}
-            app.shutdown(&mut hal).await;
-        } else {
-            run_offline_server_config(app, &mut hw, "Rex session bootstrap failed").await;
-        }
-
-        if hw.wifi_reconnect_requested {
+        app.init(&mut hal);
+        while app.step(&mut hal).await {}
+        if hal.link_down_since.is_some() {
+            // Nobody answers any more, so do not wait for that.
             pool.disconnect_all();
-            Timer::after(Duration::from_millis(100)).await;
-            joined_ssid.clear();
-            continue;
         }
-        if hw.server_reconnect_requested {
-            continue;
-        }
-
-        Timer::after(Duration::from_secs(1)).await;
+        app.shutdown(&mut hal).await;
+        pool.disconnect_all();
+        Timer::after(Duration::from_millis(100)).await;
     }
 }

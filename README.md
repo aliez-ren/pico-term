@@ -10,7 +10,7 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
   - Streaming `GHOSTSNP\x01\x00` snapshot assembler
   - Minimal RFC 6455 WebSocket client framing (`ws.rs`)
   - One interface (`backend.rs`) to two kinds of server: Rex (`rex.rs`) and herdr-core (`herdr.rs`)
-  - 320×320 zero-framebuffer RGB565 strip renderer on a strict half-width / full-width grid, with the monospaced [Fusion Pixel Font](https://github.com/TakWolf/fusion-pixel-font) in two sizes (`F` on the picker screen switches):
+  - 320×320 zero-framebuffer RGB565 strip renderer on a strict half-width / full-width grid, with the monospaced [Fusion Pixel Font](https://github.com/TakWolf/fusion-pixel-font) in two sizes (`F` in the list of panes switches):
     - **8 px**, the default: 28,348 characters, `4×8` cells, `8×8` CJK, **`80×39`** terminal
     - **10 px**: 25,142 characters, `5×10` cells, `10×10` CJK, **`64×31`** terminal
     - Both are built into the firmware (576 KB, made by `scripts/build-fonts.py`). The font has box drawing, blocks, arrows and other symbols only two cells wide, but programs give them one in a terminal: there they are drawn in full if a blank follows, and otherwise `font.rs` has its own for one cell, or a box if there is none. It also draws what the font lacks, such as Powerline and Nerd Font icons
@@ -52,15 +52,43 @@ nix develop   # the first time, this also builds libghostty-vt for the RP2350
 ```
 
 - **TF card**: `poc/sd.img`, created on the first run with Wi-Fi configured and, if you built it, the full Rime dictionary. It keeps your settings between runs; `--new-card` starts over.
-- **Network**: the emulated PicoCalc reaches this computer's `127.0.0.1` at **`10.0.2.2`**, and other machines at their usual addresses. To use Rex on this Mac, turn on *System Settings → General → Sharing → Remote Login*, then add a server (`C`) with host `10.0.2.2`.
+- **Network**: the emulated PicoCalc reaches this computer's `127.0.0.1` at **`10.0.2.2`**, and other machines at their usual addresses. To use Rex on this Mac, turn on *System Settings → General → Sharing → Remote Login*, then add a server (`C`, then `N`) with the address `10.0.2.2`.
 - **Changing the emulator**: see [Changing the patches](#7-changing-the-patches).
 - **What it does not show**: radio range and interference, real SD card and Wi-Fi timing, and power problems still need the device.
 
-Controls:
-- **Picker screen (`Server -> Session -> Tab -> Split -> Pane`)**: `↑` / `↓` select row, `←` / `→` collapse/expand tree, `Enter` open pane / switch saved server / toggle fold, **`W`** open Wi-Fi config, **`C`** open Rex server config (with alias & saved server list), **`F2–F10`** jump directly to pane, `N` create new shell, `R` refresh tree, `T` switch between the dark and light theme, **`F`** switch between the 8 px and 10 px font
-- **Wi-Fi config screen (`W`)**: `↑` / `↓` navigate SSID/Pass, `[ Save & Connect Wi-Fi ]`, `[ Scan Wi-Fi Networks ]`, and scanned AP list; `Enter` edit / select AP / connect; `Ctrl+U` clear text; `Esc` cancel or return
-- **Rex server config screen (`C`)**: `↑` / `↓` navigate `Alias`, `Host` (`IP[:port]` / `ws://IP:port`), `SSH User`, `SSH Pass`, `Server` (`←` / `→` / `Enter` switch between `Rex` and `herdr-core`), `[ Save & Connect ]`, `[ + New Server ]`, `[ Tailscale ]`, and saved servers (`Enter` connect, `E` edit, `D` delete); `Esc` cancel or return
-- **Terminal screen**: type normally, `F1` return to tree picker, **`F2–F10`** switch directly between panes, **`CapsLock` / `Ctrl+Space` / `Shift+Space`** toggle Chinese Pinyin IME (全拼), **`PageUp` (`Shift+↑`)** enter PSRAM scrollback history (`↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End`/`Esc`, automatically passes through to `vim`/`less` in alternate screen)
+Controls (`?` in the list of panes shows them on the device; the last line of each screen has the most important ones):
+
+- **List of panes** (server, session, tab, pane; levels with only one entry are left out):
+
+  | Key | |
+  | --- | --- |
+  | `↑` `↓`, `PgUp` `PgDn` (`Shift+↑` `Shift+↓`), `Home` `End` | Move |
+  | `Enter` | Open the pane, connect the server, fold or unfold |
+  | `←` `→` | Fold and unfold |
+  | **`F2–F10`** | Open the pane with that key |
+  | **`F1`** | Back to the last pane |
+  | `Shift+Esc` | To the pane with a notification, or the one before |
+  | `/` | Find a pane by its name, session or server |
+  | `N` / `X` | New shell in this session, or a new session / close the pane, after a question |
+  | `R` | Read the list again |
+  | `S` / `C` / `W` | Settings / servers / Wi-Fi |
+  | `T` / `F` | Dark or light theme / 8 px or 10 px font |
+
+- **Terminal**: type normally.
+
+  | Key | |
+  | --- | --- |
+  | **`F1`** | List of panes |
+  | **`F2–F10`** | Switch to that pane |
+  | **`Shift+Esc`** | To the pane with a notification, or the one before |
+  | `PageUp` (`Shift+↑`) | Scroll back: `↑` `↓` `PgUp` `PgDn` `Home` `End`, `Esc` returns. Programs on the alternate screen, such as `vim` and `less`, get the key instead |
+  | **`CapsLock`**, `Ctrl+Space`, `Shift+Space` | Chinese Pinyin IME (全拼) |
+  | `Alt+F1–F10` | `F1` to `F10` for the program |
+  | `Ctrl+Tab` | `Shift+Tab` for the program, as the keyboard has `Home` there |
+  | `Shift+Enter`, `Alt+Enter` | New line in programs where `Enter` sends |
+  | `Ctrl` or `Alt` with `←` `→` | Move by words |
+
+- **All other pages**: `↑` `↓` move, `Enter` opens, goes to the next field or saves, `←` `→` change a value, `Ctrl+U` clears a field, `Esc` goes back
 - **Chinese IME (reuses bottom status bar)**: `a–z` / `'` type pinyin, `Space` / `1–5` commit candidate, `-`/`=` or `,`/`.` or `↑`/`↓` flip pages, `←`/`→` move highlight, `Enter` commit raw pinyin, `Esc` cancel
 
 ### 2a. Run the Firmware on a Web Page
@@ -96,19 +124,24 @@ No compile-time credential environment variables are required—Wi-Fi and Rex se
 
 Hold **BOOTSEL** on the Pico 2 W, plug in USB, and copy `pico-rex.uf2` to the `RP2350` mass-storage drive (or flash with `picotool load -f pico-rex.uf2`).
 
-### 4. On-Device Wi-Fi (`W`) & Rex Server (`C`) Configuration
+### 4. Settings on the Device
 
-- **Wi-Fi (`W`)**: On first boot (or if Wi-Fi fails), PicoCalc opens the **Wi-Fi Configuration** screen. Press **`W`** on the homepage tree at any time to scan nearby APs (`[ Scan Wi-Fi Networks ]`) and join another network.
-- **Rex Server (`C`)**: Press **`C`** on the homepage tree (or automatically when no server is configured yet) to add/edit Rex servers with a custom **Alias**, `Host` (`192.168.1.50` / `192.168.1.50:2222` for SSH, or `ws://192.168.1.50:7297` for plain LAN WebSocket), `SSH User`, and `SSH Pass`. Saved servers appear as top-level nodes (`◆` / `◇`) in the homepage tree.
-- **herdr-core**: Set `Server` to `herdr-core` to use the terminals of [herdr-core](https://github.com/herdrdev/herdr-core) instead of Rex. It needs SSH (`ws://` is for Rex only) and `hc` on the server, in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin` or the `PATH` of SSH commands. The tree groups the terminals by machine, `N` starts a shell, and a program that reports it is blocked, done or failed shows up as a notification.
+- **Wi-Fi (`W`)**: On the first start, and when the network cannot be joined, the PicoCalc shows the networks nearby. `Enter` on one asks for its password; those of networks that worked are remembered. `R` scans again. If the network was only out of reach, it tries again every 20 seconds.
+- **Servers (`C`)**: `Enter` connects, `N` adds, `E` edits, `D` deletes after a question, and `T` opens Tailscale. Without any server, the form for the first one opens by itself:
+  - `Address`: `192.168.1.50` or `192.168.1.50:2222` for SSH, or `ws://192.168.1.50:7297` for Rex on the local network without it
+  - `User` and `Password`: for SSH. Leave the password empty to use the key on the TF card
+  - `Name`: what the list shows (`◆` connected, `◇` not)
+  - `Runs`: `Rex` or `herdr-core`
+- **Settings (`S`)**: theme, text size, light of the screen and the keys, sound, and the way to all other pages.
+- **herdr-core**: Set `Runs` to `herdr-core` to use the terminals of [herdr-core](https://github.com/herdrdev/herdr-core) instead of Rex. It needs SSH (`ws://` is for Rex only) and `hc` on the server, in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin` or the `PATH` of SSH commands. The tree groups the terminals by machine, `N` starts a shell, and a program that reports it is blocked, done or failed shows up as a notification.
   - When another client gives the open terminal its own size, the screen here is garbled until you press a key, which takes the size back.
   - `Home` goes back up to 4096 lines, fewer if they take more than 992 KiB.
-- **Tailscale (`C`, then `[ Tailscale ]`)**: Turn it on and scan the QR code with a phone to add the PicoCalc to your network. `Enter` on a device fills in a new server with its address; servers at `100.64.0.0/10` are reached through Tailscale, all others as before.
+- **Tailscale (`C`, then `T`)**: Turn it on and scan the QR code with a phone to add the PicoCalc to your network. `Enter` on a device fills in a new server with its address; servers at `100.64.0.0/10` are reached through Tailscale, all others as before.
   - The PicoCalc only makes connections. It asks for the list of devices when it starts, when you refresh, and when a server does not answer; in between, Tailscale shows it as offline.
   - After a start, the first connection takes about 12 seconds longer than on the local network.
   - The login is kept, unencrypted, in `/PICO-REX/TS0.KEY` and `TS1.KEY` on the TF card. Without a card it is gone when the power is.
-  - Devices need an IPv4 address, and names (MagicDNS) do not work as `Host`.
-- Settings are persisted on the FAT32 TF card at `/PICO-REX/CONFIG.JSN` (strict FAT 8.3 short filename), immediately after Wi-Fi connects and whenever a server profile is saved.
+  - Devices need an IPv4 address, and names (MagicDNS) do not work as `Address`.
+- Settings are persisted on the FAT32 TF card at `/PICO-REX/CONFIG.JSN` (strict FAT 8.3 short filename), as soon as Wi-Fi connects and whenever a server or a setting changes.
 - For key-based SSH authentication (instead of SSH password), copy your OpenSSH Ed25519 private key to `/PICO-REX/SSH.KEY` on the TF card.
 
 ### 4a. After a Crash

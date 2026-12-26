@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use pico_rex_vt::{Rgb, Terminal};
+use pico_term_vt::{Rgb, Terminal};
 
 use crate::app::PlatformHal;
 use crate::config::{ServerKind, ThemeMode};

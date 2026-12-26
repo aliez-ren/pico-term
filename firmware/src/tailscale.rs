@@ -41,8 +41,8 @@ use tailfeather_reactor::runtime::{self, Config, ControlBuffers, LinkBuffers, Ph
 use tailfeather_reactor::tcp::{NetStack, Packet};
 use tailfeather_reactor::tcp_async::{self, Tcp};
 
-use pico_rex_core::config::PicoConfig;
-use pico_rex_core::tailscale::{
+use pico_term_core::config::PicoConfig;
+use pico_term_core::tailscale::{
     TailscaleDevice, TailscaleRequest, TailscaleState, TailscaleView, is_tailscale_address,
 };
 
@@ -126,7 +126,7 @@ impl Tailscale {
         *self.wanted.borrow_mut() = cfg
             .servers
             .iter()
-            .filter_map(pico_rex_core::config::RexServerProfile::tailscale_address)
+            .filter_map(pico_term_core::config::RexServerProfile::tailscale_address)
             .collect();
         if self.on.replace(cfg.tailscale) != cfg.tailscale {
             self.changed.signal(());

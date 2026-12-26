@@ -127,7 +127,7 @@ pub fn encode_control_hello(
         client: ControlClientInfo {
             kind: "app",
             platform,
-            name: "pico-rex",
+            name: "pico-term",
             version: env!("CARGO_PKG_VERSION"),
             label,
         },
@@ -473,7 +473,7 @@ pub fn parse_rex_notification(server_id: &str, event_payload: &Value) -> Option<
     })
 }
 
-/// Extracts connected non-`pico-rex` Rex app client IDs from a `client.list` response
+/// Extracts connected non-`pico-term` Rex app client IDs from a `client.list` response
 /// so appearance changes (`client.appearance.switch_mode`) can be synced to desktop/mobile Rex apps.
 #[must_use]
 pub fn parse_other_app_client_ids(val: &Value) -> Vec<String> {
@@ -494,7 +494,7 @@ pub fn parse_other_app_client_ids(val: &Value) -> Vec<String> {
         };
         let kind = info.get("kind").and_then(|v| v.as_str()).unwrap_or("");
         let name = info.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        if kind != "app" || name == "pico-rex" {
+        if kind != "app" || name == "pico-term" {
             continue;
         }
         if let Some(id) = client.get("client_id").and_then(|v| v.as_str()) {
@@ -600,7 +600,7 @@ pub fn format_pane_display_title(raw_label: &str, meta: &TerminalBlockMeta) -> S
     let fg_set_title = meta.fg_pid.is_some() && meta.fg_pid == meta.title_owner_pid;
 
     if !osc.is_empty() && fg_set_title {
-        // Foreground process itself set the OSC title (e.g. `claude`, `vim foo.rs`, or `zsh` -> `~/Projects/pico-rex`)
+        // Foreground process itself set the OSC title (e.g. `claude`, `vim foo.rs`, or `zsh` -> `~/Projects/pico-term`)
         if !fg.is_empty() && !osc.contains(fg) && (osc.starts_with('~') || osc.starts_with('/')) {
             return format!("{fg} · {osc}");
         }
@@ -1808,7 +1808,7 @@ pub fn decode_data_welcome(bytes: &[u8]) -> Result<DataWelcome, ProtocolError> {
 #[cfg(feature = "selftest")]
 pub mod tests {
     use super::*;
-    use pico_rex_vt::{Test, test_list};
+    use pico_term_vt::{Test, test_list};
 
     pub const TESTS: &[Test] = &test_list![
         data_hello_and_welcome_roundtrip,
@@ -2010,7 +2010,7 @@ pub mod tests {
                 {
                     "client_id": "client:self",
                     "connection_state": "connected",
-                    "info": { "kind": "app", "name": "pico-rex" }
+                    "info": { "kind": "app", "name": "pico-term" }
                 },
                 {
                     "client_id": "client:cli",

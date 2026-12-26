@@ -6,7 +6,7 @@ awk '
   function row(art, name, value) { printf "  \033[38;5;71m%s\033[0m  \033[1;32m%-7s\033[0m %s\n", art, name, value }
   END {
     print ""
-    row("     ▄█▀███▄", "pico-rex", " in your browser")
+    row("     ▄█▀███▄", "pico-term", "in your browser")
     row("     ██████▀", "Linux", os)
     row("▄   ▄████▄  ", "PC", cpu ", emulated by v86")
     row("██▄█████ ▀  ", "Memory", mem)

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Converts the monospaced 8px and 10px Fusion Pixel Font (https://github.com/TakWolf/fusion-pixel-font)
-into crates/pico-rex-core/assets/fusion_8px.bin and fusion_10px.bin, which are built into the firmware.
+into crates/pico-term-core/assets/fusion_8px.bin and fusion_10px.bin, which are built into the firmware.
 
 Format:
   - page_table: [u8; 768], for each `code point / 256` its page, counted from 1, or 0 for none
@@ -112,7 +112,7 @@ def build(glyphs: dict[int, tuple[int, list[int]]], size: int) -> bytes:
 def main():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     ap = argparse.ArgumentParser(description="Makes the fonts that are built into the firmware")
-    ap.add_argument("--out", default=os.path.join(root, "crates/pico-rex-core/assets"))
+    ap.add_argument("--out", default=os.path.join(root, "crates/pico-term-core/assets"))
     args = ap.parse_args()
     for size in SHA256:
         glyphs = load_font(size)

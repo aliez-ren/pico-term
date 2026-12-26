@@ -1,7 +1,7 @@
 //! The picture of the start screen: a dinosaur for Rex, `PicoCalc`'s penguin with its goggles, and a
 //! ram for herdr, with the eyes of its logo.
 
-use pico_rex_vt::Rgb;
+use pico_term_vt::Rgb;
 
 pub const WIDTH: usize = 75;
 pub const HEIGHT: usize = 23;

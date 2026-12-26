@@ -674,7 +674,7 @@ impl ServerForm {
         let help = match at {
             Self::HOST => "IP or IP:port for SSH, ws://IP:port for Rex without it",
             Self::USER => "Your name on the server, for SSH",
-            Self::PASS => "Leave it empty to use /PICO-REX/SSH.KEY on the card",
+            Self::PASS => "Leave it empty to use /PICOTERM/SSH.KEY on the card",
             Self::NAME => "What to call it in the list",
             Self::KIND => "Which program has the terminals",
             _ => "",
@@ -786,7 +786,7 @@ impl HelpPage {
 #[cfg(feature = "selftest")]
 pub mod tests {
     use super::*;
-    use pico_rex_vt::{Test, test_list};
+    use pico_term_vt::{Test, test_list};
 
     pub const TESTS: &[Test] = &test_list![
         wifi_page_joins_what_is_chosen,

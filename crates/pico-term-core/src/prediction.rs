@@ -3,7 +3,7 @@
 //! This only changes what is drawn, never the terminal. It starts after two echoes in a row were as
 //! expected, and anything unexpected ends it, so that a password does not show up.
 
-use pico_rex_vt::Terminal;
+use pico_term_vt::Terminal;
 
 const MAX_LEN: usize = 16;
 const ECHOES_NEEDED: u8 = 2;
@@ -108,7 +108,7 @@ pub mod tests {
     use super::*;
     use crate::renderer::{DisplaySink, StripRenderer};
     use alloc::vec::Vec;
-    use pico_rex_vt::{Test, test_list};
+    use pico_term_vt::{Test, test_list};
 
     pub const TESTS: &[Test] = &test_list![
         text_shows_before_its_echo_after_two_echoes,

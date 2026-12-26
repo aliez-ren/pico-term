@@ -1,4 +1,4 @@
-# pico-rex
+# pico-term
 
 A Rex terminal client for the ClockworkPi PicoCalc.
 

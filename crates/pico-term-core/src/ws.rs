@@ -380,7 +380,7 @@ impl WsDecoder {
 #[cfg(feature = "selftest")]
 pub mod tests {
     use super::*;
-    use pico_rex_vt::{Test, test_list};
+    use pico_term_vt::{Test, test_list};
 
     pub const TESTS: &[Test] = &test_list![
         upgrade_request_and_response,

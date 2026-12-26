@@ -15,7 +15,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use pico_rex_vt::char_width;
+use pico_term_vt::char_width;
 
 use crate::renderer::SCREEN_W;
 
@@ -1349,7 +1349,7 @@ fn extra_symbol(ch: char) -> Option<[u8; 8]> {
 #[cfg(feature = "selftest")]
 pub mod tests {
     use super::*;
-    use pico_rex_vt::{Test, test_list};
+    use pico_term_vt::{Test, test_list};
 
     pub const TESTS: &[Test] = &test_list![
         font_data_is_complete,

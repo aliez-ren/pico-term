@@ -1,5 +1,5 @@
 {
-  description = "pico-rex: Rex terminal client for ClockworkPi PicoCalc (RP2350 / Pico 2 W)";
+  description = "pico-term: Rex terminal client for ClockworkPi PicoCalc (RP2350 / Pico 2 W)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -132,7 +132,7 @@
 
             # The versions of Dear ImGui and lwIP are those in its cmake/Dependencies.cmake.
             cmakeFlags = [
-              (lib.cmakeFeature "PICOCALC_SIM_VERSION" "${builtins.substring 0 7 finalAttrs.src.rev}+pico-rex")
+              (lib.cmakeFeature "PICOCALC_SIM_VERSION" "${builtins.substring 0 7 finalAttrs.src.rev}+pico-term")
               (lib.cmakeFeature "PICOCALC_SIM_CHASSIS_LIB" "${picocalc-chassis}/lib/libpicocalc_chassis.a")
               (lib.cmakeFeature "PICOCALC_SIM_CHASSIS_INCLUDE" "${picocalc-chassis}/include")
               (lib.cmakeBool "PICOCALC_SIM_FETCH_SDL" false)
@@ -193,7 +193,7 @@
               pkgs.websocat
             ];
 
-            # crates/pico-rex-vt links this.
+            # crates/pico-term-vt links this.
             LIBGHOSTTY_VT = self.packages.${pkgs.stdenv.hostPlatform.system}.libghostty-vt;
 
             CFLAGS = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin "-Wno-error=unguarded-availability -mmacosx-version-min=14.0";
@@ -203,7 +203,7 @@
               if [ -e .githooks ] && command -v git >/dev/null; then
                 git config core.hooksPath .githooks || true
               fi
-              echo "pico-rex devShell ready:"
+              echo "pico-term devShell ready:"
               echo "  rustc: $(rustc --version)"
             '';
           };

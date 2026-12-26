@@ -1276,7 +1276,7 @@ impl<S: DictSource> PinyinIme<S> {
 pub mod tests {
     use super::*;
     use crate::selftest::BoardPsram;
-    use pico_rex_vt::{Test, test_list};
+    use pico_term_vt::{Test, test_list};
     use crate::selftest::Board;
 
     pub const TESTS: &[Test] = &test_list![

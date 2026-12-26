@@ -1,4 +1,4 @@
-//! Runs the tests of `pico-rex-core` and `pico-rex-vt` on the board, with the firmware's heap and
+//! Runs the tests of `pico-term-core` and `pico-term-vt` on the board, with the firmware's heap and
 //! PSRAM driver, and prints the results to UART0. `scripts/test.sh` runs it in picocalc-sim.
 
 #![no_std]
@@ -21,7 +21,7 @@ use embassy_rp::peripherals::{PIN_0, PIO1, UART0};
 use embassy_rp::pio::{InterruptHandler, Pio};
 use embassy_rp::uart::UartTx;
 use embassy_time::Instant;
-use pico_rex_core::selftest::{BOARD_TESTS, Board, TESTS};
+use pico_term_core::selftest::{BOARD_TESTS, Board, TESTS};
 
 #[unsafe(link_section = ".start_block")]
 #[used]

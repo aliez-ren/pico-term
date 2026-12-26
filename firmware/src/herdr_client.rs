@@ -1,5 +1,5 @@
 //! Serves a slot of the server pool from herdr-core: `hc connect` over one SSH channel, which
-//! carries calls, events and terminal streams at once (see `pico_rex_core::herdr`).
+//! carries calls, events and terminal streams at once (see `pico_term_core::herdr`).
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -10,12 +10,12 @@ use embassy_time::{Duration, Instant, Timer, with_timeout};
 use embedded_io_async::{Read, Write};
 use serde_json::Value;
 
-use pico_rex_core::app::DataPoll;
-use pico_rex_core::herdr::{
+use pico_term_core::app::DataPoll;
+use pico_term_core::herdr::{
     CLOSE, CREDIT, DATA, FrameDecoder, HELLO, HistoryFilter, Incoming, MAX_MESSAGE, Refresh,
     ResponseHead, encode_frame, encode_request, hello_accepted, parse_event,
 };
-use pico_rex_core::protocol::{RexNotification, ServerConnState};
+use pico_term_core::protocol::{RexNotification, ServerConnState};
 
 use crate::server_pool::{
     HistoryItem, LIVE_CREDIT_STEP, RpcReply, ServerPool, ServerSlot, WorkerCmd, flush_pending_data,

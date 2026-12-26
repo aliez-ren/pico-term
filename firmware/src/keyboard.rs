@@ -12,7 +12,7 @@ use embassy_rp::peripherals::I2C1;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_time::{Duration, Instant, Timer};
-use pico_rex_core::key::Key;
+use pico_term_core::key::Key;
 
 static KEY_CH: Channel<CriticalSectionRawMutex, Key, 16> = Channel::new();
 /// Cached battery percentage (`0..=100`), or `0xFF` if not yet read.
@@ -177,7 +177,7 @@ impl<'a> PicoCalcKeyboard<'a> {
         Some(buf[1] & 0x7F)
     }
 
-    /// Polls one entry from the STM32 keyboard FIFO and translates it to `pico_rex_core::key::Key`.
+    /// Polls one entry from the STM32 keyboard FIFO and translates it to `pico_term_core::key::Key`.
     pub async fn poll_key(&mut self) -> Option<Key> {
         let (state, code) = self.poll_event().await?;
         self.key(state, code)

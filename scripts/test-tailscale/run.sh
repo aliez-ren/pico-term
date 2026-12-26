@@ -71,7 +71,7 @@ REX="$(command -v rex)" || { echo "This needs the rex command" >&2; exit 1; }
 unset REX_BLOCK REX_SERVER REX_SESSION
 
 rm -rf "$DIR"
-mkdir -p "$DIR/elsewhere" "$DIR/files/PICO-REX"
+mkdir -p "$DIR/elsewhere" "$DIR/files/PICOTERM"
 cd "$DIR"
 # Sockets need a short path, and sshd wants keys that nobody else can change.
 # Its name claims the ports, so that runs at the same time have different ones.
@@ -91,7 +91,7 @@ rex_http=$((base + 3)) ssh=$((base + 8))
 
 # A certificate authority for this run alone.
 openssl ecparam -name secp384r1 -genkey -noout -out ca.key
-openssl req -x509 -new -key ca.key -sha384 -days 30 -subj "/CN=pico-rex test CA" -out ca.pem 2>/dev/null
+openssl req -x509 -new -key ca.key -sha384 -days 30 -subj "/CN=pico-term test CA" -out ca.pem 2>/dev/null
 openssl x509 -in ca.pem -outform der -out ca.der
 openssl ecparam -name prime256v1 -genkey -noout -out key.pem
 openssl req -new -key key.pem -subj "/CN=localhost" -out leaf.csr
@@ -104,7 +104,7 @@ build() {
   if [[ -n "${FIRMWARE:-}" ]]; then cp "$FIRMWARE" fw.elf; return; fi
   until mkdir "$ROOT_DIR/firmware/target/test.lock" 2>/dev/null; do mkdir -p "$ROOT_DIR/firmware/target"; sleep 0.3; done
   local result=0
-  (cd "$ROOT_DIR/firmware" && cargo build --release --target-dir target/tailscale && cp target/tailscale/thumbv8m.main-none-eabihf/release/pico-rex-fw "$DIR/fw.elf") >build.log 2>&1 || result=1
+  (cd "$ROOT_DIR/firmware" && cargo build --release --target-dir target/tailscale && cp target/tailscale/thumbv8m.main-none-eabihf/release/pico-term-fw "$DIR/fw.elf") >build.log 2>&1 || result=1
   rmdir "$ROOT_DIR/firmware/target/test.lock"
   return $result
 }
@@ -257,10 +257,10 @@ memory() { # WHAT: prints how much of the stack and heap was in use at most so f
   rm -f done.txt
 }
 card() { # SERVERS TAILSCALE
-  cp "$TMP/user" files/PICO-REX/SSH.KEY
-  echo '{"wifi_ssid":"PicoCalc-Sim","wifi_pass":"picocalc","servers":['"$1"'],"active_server":0,"tailscale":'"$2"'}' >files/PICO-REX/CONFIG.JSN
+  cp "$TMP/user" files/PICOTERM/SSH.KEY
+  echo '{"wifi_ssid":"PicoCalc-Sim","wifi_pass":"picocalc","servers":['"$1"'],"active_server":0,"tailscale":'"$2"'}' >files/PICOTERM/CONFIG.JSN
   "$MKCARD" sd.img -s 64 files >/dev/null
-  rm files/PICO-REX/SSH.KEY
+  rm files/PICOTERM/SSH.KEY
 }
 server() { echo '{"alias":"T'"$1"'","host":"'"$2"'","user":"'"$(id -un)"'"}'; }
 # From the list.

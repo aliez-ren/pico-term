@@ -40,7 +40,8 @@ local GLYPHS = {
   ["-"] = { "...", "...", "...", "###", "...", "...", "..." },
   R = { "####.", "#...#", "#...#", "####.", "#.#..", "#..#.", "#...#" },
   E = { "#####", "#....", "#....", "####.", "#....", "#....", "#####" },
-  X = { "#...#", "#...#", ".#.#.", "..#..", ".#.#.", "#...#", "#...#" },
+  T = { "#####", "..#..", "..#..", "..#..", "..#..", "..#..", "..#.." },
+  M = { "#...#", "##.##", "#.#.#", "#.#.#", "#...#", "#...#", "#...#" },
 }
 local BANDS = { 203, 209, 215, 221, 185, 149, 114, 79, 80, 74, 104, 140, 176, 205 }
 local n, height, speed, cacti, gap, score, best, playing, over = 0, 0, 0, {}, 30, 0, 0, false, 0
@@ -84,8 +85,8 @@ scene.run(function(key)
   end
 
   -- Bands of color, so that only their edges change as they move.
-  local x, step = (W - 45) // 2, n // 2
-  for letter in ("PICO-REX"):gmatch(".") do
+  local x, step = (W - 51) // 2, n // 2
+  for letter in ("PICO-TERM"):gmatch(".") do
     local rows = GLYPHS[letter]
     for j, row in ipairs(rows) do
       for i = 1, #row do

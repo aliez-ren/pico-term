@@ -4,7 +4,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use pico_rex_vt::Rgb;
+use pico_term_vt::Rgb;
 
 use crate::font::FontSize;
 use crate::herdr::Growth;

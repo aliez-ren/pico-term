@@ -73,7 +73,7 @@ impl PsramQueue {
 #[cfg(feature = "selftest")]
 pub mod tests {
     use super::*;
-    use pico_rex_vt::{Test, test_list};
+    use pico_term_vt::{Test, test_list};
     use crate::selftest::Board;
 
     pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![

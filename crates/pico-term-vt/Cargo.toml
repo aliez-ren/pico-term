@@ -1,9 +1,9 @@
 [package]
-name = "pico-rex-vt"
+name = "pico-term-vt"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
-description = "no_std Rust bindings to libghostty-vt for pico-rex"
+description = "no_std Rust bindings to libghostty-vt for pico-term"
 
 [features]
 # Tests, which run on the board. See scripts/test.sh.

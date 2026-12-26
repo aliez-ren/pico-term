@@ -1,8 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/pico-rex-vt",
-    "crates/pico-rex-core",
+    "crates/pico-term-vt",
+    "crates/pico-term-core",
     "crates/picocalc-chassis",
 ]
 # The other crates are only for the RP2350.

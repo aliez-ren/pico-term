@@ -10,7 +10,7 @@ usage() {
   cat <<USAGE
 Usage: $0 [--no-build] [output folder]
 
-  --no-build   use the last pico-rex.uf2
+  --no-build   use the last pico-term.uf2
 
 The output folder is dist/ unless you name another; what an earlier run left in it is replaced.
 Runs on x86_64 Linux, in \`nix develop\`.
@@ -39,5 +39,5 @@ page="$(nix build "$ROOT_DIR#web" --no-link --print-out-paths)"
 
 rm -rf "$OUT"
 cp -rL --no-preserve=mode "$page" "$OUT"
-gzip -9nc "$ROOT_DIR/pico-rex.uf2" >"$OUT/firmware.uf2.gz"
+gzip -9nc "$ROOT_DIR/pico-term.uf2" >"$OUT/firmware.uf2.gz"
 echo "Built the page in $OUT ($(du -sh "$OUT" | cut -f1))"

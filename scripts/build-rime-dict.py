@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
 Downloads Rime `rime-ice` (雾凇拼音) dictionaries and compiles them into compact,
-`#![no_std]`-friendly `PRDB` v1 binary dictionaries for `pico-rex`:
+`#![no_std]`-friendly `PRDB` v1 binary dictionaries for `pico-term`:
 
-  1. Built-in RP2350 Flash dictionary (`crates/pico-rex-core/assets/ime_builtin.bin`):
+  1. Built-in RP2350 Flash dictionary (`crates/pico-term-core/assets/ime_builtin.bin`):
      - All common single chars from `8105.dict.yaml` that the 8 px font has
      - Top ~30,000 high-frequency words from `base.dict.yaml` (~750 KB total)
-  2. Full TF-card dictionary (`poc/rime-ice/rime.bin` -> copy to `/PICO-REX/RIME.BIN`):
+  2. Full TF-card dictionary (`poc/rime-ice/rime.bin` -> copy to `/PICOTERM/RIME.BIN`):
      - Complete `8105.dict.yaml` + `base.dict.yaml` + `ext.dict.yaml` (+ optional `--extra`)
 
 PRDB v1 binary layout (little-endian):
@@ -70,7 +70,7 @@ def ensure_rime_files(cache_dir: str) -> dict[str, str]:
         if not os.path.exists(dst) or os.path.getsize(dst) == 0:
             url = f"{RIME_ICE_BASE}/{name}"
             print(f"[rime] downloading {url} ...")
-            req = urllib.request.Request(url, headers={"User-Agent": "pico-rex/0.1"})
+            req = urllib.request.Request(url, headers={"User-Agent": "pico-term/0.1"})
             with urllib.request.urlopen(req, timeout=60) as resp, open(dst, "wb") as out:
                 out.write(resp.read())
         paths[name] = dst
@@ -303,8 +303,8 @@ def main():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     ap = argparse.ArgumentParser(description="Compile Rime rime-ice dictionaries into PRDB v1 binaries")
     ap.add_argument("--cache-dir", default=os.path.join(root, "poc", "rime-ice"))
-    ap.add_argument("--font-bin", default=os.path.join(root, "crates", "pico-rex-core", "assets", "fusion_8px.bin"))
-    ap.add_argument("--builtin-out", default=os.path.join(root, "crates", "pico-rex-core", "assets", "ime_builtin.bin"))
+    ap.add_argument("--font-bin", default=os.path.join(root, "crates", "pico-term-core", "assets", "fusion_8px.bin"))
+    ap.add_argument("--builtin-out", default=os.path.join(root, "crates", "pico-term-core", "assets", "ime_builtin.bin"))
     ap.add_argument("--full-out", default=os.path.join(root, "poc", "rime-ice", "rime.bin"))
     ap.add_argument("--extra", action="append", default=[], help="Extra Rime .dict.yaml files to include in full dict")
     ap.add_argument("--only", choices=["all", "builtin", "full"], default="all")

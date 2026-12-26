@@ -1,4 +1,4 @@
-# sunset for pico-rex
+# sunset for pico-term
 
 [sunset](https://github.com/mkj/sunset) at `a1e07b5f17852c67c3682232be151611677021df` (0BSD), without its
 demos, tests and SFTP crates.

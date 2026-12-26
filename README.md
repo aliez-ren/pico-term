@@ -1,11 +1,11 @@
-# pico-rex
+# pico-term
 
 A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc** powered by **Raspberry Pi Pico 2 W (RP2350)**, using **Wi-Fi**, directly or through **Tailscale**, and **`libghostty-vt`**.
 
 ## Architecture
 
-- **`crates/pico-rex-vt`** (`#![no_std]`): Safe Rust bindings to `libghostty-vt 1.1.0` (`thumb-freestanding-eabihf`), custom Rust allocator bridge with live/peak memory tracking, incremental `GHOSTSNP` viewport-only snapshot restore, and minimal bare-metal math/strlen shims.
-- **`crates/pico-rex-core`** (`#![no_std]` + `alloc`):
+- **`crates/pico-term-vt`** (`#![no_std]`): Safe Rust bindings to `libghostty-vt 1.1.0` (`thumb-freestanding-eabihf`), custom Rust allocator bridge with live/peak memory tracking, incremental `GHOSTSNP` viewport-only snapshot restore, and minimal bare-metal math/strlen shims.
+- **`crates/pico-term-core`** (`#![no_std]` + `alloc`):
   - `rex.control.v1` JSON RPC & `rex.data.terminal.v1` binary handshake codecs
   - Streaming `GHOSTSNP\x01\x00` snapshot assembler
   - Minimal RFC 6455 WebSocket client framing (`ws.rs`)
@@ -17,12 +17,12 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
   - Full-Pinyin (全拼) Chinese IME (`ime.rs`) powered by Rime `rime-ice` (`PRDB` v1): built-in ~967 KiB Flash dictionary (7,706 chars + 24,000 top words) + optional TF-card full `rime.bin` (888,253 words) cached in upper 4 MB PSRAM + persistent user frequency DB (`userdb.bin`), reusing the single bottom status bar
   - 8 MB PIO PSRAM block store abstraction (0–2 MB oversized snapshot pages, 2–3 MB live output held back during requests, 3–4 MB scrollback history, 4–8 MB IME dictionary page cache)
 - **`crates/picocalc-chassis`**: The PicoCalc's case and clickable 67-key keyboard (sticky modifiers, highlighting of keys that are down), traced from the official product render. A static library with a C API, drawn around the emulator's LCD.
-- **Emulator**: [picocalc-sim](https://github.com/sg/picocalc-sim) (MIT), pinned by `flake.nix` and patched with `patches/picocalc-sim/`. It runs the real `pico-rex.uf2` instruction by instruction on an emulated RP2350: both cores, 520 KB SRAM, PIO, DMA, PSRAM, TF card, keyboard controller, LCD, and CYW43439.
+- **Emulator**: [picocalc-sim](https://github.com/sg/picocalc-sim) (MIT), pinned by `flake.nix` and patched with `patches/picocalc-sim/`. It runs the real `pico-term.uf2` instruction by instruction on an emulated RP2350: both cores, 520 KB SRAM, PIO, DMA, PSRAM, TF card, keyboard controller, LCD, and CYW43439.
 - **`firmware/`**: Standalone RP2350 Embassy firmware (`embassy-rp`, `cyw43`, `embassy-net`, `sunset`, `embedded-sdmmc`):
   - SPI1 320×320 ILI9488/ST7365P LCD driver (`GP10–GP15`)
   - STM32F103 I2C1 keyboard & backlight driver (`GP6/GP7`, `0x1F`)
   - PIO1 8 MB APS6404L external PSRAM driver (`GP2/GP3/GP20/GP21`)
-  - SPI0 FAT32 TF-card driver (`GP16–GP19`, `GP22`) for `/PICO-REX/CONFIG.JSN`, optional `/PICO-REX/SSH.KEY`, `/PICO-REX/RIME.BIN`, and `/PICO-REX/USERDB.BIN`
+  - SPI0 FAT32 TF-card driver (`GP16–GP19`, `GP22`) for `/PICOTERM/CONFIG.JSN`, optional `/PICOTERM/SSH.KEY`, `/PICOTERM/RIME.BIN`, and `/PICOTERM/USERDB.BIN`
   - CYW43439 Wi-Fi (`PIO0`, `GP23/GP24/GP25/GP29`) with live AP scanning + DHCPv4 + on-device runtime setup UI (no compile-time credentials)
   - Embedded `#![no_std]` SSH client (`sunset` 0.6.0, Curve25519 + Ed25519 / password) multiplexing `rex __internal dial-stdio` channels (no `--allow-anonymous` or plain HTTP port required), with plain TCP WebSocket fallback; for herdr-core, one `hc connect` channel
   - Tailscale ([tailfeather](https://github.com/no-std-rs/tailfeather), pinned by `flake.nix` and patched with `patches/tailfeather/`): WireGuard directly to a device or over a relay, 85 KiB of heap while it is on
@@ -44,7 +44,7 @@ nix develop   # the first time, this also builds libghostty-vt for the RP2350
 # Builds the emulator (`nix build .#picocalc-sim`) and the firmware, then opens the window
 ./scripts/sim.sh
 
-./scripts/sim.sh --no-build        # run the last pico-rex.uf2
+./scripts/sim.sh --no-build        # run the last pico-term.uf2
 ./scripts/sim.sh --scale 1.5       # smaller window
 ./scripts/sim.sh --screen-only     # the LCD alone
 ./scripts/sim.sh --gdb 3333        # GDB server; the Debug menu has a debugger and profiler too
@@ -107,10 +107,10 @@ The firmware embeds a 967 KiB built-in dictionary (~31k words, works with no TF 
 ```sh
 python3 ./scripts/build-rime-dict.py --only full
 # Copy poc/rime-ice/rime.bin to your FAT32 TF card at:
-#   /PICO-REX/RIME.BIN
+#   /PICOTERM/RIME.BIN
 ```
 
-User phrase frequency is automatically saved to `/PICO-REX/USERDB.BIN` on the TF card.
+User phrase frequency is automatically saved to `/PICOTERM/USERDB.BIN` on the TF card.
 
 ### 3. Build RP2350 `.uf2` Firmware for PicoCalc (Pico 2 W)
 
@@ -120,7 +120,7 @@ No compile-time credential environment variables are required—Wi-Fi and Rex se
 ./scripts/build-uf2.sh
 ```
 
-Hold **BOOTSEL** on the Pico 2 W, plug in USB, and copy `pico-rex.uf2` to the `RP2350` mass-storage drive (or flash with `picotool load -f pico-rex.uf2`).
+Hold **BOOTSEL** on the Pico 2 W, plug in USB, and copy `pico-term.uf2` to the `RP2350` mass-storage drive (or flash with `picotool load -f pico-term.uf2`).
 
 ### 4. Settings on the Device
 
@@ -137,17 +137,17 @@ Hold **BOOTSEL** on the Pico 2 W, plug in USB, and copy `pico-rex.uf2` to the `R
 - **Tailscale (`S`, then *Tailscale*)**: Turn it on and scan the QR code with a phone to add the PicoCalc to your network. `Enter` on a device fills in a new server with its address; servers at `100.64.0.0/10` are reached through Tailscale, all others as before.
   - The PicoCalc only makes connections. It asks for the list of devices when it starts, when you refresh, and when a server does not answer; in between, Tailscale shows it as offline.
   - After a start, the first connection takes about 12 seconds longer than on the local network.
-  - The login is kept, unencrypted, in `/PICO-REX/TS0.KEY` and `TS1.KEY` on the TF card. Without a card it is gone when the power is.
+  - The login is kept, unencrypted, in `/PICOTERM/TS0.KEY` and `TS1.KEY` on the TF card. Without a card it is gone when the power is.
   - Devices need an IPv4 address, and names (MagicDNS) do not work as `Address`.
-- Settings are persisted on the FAT32 TF card at `/PICO-REX/CONFIG.JSN` (strict FAT 8.3 short filename), as soon as Wi-Fi connects and whenever a server or a setting changes.
-- For key-based SSH authentication (instead of SSH password), copy your OpenSSH Ed25519 private key to `/PICO-REX/SSH.KEY` on the TF card.
+- Settings are persisted on the FAT32 TF card at `/PICOTERM/CONFIG.JSN` (strict FAT 8.3 short filename; a card that has only the old `/PICO-REX` folder keeps using it), as soon as Wi-Fi connects and whenever a server or a setting changes.
+- For key-based SSH authentication (instead of SSH password), copy your OpenSSH Ed25519 private key to `/PICOTERM/SSH.KEY` on the TF card.
 
 ### 4a. After a Crash
 
 After a panic, a memory fault or a stack overflow, the PicoCalc starts again and shows what happened until you press a key. A panic comes with its place in the source. For a fault, look its addresses up in the ELF file of the same build:
 
 ```sh
-llvm-addr2line -fiCe firmware/target/thumbv8m.main-none-eabihf/release/pico-rex-fw 0x10012345
+llvm-addr2line -fiCe firmware/target/thumbv8m.main-none-eabihf/release/pico-term-fw 0x10012345
 ```
 
 The report is only in memory, so take a picture of it before you switch the power off. If it crashes again before you have pressed a key, it stops there.
@@ -193,4 +193,4 @@ Nix sees only files that Git tracks, so `git add` a new patch before building.
 
 ## License
 
-GPL-3.0-only (`LICENSE`), as the built-in Pinyin dictionary is made from [rime-ice](https://github.com/iDvel/rime-ice), which is GPL-3.0. The files in `firmware/vendor/`, the fonts in `crates/pico-rex-core/assets/` and the CYW43439 firmware have licenses of their own; `web/licenses.txt` lists what the demo page is made of.
+GPL-3.0-only (`LICENSE`), as the built-in Pinyin dictionary is made from [rime-ice](https://github.com/iDvel/rime-ice), which is GPL-3.0. The files in `firmware/vendor/`, the fonts in `crates/pico-term-core/assets/` and the CYW43439 firmware have licenses of their own; `web/licenses.txt` lists what the demo page is made of.

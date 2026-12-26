@@ -102,7 +102,7 @@ case "$KIND" in
     count=0
     for slots in 0 1 "0 1"; do
       cp whole.img sd.img
-      for slot in $slots; do mcopy -o -i "sd.img@@$offset" broken "::PICO-REX/TS$slot.KEY"; done
+      for slot in $slots; do mcopy -o -i "sd.img@@$offset" broken "::PICOTERM/TS$slot.KEY"; done
       start sd.img
       if [[ "$slots" != "0 1" ]]; then
         connected "broken file $slots" $((count + 1)) 60

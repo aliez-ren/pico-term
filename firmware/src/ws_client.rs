@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use embassy_net::{IpAddress, IpEndpoint, Ipv4Address};
 use embassy_time::{Duration, Instant, with_timeout};
 use embedded_io_async::{Read, Write};
-use pico_rex_core::ws::{
+use pico_term_core::ws::{
     WsDecoder, WsMessage, build_upgrade_request, encode_binary, encode_close, encode_pong,
     encode_text, parse_upgrade_response,
 };

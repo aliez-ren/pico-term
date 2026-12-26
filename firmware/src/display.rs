@@ -26,8 +26,8 @@ use embassy_rp::multicore::{Stack, spawn_core1};
 use embassy_rp::peripherals::{CORE1, PIN_10, PIN_11, PIN_13, PIN_14, PIN_15, SPI1};
 use embassy_rp::spi::{Blocking, Config as SpiConfig, Spi};
 use embassy_time::{Duration, Timer};
-use pico_rex_core::font::{FontSize, MAX_LINE_H};
-use pico_rex_core::renderer::{DisplaySink, SCREEN_W};
+use pico_term_core::font::{FontSize, MAX_LINE_H};
+use pico_term_core::renderer::{DisplaySink, SCREEN_W};
 
 /// Conservative SPI clock for panel register initialization commands.
 const LCD_INIT_FREQ_HZ: u32 = 25_000_000;

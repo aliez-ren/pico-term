@@ -3,7 +3,7 @@
 
 use alloc::vec::Vec;
 
-use pico_rex_vt::Rgb;
+use pico_term_vt::Rgb;
 use serde_json::Value;
 
 use crate::font::FontSize;

@@ -1,5 +1,5 @@
 #!/bin/lua
--- A donut, turning. donut.lua in pico-rex's web/linux works its frames out.
+-- A donut, turning. donut.lua in pico-term's web/linux works its frames out.
 local scene = dofile("/lib/scene.lua")
 local frames = dofile("/lib/donut-frames.lua")
 local n = -1

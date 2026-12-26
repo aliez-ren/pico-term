@@ -1,9 +1,9 @@
-//! pico-rex RP2350 (Raspberry Pi Pico 2 W + ClockworkPi PicoCalc) firmware.
+//! pico-term RP2350 (Raspberry Pi Pico 2 W + ClockworkPi PicoCalc) firmware.
 //!
 //! Zero compile-time credentials: Wi-Fi SSID/password and Rex SSH/WS servers are
 //! configured interactively on the PicoCalc (press `S` in the list of panes, or
-//! automatically on first boot) and persisted to `/PICO-REX/CONFIG.JSN` on the SPI0
-//! TF card (with optional OpenSSH Ed25519 key at `/PICO-REX/SSH.KEY`).
+//! automatically on first boot) and persisted to `/PICOTERM/CONFIG.JSN` on the SPI0
+//! TF card (with optional OpenSSH Ed25519 key at `/PICOTERM/SSH.KEY`).
 //!
 //! Keeps up to 5 Rex servers simultaneously connected via independent Embassy SSH/WS
 //! worker tasks so their trees expand together and `F2..F10` switches panes across
@@ -51,18 +51,18 @@ use embassy_time::{Duration, Instant, Timer, with_timeout};
 use serde_json::Value;
 use static_cell::StaticCell;
 
-use pico_rex_core::app::{
-    AppConfig, DataPoll, HalServerInfo, HistoryPoll, LIVE_DATA_PSRAM_AREA, PicoRexApp, PlatformHal,
+use pico_term_core::app::{
+    AppConfig, DataPoll, HalServerInfo, HistoryPoll, LIVE_DATA_PSRAM_AREA, PicoTermApp, PlatformHal,
 };
-use pico_rex_core::config::{PicoConfig, RexServerProfile, WifiAp};
-use pico_rex_core::ime::{
+use pico_term_core::config::{PicoConfig, RexServerProfile, WifiAp};
+use pico_term_core::ime::{
     BUILTIN_DICT_BYTES, DictSource, PinyinIme, PrdbDict, PsramCachedDict, SliceDictSource, UserDb,
 };
-use pico_rex_core::key::Key;
-use pico_rex_core::protocol::{RexNotification, ServerConnState};
-use pico_rex_core::psram::{PsramQueue, PsramStore};
-use pico_rex_core::renderer::StripRenderer;
-use pico_rex_core::tailscale::{TailscaleRequest, TailscaleView};
+use pico_term_core::key::Key;
+use pico_term_core::protocol::{RexNotification, ServerConnState};
+use pico_term_core::psram::{PsramQueue, PsramStore};
+use pico_term_core::renderer::StripRenderer;
+use pico_term_core::tailscale::{TailscaleRequest, TailscaleView};
 
 use crate::display::{PicoCalcDisplay, PicoCalcDisplayHw};
 use crate::keyboard::PicoCalcKeyboard;
@@ -82,7 +82,7 @@ pub static IMAGE_DEF: ImageDef = ImageDef::secure_exe();
 #[unsafe(link_section = ".bi_entries")]
 #[used]
 pub static PICOTOOL_ENTRIES: [embassy_rp::binary_info::EntryAddr; 4] = [
-    embassy_rp::binary_info::rp_program_name!(c"pico-rex"),
+    embassy_rp::binary_info::rp_program_name!(c"pico-term"),
     embassy_rp::binary_info::rp_program_description!(
         c"Rex terminal client for PicoCalc (RP2350 + libghostty-vt + multi-SSH)"
     ),
@@ -90,7 +90,7 @@ pub static PICOTOOL_ENTRIES: [embassy_rp::binary_info::EntryAddr; 4] = [
     embassy_rp::binary_info::rp_program_build_attribute!(),
 ];
 
-/// Shared handle to PicoCalc's 8 MB PIO PSRAM (see `pico_rex_core::app` for its layout).
+/// Shared handle to PicoCalc's 8 MB PIO PSRAM (see `pico_term_core::app` for its layout).
 #[derive(Clone)]
 struct SharedPsram(Rc<RefCell<PioPsram<'static>>>);
 
@@ -245,7 +245,7 @@ impl HwCtx {
     async fn join_wifi(
         &mut self,
         stack: Stack<'static>,
-        app: &mut PicoRexApp<FirmwareDictSource>,
+        app: &mut PicoTermApp<FirmwareDictSource>,
     ) -> Result<(), (String, bool)> {
         self.wifi_ctrl
             .set_power_management(cyw43::PowerManagementMode::Performance)
@@ -447,7 +447,7 @@ struct HistoryDownload {
     ended: Option<bool>,
 }
 
-/// Multi-server RP2350 Embassy HAL routing `PicoRexApp` across up to 5 live worker slots.
+/// Multi-server RP2350 Embassy HAL routing `PicoTermApp` across up to 5 live worker slots.
 struct MultiServerHal<'a> {
     hw: &'a mut HwCtx,
     /// Ids of the servers to connect once those before them are done.
@@ -934,7 +934,7 @@ impl PlatformHal for MultiServerHal<'_> {
 
 /// Runs the Wi-Fi page until there is a network to join, or it is time to try the last one again.
 async fn run_wifi_page(
-    app: &mut PicoRexApp<FirmwareDictSource>,
+    app: &mut PicoTermApp<FirmwareDictSource>,
     hw: &mut HwCtx,
     message: &str,
     retry: bool,
@@ -978,7 +978,7 @@ async fn show_crash(display: &mut PicoCalcDisplay, kbd: &mut PicoCalcKeyboard<'_
 #[inline(never)]
 fn draw_crash(display: &mut PicoCalcDisplay, report: &str) {
     let mut renderer = StripRenderer::new();
-    renderer.draw_status_screen(display, "PICO-REX crashed and started again", report);
+    renderer.draw_status_screen(display, "PICO-TERM crashed and started again", report);
     renderer.draw_status_bar(display, "Any key: go on", "");
 }
 
@@ -1009,17 +1009,17 @@ fn init_tailscale() -> &'static Tailscale {
 }
 
 /// Initializes the IME dictionary (TF-card + PSRAM cache or built-in ROM) and constructs
-/// `PicoRexApp` in-place inside a static slot so its ~7.2 KiB struct never sits on `main`'s
+/// `PicoTermApp` in-place inside a static slot so its ~7.2 KiB struct never sits on `main`'s
 /// async stack frame during terminal snapshot decoding.
 #[inline(never)]
 fn init_ime_and_app(
     sd_storage: Option<&Rc<RefCell<SdCardStorage>>>,
     psram: &SharedPsram,
     cfg: &PicoConfig,
-) -> &'static mut PicoRexApp<FirmwareDictSource> {
+) -> &'static mut PicoTermApp<FirmwareDictSource> {
     use core::sync::atomic::{AtomicBool, Ordering};
     static APP_TAKEN: AtomicBool = AtomicBool::new(false);
-    static mut APP_SLOT: MaybeUninit<PicoRexApp<FirmwareDictSource>> = MaybeUninit::uninit();
+    static mut APP_SLOT: MaybeUninit<PicoTermApp<FirmwareDictSource>> = MaybeUninit::uninit();
     assert!(!APP_TAKEN.swap(true, Ordering::AcqRel));
 
     let userdb = sd_storage.map_or_else(
@@ -1050,7 +1050,7 @@ fn init_ime_and_app(
         PinyinIme::new(dict, userdb, "ROM")
     };
 
-    let mut app = PicoRexApp::new(ime, AppConfig::rp2350());
+    let mut app = PicoTermApp::new(ime, AppConfig::rp2350());
     app.set_theme(cfg.theme);
     app.set_font(cfg.font);
     unsafe { (&mut *core::ptr::addr_of_mut!(APP_SLOT)).write(app) }

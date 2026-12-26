@@ -3,7 +3,7 @@
 //! Every screen is made of lines of [`FontSize::line_h`] pixels on a strict grid of
 //! [`FontSize::cell_w`]: the terminal, and the status bar in the last line.
 
-use pico_rex_vt::{CursorShape, Rgb, Terminal, VtError, char_width, grapheme_width};
+use pico_term_vt::{CursorShape, Rgb, Terminal, VtError, char_width, grapheme_width};
 
 use crate::config::ThemeMode;
 use crate::font::{FontSize, Glyph, MAX_LINE_H, glyph, ui_glyph};
@@ -449,7 +449,7 @@ impl StripRenderer {
                 }
             }
             if row == name_row {
-                self.draw_centered("pico-rex", p.pane_fg, p.bg);
+                self.draw_centered("pico-term", p.pane_fg, p.bg);
             } else if row == name_row + 2 {
                 self.draw_centered(message, p.dim_fg, p.bg);
             }
@@ -1365,8 +1365,8 @@ impl StripRenderer {
 pub mod tests {
     use super::*;
     use alloc::vec::Vec;
-    use pico_rex_vt::Terminal;
-    use pico_rex_vt::{Test, test_list};
+    use pico_term_vt::Terminal;
+    use pico_term_vt::{Test, test_list};
 
     pub const TESTS: &[Test] = &test_list![
         no_black_gap_after_narrow_text_in_colored_bar,

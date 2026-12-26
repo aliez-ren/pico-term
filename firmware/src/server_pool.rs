@@ -20,14 +20,14 @@ use embedded_io_async::{Read, Write};
 use serde_json::Value;
 use sunset_async::ChanInOut;
 
-use pico_rex_core::app::DataPoll;
-use pico_rex_core::config::{RexServerProfile, ServerKind};
-use pico_rex_core::protocol::{
+use pico_term_core::app::DataPoll;
+use pico_term_core::config::{RexServerProfile, ServerKind};
+use pico_term_core::protocol::{
     CONTROL_PATH, CONTROL_SUBPROTOCOL, ControlIncoming, DATA_PATH, DATA_SUBPROTOCOL,
     RexNotification, ServerConnState, decode_control_incoming, decode_data_welcome,
     encode_control_hello, encode_control_request, encode_data_hello, parse_rex_notification,
 };
-use pico_rex_core::ws::WsMessage;
+use pico_term_core::ws::WsMessage;
 
 use crate::herdr_client::serve_herdr_slot;
 use crate::net::{Dialer, Socket, alloc_zeroed_box, try_boxed};

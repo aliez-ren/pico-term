@@ -804,7 +804,7 @@ pub mod tests {
         assert!(!term.take_bell());
 
         // OSC window title terminated by BEL (0x07) must NOT trigger an audible bell.
-        term.vt_write(b"\x1b]0;pico-rex title\x07hello");
+        term.vt_write(b"\x1b]0;pico-term title\x07hello");
         assert!(!term.take_bell(), "OSC terminator should not ring bell");
 
         // Standalone BEL (0x07) MUST trigger the bell and clear once consumed.

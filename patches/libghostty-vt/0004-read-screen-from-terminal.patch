@@ -1,6 +1,6 @@
 Read the screen from the terminal without a render state.
 
-Upstream's render state copies the whole screen: 100-350 KiB at 80x39. pico-rex reads it through
+Upstream's render state copies the whole screen: 100-350 KiB at 80x39. pico-term reads it through
 grid references instead, for which this adds:
 
 - ghostty_grid_ref_row_cells: all cells of a row at once.

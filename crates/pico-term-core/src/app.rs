@@ -1,4 +1,4 @@
-//! Unified `#![no_std]` PicoCalc Rex application state machine (`PicoRexApp`).
+//! Unified `#![no_std]` PicoCalc Rex application state machine (`PicoTermApp`).
 //!
 //! The RP2350 firmware (`firmware/`) is a thin HAL adapter implementing [`PlatformHal`] over
 //! this application core, which keeps the features, keybindings, tree picker, Chinese IME,
@@ -11,7 +11,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-use pico_rex_vt::{Rgb, Terminal, VtError, memory_stats};
+use pico_term_vt::{Rgb, Terminal, VtError, memory_stats};
 use serde_json::Value;
 
 use crate::backend;
@@ -52,7 +52,7 @@ pub enum HistoryPoll {
     Failed,
 }
 
-/// Snapshot of one managed Rex server slot reported by the HAL to `PicoRexApp`.
+/// Snapshot of one managed Rex server slot reported by the HAL to `PicoTermApp`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HalServerInfo {
     pub server_id: String,
@@ -215,7 +215,7 @@ pub trait PlatformHal {
     fn tailscale_request(&mut self, _request: TailscaleRequest) {}
 }
 
-/// Platform memory limits for `PicoRexApp` (defaults match PicoCalc hardware constraints).
+/// Platform memory limits for `PicoTermApp` (defaults match PicoCalc hardware constraints).
 #[derive(Debug, Clone, Copy)]
 pub struct AppConfig {
     /// Maximum snapshot buffer size accepted by `SnapshotAssembler`.
@@ -433,7 +433,7 @@ impl<'a> Picker<'a> {
         }
         let (info, info_tone) = self.info();
         View {
-            title: Cow::Borrowed("pico-rex"),
+            title: Cow::Borrowed("pico-term"),
             status: Cow::Owned(status),
             status_tone,
             rows,
@@ -445,8 +445,8 @@ impl<'a> Picker<'a> {
     }
 }
 
-/// Single shared `#![no_std]` application core for PicoCalc `pico-rex`.
-pub struct PicoRexApp<D: DictSource> {
+/// Single shared `#![no_std]` application core for PicoCalc `pico-term`.
+pub struct PicoTermApp<D: DictSource> {
     renderer: StripRenderer,
     theme: ThemeMode,
     /// Whether there is any sound.
@@ -483,7 +483,7 @@ pub struct PicoRexApp<D: DictSource> {
     last_battery: Option<u8>,
 }
 
-impl<D: DictSource> PicoRexApp<D> {
+impl<D: DictSource> PicoTermApp<D> {
     #[must_use]
     pub fn new(ime: PinyinIme<D>, cfg: AppConfig) -> Self {
         Self {
@@ -2063,7 +2063,7 @@ pub mod tests {
     };
     use crate::selftest::{Board, BoardPsram};
     use alloc::collections::VecDeque;
-    use pico_rex_vt::{Test, test_list};
+    use pico_term_vt::{Test, test_list};
 
     // The tests use this font if they do not say otherwise.
     const ROWS: usize = FontSize::Px8.rows() as usize;
@@ -2427,7 +2427,7 @@ pub mod tests {
         }
     }
 
-    type TestApp = PicoRexApp<crate::ime::SliceDictSource>;
+    type TestApp = PicoTermApp<crate::ime::SliceDictSource>;
 
     fn test_pane() -> PaneEntry {
         PaneEntry {
@@ -2471,7 +2471,7 @@ pub mod tests {
 
     fn test_app() -> TestApp {
         let ime = PinyinIme::new_builtin(crate::ime::UserDb::new(16));
-        PicoRexApp::new(ime, AppConfig::default())
+        PicoTermApp::new(ime, AppConfig::default())
     }
 
     fn test_hal(blob: Blob) -> BlobHal {

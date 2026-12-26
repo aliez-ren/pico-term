@@ -115,7 +115,7 @@ fn restart() -> ! {
 fn panic(info: &PanicInfo) -> ! {
     match info.location() {
         Some(at) => {
-            // `pico-rex-core/src/app.rs` of the whole path.
+            // `pico-term-core/src/app.rs` of the whole path.
             let file = at.file();
             let file = file.rmatch_indices('/').nth(2).map_or(file, |(i, _)| &file[i + 1..]);
             crash(format_args!("{file}:{}\n{}", at.line(), info.message()))

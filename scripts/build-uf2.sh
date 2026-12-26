@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-OUT_UF2="$ROOT_DIR/pico-rex.uf2"
+OUT_UF2="$ROOT_DIR/pico-term.uf2"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -47,7 +47,7 @@ check_memory() {
   cd "$ROOT_DIR/firmware"
   echo "Building RP2350 firmware ..."
   cargo build --release
-  ELF="target/thumbv8m.main-none-eabihf/release/pico-rex-fw"
+  ELF="target/thumbv8m.main-none-eabihf/release/pico-term-fw"
   check_memory "$ELF"
   picotool uf2 convert -t elf "$ELF" "$OUT_UF2" --family rp2350-arm-s
   picotool info -a "$OUT_UF2"

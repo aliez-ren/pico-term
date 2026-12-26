@@ -1,4 +1,4 @@
-Make room for tailfeather on the RP2350, next to everything else pico-rex needs, and
+Make room for tailfeather on the RP2350, next to everything else pico-term needs, and
 reconnect to a peer that restarted.
 
 - A login (`sync`) runs by itself, on buffers borrowed from the heap: the session ends after

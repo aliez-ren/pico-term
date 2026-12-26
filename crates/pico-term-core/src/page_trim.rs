@@ -8,7 +8,7 @@
 //! `src/terminal/snapshot/{record,page,grid}.zig`.
 
 use alloc::vec::Vec;
-use pico_rex_vt::VtError;
+use pico_term_vt::VtError;
 
 use crate::psram::PsramStore;
 use crate::snapshot_stream::{RECORD_HEADER_LEN, SnapshotError, TAG_PAGE};
@@ -358,7 +358,7 @@ fn clean_grid(grid: &mut [u8], rows: u16) -> Result<Vec<u16>, SnapshotError> {
 #[cfg(feature = "selftest")]
 pub mod tests {
     use super::*;
-    use pico_rex_vt::{Test, test_list};
+    use pico_term_vt::{Test, test_list};
 
     pub const TESTS: &[Test] = &test_list![
         crc32c_matches_the_published_check_value,

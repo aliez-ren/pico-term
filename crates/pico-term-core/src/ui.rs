@@ -241,7 +241,7 @@ impl TextInput {
 pub mod tests {
     use super::*;
     use crate::key::Key;
-    use pico_rex_vt::{Test, test_list};
+    use pico_term_vt::{Test, test_list};
 
     pub const TESTS: &[Test] = &test_list![
         text_is_edited_at_the_cursor,

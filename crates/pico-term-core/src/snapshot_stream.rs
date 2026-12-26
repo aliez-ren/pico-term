@@ -1,14 +1,14 @@
 //! Streaming `GHOSTSNP\x01\x00` snapshot boundary detector for `rex.data.terminal.v1`.
 //!
 //! When `max_history_pages == Some(0)` (viewport-only mode, used on
-//! RP2350), decodes `pico_rex_vt::Terminal` as soon as the `READY` record (`tag == 5`)
+//! RP2350), decodes `pico_term_vt::Terminal` as soon as the `READY` record (`tag == 5`)
 //! arrives, immediately frees the prefix buffer, and streams/skips all subsequent
 //! scrollback history records until `FINISH` (`tag == 6`) with zero heap allocation—
 //! allowing arbitrarily large server scrollback histories to open cleanly on 520 KiB SRAM.
 //! Large PAGE records before `READY` go through PSRAM (see [`crate::page_trim`]).
 
 use alloc::vec::Vec;
-use pico_rex_vt::{Terminal, VtError};
+use pico_term_vt::{Terminal, VtError};
 
 use crate::page_trim::PageSpill;
 use crate::psram::PsramStore;
@@ -381,7 +381,7 @@ pub mod tests {
     use alloc::format;
     use alloc::string::String;
     use core::fmt::Write;
-    use pico_rex_vt::{Test, test_list};
+    use pico_term_vt::{Test, test_list};
 
     pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
         oversized_active_page_restores_the_same_screen,

@@ -1,14 +1,14 @@
-//! The tests of this crate and `pico-rex-vt`, for `firmware/src/bin/selftest.rs` to run on the board.
+//! The tests of this crate and `pico-term-vt`, for `firmware/src/bin/selftest.rs` to run on the board.
 
 use alloc::rc::Rc;
 use core::cell::RefCell;
 
-use pico_rex_vt::Test;
+use pico_term_vt::Test;
 
 use crate::psram::PsramStore;
 
 pub const TESTS: &[&[Test]] = &[
-    pico_rex_vt::tests::TESTS,
+    pico_term_vt::tests::TESTS,
     crate::config::tests::TESTS,
     crate::font::tests::TESTS,
     crate::herdr::tests::TESTS,

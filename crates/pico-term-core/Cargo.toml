@@ -1,5 +1,5 @@
 [package]
-name = "pico-rex-core"
+name = "pico-term-core"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
@@ -7,10 +7,10 @@ description = "no_std Rex client core, protocol codec, PSRAM cache, and 320x320 
 
 [features]
 # Tests, which run on the board. See scripts/test.sh.
-selftest = ["pico-rex-vt/selftest"]
+selftest = ["pico-term-vt/selftest"]
 
 [dependencies]
-pico-rex-vt = { path = "../pico-rex-vt" }
+pico-term-vt = { path = "../pico-term-vt" }
 qrcodegen-no-heap = "1.8"
 base64 = { version = "0.22", default-features = false, features = ["alloc"] }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }

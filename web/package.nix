@@ -63,8 +63,8 @@ let
     active_server = 0;
   };
 in
-runCommand "pico-rex-web" { passthru = { inherit linux sim vt chassis; }; } ''
-  mkdir -p $out card/PICO-REX v86
+runCommand "pico-term-web" { passthru = { inherit linux sim vt chassis; }; } ''
+  mkdir -p $out card/PICOTERM v86
   cp ${./index.html} $out/index.html
   cp ${./main.js} $out/main.js
   cp ${./sim-worker.js} $out/sim-worker.js
@@ -83,7 +83,7 @@ runCommand "pico-rex-web" { passthru = { inherit linux sim vt chassis; }; } ''
   cp ${bios "seabios.bin" "sha256-c+PzWRAuOpmCw1/OmOt80I8YMDrH8bpuv75s3BwkTZg="} $out/seabios.bin
   cp ${bios "vgabios.bin" "sha256-pLwNgMw8oCjHPa+o/uOWuNBUzofr2Kv70xsGtDdgeIA="} $out/vgabios.bin
 
-  echo ${lib.escapeShellArg config} >card/PICO-REX/CONFIG.JSN
+  echo ${lib.escapeShellArg config} >card/PICOTERM/CONFIG.JSN
   ${picocalc-sim}/bin/picocalc-sim-mkcard card.img -s 64 card
   gzip -9nc card.img >$out/card.img.gz
 
@@ -94,12 +94,12 @@ runCommand "pico-rex-web" { passthru = { inherit linux sim vt chassis; }; } ''
     echo
     echo "Sources of the Linux image, built by web/linux/image.nix with the patches of nixpkgs:"
     printf '  %s\n' ${lib.escapeShellArgs linux.sources}
-    for file in "pico-rex:${../LICENSE}" "v86:v86/LICENSE" "picocalc-sim:${picocalc-sim.src}/LICENSE" \
+    for file in "pico-term:${../LICENSE}" "v86:v86/LICENSE" "picocalc-sim:${picocalc-sim.src}/LICENSE" \
       "libghostty-vt:ghostty.txt" "CYW43439 firmware:${./licenses/cyw43.txt}"; do
       printf '\n\n======== %s ========\n\n' "''${file%%:*}"
       cat "''${file#*:}"
     done
-    cd ${../crates/pico-rex-core/assets/fusion-pixel-licenses}
+    cd ${../crates/pico-term-core/assets/fusion-pixel-licenses}
     for file in OFL.txt */*; do
       printf '\n\n======== Fusion Pixel Font: %s ========\n\n' "$file"
       cat "$file"

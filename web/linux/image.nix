@@ -25,14 +25,14 @@ let
     (lib.head (lib.filter (url: url != "") ([ (src.url or "") ] ++ (src.urls or [ ])) ++ [ "in nixpkgs" ]));
 
   kernel = stdenv.mkDerivation {
-    pname = "pico-rex-demo-kernel";
+    pname = "pico-term-demo-kernel";
     inherit (linux_6_12) version src;
     nativeBuildInputs = [ flex bison bc perl elfutils openssl xz ];
     hardeningDisable = [ "all" ];
     postPatch = "patchShebangs scripts";
     configurePhase = ''
       runHook preConfigure
-      export KBUILD_BUILD_USER=pico-rex KBUILD_BUILD_HOST=nix KBUILD_BUILD_TIMESTAMP=@0
+      export KBUILD_BUILD_USER=pico-term KBUILD_BUILD_HOST=nix KBUILD_BUILD_TIMESTAMP=@0
       make ARCH=i386 tinyconfig
       scripts/kconfig/merge_config.sh -m .config ${./kernel.config}
       make ARCH=i386 olddefconfig
@@ -51,7 +51,7 @@ let
   };
 in
 stdenv.mkDerivation {
-  name = "pico-rex-demo-linux";
+  name = "pico-term-demo-linux";
   nativeBuildInputs = [ cpio xz patchelf fakeroot ];
   dontUnpack = true;
   passthru = {

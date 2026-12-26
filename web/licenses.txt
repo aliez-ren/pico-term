@@ -1,5 +1,5 @@
-pico-rex is GPL-3.0-only, below. Its source, and the scripts that build this page, are at
-https://github.com/aliez-ren/pico-rex, where flake.lock and flake.nix name the exact versions of
+pico-term is GPL-3.0-only, below. Its source, and the scripts that build this page, are at
+https://github.com/aliez-ren/pico-term, where flake.lock and flake.nix name the exact versions of
 what else the page is made of:
 
 picocalc-sim, the emulator          MIT, https://github.com/sg/picocalc-sim, patched

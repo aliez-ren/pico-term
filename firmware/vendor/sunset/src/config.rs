@@ -1,4 +1,4 @@
-// pico-rex: upstream uses 1000 for both, which limits a channel to 1000 bytes per round trip.
+// pico-term: upstream uses 1000 for both, which limits a channel to 1000 bytes per round trip.
 // The window needs no memory of its own: unread data waits in the TCP and SSH input buffers.
 // A packet must fit the 8 KiB SSH input buffer (see firmware/src/server_pool.rs).
 pub const DEFAULT_WINDOW: usize = 16 * 1024;

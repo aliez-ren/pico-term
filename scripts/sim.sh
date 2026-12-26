@@ -4,7 +4,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CARD="$ROOT_DIR/poc/sd.img"
-ELF="$ROOT_DIR/firmware/target/thumbv8m.main-none-eabihf/release/pico-rex-fw"
+ELF="$ROOT_DIR/firmware/target/thumbv8m.main-none-eabihf/release/pico-term-fw"
 SIM_ARGS=()
 BUILD=1
 
@@ -12,7 +12,7 @@ usage() {
   cat <<USAGE
 Usage: $0 [--no-build] [--new-card] [picocalc-sim options]
 
-  --no-build   run the last pico-rex.uf2
+  --no-build   run the last pico-term.uf2
   --new-card   make poc/sd.img again, losing the settings saved on it
 
 Any other option goes to picocalc-sim, such as --scale 1.5, --screen-only, --card FILE,
@@ -46,11 +46,11 @@ fi
 if [[ ! -f "$CARD" ]]; then
   files="$(mktemp -d)"
   trap 'rm -rf "$files"' EXIT
-  mkdir "$files/PICO-REX"
+  mkdir "$files/PICOTERM"
   # picocalc-sim's access point lets any network name and password join.
-  echo '{"wifi_ssid":"PicoCalc-Sim","wifi_pass":"picocalc"}' >"$files/PICO-REX/CONFIG.JSN"
+  echo '{"wifi_ssid":"PicoCalc-Sim","wifi_pass":"picocalc"}' >"$files/PICOTERM/CONFIG.JSN"
   if [[ -f "$ROOT_DIR/poc/rime-ice/rime.bin" ]]; then
-    cp "$ROOT_DIR/poc/rime-ice/rime.bin" "$files/PICO-REX/RIME.BIN"
+    cp "$ROOT_DIR/poc/rime-ice/rime.bin" "$files/PICOTERM/RIME.BIN"
   fi
   # 4 GB (sparse) for the 32 KB clusters of a real card. With 1 KB clusters, each read of the
   # 34 MB dictionary follows thousands of FAT entries, and each Pinyin letter takes up to half a second.
@@ -61,4 +61,4 @@ fi
 
 # The firmware keeps nothing in flash, so each run starts from the UF2 alone.
 exec "$SIM" --board pico2_w --flash none --card "$CARD" --symbols "$ELF" \
-  ${SIM_ARGS[@]+"${SIM_ARGS[@]}"} "$ROOT_DIR/pico-rex.uf2"
+  ${SIM_ARGS[@]+"${SIM_ARGS[@]}"} "$ROOT_DIR/pico-term.uf2"

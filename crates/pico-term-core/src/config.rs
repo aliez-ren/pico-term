@@ -1,5 +1,5 @@
 //! What the user set: Wi-Fi, servers, and how things look and sound. It is kept as JSON on the TF
-//! card at `/PICO-REX/CONFIG.JSN`. The pages that change it are in [`pages`](crate::pages).
+//! card at `/PICOTERM/CONFIG.JSN`. The pages that change it are in [`pages`](crate::pages).
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -98,7 +98,7 @@ pub struct RexServerProfile {
     /// SSH username (unused for `ws://`).
     #[serde(default)]
     pub user: String,
-    /// SSH password (optional if `/PICO-REX/ID_ED25519` or host SSH key is used).
+    /// SSH password (optional if `/PICOTERM/SSH.KEY` or host SSH key is used).
     #[serde(default)]
     pub pass: String,
     #[serde(default)]
@@ -375,7 +375,7 @@ pub struct WifiAp {
 #[cfg(feature = "selftest")]
 pub mod tests {
     use super::*;
-    use pico_rex_vt::{Test, test_list};
+    use pico_term_vt::{Test, test_list};
 
     pub const TESTS: &[Test] = &test_list![config_survives_the_card, old_configs_still_work];
 

@@ -1,12 +1,12 @@
 [package]
-name = "pico-rex-fw"
+name = "pico-term-fw"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
-description = "RP2350 (Pico 2 W / PicoCalc) Embassy firmware for pico-rex"
+description = "RP2350 (Pico 2 W / PicoCalc) Embassy firmware for pico-term"
 
 [features]
-selftest = ["pico-rex-core/selftest"]
+selftest = ["pico-term-core/selftest"]
 
 [[bin]]
 name = "selftest"
@@ -64,8 +64,8 @@ tailfeather-reactor = { path = "vendor/tailfeather/crates/tailfeather-reactor", 
 embedded-tls = { git = "https://github.com/pawelchcki/embedded-tls", rev = "48fef49e6e7cbdaa44e9003a45078656f8955d3d", default-features = false }
 rand_core = { version = "0.6", default-features = false }
 
-pico-rex-vt = { path = "../crates/pico-rex-vt" }
-pico-rex-core = { path = "../crates/pico-rex-core" }
+pico-term-vt = { path = "../crates/pico-term-vt" }
+pico-term-core = { path = "../crates/pico-term-core" }
 
 [patch.crates-io]
 wirefeather = { path = "vendor/tailfeather/crates/wirefeather" }
@@ -115,5 +115,5 @@ polyval = { opt-level = 3 }
 salsa20 = { opt-level = 3 }
 crypto_box = { opt-level = 3 }
 # Drawing the screen.
-pico-rex-core = { opt-level = 2 }
-pico-rex-vt = { opt-level = 2 }
+pico-term-core = { opt-level = 2 }
+pico-term-vt = { opt-level = 2 }

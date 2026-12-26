@@ -14,7 +14,7 @@ index 590a177..f73e54b 100644
  set(PICOCALC_SIM_VERSION "" CACHE STRING "Version to report, such as v1.2.3, for a build outside a git checkout; git describe when empty")
  set(LWIP_DIR "" CACHE PATH "lwIP sources (src/core/tcp.c); found or fetched when empty")
  option(PICOCALC_SIM_SDL "Build the SDL3 window frontend" ON)
-+set(PICOCALC_SIM_CHASSIS_LIB "" CACHE FILEPATH "pico-rex's libpicocalc_chassis.a, to draw the PicoCalc around the LCD; no shell when empty")
++set(PICOCALC_SIM_CHASSIS_LIB "" CACHE FILEPATH "pico-term's libpicocalc_chassis.a, to draw the PicoCalc around the LCD; no shell when empty")
 +set(PICOCALC_SIM_CHASSIS_INCLUDE "" CACHE PATH "The folder of its picocalc_chassis.h")
  option(PICOCALC_SIM_FETCH_SDL "Download and build SDL3 when it is not installed" ON)
  set(PICOCALC_SIM_SDL3_SHA256 "9c75cf16330322c217dedd2e0609f1124f1b54b8633e763467b4684d0f4334a3" CACHE STRING "SHA-256 of the SDL3 release tarball")
@@ -407,7 +407,7 @@ index 0000000..18b907e
 +extern "C" {
 +#endif
 +
-+// The PicoCalc's shell and keyboard around the LCD, drawn by pico-rex's crates/picocalc-chassis.
++// The PicoCalc's shell and keyboard around the LCD, drawn by pico-term's crates/picocalc-chassis.
 +// Without that library, or with the window showing the screen only, there is no shell.
 +
 +bool shell_shown(void);

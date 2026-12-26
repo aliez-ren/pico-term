@@ -16,7 +16,7 @@ use embassy_rp::pio::program::pio_asm;
 use embassy_rp::pio::{Config, Direction, Pio, ShiftDirection, StateMachine};
 use fixed::FixedU32;
 use fixed::types::extra::U8;
-use pico_rex_core::psram::{PICOCALC_PSRAM_BYTES, PsramStore};
+use pico_term_core::psram::{PICOCALC_PSRAM_BYTES, PsramStore};
 
 const CMD_READ_ID: u8 = 0x9F;
 const CMD_RSTEN: u8 = 0x66;

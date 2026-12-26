@@ -6,14 +6,14 @@ five_servers() { # ADDRESS
   echo "$list"
 }
 # COLORS: on both screens. With 9999 next to Tailscale and five servers, live output lacks the memory
-# for some of the colors, and opening the pane takes 4 to 6 seconds.
+# for some of the colors.
 use_shell() { # COLORS
   memory "with the servers"
   key enter; sleep 3
   typing "typing" 10
   say 'type flood 60\n' 'wait 3000'; shot dense
   memory "dense screen"
-  say 'type flood 4000\n' 'wait 9000'; shot flood
+  say 'type flood 4000\n' 'wait 3000'; settled flood 180
   memory "much output"
   for n in 1 2 3; do key pageup; sleep 1; done; shot history
   key home; sleep 5; shot top
@@ -22,8 +22,8 @@ use_shell() { # COLORS
   typing "typing after the history" 10
   memory "history closed"
   # Like an editor over colored output. Opening it takes more than drawing it.
-  say "type both $1\\n" 'wait 4000'; shot both
-  key f1; sleep 2; key enter; sleep 4; shot both-opened
+  say "type both $1\\n" 'wait 2000'; settled both 60
+  key f1; sleep 2; key enter; same both-opened both 180
   memory "both screens"
   key enter; sleep 1
   typing "typing after both screens" 10
@@ -132,10 +132,12 @@ case "$KIND" in
   ws)
     log_in "$(server 0 "ws://$peer_ip:$rex_http")"
     start sd.img
-    sleep 20; shot tree
+    logins() { grep -c 'control opened .*listener=tcp' rex.log || true; }
+    connected "ws://" 1 60
+    sleep 3; shot tree
     key enter; sleep 4
     typing "typing" 10
-    say 'type flood 4000\n' 'wait 9000'; shot flood
+    say 'type flood 4000\n' 'wait 3000'; settled flood 180
     key pageup; sleep 1; key pageup; sleep 1; shot history; key esc; sleep 1
     typing "typing after the history" 10
     memory "ws://"

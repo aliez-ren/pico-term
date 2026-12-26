@@ -184,7 +184,7 @@ Everything else is built only for the RP2350, so `test.sh` builds the tests as f
 ./scripts/test-tailscale/run.sh login five      # results in poc/tailscale/
 ```
 
-Runs the firmware in the emulator against [Headscale](https://github.com/juanfont/headscale), two relays and an official Tailscale client with a Rex server behind it, all on this computer. It needs the `rex` command, reads the QR code from the screen, and measures the heap and the stack.
+Runs the firmware in the emulator against [Headscale](https://github.com/juanfont/headscale), two relays and an official Tailscale client with a Rex server behind it, all on this computer. It needs the `rex` command, reads the QR code from the screen, and measures the heap and the stack. Several scenarios run at the same time, so all of them take about as long as the longest, `idle`.
 
 ### 7. Changing the Patches
 

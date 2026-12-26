@@ -9,6 +9,7 @@ ROOT_DIR="$(cd "$HERE/../.." && pwd)"
 usage() {
   cat <<USAGE
 Usage: $0 SCENARIO...
+Several run at the same time, one for every four processors or as many as JOBS says.
 FIRMWARE=ELF: a firmware to use instead of a new one, for \`wifi\` only.
 
 Without a login on the SD card:
@@ -40,9 +41,12 @@ if [[ -z "${TAILSCALE_TEST_TOOLS:-}" ]]; then
     nixpkgs#mtools nixpkgs#python3 nixpkgs#zbar --command "$0" "$@"
 fi
 if [[ $# -gt 1 ]]; then
-  failed=0
-  for scenario; do "$0" "$scenario" || failed=1; done
-  exit $failed
+  cpus="$(getconf _NPROCESSORS_ONLN)"
+  mkdir -p "$ROOT_DIR/poc/tailscale"
+  # What each one says comes in one piece, when it is done.
+  printf '%s\n' "$@" | awk '!seen[$0]++' | xargs -P "${JOBS:-$((cpus < 8 ? 1 : cpus / 4))}" -I{} \
+    bash -c '"$0" "$2" >"$1/$2.log" 2>&1; result=$?; cat "$1/$2.log"; exit $result' "$0" "$ROOT_DIR/poc/tailscale" {} || exit 1
+  exit
 fi
 
 SCENARIO="$1"
@@ -76,8 +80,9 @@ cd "$DIR"
 # Sockets need a short path, and sshd wants keys that nobody else can change.
 # Its name claims the ports, so that runs at the same time have different ones.
 until base=$((20000 + RANDOM % 2500 * 16)) TMP="/tmp/pico-ts.$base"; mkdir -m 700 "$TMP" 2>/dev/null; do sleep 0.1; done
-pids=()
+pids=() lock=""
 cleanup() {
+  [[ -z "$lock" ]] || rmdir "$lock"
   kill "${pids[@]}" 2>/dev/null || true
   wait 2>/dev/null || true
   rm -rf "$TMP"
@@ -89,27 +94,42 @@ wait_for() { for _ in $(seq 100); do [[ -S "$1" ]] && return; sleep 0.1; done; e
 control=$base http=$((base + 1)) stun=$((base + 2)) http2=$((base + 4)) control2=$((base + 5)) stun2=$((base + 6)) slow_stun=$((base + 7))
 rex_http=$((base + 3)) ssh=$((base + 8))
 
-# A certificate authority for this run alone.
-openssl ecparam -name secp384r1 -genkey -noout -out ca.key
-openssl req -x509 -new -key ca.key -sha384 -days 30 -subj "/CN=pico-term test CA" -out ca.pem 2>/dev/null
-openssl x509 -in ca.pem -outform der -out ca.der
-openssl ecparam -name prime256v1 -genkey -noout -out key.pem
-openssl req -new -key key.pem -subj "/CN=localhost" -out leaf.csr
-openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial -sha384 -days 30 -out cert.pem 2>/dev/null \
-  -extfile <(printf 'basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n')
-
-# One build at a time: they share a target folder.
-export CONTROL="https://localhost:$control" CA_DER="$DIR/ca.der"
+# All runs share a certificate authority and the firmware with it, one with direct paths and one
+# without, as linking takes 20 seconds. Only the port of the server differs, which is put into a copy.
+CA="$ROOT_DIR/poc/tailscale/ca"
+target="$ROOT_DIR/firmware/target/tailscale${RELAY:+-relay}"
 build() {
   if [[ -n "${FIRMWARE:-}" ]]; then cp "$FIRMWARE" fw.elf; return; fi
-  until mkdir "$ROOT_DIR/firmware/target/test.lock" 2>/dev/null; do mkdir -p "$ROOT_DIR/firmware/target"; sleep 0.3; done
-  local result=0
-  (cd "$ROOT_DIR/firmware" && cargo build --release --target-dir target/tailscale && cp target/tailscale/thumbv8m.main-none-eabihf/release/pico-term-fw "$DIR/fw.elf") >build.log 2>&1 || result=1
-  rmdir "$ROOT_DIR/firmware/target/test.lock"
-  return $result
+  (cd "$ROOT_DIR/firmware" && CONTROL="https://localhost:00000" CA_DER="$CA/ca.der" cargo build --release --target-dir "$target") &&
+    python3 -I - "$target/thumbv8m.main-none-eabihf/release/pico-term-fw" "$control" <<'PY'
+import sys
+data = open(sys.argv[1], "rb").read()
+old, new = b"https://localhost:00000", b"https://localhost:%05d" % int(sys.argv[2])
+if data.count(old) != 1:
+    sys.exit("The firmware does not have the address of the server exactly once")
+open("fw.elf", "wb").write(data.replace(old, new))
+PY
 }
+lock() { until mkdir "$1" 2>/dev/null; do sleep 0.1; done; lock="$1"; }
+unlock() { rmdir "$lock"; lock=""; }
+mkdir -p "$target" "$CA"
+lock "$CA/lock"
+if ! openssl x509 -checkend 86400 -noout -in "$CA/ca.pem" >/dev/null 2>&1; then
+  openssl ecparam -name secp384r1 -genkey -noout -out "$CA/ca.key"
+  openssl req -x509 -new -key "$CA/ca.key" -sha384 -days 30 -subj "/CN=pico-term test CA" -out "$CA/new.pem" 2>/dev/null
+  openssl x509 -in "$CA/new.pem" -outform der -out "$CA/ca.der"
+  mv "$CA/new.pem" "$CA/ca.pem"
+fi
 "$ROOT_DIR/scripts/link-tailfeather.sh"
-build & build_pid=$!
+unlock
+lock "$target/test.lock"
+build >build.log 2>&1 || { tail -40 build.log; exit 1; }
+unlock
+
+openssl ecparam -name prime256v1 -genkey -noout -out key.pem
+openssl req -new -key key.pem -subj "/CN=localhost" -out leaf.csr
+openssl x509 -req -in leaf.csr -CA "$CA/ca.pem" -CAkey "$CA/ca.key" -CAserial ca.srl -CAcreateserial -sha384 -days 30 -out cert.pem 2>/dev/null \
+  -extfile <(printf 'basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n')
 
 node() { # ID CODE STUN PORT
   echo "  $1: {regionid: $1, regioncode: $2, regionname: $2, nodes: [{name: ${1}a, regionid: $1, hostname: localhost, ipv4: 127.0.0.1, stunport: $3, stunonly: false, derpport: $4, insecurefortests: true}]}"
@@ -186,9 +206,8 @@ for n in $(seq $fakes); do
   { hs debug create-node --name "fake$n" --user test --key "$id" && hs auth register --auth-id "$id" --user test; } >>fake.log 2>&1
 done
 peer_ip="$(ts ip -4)"
-"$REX" -S "unix://$TMP/rex.sock" --autostart=false new test --json -- /usr/bin/env ENV="$TMP/shell" /bin/sh -i >new.json
-
-wait "$build_pid" || { tail -40 build.log; exit 1; }
+# Without the history and the keys of whoever runs this: PageUp and Enter would run a command of theirs.
+"$REX" -S "unix://$TMP/rex.sock" --autostart=false new test --json -- /usr/bin/env ENV="$TMP/shell" HISTFILE=/dev/null INPUTRC=/dev/null /bin/sh -i >new.json
 
 now() { python3 -I -c 'import time; print(int(time.time() * 1000))'; }
 result=0
@@ -210,8 +229,28 @@ stop() { say quit; exec 3>&-; wait "$sim_pid" 2>/dev/null || true; }
 key() { for k; do say "key $k" "wait 60"; done; }
 shot() { # NAME
   rm -f "$1.png"; say "screenshot $1.png" "screenshot $1.done.png"
-  for _ in $(seq 100); do [[ -s "$1.done.png" ]] && break; sleep 0.05; done
+  # What was said before may take a while, such as `flood`.
+  for _ in $(seq 400); do [[ -s "$1.done.png" ]] && break; sleep 0.05; done
   rm -f "$1.done.png"
+}
+settled() { # NAME SECONDS: a screenshot, once nothing has changed for a second
+  local at
+  at=$(now)
+  shot "$1"
+  while (($(now) - at < $2 * 1000)); do
+    cp "$1.png" "$TMP/before.png"; sleep 1; shot "$1"
+    cmp -s "$1.png" "$TMP/before.png" && return
+  done
+  bad "$1: the screen still changes after $2 s"
+}
+same() { # NAME OTHER SECONDS: a screenshot, once it is the same as the other one
+  local at
+  at=$(now)
+  while shot "$1"; ! cmp -s "$1.png" "$2.png"; do
+    if (($(now) - at > $3 * 1000)); then bad "$1: not the same as $2 after $3 s"; return; fi
+    sleep 0.3
+  done
+  ok "$1: the same as $2 after $(($(now) - at)) ms"
 }
 # Whether what is typed on the PicoCalc gets to the shell, and how long that takes.
 typing() { # WHAT SECONDS
@@ -230,7 +269,7 @@ connected() { # WHAT LOGINS SECONDS
     if (($(now) - started > $3 * 1000)); then bad "$1: no login after $3 s"; shot "${1// /-}"; return; fi
     sleep 0.05
   done
-  ok "$1: SSH login after $(($(now) - started)) ms"
+  ok "$1: login after $(($(now) - started)) ms"
 }
 link=""
 login_link() { # reads the QR code from the screen
@@ -263,8 +302,8 @@ card() { # SERVERS TAILSCALE
   rm files/PICOTERM/SSH.KEY
 }
 server() { echo '{"alias":"T'"$1"'","host":"'"$2"'","user":"'"$(id -un)"'"}'; }
-# From the list.
-tailscale_page() { say 'type s' 'wait 300'; key end up enter; say 'wait 500'; }
+# From the list. In the settings, Keys and Update are below Tailscale.
+tailscale_page() { say 'type s' 'wait 300'; key end up up enter; say 'wait 500'; }
 # From the first start, which asks for a server.
 open_page() { sleep 9; shot form; key esc; sleep 0.5; tailscale_page; sleep 0.5; shot page; }
 

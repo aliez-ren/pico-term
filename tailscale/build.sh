@@ -13,6 +13,8 @@ cd "$ROOT_DIR/tailscale"
 if [[ -n "${TAILFEATHER:-}" ]]; then
   ln -sfn "$(realpath "$TAILFEATHER")" tailfeather
 else
+  # Nix does not replace a link to a folder of your own.
+  rm -f tailfeather
   nix build "$ROOT_DIR#tailfeather" --out-link tailfeather
 fi
 

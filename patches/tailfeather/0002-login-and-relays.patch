@@ -6,6 +6,9 @@ Log in with a link, choose peers, and use relays elsewhere.
   for the wanted ones.
 - node: connect a relay other than our home only while it is in use. The connection borrows
   its 41 KiB from the heap, and gives them back after 150 seconds without use.
+- reactor: do not wait for the acknowledgement of each packet sent to a relay, neither in
+  a flush nor through Nagle's algorithm. A relay that only takes our packets acknowledges
+  them late, which left room for four a second.
 - node: a region has a second relay as a backup again.
 - wirefeather: handshakes for a peer end once nothing is sent to it, or after 90 seconds
   without an answer. The rekey of an idle session trusts the path it was last heard on.
@@ -13,7 +16,7 @@ Log in with a link, choose peers, and use relays elsewhere.
 - With SIM set at build time, localhost is the computer that runs the emulator.
 
 diff --git a/crates/tailfeather-reactor/src/embassy.rs b/crates/tailfeather-reactor/src/embassy.rs
-index 1d200b1..c819205 100644
+index 1d200b1..6fea818 100644
 --- a/crates/tailfeather-reactor/src/embassy.rs
 +++ b/crates/tailfeather-reactor/src/embassy.rs
 @@ -16,6 +16,25 @@ use heapless::Vec;
@@ -51,7 +54,18 @@ index 1d200b1..c819205 100644
          if let Ok(address) = host.parse() {
              let mut result = Vec::new();
              let _ = result.push(address);
-@@ -150,7 +169,8 @@ where
+@@ -139,6 +158,10 @@ where
+             rsa,
+         } = buffers;
+         let mut socket = TcpSocket::new(self.stack, tcp_rx, tcp_tx);
++        // A relay that only takes our packets acknowledges them late. Neither Nagle's
++        // algorithm nor, below, a flush may hold a packet until the one before is
++        // acknowledged.
++        socket.set_nagle_enabled(false);
+         with_timeout(Duration::from_secs(15), async {
+             for address in self.resolve(host).await? {
+                 match with_timeout(Duration::from_secs(3), socket.connect((address, port))).await {
+@@ -150,7 +173,8 @@ where
          })
          .await
          .map_err(|_| "TCP connection deadline")??;
@@ -61,12 +75,13 @@ index 1d200b1..c819205 100644
          let mut tls = TlsConnection::new(socket, tls_rx, tls_tx);
          with_timeout(
              Duration::from_secs(20),
-@@ -161,7 +181,7 @@ where
+@@ -161,7 +185,8 @@ where
          )
          .await
          .map_err(|_| "TLS deadline")?
 -        .map_err(|_| "TLS authentication")?;
 +        .map_err(tls_error)?;
++        tls.set_flush_policy(embedded_tls::FlushPolicy::Relaxed);
          Ok(tls)
      }
      async fn receive(&self, bytes: &mut [u8]) -> Result<(usize, SocketAddrV4), Error> {

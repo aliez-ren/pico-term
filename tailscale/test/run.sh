@@ -62,11 +62,11 @@ esac
 [[ -n "$RELAY" ]] || unset RELAY
 
 if [[ -n "${PICOCALC_SIM_BUILD:-}" ]]; then
-  SIM="$PICOCALC_SIM_BUILD/picocalc-sim"
+  EMULATOR="$PICOCALC_SIM_BUILD/picocalc-sim"
   MKCARD="$PICOCALC_SIM_BUILD/tools/mkcard/picocalc-sim-mkcard"
 else
   sim_package="$(nix build "$ROOT_DIR#picocalc-sim" --no-link --print-out-paths)"
-  SIM="$sim_package/bin/picocalc-sim"
+  EMULATOR="$sim_package/bin/picocalc-sim"
   MKCARD="$sim_package/bin/picocalc-sim-mkcard"
 fi
 
@@ -164,7 +164,7 @@ rmdir "$ROOT_DIR/tailscale/target/test.lock"
 # sim LOG SECONDS CARD KEYS
 sim() {
   printf '%b\nquit\n' "$4" >"$1.pcs"
-  timeout $(($2 * 3 / 2 + 10)) "$SIM" --headless --board pico2_w --flash none $3 --console --script "$1.pcs" -t $(($2 * 3 / 2)) fw.uf2 >"$1.log" 2>&1 || true
+  timeout $(($2 * 3 / 2 + 10)) "$EMULATOR" --headless --board pico2_w --flash none $3 --console --script "$1.pcs" -t $(($2 * 3 / 2)) fw.uf2 >"$1.log" 2>&1 || true
 }
 show() { echo "--- $SCENARIO: $1"; grep -aE '^\[[0-9]+\]|PANIC' "$2.log" || true; }
 
@@ -221,6 +221,8 @@ case "$SCENARIO" in
     offset="$(python3 -I -c 'import struct; print(struct.unpack("<I", open("sd.img", "rb").read(512)[454:458])[0] * 512)')"
     head -c 700 /dev/zero >broken
     for slots in 0 1 "0 1"; do
+      # The emulator's random numbers repeat: a new identity is the same as the old one.
+      [[ "$slots" != "0 1" ]] || hs nodes delete -i 2 --force >delete.log 2>&1
       cp sd.img broken.img
       for slot in $slots; do mcopy -o -i "broken.img@@$offset" broken "::PICO-REX/TS$slot.KEY"; done
       sim "broken${slots// /}" 25 "--card broken.img" "wait 13000\nscreenshot broken${slots// /}.png\nkey enter\nwait 9000"

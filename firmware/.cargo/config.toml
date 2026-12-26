@@ -4,6 +4,8 @@ target = "thumbv8m.main-none-eabihf"
 [target."thumbv8m.main-none-eabihf"]
 linker = "flip-link"
 rustflags = [
+    # That of the RP2350, which has instructions for four bytes at once.
+    "-C", "target-cpu=cortex-m33",
     "-C", "link-arg=-Tlink.x",
     "-C", "link-arg=--gc-sections",
     "--cfg", "getrandom_backend=\"custom\"",

@@ -54,7 +54,7 @@
             };
             patches = patchesIn ./patches/libghostty-vt;
 
-            nativeBuildInputs = [ zigPkg ]
+            nativeBuildInputs = [ zigPkg pkgs.llvmPackages.bintools-unwrapped ]
               ++ lib.optionals stdenv.hostPlatform.isDarwin [ pkgs.darwin.cctools pkgs.xcbuild ];
 
             dontConfigure = true;
@@ -70,6 +70,10 @@
               runHook preInstall
               mkdir -p "$out/lib"
               cp zig-out/lib/libghostty-vt.a "$out/lib/"
+              # Zig's own memcpy and the like copy byte by byte in a small build. Without them the
+              # whole firmware gets those of Rust, which copy words.
+              llvm-objcopy $(printf -- '--localize-symbol=%s ' mem{cpy,move,set,cmp} bcmp \
+                __aeabi_mem{cpy,move,set,clr}{,4,8}) "$out/lib/libghostty-vt.a"
               cp -r zig-out/include "$out/"
               runHook postInstall
             '';

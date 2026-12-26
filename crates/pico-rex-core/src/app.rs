@@ -1,9 +1,8 @@
 //! Unified `#![no_std]` PicoCalc Rex application state machine (`PicoRexApp`).
 //!
-//! Both the RP2350 hardware firmware (`firmware/`) and the macOS PicoCalc simulator
-//! (`crates/pico-rex-sim/`) are thin HAL adapters implementing [`PlatformHal`] over
-//! this single application core — guaranteeing 1:1 identical features, keybindings,
-//! tree picker, Chinese IME, status bar, and terminal lifecycle on both targets.
+//! The RP2350 firmware (`firmware/`) is a thin HAL adapter implementing [`PlatformHal`] over
+//! this application core, which keeps the features, keybindings, tree picker, Chinese IME,
+//! status bar, and terminal lifecycle testable on the host.
 
 use alloc::collections::VecDeque;
 use alloc::format;
@@ -52,7 +51,7 @@ pub struct HalServerInfo {
     pub state: ServerConnState,
 }
 
-/// Platform Hardware Abstraction Layer (implemented by RP2350 Embassy HAL and macOS simulator HAL).
+/// Platform Hardware Abstraction Layer (implemented by the RP2350 Embassy HAL and by the host tests).
 #[allow(async_fn_in_trait)]
 pub trait PlatformHal {
     type Display: DisplaySink;
@@ -151,7 +150,7 @@ pub trait PlatformHal {
         "RAM"
     }
 
-    /// Scans nearby Wi-Fi networks (CYW43439 on RP2350, host Wi-Fi on simulator).
+    /// Scans nearby Wi-Fi networks (CYW43439 on RP2350).
     async fn scan_wifi(&mut self) -> Vec<WifiAp> {
         Vec::new()
     }

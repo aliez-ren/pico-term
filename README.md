@@ -14,7 +14,8 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
     - **Optional (`font-boutique9`)**: **BoutiqueBitmap 9x9** (13,037 glyphs, `5×10` grid, `10×10` CJK, **`64×31`** terminal with two-pass proportional line fitting, 6.25 KiB strip buffer)
   - Full-Pinyin (全拼) Chinese IME (`ime.rs`) powered by Rime `rime-ice` (`PRDB` v1): built-in ~967 KiB Flash dictionary (7,706 chars + 24,000 top words) + optional TF-card full `rime.bin` (888,253 words) cached in upper 4 MB PSRAM + persistent user frequency DB (`userdb.bin`), reusing the single bottom status bar
   - 8 MB PIO PSRAM block store abstraction (lower 4 MB snapshot LRU cache, upper 4 MB IME dictionary page cache)
-- **`crates/pico-rex-sim`**: Native macOS ClockworkPi PicoCalc simulator with a true-to-proportion chassis traced from the official product render, clickable 67-key keyboard (with sticky modifiers & real-time physical keyboard press highlight), `--scale N` (physical pixels per LCD pixel; defaults to the largest that fits the display), `--bare` raw screen mode, `--smoke-test`, and `--demo`.
+- **`crates/picocalc-chassis`**: The PicoCalc's case and clickable 67-key keyboard (sticky modifiers, highlighting of keys that are down), traced from the official product render. A static library with a C API, drawn around the emulator's LCD.
+- **Emulator**: [picocalc-sim](https://github.com/sg/picocalc-sim) (MIT), pinned by `scripts/build-picocalc-sim.sh` and patched with `patches/picocalc-sim/`. It runs the real `pico-rex.uf2` instruction by instruction on an emulated RP2350: both cores, 520 KB SRAM, PIO, DMA, PSRAM, TF card, keyboard controller, LCD, and CYW43439.
 - **`firmware/`**: Standalone RP2350 Embassy firmware (`embassy-rp`, `cyw43`, `embassy-net`, `sunset`, `embedded-sdmmc`):
   - SPI1 320×320 ILI9488/ST7365P LCD driver (`GP10–GP15`)
   - STM32F103 I2C1 keyboard & backlight driver (`GP6/GP7`, `0x1F`)
@@ -33,28 +34,29 @@ nix develop
 ./scripts/fetch-cyw43-firmware.sh
 ```
 
-### 2. Run the macOS 320×320 Simulator
+### 2. Run the Firmware in the Emulator
 
 ```sh
-# Offline VT demo (default ChillBitmap 7x7 -> 80x39; or add `--features font-boutique9` -> 64x31)
-cargo run -p pico-rex-sim -- --demo
-cargo run -p pico-rex-sim --features font-boutique9 -- --url local
+# Builds the emulator (first run downloads it into poc/) and the firmware, then opens the window
+./scripts/sim.sh
+./scripts/sim.sh --font boutique9
 
-# Recommended: connect directly to local Rex Unix socket via `rex __internal dial-stdio`
-# (no `--allow-anonymous`, no open TCP port needed!)
-cargo run -p pico-rex-sim -- --url local
-
-# Connect to a remote Mac/Linux Rex host over SSH (`ssh ... rex __internal dial-stdio`)
-cargo run -p pico-rex-sim -- --url ssh://user@192.168.1.50
-
-# Fallback: plain LAN WebSocket (requires `rex server run --listen http://... --allow-anonymous`)
-cargo run -p pico-rex-sim -- --url ws://127.0.0.1:7297
+./scripts/sim.sh --no-build        # run the last pico-rex.uf2
+./scripts/sim.sh --scale 1.5       # smaller window
+./scripts/sim.sh --screen-only     # the LCD alone
+./scripts/sim.sh --gdb 3333        # GDB server; the Debug menu has a debugger and profiler too
+./scripts/sim.sh --headless --script keys.txt   # scripted keys and screenshots, no window
 ```
 
-Controls in simulator & on PicoCalc:
+- **TF card**: `poc/sd.img`, created on the first run with Wi-Fi configured and, if you built it, the full Rime dictionary. It keeps your settings between runs; `--new-card` starts over.
+- **Network**: the emulated PicoCalc reaches this computer's `127.0.0.1` at **`10.0.2.2`**, and other machines at their usual addresses. To use Rex on this Mac, turn on *System Settings → General → Sharing → Remote Login*, then add a server (`C`) with host `10.0.2.2`.
+- **Changing the emulator**: edit `poc/picocalc-sim` and run the script again. `git -C poc/picocalc-sim diff` shows edits that are not in `patches/picocalc-sim/` yet.
+- **What it does not show**: radio range and interference, real SD card and Wi-Fi timing, and power problems still need the device.
+
+Controls:
 - **Picker screen (`Server -> Session -> Tab -> Split -> Pane`)**: `↑` / `↓` select row, `←` / `→` collapse/expand tree, `Enter` open pane / switch saved server / toggle fold, **`W`** open Wi-Fi config, **`C`** open Rex server config (with alias & saved server list), **`F2–F10`** jump directly to pane, `N` create new shell, `R` refresh tree
 - **Wi-Fi config screen (`W`)**: `↑` / `↓` navigate SSID/Pass, `[ Save & Connect Wi-Fi ]`, `[ Scan Wi-Fi Networks ]`, and scanned AP list; `Enter` edit / select AP / connect; `Ctrl+U` clear text; `Esc` cancel or return
-- **Rex server config screen (`C`)**: `↑` / `↓` navigate `Alias`, `Host` (`IP[:port]` / `ws://IP:port` / `local`), `SSH User`, `SSH Pass`, `[ Save & Connect ]`, `[ + New Server ]`, and saved servers (`Enter` connect, `E` edit, `D` delete); `Esc` cancel or return
+- **Rex server config screen (`C`)**: `↑` / `↓` navigate `Alias`, `Host` (`IP[:port]` / `ws://IP:port`), `SSH User`, `SSH Pass`, `[ Save & Connect ]`, `[ + New Server ]`, and saved servers (`Enter` connect, `E` edit, `D` delete); `Esc` cancel or return
 - **Terminal screen**: type normally, `F1` return to tree picker, **`F2–F10`** switch directly between panes, **`CapsLock` / `Ctrl+Space` / `Shift+Space`** toggle Chinese Pinyin IME (全拼), **`PageUp` (`Shift+↑`)** enter PSRAM scrollback history (`↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End`/`Esc`, automatically passes through to `vim`/`less` in alternate screen)
 - **Chinese IME (reuses bottom status bar)**: `a–z` / `'` type pinyin, `Space` / `1–5` commit candidate, `-`/`=` or `,`/`.` or `↑`/`↓` flip pages, `←`/`→` move highlight, `Enter` commit raw pinyin, `Esc` cancel
 
@@ -68,7 +70,7 @@ python3 ./scripts/build-rime-dict.py --only full
 #   /PICO-REX/RIME.BIN
 ```
 
-User phrase frequency is automatically saved to `/PICO-REX/USERDB.BIN` on the TF card (and `~/.config/pico-rex/userdb.bin` in the macOS simulator).
+User phrase frequency is automatically saved to `/PICO-REX/USERDB.BIN` on the TF card.
 
 ### 3. Build RP2350 `.uf2` Firmware for PicoCalc (Pico 2 W)
 
@@ -87,6 +89,6 @@ Hold **BOOTSEL** on the Pico 2 W, plug in USB, and copy `pico-rex.uf2` to the `R
 ### 4. On-Device Wi-Fi (`W`) & Rex Server (`C`) Configuration
 
 - **Wi-Fi (`W`)**: On first boot (or if Wi-Fi fails), PicoCalc opens the **Wi-Fi Configuration** screen. Press **`W`** on the homepage tree at any time to scan nearby APs (`[ Scan Wi-Fi Networks ]`) and join another network.
-- **Rex Server (`C`)**: Press **`C`** on the homepage tree (or automatically when no server is configured yet) to add/edit Rex servers with a custom **Alias**, `Host` (`192.168.1.50` / `192.168.1.50:2222` for SSH, `ws://192.168.1.50:7297` for plain LAN WebSocket, or `local` in simulator), `SSH User`, and `SSH Pass`. Saved servers appear as top-level nodes (`◆` / `◇`) in the homepage tree.
-- Settings are persisted on the FAT32 TF card at `/PICO-REX/CONFIG.JSN` (strict FAT 8.3 short filename; `~/.config/pico-rex/config.json` in the macOS simulator), immediately after Wi-Fi connects and whenever a server profile is saved.
+- **Rex Server (`C`)**: Press **`C`** on the homepage tree (or automatically when no server is configured yet) to add/edit Rex servers with a custom **Alias**, `Host` (`192.168.1.50` / `192.168.1.50:2222` for SSH, or `ws://192.168.1.50:7297` for plain LAN WebSocket), `SSH User`, and `SSH Pass`. Saved servers appear as top-level nodes (`◆` / `◇`) in the homepage tree.
+- Settings are persisted on the FAT32 TF card at `/PICO-REX/CONFIG.JSN` (strict FAT 8.3 short filename), immediately after Wi-Fi connects and whenever a server profile is saved.
 - For key-based SSH authentication (instead of SSH password), copy your OpenSSH Ed25519 private key to `/PICO-REX/SSH.KEY` on the TF card.

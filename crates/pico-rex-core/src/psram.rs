@@ -8,14 +8,14 @@ use alloc::vec::Vec;
 
 pub const PICOCALC_PSRAM_BYTES: usize = 8 * 1024 * 1024;
 
-/// Byte-addressable external block store (PIO QSPI PSRAM on PicoCalc, RAM Vec on simulator).
+/// Byte-addressable external block store (PIO QSPI PSRAM on PicoCalc, RAM Vec in host tests).
 pub trait PsramStore {
     fn capacity(&self) -> usize;
     fn read(&mut self, addr: usize, dst: &mut [u8]) -> bool;
     fn write(&mut self, addr: usize, src: &[u8]) -> bool;
 }
 
-/// Host simulator mock backed by a heap `Vec<u8>`.
+/// Host test mock backed by a heap `Vec<u8>`.
 pub struct MockPsram {
     mem: Vec<u8>,
 }

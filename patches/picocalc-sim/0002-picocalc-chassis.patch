@@ -1,0 +1,543 @@
+Draw the PicoCalc around the LCD, with keys to click, from crates/picocalc-chassis.
+
+Built only when PICOCALC_SIM_CHASSIS_LIB is set; --screen-only hides it. Also:
+
+- The menus are drawn at the display's scale, so they are full size on a Retina display.
+- PICOCALC_SIM_WINDOW_SHOT=FILE saves the whole window as a PNG on exit. With
+  SDL_VIDEO_DRIVER=dummy that needs no display.
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 590a177..f73e54b 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -11,6 +11,8 @@ endif()
+ set(PICOCALC_SIM_VERSION "" CACHE STRING "Version to report, such as v1.2.3, for a build outside a git checkout; git describe when empty")
+ set(LWIP_DIR "" CACHE PATH "lwIP sources (src/core/tcp.c); found or fetched when empty")
+ option(PICOCALC_SIM_SDL "Build the SDL3 window frontend" ON)
++set(PICOCALC_SIM_CHASSIS_LIB "" CACHE FILEPATH "pico-rex's libpicocalc_chassis.a, to draw the PicoCalc around the LCD; no shell when empty")
++set(PICOCALC_SIM_CHASSIS_INCLUDE "" CACHE PATH "The folder of its picocalc_chassis.h")
+ option(PICOCALC_SIM_FETCH_SDL "Download and build SDL3 when it is not installed" ON)
+ set(PICOCALC_SIM_SDL3_SHA256 "9c75cf16330322c217dedd2e0609f1124f1b54b8633e763467b4684d0f4334a3" CACHE STRING "SHA-256 of the SDL3 release tarball")
+ set(IMGUI_DIR "" CACHE PATH "Dear ImGui sources (imgui.cpp); fetched when empty")
+@@ -140,7 +142,12 @@ if(WIN32)
+     target_link_libraries(picocalc_sim_objs PUBLIC ws2_32 iphlpapi winmm)
+ endif()
+ if(PICOCALC_SIM_HAVE_SDL)
+-    target_sources(picocalc_sim_objs PRIVATE frontend/ui.cpp)
++    target_sources(picocalc_sim_objs PRIVATE frontend/ui.cpp frontend/shell.c)
++    if(PICOCALC_SIM_CHASSIS_LIB)
++        target_compile_definitions(picocalc_sim_objs PRIVATE PICOCALC_SIM_HAVE_CHASSIS=1)
++        target_include_directories(picocalc_sim_objs PRIVATE ${PICOCALC_SIM_CHASSIS_INCLUDE})
++        target_link_libraries(picocalc_sim_objs PUBLIC ${PICOCALC_SIM_CHASSIS_LIB})
++    endif()
+     target_compile_definitions(picocalc_sim_objs PRIVATE PICOCALC_SIM_HAVE_SDL=1)
+     target_link_libraries(picocalc_sim_objs PUBLIC picocalc_sim_imgui picocalc_sim_cardimg)
+     # the C++ runtime goes into the binary, which then still needs nothing beyond the C library
+diff --git a/frontend/keys.c b/frontend/keys.c
+index dea5ac6..abdb7b6 100644
+--- a/frontend/keys.c
++++ b/frontend/keys.c
+@@ -1,5 +1,6 @@
+ #include <ctype.h>
+ #include <errno.h>
++#include <stdatomic.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -20,10 +21,23 @@ static void sleep_ms(unsigned ms)
+     picocalc_sim_sleep_ns((uint64_t)ms * 1000000ull);
+ }
+ 
++#define LIT_MIN_NS 95000000ull
++// What the window shows as pressed; scripts and the window press keys from threads of their own.
++static _Atomic bool key_down[256];
++static _Atomic uint64_t key_lit_until[256];
++
++bool picocalc_sim_keys_lit(uint8_t key)
++{
++    return atomic_load(&key_down[key]) || picocalc_sim_mono_ns() < atomic_load(&key_lit_until[key]);
++}
++
+ // A restart frees the devices and makes new ones with the machine locked, and a script's keys
+ // can arrive in between.
+ static void send_key(uint8_t key, bool pressed)
+ {
++    atomic_store(&key_down[key], pressed);
++    if (pressed)
++        atomic_store(&key_lit_until[key], picocalc_sim_mono_ns() + LIT_MIN_NS);
+     picocalc_sim_machine_lock();
+     if (picocalc_sim_picocalc.sb)
+         southbridge_key(picocalc_sim_picocalc.sb, key, pressed);
+diff --git a/frontend/sdl.c b/frontend/sdl.c
+index f20a3b7..b836ade 100644
+--- a/frontend/sdl.c
++++ b/frontend/sdl.c
+@@ -19,6 +19,7 @@ int picocalc_sim_frontend_sdl_run(void)
+ 
+ #include <math.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ 
+ #include <SDL3/SDL.h>
+@@ -28,6 +29,7 @@ int picocalc_sim_frontend_sdl_run(void)
+ #include <windows.h>
+ #endif
+ 
++#include "shell.h"
+ #include "ui.h"
+ 
+ bool picocalc_sim_frontend_sdl_available(void)
+@@ -132,7 +134,11 @@ static void key_up(SDL_Keycode sym)
+ {
+     for (int i = 0; i < nheld; i++) {
+         if (!held[i].from_char && held[i].sym == sym) {
++            uint8_t key = held[i].key;
+             release(i);
++            // Shift, Ctrl or Alt clicked on the shell is for one key, whichever keyboard it is typed on.
++            if (key < PC_KEY_ALT || key > PC_KEY_CTRL)
++                shell_key_typed();
+             return;
+         }
+     }
+@@ -205,6 +211,7 @@ static bool SDLCALL windows_message(void *userdata, MSG *msg)
+ 
+ static void release_all(void)
+ {
++    shell_release_all();
+     while (nheld)
+         release(nheld - 1);
+ }
+@@ -290,6 +297,20 @@ static SDL_FRect lcd_rect(SDL_Renderer *renderer, float top, bool *whole)
+     return (SDL_FRect){floorf((aw - lw) / 2), top + floorf((ah - lh) / 2), lw, lh};
+ }
+ 
++// Saves what the window shows, for checking the shell and the menus without a display (with
++// SDL_VIDEO_DRIVER=dummy).
++static void window_shot(SDL_Renderer *renderer, const char *path)
++{
++    SDL_Surface *shot = SDL_RenderReadPixels(renderer, NULL);
++    SDL_Surface *rgb = shot ? SDL_ConvertSurface(shot, SDL_PIXELFORMAT_ARGB8888) : NULL;
++    if (rgb && rgb->pitch == rgb->w * 4 && picocalc_sim_png_write(path, rgb->pixels, rgb->w, rgb->h))
++        picocalc_sim_log("window: %s", path);
++    else
++        picocalc_sim_log("window: cannot save %s", path);
++    SDL_DestroySurface(rgb);
++    SDL_DestroySurface(shot);
++}
++
+ int picocalc_sim_frontend_sdl_run(void)
+ {
+     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
+@@ -327,7 +348,8 @@ int picocalc_sim_frontend_sdl_run(void)
+     uint32_t last_lcd = ~0u, last_sb = ~0u;
+     char last_title[256] = "";
+     int code = 0;
+-    bool running = true;
++    bool running = true, mouse_down = false;
++    const char *shot = getenv("PICOCALC_SIM_WINDOW_SHOT");
+     while (running) {
+         SDL_Event e;
+         while (SDL_PollEvent(&e)) {
+@@ -365,6 +387,28 @@ int picocalc_sim_frontend_sdl_run(void)
+                 // even when the UI has the keyboard, a key the PicoCalc saw go down must come up
+                 key_up(e.key.key);
+                 break;
++            case SDL_EVENT_MOUSE_MOTION:
++            case SDL_EVENT_MOUSE_BUTTON_DOWN:
++            case SDL_EVENT_MOUSE_BUTTON_UP: {
++                if (!shell_shown() || ui_took || SDL_GetWindowFromEvent(&e) != window)
++                    break;
++                bool move = e.type == SDL_EVENT_MOUSE_MOTION, up = e.type == SDL_EVENT_MOUSE_BUTTON_UP;
++                if (!move && e.button.button != SDL_BUTTON_LEFT)
++                    break;
++                // A menu over the shell takes clicks, but a key held down must still come up.
++                if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && !ui_wants_mouse() && picocalc_sim_machine_running())
++                    mouse_down = true;
++                else if (up)
++                    mouse_down = false;
++                float density = SDL_GetWindowPixelDensity(window);
++                float x = move ? e.motion.x : e.button.x, y = move ? e.motion.y : e.button.y;
++                shell_mouse(x * density, y * density, mouse_down);
++                break;
++            }
++            case SDL_EVENT_WINDOW_MOUSE_LEAVE:
++                if (SDL_GetWindowFromEvent(&e) == window)
++                    shell_mouse(-1e6f, -1e6f, mouse_down);
++                break;
+             case SDL_EVENT_DROP_FILE:
+                 if (!ui_took)
+                     ui_drop_file(e.drop.data);
+@@ -416,7 +460,7 @@ int picocalc_sim_frontend_sdl_run(void)
+         if (picocalc_sim_machine_running())
+             southbridge_tick(picocalc_sim_picocalc.sb);
+         if (picocalc_sim_quit_requested(&code))
+-            break;
++            running = false;
+         if (picocalc_sim_opts.timeout_s > 0 && (picocalc_sim_mono_ns() - start) / 1e9 >= picocalc_sim_opts.timeout_s)
+             break;
+ 
+@@ -435,17 +479,29 @@ int picocalc_sim_frontend_sdl_run(void)
+             SDL_SetWindowTitle(window, title);
+         }
+         float top = ui_frame();
+-        SDL_SetRenderDrawColor(renderer, 24, 24, 24, 255);
++        bool shell = shell_shown(), whole = false;
++        SDL_FRect dst;
++        if (shell)
++            SDL_SetRenderDrawColor(renderer, 0x1b, 0x1e, 0x20, 255);
++        else
++            SDL_SetRenderDrawColor(renderer, 24, 24, 24, 255);
+         SDL_RenderClear(renderer);
++        if (shell) {
++            int w, h;
++            SDL_GetCurrentRenderOutputSize(renderer, &w, &h);
++            dst = shell_render(renderer, (SDL_FRect){0, top, (float)w - ui_side_width(), (float)h - top}, &whole);
++        } else {
++            dst = lcd_rect(renderer, top, &whole);
++        }
+         if (on) {
+-            bool whole;
+-            SDL_FRect dst = lcd_rect(renderer, top, &whole);
+             SDL_ScaleMode mode = whole ? SDL_SCALEMODE_NEAREST : SDL_SCALEMODE_PIXELART;
+             if (mode != lcd_mode && SDL_SetTextureScaleMode(texture, mode))
+                 lcd_mode = mode;
+             SDL_RenderTexture(renderer, texture, NULL, &dst);
+         }
+         ui_render();
++        if (!running && shot)
++            window_shot(renderer, shot);
+         SDL_RenderPresent(renderer);
+         SDL_Delay(8);
+     }
+@@ -453,6 +509,7 @@ int picocalc_sim_frontend_sdl_run(void)
+     if (audio)
+         SDL_DestroyAudioStream(audio);
+     ui_shutdown();
++    shell_shutdown();
+     SDL_DestroyTexture(texture);
+     SDL_DestroyRenderer(renderer);
+     SDL_DestroyWindow(window);
+diff --git a/frontend/shell.c b/frontend/shell.c
+new file mode 100644
+index 0000000..2d55444
+--- /dev/null
++++ b/frontend/shell.c
+@@ -0,0 +1,167 @@
++#include "shell.h"
++
++#include <math.h>
++
++#include "picocalc-sim/devices.h"
++#include "picocalc-sim/frontend.h"
++#include "picocalc-sim/keys.h"
++#include "picocalc-sim/sim.h"
++
++#ifndef PICOCALC_SIM_HAVE_CHASSIS
++
++bool shell_shown(void)
++{
++    return false;
++}
++
++void shell_fit(float lcd_scale, int max_h, int *w, int *h)
++{
++    (void)max_h;
++    *w = (int)lroundf(PICOCALC_SIM_LCD_WIDTH * lcd_scale);
++    *h = (int)lroundf(PICOCALC_SIM_LCD_HEIGHT * lcd_scale);
++}
++
++SDL_FRect shell_render(SDL_Renderer *renderer, SDL_FRect area, bool *whole)
++{
++    (void)renderer;
++    *whole = false;
++    return area;
++}
++
++void shell_mouse(float x, float y, bool down)
++{
++    (void)x, (void)y, (void)down;
++}
++
++void shell_key_typed(void)
++{
++}
++
++void shell_release_all(void)
++{
++}
++
++void shell_shutdown(void)
++{
++}
++
++#else
++
++#include "picocalc_chassis.h"
++
++// Drawn at a whole number of pixels for each of the LCD's up to this many, and scaled beyond it.
++#define MAX_SCALE 6
++
++static picocalc_chassis_t *chassis;
++static SDL_Texture *texture;
++static unsigned drawn_scale;
++// Where the picture was last drawn, and how many render pixels each of its own covers.
++static SDL_FRect drawn_at;
++static float drawn_ratio = 1;
++
++bool shell_shown(void)
++{
++    return !picocalc_sim_opts.screen_only;
++}
++
++void shell_fit(float lcd_scale, int max_h, int *w, int *h)
++{
++    unsigned scale = (unsigned)SDL_clamp(lroundf(lcd_scale), 1, MAX_SCALE), cw, ch;
++    for (;; scale--) {
++        picocalc_chassis_size(scale, &cw, &ch);
++        if (scale == 1 || (int)ch <= max_h)
++            break;
++    }
++    *w = (int)cw;
++    *h = (int)ch;
++}
++
++static void send(const picocalc_chassis_event_t *ev, size_t n)
++{
++    for (size_t i = 0; i < n; i++) {
++        if (ev[i].pressed)
++            picocalc_sim_keys_press(ev[i].key);
++        else
++            picocalc_sim_keys_release(ev[i].key);
++    }
++}
++
++void shell_mouse(float x, float y, bool down)
++{
++    if (!chassis)
++        return;
++    picocalc_chassis_event_t ev[PICOCALC_CHASSIS_MAX_EVENTS];
++    send(ev, picocalc_chassis_mouse(chassis, (x - drawn_at.x) / drawn_ratio, (y - drawn_at.y) / drawn_ratio, down, ev));
++}
++
++void shell_key_typed(void)
++{
++    if (!chassis)
++        return;
++    picocalc_chassis_event_t ev[PICOCALC_CHASSIS_MAX_EVENTS];
++    send(ev, picocalc_chassis_release_latched(chassis, ev));
++}
++
++void shell_release_all(void)
++{
++    if (!chassis)
++        return;
++    picocalc_chassis_event_t ev[PICOCALC_CHASSIS_MAX_EVENTS];
++    send(ev, picocalc_chassis_release_all(chassis, ev));
++}
++
++SDL_FRect shell_render(SDL_Renderer *renderer, SDL_FRect area, bool *whole)
++{
++    // The smallest picture that fills the area, give or take a pixel, so that it is never enlarged
++    // short of the largest one; the window opens and is sized from the menu at exactly one of them.
++    unsigned scale = 1, w, h;
++    for (;; scale++) {
++        picocalc_chassis_size(scale, &w, &h);
++        if (scale == MAX_SCALE || (float)w + 1 >= area.w || (float)h + 1 >= area.h)
++            break;
++    }
++    float ratio = SDL_max(SDL_min(area.w / (float)w, area.h / (float)h), 0.01f);
++    *whole = fabsf(ratio - 1) * (float)h < 2;
++    if (*whole)
++        ratio = 1;
++
++    if (!chassis)
++        chassis = picocalc_chassis_new(scale);
++    else if (scale != drawn_scale)
++        picocalc_chassis_set_scale(chassis, scale);
++    if (scale != drawn_scale) {
++        drawn_scale = scale;
++        SDL_DestroyTexture(texture);
++        texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_XRGB8888, SDL_TEXTUREACCESS_STREAMING, (int)w, (int)h);
++        SDL_SetTextureScaleMode(texture, SDL_SCALEMODE_LINEAR);
++    }
++    for (unsigned key = 0; key < 256; key++)
++        picocalc_chassis_show_key(chassis, (uint8_t)key, picocalc_sim_keys_lit((uint8_t)key));
++    picocalc_chassis_show_caps_lock(chassis, picocalc_sim_machine_running() && southbridge_caps_lock(picocalc_sim_picocalc.sb));
++    const uint32_t *picture = picocalc_chassis_draw(chassis);
++    if (picture)
++        SDL_UpdateTexture(texture, NULL, picture, (int)w * 4);
++
++    drawn_ratio = ratio;
++    drawn_at.w = (float)w * ratio;
++    drawn_at.h = (float)h * ratio;
++    drawn_at.x = area.x + floorf((area.w - drawn_at.w) / 2);
++    drawn_at.y = area.y + floorf((area.h - drawn_at.h) / 2);
++    SDL_RenderTexture(renderer, texture, NULL, &drawn_at);
++
++    unsigned lx, ly;
++    picocalc_chassis_lcd_origin(chassis, &lx, &ly);
++    return (SDL_FRect){drawn_at.x + (float)lx * ratio, drawn_at.y + (float)ly * ratio,
++                       (float)(PICOCALC_SIM_LCD_WIDTH * scale) * ratio, (float)(PICOCALC_SIM_LCD_HEIGHT * scale) * ratio};
++}
++
++void shell_shutdown(void)
++{
++    SDL_DestroyTexture(texture);
++    texture = NULL;
++    picocalc_chassis_free(chassis);
++    chassis = NULL;
++    drawn_scale = 0;
++}
++
++#endif
+diff --git a/frontend/shell.h b/frontend/shell.h
+new file mode 100644
+index 0000000..18b907e
+--- /dev/null
++++ b/frontend/shell.h
+@@ -0,0 +1,29 @@
++#pragma once
++
++#include <stdbool.h>
++
++#include <SDL3/SDL.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// The PicoCalc's shell and keyboard around the LCD, drawn by pico-rex's crates/picocalc-chassis.
++// Without that library, or with the window showing the screen only, there is no shell.
++
++bool shell_shown(void);
++// The window size, in render pixels, that shows the shell at an LCD scale given in render pixels,
++// or at the largest smaller one that is at most max_h high.
++void shell_fit(float lcd_scale, int max_h, int *w, int *h);
++// Draws the shell centred in the area and returns where the LCD goes in it.
++SDL_FRect shell_render(SDL_Renderer *renderer, SDL_FRect area, bool *whole);
++// The mouse, in render pixels. A click on a key holds it down on the PicoCalc.
++void shell_mouse(float x, float y, bool down);
++// A key was typed on the host's keyboard, which uses up modifiers clicked before it.
++void shell_key_typed(void);
++void shell_release_all(void);
++void shell_shutdown(void);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/frontend/ui.cpp b/frontend/ui.cpp
+index 6a0d547..85e0222 100644
+--- a/frontend/ui.cpp
++++ b/frontend/ui.cpp
+@@ -24,6 +24,7 @@
+ #include "picocalc-sim/devices.h"
+ #include "picocalc-sim/frontend.h"
+ #include "picocalc-sim/sim.h"
++#include "shell.h"
+ #include "terminal.h"
+ #include "ui.h"
+ 
+@@ -638,6 +639,15 @@ const char *machine_status()
+     return "";
+ }
+ 
++// ImGui lays out in window coordinates, of which a Retina display has half as many as pixels.
++void draw_ui(SDL_Renderer *r)
++{
++    const ImVec2 scale = ImGui::GetIO().DisplayFramebufferScale;
++    SDL_SetRenderScale(r, scale.x, scale.y);
++    ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), r);
++    SDL_SetRenderScale(r, 1, 1);
++}
++
+ // The terminal sits beside the LCD, the window widening to make room, rather than over it.
+ float terminal_width()
+ {
+@@ -4477,7 +4487,7 @@ void tool_frame(tool_window &t)
+     const ImVec4 &bg = ImGui::GetStyle().Colors[ImGuiCol_WindowBg];
+     SDL_SetRenderDrawColorFloat(t.ren, bg.x, bg.y, bg.z, 1.0f);
+     SDL_RenderClear(t.ren);
+-    ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), t.ren);
++    draw_ui(t.ren);
+     SDL_RenderPresent(t.ren);
+     ImGui::SetCurrentContext(main_ctx);
+     if (t.fits) {
+@@ -4600,7 +4610,21 @@ void ui_fit_window(float scale)
+ {
+     float side = PICOCALC_SIM_LCD_WIDTH * scale * content_scale;
+     float top = picocalc_sim_opts.screen_only ? 0 : bar_height;
+-    SDL_SetWindowSize(window, (int)std::lround(side + terminal_width()), (int)std::lround(side + top));
++    float width = side, height = side;
++    if (shell_shown()) {
++        // The shell is over twice as high as the LCD, so it is kept to what the display has room for.
++        float density = SDL_GetWindowPixelDensity(window);
++        SDL_Rect room;
++        int title = 0, w, h;
++        if (!SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(window), &room))
++            room.h = 900;
++        if (!SDL_GetWindowBordersSize(window, &title, nullptr, nullptr, nullptr) || title <= 0)
++            title = (int)(32 * content_scale);
++        shell_fit(scale * content_scale * density, (int)((room.h - title - top) * density), &w, &h);
++        width = w / density;
++        height = h / density;
++    }
++    SDL_SetWindowSize(window, (int)std::ceil(width + terminal_width()), (int)std::ceil(height + top));
+ }
+ 
+ float ui_side_width(void)
+@@ -4658,6 +4682,12 @@ bool ui_wants_keyboard(void)
+     return (focus && focus != window) || main_ctx->IO.WantCaptureKeyboard;
+ }
+ 
++bool ui_wants_mouse(void)
++{
++    SDL_Window *under = SDL_GetMouseFocus();
++    return (under && under != window) || main_ctx->IO.WantCaptureMouse;
++}
++
+ void ui_drop_file(const char *path)
+ {
+     size_t n = strlen(path);
+@@ -4823,5 +4853,5 @@ float ui_frame(void)
+ 
+ void ui_render(void)
+ {
+-    ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
++    draw_ui(renderer);
+ }
+diff --git a/frontend/ui.h b/frontend/ui.h
+index dc0671a..76ddd96 100644
+--- a/frontend/ui.h
++++ b/frontend/ui.h
+@@ -10,7 +10,7 @@ extern "C" {
+ 
+ void ui_init(SDL_Window *window, SDL_Renderer *renderer);
+ void ui_shutdown(void);
+-// Sizes the window for the LCD at a scale plus the menu bar, and the terminal beside it when that
++// Sizes the window for the LCD at a scale, with the PicoCalc's shell if it is shown, plus the menu bar, and the terminal beside it when that
+ // is shown.
+ void ui_fit_window(float scale);
+ // The width the terminal takes at the window's right, in render pixels.
+@@ -20,6 +20,8 @@ bool ui_event(const SDL_Event *e);
+ // True while a text field, the terminal or a window such as Settings has the keyboard rather than
+ // the PicoCalc.
+ bool ui_wants_keyboard(void);
++// True while the mouse is over a menu, a popup or another window of the UI's.
++bool ui_wants_mouse(void);
+ void ui_drop_file(const char *path);
+ // Saves a screenshot and shows over the LCD where it went, or why it failed.
+ void ui_screenshot(void);
+diff --git a/sim/include/picocalc-sim/frontend.h b/sim/include/picocalc-sim/frontend.h
+index 08a9dd7..13f508a 100644
+--- a/sim/include/picocalc-sim/frontend.h
++++ b/sim/include/picocalc-sim/frontend.h
+@@ -50,6 +50,8 @@ void picocalc_sim_gdb_status(char *text, size_t len);
+ // Physical key presses on the PicoCalc keyboard, as a person would make them.
+ void picocalc_sim_keys_press(uint8_t key);
+ void picocalc_sim_keys_release(uint8_t key);
++// True while a key is down, and for long enough after a quick tap for a person to see it.
++bool picocalc_sim_keys_lit(uint8_t key);
+ // The PicoCalc key that types c, and whether Shift has to be held for it; false if it has none.
+ bool picocalc_sim_keys_for_char(char c, uint8_t *key, bool *shift);
+ // Types one character, pressing Shift around it when the PicoCalc needs it; false if it has no key.

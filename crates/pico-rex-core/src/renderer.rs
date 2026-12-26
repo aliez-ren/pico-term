@@ -45,7 +45,7 @@ pub const TERM_ROWS: u16 = ((SCREEN_H - STATUS_BAR_H) / CELL_H) as u16;
 pub const TERM_ORIGIN_X: usize = 0;
 pub const TERM_ORIGIN_Y: usize = 0;
 
-/// Target sink receiving RGB565 horizontal strips (SPI LCD DMA or simulator window).
+/// Target sink receiving RGB565 horizontal strips (SPI LCD DMA).
 pub trait DisplaySink {
     fn push_strip(&mut self, y: u16, height: u16, rgb565: &[u16]);
 }

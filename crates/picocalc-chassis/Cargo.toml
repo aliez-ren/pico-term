@@ -1,0 +1,13 @@
+[package]
+name = "picocalc-chassis"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "ClockworkPi PicoCalc shell and clickable 67-key keyboard drawn around picocalc-sim's LCD"
+
+[lib]
+# staticlib: linked into the patched picocalc-sim (see scripts/build-picocalc-sim.sh)
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+fontdue = "0.9"

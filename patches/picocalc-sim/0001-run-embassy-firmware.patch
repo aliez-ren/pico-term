@@ -1,0 +1,181 @@
+Let picocalc-sim run firmware built with Embassy.
+
+It was tested with the Pico SDK's drivers; embassy-rp and cyw43 use the same hardware
+differently, and stopped on these:
+
+- SIO: a write of any value to FIFO_ST clears WOF and ROE (RP2350 datasheet 3.1.5).
+- PIO: the OSR is empty (shift count 32) after reset, so the first autopull waits for data.
+- PIO: the fast path for the CYW43 gSPI program stops at the end of a transfer, leaving the
+  program's `wait 1 pin` and `irq` to run as instructions.
+- CYW43: 32-bit little-endian words on the bus, the status word after every transfer when
+  STATUS_ENABLE is set, and a JOIN event when joining a network.
+- SD card: raising CS abandons a half-sent command only. embedded-hal's SpiDevice raises it
+  between a command and its data.
+
+diff --git a/emu/cyw43.c b/emu/cyw43.c
+index fda3d2a..d161d01 100644
+--- a/emu/cyw43.c
++++ b/emu/cyw43.c
+@@ -26,6 +26,8 @@
+ #define POLL_PS (1 * PS_PER_MS)
+ 
+ #define BUS_WORD32 0x01
++#define BUS_ENDIAN_BIG 0x02
++#define STATUS_ENABLE 0x01
+ #define BUS_IRQ_HIGH 0x20
+ #define INT_F2_PACKET 0x0020
+ #define STATUS_F2_RX_READY 0x20
+@@ -116,7 +118,7 @@ typedef struct cyw43 {
+     chip_t *m;
+     bool powered, selected;
+ 
+-    bool word32;
++    bool word32, little;
+     uint8_t f0[0x20];
+     uint8_t in[BUF_MAX + 8];
+     size_t in_len;
+@@ -222,6 +224,21 @@ static void swap16(uint8_t *p, size_t len)
+     }
+ }
+ 
++// With 32-bit little-endian words (BUS_CTRL's endian bit clear, as embassy's cyw43 leaves it) each word
++// goes over the wire most significant byte first; the Pico SDK asks for big-endian ones, whose bytes go
++// in address order.
++static void wire_order(cyw43_t *w, uint8_t *p, size_t len)
++{
++    if (!w->word32) {
++        swap16(p, len);
++    } else if (w->little) {
++        for (size_t i = 0; i + 3 < len; i += 4) {
++            uint32_t v = rd32(p + i);
++            wrbe32(p + i, v);
++        }
++    }
++}
++
+ // ---------------------------------------------------------------------------------------------
+ // Virtual access points
+ 
+@@ -531,6 +548,7 @@ static void join_event(chip_t *m, emu_event_t *ev)
+     send_event(w, EV_AUTH, ST_SUCCESS, 0, 0, a->bssid, NULL, 0);
+     send_event(w, EV_ASSOC, ST_SUCCESS, 0, 0, a->bssid, NULL, 0);
+     send_event(w, EV_LINK, ST_SUCCESS, 0, 1, a->bssid, NULL, 0);
++    send_event(w, EV_JOIN, ST_SUCCESS, 0, 0, a->bssid, NULL, 0); // embassy takes the link as up from this
+     if (secured && !a->any_pass && strcmp(w->key, a->pass) != 0) {
+         picocalc_sim_log("wifi: wrong password for '%s'", a->ssid);
+         send_event(w, EV_PSK_SUP, WLC_SUP_KEYXCHANGE_FAIL, WLC_E_SUP_DEAUTH, 0, a->bssid, NULL, 0);
+@@ -948,8 +966,10 @@ static void f0_write(cyw43_t *w, uint32_t a, const uint8_t *d, size_t len)
+             continue;
+         w->f0[a] = d[i];
+     }
+-    if (w->f0[0] & BUS_WORD32)
++    if (w->f0[0] & BUS_WORD32) {
+         w->word32 = true;
++        w->little = !(w->f0[0] & BUS_ENDIAN_BIG);
++    }
+     update_irq(w);
+ }
+ 
+@@ -985,8 +1005,7 @@ static void prepare_read(cyw43_t *w, unsigned fn, uint32_t addr, size_t len)
+             pkt_pop(w);
+         }
+     }
+-    if (!w->word32)
+-        swap16(w->out, total);
++    wire_order(w, w->out, total);
+     w->out_len = total;
+     w->out_pos = 0;
+     w->out_bit = 0;
+@@ -1003,8 +1022,7 @@ static void finish_write(cyw43_t *w)
+         len = BUF_MAX;
+     uint8_t *d = w->in + 4;
+     size_t have = w->in_len - 4;
+-    if (!w->word32)
+-        swap16(d, have);
++    wire_order(w, d, have);
+     if (len > have)
+         len = have;
+     if (fn == 0) {
+@@ -1029,8 +1047,7 @@ static void byte_in(cyw43_t *w, uint8_t b)
+         return;
+     uint8_t c[4];
+     memcpy(c, w->in, 4);
+-    if (!w->word32)
+-        swap16(c, 4);
++    wire_order(w, c, 4);
+     w->cmd = rd32(c);
+     if (debug)
+         picocalc_sim_log("wifi: bus %s fn %u addr %05x len %u", (w->cmd >> 31) ? "write" : "read", (w->cmd >> 28) & 3,
+@@ -1061,6 +1078,13 @@ int cyw43_bus_in(chip_t *m)
+     cyw43_t *w = m->wifi;
+     if (!w || !w->powered || !w->selected)
+         return 0;
++    if (w->out_bit == 0 && w->out_pos == w->out_len && (w->f0[2] & STATUS_ENABLE)) {
++        // the status word that follows each transfer's data when the host has enabled it
++        wr32(w->out, status_reg(w));
++        wire_order(w, w->out, 4);
++        w->out_pos = 0;
++        w->out_len = 4;
++    }
+     if (w->out_bit == 0)
+         w->out_cur = w->out_pos < w->out_len ? w->out[w->out_pos] : 0;
+     int bit = (w->out_cur >> (7 - w->out_bit)) & 1;
+diff --git a/emu/pio.c b/emu/pio.c
+index 7e9b421..f6a75cd 100644
+--- a/emu/pio.c
++++ b/emu/pio.c
+@@ -21,6 +21,7 @@ void pio_reset(pio_t *p, int idx)
+         p->sm[i].execctrl = 0x1f << 12;
+         p->sm[i].shiftctrl = 0x000c0000u;
+         p->sm[i].pinctrl = 5u << 26;
++        p->sm[i].osr_count = 32; // nothing left to shift out (RP2350 datasheet, section 11.5.4)
+     }
+ }
+ 
+@@ -824,6 +825,10 @@ static bool run_gspi(chip_t *m, pio_t *p, int smi)
+         }
+         sm->stalled = false;
+         sm->next_t += sm_ticks(m, sm, 1);
++        // What follows the transfer, such as the "wait 1 pin / irq" embassy's program ends with to
++        // tell the host of a packet, is stepped like any other code.
++        if (((pc - g.out_pc) & 31) > ((g.end_pc - g.out_pc) & 31))
++            break;
+     }
+     sm->pc = pc;
+     return true;
+diff --git a/emu/sio.c b/emu/sio.c
+index d808393..af0ea5a 100644
+--- a/emu/sio.c
++++ b/emu/sio.c
+@@ -346,10 +346,9 @@ static inline __attribute__((always_inline)) void sio_write_bank(cpu_t *c, uint3
+     switch (off) {
+     case 0x050: {
+         sio_fifo_t *rx = &k->fifo[1 - c->id], *tx = &k->fifo[c->id];
+-        if (v & 4)
+-            tx->wof = false;
+-        if (v & 8)
+-            rx->roe = false;
++        // Any write clears both sticky flags, whatever its value (RP2350 datasheet section 3.1.5).
++        tx->wof = false;
++        rx->roe = false;
+         sio_fifo_irq(m);
+         return;
+     }
+diff --git a/sim/devices/sdcard.c b/sim/devices/sdcard.c
+index 4773bbf..83f9255 100644
+--- a/sim/devices/sdcard.c
++++ b/sim/devices/sdcard.c
+@@ -337,10 +337,10 @@ static void sd_select(void *ctx, bool selected)
+     if (selected)
+         return;
+     pthread_mutex_lock(&sd->lock);
++    // Only a half-sent command is dropped: a card keeps its response and any multiple-block transfer
++    // while deselected, and drivers such as Rust's embedded-sdmmc raise CS between a command and its
++    // response.
+     sd->cmd_len = 0;
+-    out_reset(sd);
+-    if (sd->mode == MODE_MULTI_READ)
+-        sd->mode = MODE_COMMAND;
+     pthread_mutex_unlock(&sd->lock);
+ }
+ 

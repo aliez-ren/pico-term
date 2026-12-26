@@ -4,9 +4,8 @@
 //! - **`C` — Rex Server Configuration (`ServerConfigState`)**: server alias, host/SSH/WS
 //!   credentials, and multi-server profile list.
 //!
-//! Persisted as JSON at `/PICO-REX/CONFIG.JSON` on PicoCalc's TF card (and
-//! `~/.config/pico-rex/config.json` in the macOS simulator), with zero compile-time
-//! credential environment variables.
+//! Persisted as JSON at `/PICO-REX/CONFIG.JSON` on PicoCalc's TF card, with zero
+//! compile-time credential environment variables.
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -58,10 +57,9 @@ pub struct RexServerProfile {
     /// Target host:
     /// - SSH (default): `"192.168.1.50"` or `"192.168.1.50:2222"`
     /// - Plain LAN WebSocket: `"ws://192.168.1.50:7297"`
-    /// - Local Unix socket (macOS simulator): `"local"`
     #[serde(default)]
     pub host: String,
-    /// SSH username (unused for `ws://` or `local`).
+    /// SSH username (unused for `ws://`).
     #[serde(default)]
     pub user: String,
     /// SSH password (optional if `/PICO-REX/ID_ED25519` or host SSH key is used).
@@ -76,10 +74,6 @@ impl RexServerProfile {
 
     pub fn is_ws(&self) -> bool {
         self.host.trim().starts_with("ws://")
-    }
-
-    pub fn is_local(&self) -> bool {
-        matches!(self.host.trim(), "local" | "unix")
     }
 
     pub fn ws_addr(&self) -> Option<&str> {
@@ -102,12 +96,9 @@ impl RexServerProfile {
         "(unnamed)"
     }
 
-    /// Compact address summary (e.g. `user@192.168.1.50`, `ws://...`, or `local`).
+    /// Compact address summary (e.g. `user@192.168.1.50` or `ws://...`).
     pub fn endpoint_label(&self) -> String {
         let h = self.host.trim();
-        if self.is_local() {
-            return String::from("local");
-        }
         if self.is_ws() {
             return h.to_string();
         }

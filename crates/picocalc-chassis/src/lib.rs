@@ -1,29 +1,48 @@
-//! ClockworkPi PicoCalc hardware chassis & interactive 67-key keyboard renderer
-//! for `pico-rex-sim`.
+//! ClockworkPi PicoCalc hardware chassis & interactive 67-key keyboard renderer, linked into
+//! the patched `picocalc-sim` window through the C interface in `include/picocalc_chassis.h`.
 //!
 //! All geometry is measured from ClockworkPi's official front-view product render
 //! (<https://www.clockworkpi.com/picocalc>) and kept in that picture's own pixel
 //! coordinates ("units"), so any number below can be checked against the photo.
-//! [`Painter`] maps units to buffer pixels such that the 320x320 LCD lands on an exact
-//! integer scale; everything else is drawn as anti-aliased signed-distance shapes.
+//! [`Painter`] maps units to buffer pixels such that the 320x320 LCD (drawn on top by
+//! picocalc-sim) lands on an exact integer scale; everything else is drawn as anti-aliased signed-distance shapes.
 //!
 //! - True device proportions: gunmetal shell with chamfered rim, `clockwork` badge,
 //!   `ON/OFF` legend, recessed glass with power LED + vertical `PicoCalc` logo
 //! - All 67 keys with the real legends (white / green Shift layer / yellow Alt layer)
-//! - Mouse hover, click-to-type with hold repeat, sticky modifiers (`Shift`/`Ctrl`/`Alt`/`CapsLK`),
-//!   and real-time physical keyboard mirroring (keys depress & illuminate as you type)
+//! - Mouse hover, clicks that hold the key down as long as the button is, sticky modifiers
+//!   (`Shift`/`Ctrl`/`Alt`), and mirroring of every key the emulated keyboard has down
+//!
+//! Keys are the unshifted codes of the STM32 keyboard controller, which applies Shift itself.
 
-use std::time::{Duration, Instant};
+mod capi;
 
 use fontdue::{Font, FontSettings};
-use minifb::{Key as FbKey, MouseButton, MouseMode, Window};
-use pico_rex_core::font::{FONT_LINE_H, lookup_glyph};
-use pico_rex_core::key::Key;
-use pico_rex_core::renderer::{SCREEN_H, SCREEN_W};
 
-const FLASH_MIN_MS: u64 = 95;
-const MOUSE_REPEAT_DELAY_MS: u64 = 380;
-const MOUSE_REPEAT_RATE_MS: u64 = 55;
+/// Side of the square LCD, in LCD pixels.
+const LCD_PX: usize = 320;
+
+mod code {
+    pub const BACKSPACE: u8 = 0x08;
+    pub const TAB: u8 = 0x09;
+    pub const ENTER: u8 = 0x0A;
+    pub const F1: u8 = 0x81;
+    pub const ALT: u8 = 0xA1;
+    pub const LSHIFT: u8 = 0xA2;
+    pub const RSHIFT: u8 = 0xA3;
+    pub const CTRL: u8 = 0xA5;
+    pub const ESC: u8 = 0xB1;
+    pub const LEFT: u8 = 0xB4;
+    pub const UP: u8 = 0xB5;
+    pub const DOWN: u8 = 0xB6;
+    pub const RIGHT: u8 = 0xB7;
+    pub const CAPS_LOCK: u8 = 0xC1;
+    pub const DEL: u8 = 0xD4;
+}
+
+fn is_modifier(key: u8) -> bool {
+    matches!(key, code::ALT | code::LSHIFT | code::RSHIFT | code::CTRL)
+}
 
 // ---------------------------------------------------------------------------
 // Geometry, in reference-picture units
@@ -154,7 +173,12 @@ impl KeyShape {
                 let (ax, ay) = dir.from_up(-26.0, -34.5);
                 let (bx, by) = dir.from_up(26.0, -4.9);
                 let (cx, cy) = DPAD_CENTER;
-                (cx + ax.min(bx), cy + ay.min(by), cx + ax.max(bx), cy + ay.max(by))
+                (
+                    cx + ax.min(bx),
+                    cy + ay.min(by),
+                    cx + ax.max(bx),
+                    cy + ay.max(by),
+                )
             }
         }
     }
@@ -162,20 +186,6 @@ impl KeyShape {
     fn contains(&self, x: f32, y: f32) -> bool {
         self.sdf(x, y) <= 0.0
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ModKind {
-    Shift,
-    Ctrl,
-    Alt,
-}
-
-#[derive(Clone, Copy)]
-enum KeyBehavior {
-    Char { normal: char, shifted: char },
-    Special { normal: Key, shifted: Option<Key> },
-    Modifier(ModKind),
 }
 
 /// What is silk-screened on a keycap.
@@ -203,8 +213,7 @@ enum Legend {
 struct KeyDef {
     shape: KeyShape,
     legend: Legend,
-    fb_keys: &'static [FbKey],
-    behavior: KeyBehavior,
+    code: u8,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -214,25 +223,32 @@ struct KeyVisual {
     hovered: bool,
 }
 
+/// A key going down (`pressed`) or up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct KeyEvent {
+    pub key: u8,
+    pub pressed: bool,
+}
+
 pub struct PicoCalcChassis {
     painter: Painter,
     /// Shell with every key idle; dirty keys are restored from here.
     base_buf: Vec<u32>,
     fonts: Fonts,
-    lcd_scale: usize,
     lcd_px: (usize, usize),
     keys: Vec<KeyDef>,
     drawn: Vec<KeyVisual>,
-    phys_down: Vec<bool>,
-    flash_until: Vec<Option<Instant>>,
-    hovered_idx: Option<usize>,
-    mouse_down_idx: Option<usize>,
-    mouse_was_down: bool,
-    mouse_next_repeat: Option<Instant>,
-    pub latched_shift: bool,
-    pub latched_ctrl: bool,
-    pub latched_alt: bool,
-    pub ime_active: bool,
+    /// Set until the first [`PicoCalcChassis::draw`] at the current scale.
+    fresh: bool,
+    lit: Vec<bool>,
+    hovered: Option<usize>,
+    mouse_down: bool,
+    /// The key the mouse button holds down, never a modifier.
+    mouse_key: Option<u8>,
+    /// Modifiers clicked and not used yet, which stay down meanwhile.
+    latched: Vec<u8>,
+    caps_lock: bool,
 }
 
 /// Buffer size in pixels when each LCD pixel covers `lcd_scale` buffer pixels.
@@ -240,51 +256,52 @@ pub struct PicoCalcChassis {
 pub fn buffer_size(lcd_scale: usize) -> (usize, usize) {
     let u = units_to_px(lcd_scale);
     let even = |v: f32| (v.ceil() as usize).next_multiple_of(2);
-    (even((CANVAS.2 - CANVAS.0) * u), even((CANVAS.3 - CANVAS.1) * u))
-}
-
-/// Largest integer LCD scale whose whole chassis fits in `avail_h_px` physical pixels.
-pub fn fit_lcd_scale(avail_h_px: usize) -> usize {
-    (1..=4).rev().find(|&s| buffer_size(s).1 <= avail_h_px).unwrap_or(1)
+    (
+        even((CANVAS.2 - CANVAS.0) * u),
+        even((CANVAS.3 - CANVAS.1) * u),
+    )
 }
 
 fn units_to_px(lcd_scale: usize) -> f32 {
-    (SCREEN_W * lcd_scale) as f32 / LCD_SIDE
+    (LCD_PX * lcd_scale) as f32 / LCD_SIDE
 }
 
 impl PicoCalcChassis {
     pub fn new(lcd_scale: usize) -> Self {
-        let lcd_scale = lcd_scale.max(1);
         let fonts = Fonts::load();
         let keys = build_picocalc_keys();
         let n = keys.len();
-
-        let mut painter = Painter::new(lcd_scale);
-        render_static_shell(&mut painter, &fonts);
-        for k in &keys {
-            draw_key(&mut painter, &fonts, k, KeyVisual::default());
-        }
-        let (lx, ly) = painter.to_px(LCD_ORIGIN.0, LCD_ORIGIN.1);
-
-        Self {
-            base_buf: painter.buf.clone(),
-            painter,
+        let mut chassis = Self {
+            painter: Painter::new(1),
+            base_buf: Vec::new(),
             fonts,
-            lcd_scale,
-            lcd_px: (lx.round() as usize, ly.round() as usize),
+            lcd_px: (0, 0),
             keys,
-            drawn: vec![KeyVisual::default(); n],
-            phys_down: vec![false; n],
-            flash_until: vec![None; n],
-            hovered_idx: None,
-            mouse_down_idx: None,
-            mouse_was_down: false,
-            mouse_next_repeat: None,
-            latched_shift: false,
-            latched_ctrl: false,
-            latched_alt: false,
-            ime_active: false,
+            drawn: Vec::new(),
+            fresh: true,
+            lit: vec![false; n],
+            hovered: None,
+            mouse_down: false,
+            mouse_key: None,
+            latched: Vec::new(),
+            caps_lock: false,
+        };
+        chassis.set_scale(lcd_scale);
+        chassis
+    }
+
+    /// Redraws the shell with every LCD pixel covering `lcd_scale` buffer pixels each way.
+    pub fn set_scale(&mut self, lcd_scale: usize) {
+        self.painter = Painter::new(lcd_scale.max(1));
+        render_static_shell(&mut self.painter, &self.fonts);
+        for k in &self.keys {
+            draw_key(&mut self.painter, &self.fonts, k, KeyVisual::default());
         }
+        let (lx, ly) = self.painter.to_px(LCD_ORIGIN.0, LCD_ORIGIN.1);
+        self.lcd_px = (lx.round() as usize, ly.round() as usize);
+        self.base_buf = self.painter.buf.clone();
+        self.drawn = vec![KeyVisual::default(); self.keys.len()];
+        self.fresh = true;
     }
 
     /// Frame buffer size in pixels.
@@ -292,222 +309,107 @@ impl PicoCalcChassis {
         (self.painter.w, self.painter.h)
     }
 
-    pub fn flash_key(&mut self, fb: FbKey, now: Instant) {
-        let until = now + Duration::from_millis(FLASH_MIN_MS);
+    /// Top left pixel of the LCD in the frame buffer.
+    pub fn lcd_origin(&self) -> (usize, usize) {
+        self.lcd_px
+    }
+
+    pub fn show_key(&mut self, key: u8, lit: bool) {
+        if let Some(i) = self.keys.iter().position(|k| k.code == key) {
+            self.lit[i] = lit;
+        }
+    }
+
+    pub fn show_caps_lock(&mut self, on: bool) {
+        self.caps_lock = on;
+    }
+
+    /// Follows the mouse, in frame buffer pixels, and returns the keys it presses and lets go of.
+    pub fn mouse(&mut self, px: f32, py: f32, down: bool) -> Vec<KeyEvent> {
+        let (x, y) = self.painter.to_units(px, py);
+        self.hovered = self.keys.iter().position(|k| k.shape.contains(x, y));
+        let was_down = std::mem::replace(&mut self.mouse_down, down);
+        match (was_down, down, self.hovered) {
+            (false, true, Some(i)) => {
+                let key = self.keys[i].code;
+                let pressed = if !is_modifier(key) {
+                    self.mouse_key = Some(key);
+                    true
+                } else if let Some(at) = self.latched.iter().position(|&m| m == key) {
+                    self.latched.remove(at);
+                    false
+                } else {
+                    self.latched.push(key);
+                    true
+                };
+                vec![KeyEvent { key, pressed }]
+            }
+            // Clicking a modifier types nothing, so it uses up none of the others.
+            (true, false, _) if self.mouse_key.is_some() => self.release_all(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Lets go of the modifiers clicked earlier.
+    pub fn release_latched(&mut self) -> Vec<KeyEvent> {
+        self.latched
+            .drain(..)
+            .map(|key| KeyEvent {
+                key,
+                pressed: false,
+            })
+            .collect()
+    }
+
+    /// Lets go of the key under the mouse button, then of the clicked modifiers.
+    pub fn release_all(&mut self) -> Vec<KeyEvent> {
+        let mut events: Vec<_> = self
+            .mouse_key
+            .take()
+            .map(|key| KeyEvent {
+                key,
+                pressed: false,
+            })
+            .into_iter()
+            .collect();
+        events.extend(self.release_latched());
+        events
+    }
+
+    /// Redraws the keys that look different from last time; `None` if there are none.
+    pub fn draw(&mut self) -> Option<&[u32]> {
+        let next: Vec<_> = self
+            .keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let latched = self.latched.contains(&k.code);
+                KeyVisual {
+                    pressed: self.lit[i] && !latched,
+                    latched: latched || (k.code == code::CAPS_LOCK && self.caps_lock),
+                    hovered: self.hovered == Some(i),
+                }
+            })
+            .collect();
+        if next == self.drawn {
+            return std::mem::take(&mut self.fresh).then_some(self.painter.buf.as_slice());
+        }
+
+        let idle = KeyVisual::default();
+        // Restore first, draw second: D-pad wedges have overlapping bounding boxes.
         for (i, k) in self.keys.iter().enumerate() {
-            if k.fb_keys.contains(&fb) {
-                self.flash_until[i] = Some(until);
+            if self.drawn[i] != idle || next[i] != idle {
+                self.painter.restore(&self.base_buf, k.shape.bounds());
             }
         }
-    }
-
-    /// Mirrors physical Mac keyboard state onto the PicoCalc keys (with a short minimum
-    /// flash duration so quick key taps stay clearly visible on screen).
-    pub fn sync_physical_keys(&mut self, window: &Window, pressed_this_frame: &[FbKey], now: Instant) {
-        let flash_end = now + Duration::from_millis(FLASH_MIN_MS);
-        for (i, kdef) in self.keys.iter().enumerate() {
-            let down = kdef.fb_keys.iter().any(|&fk| window.is_key_down(fk));
-            let tapped = kdef
-                .fb_keys
-                .iter()
-                .any(|fk| pressed_this_frame.contains(fk));
-            self.phys_down[i] = down;
-            if down || tapped {
-                self.flash_until[i] = Some(flash_end);
+        for (k, &v) in self.keys.iter().zip(&next) {
+            if v != idle {
+                draw_key(&mut self.painter, &self.fonts, k, v);
             }
         }
-    }
-
-    /// Combines physical and mouse-latched modifiers, and returns emitted `Key` events
-    /// from mouse clicking/holding on the 67 virtual PicoCalc keys.
-    pub fn handle_mouse(
-        &mut self,
-        window: &Window,
-        phys_ctrl: bool,
-        phys_shift: bool,
-        phys_alt: bool,
-        now: Instant,
-    ) -> Vec<Key> {
-        let mut emitted = Vec::new();
-        let pos = window.get_mouse_pos(MouseMode::Clamp);
-        // Mouse is in window points; the frame buffer is in physical pixels.
-        let (win_w, win_h) = window.get_size();
-        let hovered = pos.and_then(|(mx, my)| {
-            let px = mx * self.painter.w as f32 / win_w.max(1) as f32;
-            let py = my * self.painter.h as f32 / win_h.max(1) as f32;
-            let (x, y) = self.painter.to_units(px, py);
-            self.keys.iter().position(|k| k.shape.contains(x, y))
-        });
-        self.hovered_idx = hovered;
-
-        let left_down = window.get_mouse_down(MouseButton::Left);
-        if left_down && !self.mouse_was_down {
-            // Fresh mouse press
-            self.mouse_down_idx = hovered;
-            if let Some(idx) = hovered {
-                self.flash_until[idx] = Some(now + Duration::from_millis(FLASH_MIN_MS));
-                if let Some(k) = self.activate_virtual_key(idx, phys_ctrl, phys_shift, phys_alt) {
-                    emitted.push(k);
-                    self.mouse_next_repeat =
-                        Some(now + Duration::from_millis(MOUSE_REPEAT_DELAY_MS));
-                } else {
-                    self.mouse_next_repeat = None;
-                }
-            }
-        } else if left_down && self.mouse_was_down {
-            // Held mouse button: auto-repeat non-modifier key if still over same key
-            if let (Some(idx), Some(next_at)) = (self.mouse_down_idx, self.mouse_next_repeat) {
-                if hovered == Some(idx) && now >= next_at {
-                    self.flash_until[idx] = Some(now + Duration::from_millis(FLASH_MIN_MS));
-                    if let Some(k) = self.activate_virtual_key(idx, phys_ctrl, phys_shift, phys_alt) {
-                        emitted.push(k);
-                    }
-                    self.mouse_next_repeat =
-                        Some(now + Duration::from_millis(MOUSE_REPEAT_RATE_MS));
-                }
-            }
-        } else {
-            self.mouse_down_idx = None;
-            self.mouse_next_repeat = None;
-        }
-        self.mouse_was_down = left_down;
-        emitted
-    }
-
-    /// Consumes mouse-latched modifiers when a physical key is typed as well.
-    pub fn effective_modifiers(
-        &self,
-        phys_ctrl: bool,
-        phys_shift: bool,
-        phys_alt: bool,
-    ) -> (bool, bool, bool) {
-        (
-            phys_ctrl || self.latched_ctrl,
-            phys_shift || self.latched_shift,
-            phys_alt || self.latched_alt,
-        )
-    }
-
-    pub fn clear_oneshot_modifiers(&mut self) {
-        self.latched_shift = false;
-        self.latched_ctrl = false;
-        self.latched_alt = false;
-    }
-
-    fn activate_virtual_key(
-        &mut self,
-        idx: usize,
-        phys_ctrl: bool,
-        phys_shift: bool,
-        phys_alt: bool,
-    ) -> Option<Key> {
-        let behavior = self.keys[idx].behavior;
-        match behavior {
-            KeyBehavior::Modifier(ModKind::Shift) => {
-                self.latched_shift = !self.latched_shift;
-                None
-            }
-            KeyBehavior::Modifier(ModKind::Ctrl) => {
-                self.latched_ctrl = !self.latched_ctrl;
-                None
-            }
-            KeyBehavior::Modifier(ModKind::Alt) => {
-                self.latched_alt = !self.latched_alt;
-                None
-            }
-            KeyBehavior::Char { normal, shifted } => {
-                let ctrl = phys_ctrl || self.latched_ctrl;
-                let shift = phys_shift || self.latched_shift;
-                let alt = phys_alt || self.latched_alt;
-                self.clear_oneshot_modifiers();
-
-                if ctrl {
-                    Some(Key::Ctrl(normal))
-                } else if alt {
-                    Some(Key::Alt(normal))
-                } else if normal == ' ' && shift {
-                    Some(Key::ShiftSpace)
-                } else {
-                    Some(Key::Char(if shift { shifted } else { normal }))
-                }
-            }
-            KeyBehavior::Special { normal, shifted } => {
-                let shift = phys_shift || self.latched_shift;
-                self.clear_oneshot_modifiers();
-                if shift {
-                    Some(shifted.unwrap_or(normal))
-                } else {
-                    Some(normal)
-                }
-            }
-        }
-    }
-
-    /// Composes the full frame: static shell + integer-scaled LCD + live interactive keys.
-    pub fn compose(&mut self, lcd_320: &[u32], now: Instant) -> &[u32] {
-        self.blit_lcd(lcd_320);
-
-        let mut next = Vec::with_capacity(self.keys.len());
-        for (i, kdef) in self.keys.iter().enumerate() {
-            let flash_active = self.flash_until[i].is_some_and(|t| now < t);
-            if !flash_active {
-                self.flash_until[i] = None;
-            }
-            next.push(KeyVisual {
-                pressed: self.phys_down[i] || self.mouse_down_idx == Some(i) || flash_active,
-                hovered: self.hovered_idx == Some(i),
-                latched: match kdef.behavior {
-                    KeyBehavior::Modifier(ModKind::Shift) => self.latched_shift,
-                    KeyBehavior::Modifier(ModKind::Ctrl) => self.latched_ctrl,
-                    KeyBehavior::Modifier(ModKind::Alt) => self.latched_alt,
-                    KeyBehavior::Special { normal: Key::CapsLock, .. } => self.ime_active,
-                    _ => false,
-                },
-            });
-        }
-
-        if next != self.drawn {
-            let idle = KeyVisual::default();
-            // Restore first, draw second: D-pad wedges have overlapping bounding boxes.
-            for (i, k) in self.keys.iter().enumerate() {
-                if self.drawn[i] != idle || next[i] != idle {
-                    self.painter.restore(&self.base_buf, k.shape.bounds());
-                }
-            }
-            for (k, &v) in self.keys.iter().zip(&next) {
-                if v != idle {
-                    draw_key(&mut self.painter, &self.fonts, k, v);
-                }
-            }
-            self.drawn = next;
-        }
-
-        &self.painter.buf
-    }
-
-    fn blit_lcd(&mut self, lcd_320: &[u32]) {
-        let (s, stride) = (self.lcd_scale, self.painter.w);
-        let (lx, ly) = self.lcd_px;
-        for (sy, src_row) in lcd_320.chunks_exact(SCREEN_W).take(SCREEN_H).enumerate() {
-            let start = (ly + sy * s) * stride + lx;
-            let row = start..start + SCREEN_W * s;
-            for (dst, &px) in self.painter.buf[row.clone()].chunks_exact_mut(s).zip(src_row) {
-                dst.fill(px);
-            }
-            for i in 1..s {
-                self.painter.buf.copy_within(row.clone(), start + i * stride);
-            }
-        }
-    }
-
-    pub fn save_ppm(&self, path: &str) -> std::io::Result<()> {
-        let (w, h) = self.size();
-        let mut out = Vec::with_capacity(w * h * 3 + 32);
-        out.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
-        for &argb in &self.painter.buf {
-            out.extend_from_slice(&argb.to_be_bytes()[1..]);
-        }
-        std::fs::write(path, out)
+        self.drawn = next;
+        self.fresh = false;
+        Some(&self.painter.buf)
     }
 }
 
@@ -519,173 +421,154 @@ fn build_picocalc_keys() -> Vec<KeyDef> {
     let mut keys = Vec::with_capacity(67);
 
     // --- 1. D-Pad ---
-    let dpad: [(Dir, &'static [FbKey], Key, Option<Key>); 4] = [
-        (Dir::Up, &[FbKey::Up], Key::Up, Some(Key::PageUp)),
-        (Dir::Down, &[FbKey::Down], Key::Down, Some(Key::PageDown)),
-        (Dir::Left, &[FbKey::Left], Key::Left, None),
-        (Dir::Right, &[FbKey::Right], Key::Right, None),
+    let dpad = [
+        (Dir::Up, code::UP),
+        (Dir::Down, code::DOWN),
+        (Dir::Left, code::LEFT),
+        (Dir::Right, code::RIGHT),
     ];
-    for (dir, fb_keys, normal, shifted) in dpad {
+    for (dir, code) in dpad {
         keys.push(KeyDef {
             shape: KeyShape::Dpad(dir),
             legend: Legend::Arrow(dir),
-            fb_keys,
-            behavior: KeyBehavior::Special { normal, shifted },
+            code,
         });
     }
 
     // --- 2. Wide function rows ---
-    let special = |normal, shifted| KeyBehavior::Special { normal, shifted };
-    let wide_rows: [(f32, [(Legend, &'static [FbKey], KeyBehavior); 5]); 2] = [
+    let wide_rows = [
         (
             335.0,
             [
-                (Legend::Words("F1", "F6"), &[FbKey::F1, FbKey::F6], special(Key::F(1), Some(Key::F(6)))),
-                (Legend::Words("F2", "F7"), &[FbKey::F2, FbKey::F7], special(Key::F(2), Some(Key::F(7)))),
-                (Legend::Words("F3", "F8"), &[FbKey::F3, FbKey::F8], special(Key::F(3), Some(Key::F(8)))),
-                (Legend::Words("F4", "F9"), &[FbKey::F4, FbKey::F9], special(Key::F(4), Some(Key::F(9)))),
-                (Legend::Words("F5", "F10"), &[FbKey::F5, FbKey::F10], special(Key::F(5), Some(Key::F(10)))),
+                (Legend::Words("F1", "F6"), code::F1),
+                (Legend::Words("F2", "F7"), code::F1 + 1),
+                (Legend::Words("F3", "F8"), code::F1 + 2),
+                (Legend::Words("F4", "F9"), code::F1 + 3),
+                (Legend::Words("F5", "F10"), code::F1 + 4),
             ],
         ),
         (
             359.4,
             [
-                (Legend::Words("Esc", "Brk"), &[FbKey::Escape], special(Key::Esc, None)),
-                (Legend::Words("Tab", "Home"), &[FbKey::Tab, FbKey::Home], special(Key::Tab, Some(Key::Home))),
-                (Legend::Word("CapsLK", COL_WHITE, 8.6), &[FbKey::CapsLock], special(Key::CapsLock, None)),
-                (Legend::Words("Del", "End"), &[FbKey::Delete, FbKey::End], special(Key::Delete, Some(Key::End))),
-                (Legend::Back, &[FbKey::Backspace], special(Key::Backspace, None)),
+                (Legend::Words("Esc", "Brk"), code::ESC),
+                (Legend::Words("Tab", "Home"), code::TAB),
+                (Legend::Word("CapsLK", COL_WHITE, 8.6), code::CAPS_LOCK),
+                (Legend::Words("Del", "End"), code::DEL),
+                (Legend::Back, code::BACKSPACE),
             ],
         ),
     ];
     for (y, row) in wide_rows {
-        for (i, (legend, fb_keys, behavior)) in row.into_iter().enumerate() {
+        for (i, (legend, code)) in row.into_iter().enumerate() {
             let x = 123.8 + i as f32 * 42.8;
             keys.push(KeyDef {
                 shape: KeyShape::Rect((x, y, x + 38.8, y + 19.8)),
                 legend,
-                fb_keys,
-                behavior,
+                code,
             });
         }
     }
 
     // --- 3. 10-column grid ---
-    let mut grid = |col: usize, y: f32, legend, normal, shifted, fb_keys| {
+    let mut grid = |col: usize, y: f32, legend, code| {
         let x = COL_X0 + col as f32 * COL_PITCH;
         keys.push(KeyDef {
             shape: KeyShape::Rect((x, y, x + KEY_W, y + KEY_H)),
             legend,
-            fb_keys,
-            behavior: KeyBehavior::Char { normal, shifted },
+            code,
         });
     };
 
-    let sym_specs: [(Legend, char, char, &'static [FbKey]); 7] = [
-        (Legend::Pair("`", "~"), '`', '~', &[FbKey::Backquote]),
-        (Legend::Pair("/", "?"), '/', '?', &[FbKey::Slash]),
-        (Legend::Pair("\\", "|"), '\\', '|', &[FbKey::Backslash]),
-        (Legend::Dashes, '-', '_', &[FbKey::Minus]),
-        (Legend::Pair("=", "+"), '=', '+', &[FbKey::Equal]),
-        (Legend::Pair("[", "{"), '[', '{', &[FbKey::LeftBracket]),
-        (Legend::Pair("]", "}"), ']', '}', &[FbKey::RightBracket]),
+    let symbols = [
+        (Legend::Pair("`", "~"), b'`'),
+        (Legend::Pair("/", "?"), b'/'),
+        (Legend::Pair("\\", "|"), b'\\'),
+        (Legend::Dashes, b'-'),
+        (Legend::Pair("=", "+"), b'='),
+        (Legend::Pair("[", "{"), b'['),
+        (Legend::Pair("]", "}"), b']'),
     ];
-    for (i, (legend, n, s, fb)) in sym_specs.into_iter().enumerate() {
-        grid(i + 3, 383.9, legend, n, s, fb);
+    for (i, (legend, code)) in symbols.into_iter().enumerate() {
+        grid(i + 3, 383.9, legend, code);
     }
 
-    let num_specs: [(&str, &str, char, char, &'static [FbKey]); 10] = [
-        ("1", "!", '1', '!', &[FbKey::Key1]),
-        ("2", "@", '2', '@', &[FbKey::Key2]),
-        ("3", "#", '3', '#', &[FbKey::Key3]),
-        ("4", "$", '4', '$', &[FbKey::Key4]),
-        ("5", "%", '5', '%', &[FbKey::Key5]),
-        ("6", "^", '6', '^', &[FbKey::Key6]),
-        ("7", "&", '7', '&', &[FbKey::Key7]),
-        ("8", "*", '8', '*', &[FbKey::Key8]),
-        ("9", "(", '9', '(', &[FbKey::Key9]),
-        ("0", ")", '0', ')', &[FbKey::Key0]),
+    let numbers = [
+        ("1", "!"),
+        ("2", "@"),
+        ("3", "#"),
+        ("4", "$"),
+        ("5", "%"),
+        ("6", "^"),
+        ("7", "&"),
+        ("8", "*"),
+        ("9", "("),
+        ("0", ")"),
     ];
-    for (i, (p, s, cn, cs, fb)) in num_specs.into_iter().enumerate() {
-        grid(i, 415.5, Legend::Pair(p, s), cn, cs, fb);
+    for (i, (digit, shifted)) in numbers.into_iter().enumerate() {
+        grid(i, 415.5, Legend::Pair(digit, shifted), digit.as_bytes()[0]);
     }
 
-    let letter_rows: [(f32, &[(&'static str, char, &'static [FbKey])]); 3] = [
-        (
-            446.9,
-            &[
-                ("Q", 'q', &[FbKey::Q]),
-                ("W", 'w', &[FbKey::W]),
-                ("E", 'e', &[FbKey::E]),
-                ("R", 'r', &[FbKey::R]),
-                ("T", 't', &[FbKey::T]),
-                ("Y", 'y', &[FbKey::Y]),
-                ("U", 'u', &[FbKey::U]),
-                ("I", 'i', &[FbKey::I]),
-                ("O", 'o', &[FbKey::O]),
-                ("P", 'p', &[FbKey::P]),
-            ],
-        ),
-        (
-            478.3,
-            &[
-                ("A", 'a', &[FbKey::A]),
-                ("S", 's', &[FbKey::S]),
-                ("D", 'd', &[FbKey::D]),
-                ("F", 'f', &[FbKey::F]),
-                ("G", 'g', &[FbKey::G]),
-                ("H", 'h', &[FbKey::H]),
-                ("J", 'j', &[FbKey::J]),
-                ("K", 'k', &[FbKey::K]),
-                ("L", 'l', &[FbKey::L]),
-            ],
-        ),
-        (
-            509.7,
-            &[
-                ("Z", 'z', &[FbKey::Z]),
-                ("X", 'x', &[FbKey::X]),
-                ("C", 'c', &[FbKey::C]),
-                ("V", 'v', &[FbKey::V]),
-                ("B", 'b', &[FbKey::B]),
-                ("N", 'n', &[FbKey::N]),
-                ("M", 'm', &[FbKey::M]),
-            ],
-        ),
+    let letter_rows: [(f32, &[&'static str]); 3] = [
+        (446.9, &["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"]),
+        (478.3, &["A", "S", "D", "F", "G", "H", "J", "K", "L"]),
+        (509.7, &["Z", "X", "C", "V", "B", "N", "M"]),
     ];
     for (y, row) in letter_rows {
-        for (i, &(label, c, fb)) in row.iter().enumerate() {
-            grid(i, y, Legend::Letter(label), c, c.to_ascii_uppercase(), fb);
+        for (i, &letter) in row.iter().enumerate() {
+            grid(
+                i,
+                y,
+                Legend::Letter(letter),
+                letter.as_bytes()[0].to_ascii_lowercase(),
+            );
         }
     }
-    grid(7, 509.7, Legend::Punct(",", "<"), ',', '<', &[FbKey::Comma]);
-    grid(8, 509.7, Legend::Punct(".", ">"), '.', '>', &[FbKey::Period]);
+    grid(7, 509.7, Legend::Punct(",", "<"), b',');
+    grid(8, 509.7, Legend::Punct(".", ">"), b'.');
 
     // Tall Enter spans the A and Z rows in the last column.
     let enter_x = COL_X0 + 9.0 * COL_PITCH;
     keys.push(KeyDef {
         shape: KeyShape::Rect((enter_x, 478.3, enter_x + KEY_W, 509.7 + KEY_H)),
         legend: Legend::Enter,
-        fb_keys: &[FbKey::Enter, FbKey::NumPadEnter],
-        behavior: KeyBehavior::Special { normal: Key::Enter, shifted: None },
+        code: code::ENTER,
     });
 
     // --- 4. Bottom row, inset from the grid ---
-    let bottom: [(f32, f32, Legend, &'static [FbKey], KeyBehavior); 7] = [
-        (39.4, 82.2, Legend::Word("Shift", COL_GREEN, 11.4), &[FbKey::LeftShift], KeyBehavior::Modifier(ModKind::Shift)),
-        (85.9, 112.5, Legend::Word("Ctrl", COL_WHITE, 11.4), &[FbKey::LeftCtrl, FbKey::RightCtrl], KeyBehavior::Modifier(ModKind::Ctrl)),
-        (116.3, 142.9, Legend::Word("Alt", COL_YELLOW, 11.4), &[FbKey::LeftAlt, FbKey::RightAlt], KeyBehavior::Modifier(ModKind::Alt)),
-        (146.7, 218.8, Legend::Space, &[FbKey::Space], KeyBehavior::Char { normal: ' ', shifted: ' ' }),
-        (222.6, 249.2, Legend::Pair(";", ":"), &[FbKey::Semicolon], KeyBehavior::Char { normal: ';', shifted: ':' }),
-        (253.0, 279.6, Legend::Pair("‘", "“"), &[FbKey::Apostrophe], KeyBehavior::Char { normal: '\'', shifted: '"' }),
-        (283.4, 326.2, Legend::Word("Shift", COL_GREEN, 11.4), &[FbKey::RightShift], KeyBehavior::Modifier(ModKind::Shift)),
+    let bottom = [
+        (
+            39.4,
+            82.2,
+            Legend::Word("Shift", COL_GREEN, 11.4),
+            code::LSHIFT,
+        ),
+        (
+            85.9,
+            112.5,
+            Legend::Word("Ctrl", COL_WHITE, 11.4),
+            code::CTRL,
+        ),
+        (
+            116.3,
+            142.9,
+            Legend::Word("Alt", COL_YELLOW, 11.4),
+            code::ALT,
+        ),
+        (146.7, 218.8, Legend::Space, b' '),
+        (222.6, 249.2, Legend::Pair(";", ":"), b';'),
+        (253.0, 279.6, Legend::Pair("‘", "“"), b'\''),
+        (
+            283.4,
+            326.2,
+            Legend::Word("Shift", COL_GREEN, 11.4),
+            code::RSHIFT,
+        ),
     ];
-    for (x0, x1, legend, fb_keys, behavior) in bottom {
+    for (x0, x1, legend, code) in bottom {
         keys.push(KeyDef {
             shape: KeyShape::Rect((x0, 541.3, x1, 568.0)),
             legend,
-            fb_keys,
-            behavior,
+            code,
         });
     }
 
@@ -729,7 +612,7 @@ fn sd_polygon(pts: &[(f32, f32)], x: f32, y: f32) -> f32 {
 // Fonts
 // ---------------------------------------------------------------------------
 
-/// Outline face, or the built-in bitmap font when no system font is available.
+/// Outline face; its text is left out when no system font is available.
 struct Face {
     font: Option<Font>,
     /// Extra ink on each side of a stroke, in units (silk-screen print spreads).
@@ -756,7 +639,10 @@ impl Fonts {
         const LABEL: &[(&str, u32)] = &[
             ("/System/Library/Fonts/Helvetica.ttc", 0),
             ("/System/Library/Fonts/Supplemental/Arial.ttf", 0),
-            ("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", 0),
+            (
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                0,
+            ),
             ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
         ];
         const BRAND: &[(&str, u32)] = &[("/System/Library/Fonts/Avenir Next.ttc", 2)];
@@ -771,7 +657,10 @@ impl Face {
     fn load(candidates: &[(&str, u32)], spread: f32) -> Self {
         let font = candidates.iter().find_map(|&(path, collection_index)| {
             let bytes = std::fs::read(path).ok()?;
-            let settings = FontSettings { collection_index, ..FontSettings::default() };
+            let settings = FontSettings {
+                collection_index,
+                ..FontSettings::default()
+            };
             Font::from_bytes(bytes, settings).ok()
         });
         Self { font, spread }
@@ -783,36 +672,29 @@ impl Face {
     }
 
     fn advance(&self, c: char) -> f32 {
-        match &self.font {
-            Some(f) => f.metrics(c, 100.0).advance_width / 100.0,
-            None => lookup_glyph(c).advance as f32 / FONT_LINE_H as f32,
-        }
+        self.font
+            .as_ref()
+            .map_or(0.6, |f| f.metrics(c, 100.0).advance_width / 100.0)
     }
 
     fn rasterize(&self, c: char, px: f32) -> GlyphBitmap {
-        if let Some(f) = &self.font {
-            let (m, coverage) = f.rasterize(c, px);
+        let Some(f) = &self.font else {
             return GlyphBitmap {
-                left: m.xmin as f32,
-                bottom: m.ymin as f32,
-                w: m.width,
-                h: m.height,
-                coverage,
+                left: 0.0,
+                bottom: 0.0,
+                w: 0,
+                h: 0,
+                coverage: Vec::new(),
             };
+        };
+        let (m, coverage) = f.rasterize(c, px);
+        GlyphBitmap {
+            left: m.xmin as f32,
+            bottom: m.ymin as f32,
+            w: m.width,
+            h: m.height,
+            coverage,
         }
-        let g = lookup_glyph(c);
-        let cell = px / FONT_LINE_H as f32;
-        let (w, h) = ((g.advance as f32 * cell) as usize, px as usize);
-        let mut coverage = vec![0; w * h];
-        for y in 0..h {
-            let bits = g.rows[((y as f32 / cell) as usize).min(FONT_LINE_H - 1)];
-            for x in 0..w {
-                if bits & (0x8000u16 >> ((x as f32 / cell) as u32).min(15)) != 0 {
-                    coverage[y * w + x] = 255;
-                }
-            }
-        }
-        GlyphBitmap { left: 0.0, bottom: -px * 0.12, w, h, coverage }
     }
 }
 
@@ -827,7 +709,11 @@ impl GlyphBitmap {
         let src = |x: usize, y: usize| {
             // `x`/`y` are in the padded bitmap; wrapping makes the border fail the test.
             let (x, y) = (x.wrapping_sub(1), y.wrapping_sub(1));
-            if x < self.w && y < self.h { self.coverage[y * self.w + x] as f32 } else { 0.0 }
+            if x < self.w && y < self.h {
+                self.coverage[y * self.w + x] as f32
+            } else {
+                0.0
+            }
         };
         let coverage = (0..w * h)
             .map(|i| {
@@ -839,7 +725,13 @@ impl GlyphBitmap {
                 src(x, y).max(around * e) as u8
             })
             .collect();
-        Self { left: self.left - 1.0, bottom: self.bottom - 1.0, w, h, coverage }
+        Self {
+            left: self.left - 1.0,
+            bottom: self.bottom - 1.0,
+            w,
+            h,
+            coverage,
+        }
     }
 }
 
@@ -934,13 +826,17 @@ impl Painter {
     }
 
     fn circle(&mut self, (cx, cy): (f32, f32), r: f32, col: u32) {
-        self.fill((cx - r, cy - r, cx + r, cy + r), col, |x, y| (x - cx).hypot(y - cy) - r);
+        self.fill((cx - r, cy - r, cx + r, cy + r), col, |x, y| {
+            (x - cx).hypot(y - cy) - r
+        });
     }
 
     fn polygon(&mut self, pts: &[(f32, f32)], col: u32) {
-        let b = pts.iter().fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |b, p| {
-            (b.0.min(p.0), b.1.min(p.1), b.2.max(p.0), b.3.max(p.1))
-        });
+        let b = pts
+            .iter()
+            .fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |b, p| {
+                (b.0.min(p.0), b.1.min(p.1), b.2.max(p.0), b.3.max(p.1))
+            });
         self.fill(b, col, |x, y| sd_polygon(pts, x, y));
     }
 
@@ -959,12 +855,23 @@ impl Painter {
         let len = (tip.0 - tail.0).hypot(tip.1 - tail.1);
         let (dx, dy) = ((tip.0 - tail.0) / len, (tip.1 - tail.1) / len);
         let at = |along: f32, side: f32| {
-            (tail.0 + dx * along - dy * side, tail.1 + dy * along + dx * side)
+            (
+                tail.0 + dx * along - dy * side,
+                tail.1 + dy * along + dx * side,
+            )
         };
         let (s, neck) = (shaft / 2.0, len - head.1);
         let hw = head.0 / 2.0;
         self.polygon(
-            &[at(0.0, -s), at(neck, -s), at(neck, -hw), tip, at(neck, hw), at(neck, s), at(0.0, s)],
+            &[
+                at(0.0, -s),
+                at(neck, -s),
+                at(neck, -hw),
+                tip,
+                at(neck, hw),
+                at(neck, s),
+                at(0.0, s),
+            ],
             col,
         );
     }
@@ -973,7 +880,9 @@ impl Painter {
     fn text(&mut self, face: &Face, text: &str, x: f32, baseline: f32, size: f32, col: u32) {
         let (mut pen, base) = self.to_px(x, baseline);
         for c in text.chars() {
-            let g = face.rasterize(c, size * self.u).embolden(face.spread * self.u);
+            let g = face
+                .rasterize(c, size * self.u)
+                .embolden(face.spread * self.u);
             let left = (pen + g.left).round() as i32;
             let top = (base - g.bottom).round() as i32 - g.h as i32;
             for (i, &cov) in g.coverage.iter().enumerate() {
@@ -988,7 +897,9 @@ impl Painter {
     fn text_down(&mut self, face: &Face, text: &str, baseline_x: f32, y: f32, size: f32, col: u32) {
         let (base, mut pen) = self.to_px(baseline_x, y);
         for c in text.chars() {
-            let g = face.rasterize(c, size * self.u).embolden(face.spread * self.u);
+            let g = face
+                .rasterize(c, size * self.u)
+                .embolden(face.spread * self.u);
             let top = (pen + g.left).round() as i32;
             let right = (base + g.bottom).round() as i32 + g.h as i32 - 1;
             for (i, &cov) in g.coverage.iter().enumerate() {
@@ -1019,7 +930,10 @@ impl Painter {
             }
             let ny = (sdf(x, y + E) - sdf(x, y - E)) / (2.0 * E);
             if ny < 0.0 {
-                (mix(COL_EDGE_DARK, COL_EDGE_LIGHT, -ny), line * (0.45 + 0.55 * -ny))
+                (
+                    mix(COL_EDGE_DARK, COL_EDGE_LIGHT, -ny),
+                    line * (0.45 + 0.55 * -ny),
+                )
             } else {
                 (COL_EDGE_DARK, line * 0.45)
             }
@@ -1068,9 +982,14 @@ fn render_static_shell(p: &mut Painter, fonts: &Fonts) {
         col = mix(col, lit, band * (1.0 - 0.85 * corner.sqrt()));
 
         // Fine paint grain.
-        let h = ((x * u) as u32).wrapping_mul(0x9E37_79B1) ^ ((y * u) as u32).wrapping_mul(0x85EB_CA77);
+        let h =
+            ((x * u) as u32).wrapping_mul(0x9E37_79B1) ^ ((y * u) as u32).wrapping_mul(0x85EB_CA77);
         let grain = (h ^ (h >> 15)).wrapping_mul(0x2C1B_3C6D) >> 24;
-        col = mix(col, if grain & 1 == 0 { 0x000000 } else { 0xFFFFFF }, grain as f32 / 255.0 * 0.016);
+        col = mix(
+            col,
+            if grain & 1 == 0 { 0x000000 } else { 0xFFFFFF },
+            grain as f32 / 255.0 * 0.016,
+        );
         (col, (depth * u + 0.5).clamp(0.0, 1.0))
     });
 
@@ -1096,10 +1015,13 @@ fn render_static_shell(p: &mut Painter, fonts: &Fonts) {
 
     // Power LED and vertical wordmark on the strip right of the LCD.
     let led = (321.5, 78.9);
-    p.shade((led.0 - 9.0, led.1 - 9.0, led.0 + 9.0, led.1 + 9.0), |x, y| {
-        let d = (x - led.0).hypot(y - led.1);
-        (COL_LED, 0.22 * (1.0 - d / 9.0).max(0.0).powi(2))
-    });
+    p.shade(
+        (led.0 - 9.0, led.1 - 9.0, led.0 + 9.0, led.1 + 9.0),
+        |x, y| {
+            let d = (x - led.0).hypot(y - led.1);
+            (COL_LED, 0.22 * (1.0 - d / 9.0).max(0.0).powi(2))
+        },
+    );
     p.circle(led, 3.7, COL_LED);
     p.circle((led.0 - 0.9, led.1 - 1.0), 1.4, 0x86F58C);
     let logo = "PicoCalc";
@@ -1147,7 +1069,13 @@ fn render_badge(p: &mut Painter) {
         line(&[(x + 4.0, TOP), (x + 0.4, 27.4)]);
         line(&[(x + 1.7, 26.4), (x + 4.3, BASE)]);
     }
-    line(&[(85.0, TOP), (87.2, BASE), (89.1, 24.4), (91.1, BASE), (93.2, TOP)]);
+    line(&[
+        (85.0, TOP),
+        (87.2, BASE),
+        (89.1, 24.4),
+        (91.1, BASE),
+        (93.2, TOP),
+    ]);
     line(&[(103.2, TOP), (103.2, BASE)]);
     line(&[(103.2, 26.4), (104.0, 24.6), (105.7, 23.8)]);
 }
@@ -1160,9 +1088,17 @@ fn draw_key(p: &mut Painter, fonts: &Fonts, k: &KeyDef, v: KeyVisual) {
     let u = p.u;
     let b = k.shape.bounds();
     let (mut top, mut bot, glow) = if v.pressed {
-        (mix(COL_KEY_PRESSED, 0, 0.25), COL_KEY_PRESSED, Some(COL_GLOW_PRESSED))
+        (
+            mix(COL_KEY_PRESSED, 0, 0.25),
+            COL_KEY_PRESSED,
+            Some(COL_GLOW_PRESSED),
+        )
     } else if v.latched {
-        (COL_KEY_LATCHED, mix(COL_KEY_LATCHED, 0, 0.12), Some(COL_GLOW_LATCHED))
+        (
+            COL_KEY_LATCHED,
+            mix(COL_KEY_LATCHED, 0, 0.12),
+            Some(COL_GLOW_LATCHED),
+        )
     } else {
         (COL_KEY_TOP, COL_KEY_BOT, None)
     };
@@ -1244,7 +1180,14 @@ fn draw_legend(p: &mut Painter, fonts: &Fonts, k: &KeyDef, b: Bounds, dy: f32, p
             let gap = (KEY_W - 5.0 - wa - ws).clamp(0.0, if wa < 6.0 { 1.6 } else { 0.8 });
             let x = cx - (wa + gap + ws) / 2.0;
             p.text(f, a, x, centered(SIZE) + 0.2, SIZE, white);
-            p.text(f, s, x + wa + gap, centered(SIZE) + 0.2 - raise, ssize, COL_GREEN);
+            p.text(
+                f,
+                s,
+                x + wa + gap,
+                centered(SIZE) + 0.2 - raise,
+                ssize,
+                COL_GREEN,
+            );
         }
         Legend::Words(a, s) => {
             const SIZE: f32 = 8.4;
@@ -1260,7 +1203,14 @@ fn draw_legend(p: &mut Painter, fonts: &Fonts, k: &KeyDef, b: Bounds, dy: f32, p
         }
         Legend::Word(s, col, size) => {
             let col = if pressed { 0xFFFFFF } else { col };
-            p.text(f, s, cx - f.measure(s) * size / 2.0, centered(size), size, col);
+            p.text(
+                f,
+                s,
+                cx - f.measure(s) * size / 2.0,
+                centered(size),
+                size,
+                col,
+            );
         }
         Legend::Dashes => {
             p.round_rect((cx - 8.6, cy - 4.0, cx - 1.6, cy - 2.3), 0.1, white);
@@ -1289,7 +1239,14 @@ fn draw_legend(p: &mut Painter, fonts: &Fonts, k: &KeyDef, b: Bounds, dy: f32, p
             p.round_rect((x0 + 19.6, y - 8.6, x0 + 21.8, y + 1.1), 0.1, white);
             p.arrow((x0 + 21.8, y), (x0 + 4.8, y), 2.2, (7.0, 5.2), white);
             const SIZE: f32 = 8.4;
-            p.text(f, "Enter", cx - f.measure("Enter") * SIZE / 2.0, y0 + 43.2, SIZE, white);
+            p.text(
+                f,
+                "Enter",
+                cx - f.measure("Enter") * SIZE / 2.0,
+                y0 + 43.2,
+                SIZE,
+                white,
+            );
         }
         Legend::Space => {
             let y = y0 + 20.0;
@@ -1299,7 +1256,11 @@ fn draw_legend(p: &mut Painter, fonts: &Fonts, k: &KeyDef, b: Bounds, dy: f32, p
             // Keyboard backlight bulb.
             let bulb = (b.2 - 7.0, y0 + 7.4);
             p.circle(bulb, 2.1, COL_YELLOW);
-            p.round_rect((bulb.0 - 1.0, bulb.1 + 1.2, bulb.0 + 1.0, bulb.1 + 4.3), 0.4, COL_YELLOW);
+            p.round_rect(
+                (bulb.0 - 1.0, bulb.1 + 1.2, bulb.0 + 1.0, bulb.1 + 4.3),
+                0.4,
+                COL_YELLOW,
+            );
             for deg in [-180.0f32, -135.0, -90.0, -45.0, 0.0] {
                 let (sin, cos) = deg.to_radians().sin_cos();
                 let at = |r: f32| (bulb.0 + cos * r, bulb.1 + sin * r);
@@ -1313,21 +1274,37 @@ fn draw_legend(p: &mut Painter, fonts: &Fonts, k: &KeyDef, b: Bounds, dy: f32, p
 mod tests {
     use super::*;
 
-    fn key_at(keys: &[KeyDef], x: f32, y: f32) -> Option<&'static [FbKey]> {
-        keys.iter().find(|k| k.shape.contains(x, y)).map(|k| k.fb_keys)
+    fn key_at(keys: &[KeyDef], x: f32, y: f32) -> Option<u8> {
+        keys.iter().find(|k| k.shape.contains(x, y)).map(|k| k.code)
+    }
+
+    /// Presses or releases the mouse button over the middle of `key`.
+    fn click(ch: &mut PicoCalcChassis, key: u8, down: bool) -> Vec<(u8, bool)> {
+        let shape = ch.keys.iter().find(|k| k.code == key).unwrap().shape;
+        let (x0, y0, x1, y1) = shape.bounds();
+        let (px, py) = ch.painter.to_px((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+        ch.mouse(px, py, down)
+            .into_iter()
+            .map(|e| (e.key, e.pressed))
+            .collect()
     }
 
     #[test]
     fn picocalc_has_exact_67_physical_keys_and_hit_testing() {
         let keys = build_picocalc_keys();
         assert_eq!(keys.len(), 67);
+        let mut codes: Vec<_> = keys.iter().map(|k| k.code).collect();
+        codes.sort();
+        codes.dedup();
+        assert_eq!(codes.len(), 67, "every key has a code of its own");
+
         let (cx, cy) = DPAD_CENTER;
-        assert_eq!(key_at(&keys, cx, cy - 20.0), Some(&[FbKey::Up][..]));
-        assert_eq!(key_at(&keys, cx, cy + 20.0), Some(&[FbKey::Down][..]));
-        assert_eq!(key_at(&keys, cx - 20.0, cy), Some(&[FbKey::Left][..]));
-        assert_eq!(key_at(&keys, cx + 20.0, cy), Some(&[FbKey::Right][..]));
+        assert_eq!(key_at(&keys, cx, cy - 20.0), Some(code::UP));
+        assert_eq!(key_at(&keys, cx, cy + 20.0), Some(code::DOWN));
+        assert_eq!(key_at(&keys, cx - 20.0, cy), Some(code::LEFT));
+        assert_eq!(key_at(&keys, cx + 20.0, cy), Some(code::RIGHT));
         assert_eq!(key_at(&keys, cx, cy), None);
-        assert_eq!(key_at(&keys, 182.0, 555.0), Some(&[FbKey::Space][..]));
+        assert_eq!(key_at(&keys, 182.0, 555.0), Some(b' '));
     }
 
     #[test]
@@ -1335,38 +1312,76 @@ mod tests {
         let keys = build_picocalc_keys();
         for y in 320..580 {
             for x in 20..345 {
-                let hits = keys.iter().filter(|k| k.shape.contains(x as f32, y as f32)).count();
+                let hits = keys
+                    .iter()
+                    .filter(|k| k.shape.contains(x as f32, y as f32))
+                    .count();
                 assert!(hits <= 1, "{hits} keys at ({x}, {y})");
             }
         }
     }
 
     #[test]
-    fn lcd_scale_fits_the_display() {
-        for avail in [900, 1700, 2600, 4000] {
-            let s = fit_lcd_scale(avail);
-            assert!(buffer_size(s).1 <= avail);
-            assert!(s == 4 || buffer_size(s + 1).1 > avail);
+    fn mouse_holds_keys_and_clicked_modifiers_last_for_one_key() {
+        let mut ch = PicoCalcChassis::new(1);
+        assert_eq!(click(&mut ch, b'a', true), [(b'a', true)]);
+        assert_eq!(
+            click(&mut ch, b's', true),
+            [],
+            "dragging off a key keeps it down"
+        );
+        assert_eq!(click(&mut ch, b's', false), [(b'a', false)]);
+
+        // Ctrl+Shift+F1: the modifiers outlast their own clicks and go up after the key.
+        for key in [code::CTRL, code::LSHIFT] {
+            assert_eq!(click(&mut ch, key, true), [(key, true)]);
+            assert_eq!(click(&mut ch, key, false), []);
         }
-        assert_eq!(fit_lcd_scale(100), 1);
+        assert_eq!(click(&mut ch, code::F1, true), [(code::F1, true)]);
+        let up = [
+            (code::F1, false),
+            (code::CTRL, false),
+            (code::LSHIFT, false),
+        ];
+        assert_eq!(click(&mut ch, code::F1, false), up);
+
+        // A second click takes a modifier back.
+        click(&mut ch, code::ALT, true);
+        click(&mut ch, code::ALT, false);
+        assert_eq!(click(&mut ch, code::ALT, true), [(code::ALT, false)]);
+        click(&mut ch, code::ALT, false);
+        assert_eq!(ch.release_all(), []);
     }
 
     #[test]
-    fn compose_blits_lcd_exactly_and_restores_idle_keys() {
-        let mut ch = PicoCalcChassis::new(2);
-        let lcd: Vec<u32> = (0..(SCREEN_W * SCREEN_H) as u32).map(|i| 0xFF00_0000 | i).collect();
-        let now = Instant::now();
-        let idle = ch.compose(&lcd, now).to_vec();
-
-        let (w, _) = ch.size();
-        let (lx, ly) = ch.lcd_px;
-        for (x, y) in [(0, 0), (639, 0), (0, 639), (639, 639), (301, 77)] {
-            assert_eq!(idle[(ly + y) * w + lx + x], lcd[y / 2 * SCREEN_W + x / 2]);
+    fn lcd_lands_on_whole_pixels_inside_the_glass() {
+        for scale in 1..=4 {
+            let ch = PicoCalcChassis::new(scale);
+            assert_eq!(ch.size(), buffer_size(scale));
+            let ((w, _), (lx, ly)) = (ch.size(), ch.lcd_origin());
+            let side = LCD_PX * scale;
+            for (x, y) in [(0, 0), (side - 1, 0), (0, side - 1), (side - 1, side - 1)] {
+                assert_eq!(
+                    ch.painter.buf[(ly + y) * w + lx + x],
+                    0xFF00_0000 | COL_GLASS
+                );
+            }
         }
+    }
 
-        ch.flash_key(FbKey::Up, now);
-        ch.flash_key(FbKey::Left, now);
-        assert!(ch.compose(&lcd, now) != idle);
-        assert!(ch.compose(&lcd, now + Duration::from_secs(1)) == idle);
+    #[test]
+    fn draw_reports_changes_only_and_restores_idle_keys() {
+        let mut ch = PicoCalcChassis::new(2);
+        let idle = ch.draw().expect("first picture").to_vec();
+        assert!(ch.draw().is_none());
+
+        ch.show_key(code::UP, true);
+        ch.show_key(code::LEFT, true);
+        assert!(ch.draw().expect("keys lit") != idle);
+        assert!(ch.draw().is_none());
+
+        ch.show_key(code::UP, false);
+        ch.show_key(code::LEFT, false);
+        assert!(ch.draw().expect("keys idle again") == idle);
     }
 }

@@ -1,7 +1,7 @@
 //! Minimal `#![no_std]` + `alloc` RFC 6455 WebSocket client framing & handshake.
 //!
 //! Transport-agnostic: works identically over `embassy-net` TCP sockets on RP2350
-//! and over `std::net::TcpStream` in tests/simulators.
+//! and over `std::net::TcpStream` in host tests.
 
 use alloc::format;
 use alloc::string::String;

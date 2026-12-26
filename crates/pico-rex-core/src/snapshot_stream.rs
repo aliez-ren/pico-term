@@ -1,7 +1,7 @@
 //! Streaming `GHOSTSNP\x01\x00` snapshot boundary detector for `rex.data.terminal.v1`.
 //!
-//! When `max_history_pages == Some(0)` (viewport-only mode, used on RP2350 and the
-//! simulator), decodes `pico_rex_vt::Terminal` as soon as the `READY` record (`tag == 5`)
+//! When `max_history_pages == Some(0)` (viewport-only mode, used on
+//! RP2350), decodes `pico_rex_vt::Terminal` as soon as the `READY` record (`tag == 5`)
 //! arrives, immediately frees the prefix buffer, and streams/skips all subsequent
 //! scrollback history records until `FINISH` (`tag == 6`) with zero heap allocation—
 //! allowing arbitrarily large server scrollback histories to open cleanly on 520 KiB SRAM.

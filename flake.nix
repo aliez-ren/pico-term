@@ -60,6 +60,11 @@
               pkgs.probe-rs-tools
               pkgs.llvmPackages.bintools
 
+              # picocalc-sim (scripts/build-picocalc-sim.sh)
+              pkgs.cmake
+              pkgs.ninja
+              pkgs.sdl3
+
               # Build & protocol inspection utilities
               pkgs.pkg-config
               pkgs.jq

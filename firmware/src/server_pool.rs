@@ -361,7 +361,9 @@ impl OwnedTcpSocket {
     }
 
     async fn connect(&mut self, endpoint: IpEndpoint) -> Result<(), NetError> {
-        self.sock.set_timeout(Some(Duration::from_secs(15)));
+        self.sock.set_keep_alive(Some(Duration::from_secs(15)));
+        self.sock.set_timeout(Some(Duration::from_secs(60)));
+        self.sock.set_nagle_enabled(false);
         with_timeout(Duration::from_secs(8), self.sock.connect(endpoint))
             .await
             .map_err(|_| NetError::ConnectTimeout)?

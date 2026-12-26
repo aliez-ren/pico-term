@@ -158,7 +158,11 @@ where
     }
 
     let mut sock = TcpSocket::new(stack, tcp_rx_buf, tcp_tx_buf);
-    sock.set_timeout(Some(Duration::from_secs(30)));
+    // Keep-alive MUST be set whenever `set_timeout` is enabled in smoltcp/embassy-net,
+    // otherwise idle SSH connections are forcibly closed after the timeout expires!
+    sock.set_keep_alive(Some(Duration::from_secs(15)));
+    sock.set_timeout(Some(Duration::from_secs(60)));
+    sock.set_nagle_enabled(false);
     match with_timeout(Duration::from_secs(10), sock.connect(endpoint)).await {
         Ok(Ok(())) => {}
         Ok(Err(_)) => return Err(SshFailReason::TcpRefused),

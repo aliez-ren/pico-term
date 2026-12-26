@@ -32,7 +32,7 @@ use core::mem::MaybeUninit;
 use cyw43::aligned_bytes;
 use cyw43_pio::{PioSpi, RM2_CLOCK_DIVIDER};
 use embassy_executor::Spawner;
-use embassy_net::{Config as NetConfig, StackResources};
+use embassy_net::{Config as NetConfig, Stack, StackResources};
 use embassy_rp::block::ImageDef;
 use embassy_rp::gpio::{Level, Output};
 use embassy_rp::i2c::I2c;
@@ -304,11 +304,13 @@ impl<'a, 'b> PlatformHal for OfflineConfigHal<'a, 'b> {
     }
 }
 
-/// Multi-server RP2350 Embassy HAL routing `PicoRexApp` across up to 3 live worker slots.
+/// Multi-server RP2350 Embassy HAL routing `PicoRexApp` across up to 5 live worker slots.
 struct MultiServerHal<'a, 'b> {
     hw: &'a mut HwCtx<'b>,
+    stack: Stack<'static>,
     pool: &'static ServerPool,
     active_data_slot: Option<usize>,
+    link_down_since: Option<Instant>,
 }
 
 impl<'a, 'b> MultiServerHal<'a, 'b> {
@@ -535,6 +537,20 @@ impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
 
     async fn scan_wifi(&mut self) -> Vec<WifiAp> {
         scan_cyw43_aps(self.hw.wifi_ctrl).await
+    }
+
+    fn is_network_lost(&mut self) -> bool {
+        if self.stack.is_link_up() && self.stack.is_config_up() {
+            self.link_down_since = None;
+            return false;
+        }
+        let now = Instant::now();
+        let since = *self.link_down_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= Duration::from_secs(2) {
+            self.hw.wifi_reconnect_requested = true;
+            return true;
+        }
+        false
     }
 
     async fn apply_wifi_config(&mut self, cfg: &PicoConfig) -> Result<bool, String> {
@@ -972,8 +988,10 @@ async fn main(spawner: Spawner) {
         };
         let mut hal = MultiServerHal {
             hw: &mut hw,
+            stack,
             pool,
             active_data_slot: None,
+            link_down_since: None,
         };
 
         if app.init(&mut hal).await.is_ok() {

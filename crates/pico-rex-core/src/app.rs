@@ -139,6 +139,12 @@ pub trait PlatformHal {
         Vec::new()
     }
 
+    /// Returns `true` if the underlying Wi-Fi / network link has dropped and the
+    /// outer firmware loop should automatically rejoin Wi-Fi and reconnect servers.
+    fn is_network_lost(&mut self) -> bool {
+        false
+    }
+
     /// Applies updated Wi-Fi settings (`W` page). Returns `Ok(true)` if the caller should
     /// reconnect Wi-Fi + Rex sessions, `Ok(false)` to stay on the current connection, or `Err(msg)`.
     async fn apply_wifi_config(&mut self, _cfg: &PicoConfig) -> Result<bool, String> {
@@ -940,6 +946,11 @@ impl<D: DictSource> PicoRexApp<D> {
     /// Returns `true` to continue running, or `false` if the control connection dropped
     /// or a reconnect was requested after saving new Wi-Fi or Rex server settings.
     pub async fn step<H: PlatformHal>(&mut self, hal: &mut H) -> bool {
+        if matches!(self.mode, AppMode::Picker { .. } | AppMode::Terminal { .. })
+            && hal.is_network_lost()
+        {
+            return false;
+        }
         match &self.mode {
             AppMode::Picker { .. } => self.step_picker(hal).await,
             AppMode::WifiConfig(_) => self.step_wifi_config(hal).await,

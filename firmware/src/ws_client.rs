@@ -79,7 +79,9 @@ impl<'a> WsClient<TcpSocket<'a>> {
         max_frame_bytes: usize,
         seed: u32,
     ) -> Result<Self, NetError> {
-        sock.set_timeout(Some(Duration::from_secs(15)));
+        sock.set_keep_alive(Some(Duration::from_secs(15)));
+        sock.set_timeout(Some(Duration::from_secs(60)));
+        sock.set_nagle_enabled(false);
         with_timeout(Duration::from_secs(8), sock.connect(endpoint))
             .await
             .map_err(|_| NetError::ConnectTimeout)?

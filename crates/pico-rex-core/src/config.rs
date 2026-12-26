@@ -148,8 +148,6 @@ pub struct PicoConfig {
     pub active_server: usize,
     #[serde(default)]
     pub theme: ThemeMode,
-    #[serde(default)]
-    pub muted: bool,
     // Legacy single-server fields (auto-migrated into `servers` on load).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ssh_host: String,
@@ -801,20 +799,17 @@ mod tests {
         );
 
         sst.cfg.theme = ThemeMode::Light;
-        sst.cfg.muted = true;
         let json = sst.cfg.to_json_bytes();
         let parsed = PicoConfig::from_json_bytes(&json);
         assert_eq!(parsed, sst.cfg);
         assert_eq!(parsed.theme, ThemeMode::Light);
-        assert!(parsed.muted);
 
-        // 3. Legacy single-server JSON migrates cleanly into `servers[0]` (default Dark, unmuted)
+        // 3. Legacy single-server JSON migrates cleanly into `servers[0]` (default Dark theme)
         let legacy = br#"{"wifi_ssid":"Net","ssh_host":"10.0.0.5","ssh_user":"bob"}"#;
         let migrated = PicoConfig::from_json_bytes(legacy);
         assert_eq!(migrated.servers.len(), 1);
         assert_eq!(migrated.servers[0].host, "10.0.0.5");
         assert_eq!(migrated.servers[0].user, "bob");
         assert_eq!(migrated.theme, ThemeMode::Dark);
-        assert!(!migrated.muted);
     }
 }

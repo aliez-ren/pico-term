@@ -351,7 +351,6 @@ enum AppMode {
 pub struct PicoRexApp<D: DictSource> {
     renderer: StripRenderer,
     theme: ThemeMode,
-    muted: bool,
     active_notice: Option<RexNotification>,
     rs: Option<RenderState>,
     snap_cache: PsramSnapshotCache,
@@ -370,7 +369,6 @@ impl<D: DictSource> PicoRexApp<D> {
         Ok(Self {
             renderer: StripRenderer::new(),
             theme: ThemeMode::Dark,
-            muted: false,
             active_notice: None,
             rs: None,
             // Lower 3 MiB of PSRAM (`0..3 MiB`): terminal snapshot LRU cache (12 x 256 KiB);
@@ -409,14 +407,6 @@ impl<D: DictSource> PicoRexApp<D> {
 
     pub const fn theme(&self) -> ThemeMode {
         self.theme
-    }
-
-    pub fn set_muted(&mut self, muted: bool) {
-        self.muted = muted;
-    }
-
-    pub const fn is_muted(&self) -> bool {
-        self.muted
     }
 
     /// Reuses the app's single `StripRenderer` for boot / Wi-Fi / SSH splash screens
@@ -573,7 +563,6 @@ impl<D: DictSource> PicoRexApp<D> {
         self.ime_bar_dirty = false;
         let cfg = hal.load_config();
         self.set_theme(cfg.theme);
-        self.muted = cfg.muted;
         self.mode = AppMode::WifiConfig(WifiConfigState::new(cfg, status_msg, mandatory));
         self.need_full_redraw = true;
     }
@@ -590,7 +579,6 @@ impl<D: DictSource> PicoRexApp<D> {
         self.ime_bar_dirty = false;
         let cfg = hal.load_config();
         self.set_theme(cfg.theme);
-        self.muted = cfg.muted;
         self.mode = AppMode::ServerConfig(ServerConfigState::new(cfg, status_msg, mandatory));
         self.need_full_redraw = true;
     }
@@ -695,7 +683,6 @@ impl<D: DictSource> PicoRexApp<D> {
         self.ime_bar_dirty = false;
         let saved_cfg = hal.load_config();
         self.set_theme(saved_cfg.theme);
-        self.muted = saved_cfg.muted;
         self.active_notice = None;
         self.mode = AppMode::Picker {
             status: String::from("Press Enter to create shell"),
@@ -894,7 +881,7 @@ impl<D: DictSource> PicoRexApp<D> {
     }
 
     /// Records newly arrived Rex server notifications into the status bar banner and plays
-    /// the notification chime (unless muted).
+    /// the notification chime.
     fn ingest_notifications<H: PlatformHal>(&mut self, hal: &mut H, notifs: Vec<RexNotification>) {
         if notifs.is_empty() {
             return;
@@ -902,9 +889,7 @@ impl<D: DictSource> PicoRexApp<D> {
         for n in notifs {
             self.active_notice = Some(n);
         }
-        if !self.muted {
-            hal.notify_sound();
-        }
+        hal.notify_sound();
         match self.mode {
             AppMode::Picker { .. } => self.need_full_redraw = true,
             AppMode::Terminal { .. } => self.ime_bar_dirty = true,
@@ -930,11 +915,9 @@ impl<D: DictSource> PicoRexApp<D> {
         } else {
             format!("{pane_name}: {}", notice.summary)
         };
-        let right = match (hotkey, self.muted) {
-            (Some(f), true) => format!("M →F{f}"),
-            (Some(f), false) => format!("→F{f}"),
-            (None, true) => String::from("MUTE"),
-            (None, false) => String::new(),
+        let right = match hotkey {
+            Some(f) => format!("→F{f}"),
+            None => String::new(),
         };
         self.renderer
             .draw_notice_status_bar(hal.display_mut(), &badge, &msg, &right);
@@ -943,16 +926,15 @@ impl<D: DictSource> PicoRexApp<D> {
 
     fn draw_picker_screen<H: PlatformHal>(&mut self, hal: &mut H, status: &str) {
         let header = format!("PICO-REX  {}", hal.net_status_label());
-        let mute_prefix = if self.muted { "M " } else { "" };
         let right = match self.last_battery {
             Some(bat) => format!(
-                "{mute_prefix}{}s {}p {}%",
+                "{}s {}p {}%",
                 self.tree.total_sessions(),
                 self.tree.total_panes(),
                 bat
             ),
             None => format!(
-                "{mute_prefix}{}s {}p",
+                "{}s {}p",
                 self.tree.total_sessions(),
                 self.tree.total_panes()
             ),
@@ -968,7 +950,7 @@ impl<D: DictSource> PicoRexApp<D> {
             return;
         }
         let left = if status.is_empty() || status == "Press Enter to create shell" {
-            "W:WiFi C:Srv T:Thm M:Mute"
+            "W:WiFi C:Srv T:Theme F2-10"
         } else {
             status
         };
@@ -1092,25 +1074,24 @@ impl<D: DictSource> PicoRexApp<D> {
             } => Some(*sync_skipped_bytes / 1024),
             _ => None,
         };
-        let mute_prefix = if self.muted { "M " } else { "" };
         if let Some(view) = self.ime.bar_view() {
             self.renderer.draw_ime_status_bar(hal.display_mut(), &view);
         } else if self.draw_active_notice_bar(hal) {
             // Highlighted Rex notification with quick-jump F-key badge.
         } else if let Some(kb) = sync_kb {
             self.renderer
-                .draw_status_bar(hal.display_mut(), &left, &format!("{mute_prefix}Sync {kb}K"));
+                .draw_status_bar(hal.display_mut(), &left, &format!("Sync {kb}K"));
         } else if self.ime.is_enabled() {
             self.renderer.draw_status_bar(
                 hal.display_mut(),
                 &left,
-                &format!("{mute_prefix}中[{}] {}K", self.ime.dict_tag(), live / 1024),
+                &format!("中[{}] {}K", self.ime.dict_tag(), live / 1024),
             );
         } else {
             self.renderer.draw_status_bar(
                 hal.display_mut(),
                 &left,
-                &format!("{mute_prefix}VT {}KB", live / 1024),
+                &format!("VT {}KB", live / 1024),
             );
         }
     }
@@ -1490,20 +1471,6 @@ impl<D: DictSource> PicoRexApp<D> {
                 Key::Char('t') | Key::Char('T') => {
                     self.toggle_theme_and_sync(hal).await;
                     break;
-                }
-                Key::Char('m') | Key::Char('M') => {
-                    self.muted = !self.muted;
-                    let mut cfg = hal.load_config();
-                    cfg.muted = self.muted;
-                    let _ = hal.save_config(&cfg);
-                    if let AppMode::Picker { status } = &mut self.mode {
-                        *status = if self.muted {
-                            String::from("Audio: Muted")
-                        } else {
-                            String::from("Audio: On")
-                        };
-                    }
-                    self.need_full_redraw = true;
                 }
                 Key::Char('n') | Key::Char('N') => {
                     if let Some(sid) = self.tree.selected_server_id().map(ToString::to_string) {
@@ -2086,7 +2053,7 @@ impl<D: DictSource> PicoRexApp<D> {
             }
         }
 
-        if bell_rang && !self.muted {
+        if bell_rang {
             hal.beep();
         }
 

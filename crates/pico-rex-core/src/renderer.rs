@@ -355,7 +355,7 @@ impl StripRenderer {
     }
 
     /// Reuses the bottom status bar (`y = STATUS_BAR_Y..SCREEN_H`) to highlight a Rex server
-    /// notification with its quick-jump `F2..F10` badge (always visible even when audio is muted).
+    /// notification with its quick-jump `F2..F10` badge.
     pub fn draw_notice_status_bar<D: DisplaySink>(
         &mut self,
         sink: &mut D,

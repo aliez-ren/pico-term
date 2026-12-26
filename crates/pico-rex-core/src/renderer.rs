@@ -556,8 +556,9 @@ impl StripRenderer {
                     self.draw_ui_str(&row.badge, bx, SCREEN_W - 2, badge_col, rbg);
                 }
 
-                // Fixed `2 * CELL_W`-per-depth tree lines so vertical `│` connectors align across rows.
-                let indent_px = CELL_W * 2;
+                // Compact half-width (`CELL_W`) tree connectors + 2px breathing gap so
+                // vertical `│` bars align across rows without colliding into `▾` / `○` / `●`.
+                let indent_px = CELL_W + 2;
                 let mut x = 2usize;
                 for &cont in &row.ancestor_cont {
                     if cont && x + indent_px <= right_limit {
@@ -569,14 +570,12 @@ impl StripRenderer {
                 if row.depth > 0 && x + indent_px <= right_limit {
                     let corner = if row.is_last { '└' } else { '├' };
                     let g0 = lookup_glyph(corner);
-                    let g1 = lookup_glyph('─');
                     self.draw_bitmap(g0.rows, x, CELL_W, branch_col, rbg, false);
-                    self.draw_bitmap(g1.rows, x + CELL_W, CELL_W, branch_col, rbg, false);
                     x += indent_px;
                 }
 
                 // Fold chevron for expandable nodes (`▾` expanded / `▸` collapsed)
-                let chev_step = measure_str_px("▾").max(6) + 1;
+                let chev_step = CELL_W + 1;
                 if row.has_children && x + chev_step <= right_limit {
                     let chev = if row.collapsed { "▸" } else { "▾" };
                     let ccol = if is_sel { sel_fg } else { dim_fg };

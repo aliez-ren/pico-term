@@ -217,7 +217,7 @@ index 01b7d3e..c94a6c7 100644
 -            .grapheme_bytes = self.grapheme_capacity_bytes,
 -            .string_bytes = self.string_capacity_bytes,
 +            .rows = kept_rows,
-+            .styles = @min(self.style_capacity, @max(self.style_count +| 8, 16)),
++            .styles = @intCast(@min(self.style_capacity, terminal_style.Set.capacityForCount(self.style_count +| 8))),
 +            .hyperlink_bytes = 0,
 +            .hyperlink_cells = 0,
 +            .grapheme_bytes = @min(self.grapheme_capacity_bytes, 1024),

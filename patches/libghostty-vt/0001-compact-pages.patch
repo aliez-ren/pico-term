@@ -6,11 +6,6 @@ memory used. On freestanding targets other than Wasm:
 - PageList: preheat no pages. Four of ~400 KiB for each screen do not fit.
 - page: a standard page holds 80x40 cells, not 215x215.
 
-On every target:
-
-- render: size each row's cells exactly. `resize` over-allocates by half for growth that never
-  comes: ~50 KiB of the render state's ~150 KiB at 80x39.
-
 diff --git a/src/terminal/PageList.zig b/src/terminal/PageList.zig
 index e10a273..0426b2c 100644
 --- a/src/terminal/PageList.zig
@@ -42,15 +37,3 @@ index 282cd1c..a5c2a2d 100644
      .cols = 215,
      .rows = 215,
      .styles = 128,
-diff --git a/src/terminal/render.zig b/src/terminal/render.zig
-index 1489f80..51e8f75 100644
---- a/src/terminal/render.zig
-+++ b/src/terminal/render.zig
-@@ -2715,6 +2715,7 @@ const RowBuilder = struct {
-             // describes it. Clear it before the resize so an error
-             // can't leave it stale.
-             b.applied_styles[vy].clearRetainingCapacity();
-+            if (cells.capacity < b.cols) try cells.setCapacity(b.alloc, b.cols);
-             try cells.resize(b.alloc, b.cols);
-         }
- 

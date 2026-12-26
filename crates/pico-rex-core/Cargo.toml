@@ -9,6 +9,8 @@ description = "no_std Rex client core, protocol codec, PSRAM cache, and 320x320 
 default = ["font-chill7"]
 font-chill7 = []
 font-boutique9 = []
+# Tests, which run on the board. See scripts/test.sh.
+selftest = ["pico-rex-vt/selftest"]
 
 [dependencies]
 pico-rex-vt = { path = "../pico-rex-vt" }

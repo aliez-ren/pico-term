@@ -1252,12 +1252,25 @@ impl<S: DictSource> PinyinIme<S> {
     }
 }
 
-#[cfg(test)]
-mod tests {
+/// Runs on the board. See `scripts/test.sh`.
+#[cfg(feature = "selftest")]
+pub mod tests {
     use super::*;
-    use crate::psram::MockPsram;
+    use crate::selftest::BoardPsram;
+    use pico_rex_vt::{Test, test_list};
+    use crate::selftest::Board;
 
-    #[test]
+    pub const TESTS: &[Test] = &test_list![
+        segment_pinyin_handles_common_phrases_and_apostrophe,
+        builtin_dict_queries_words_abbr_sentence_and_userdb,
+        exact_lookup_finds_every_key,
+    ];
+
+    pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
+        psram_cached_dict_matches_slice_dict,
+        two_pages_of_the_same_slot_stay_cached_together,
+    ];
+
     fn segment_pinyin_handles_common_phrases_and_apostrophe() {
         let segs: Vec<&str> = segment_pinyin("zhongwen")
             .into_iter()
@@ -1272,7 +1285,6 @@ mod tests {
         assert_eq!(xian, vec!["xi", "an"]);
     }
 
-    #[test]
     fn builtin_dict_queries_words_abbr_sentence_and_userdb() {
         let mut ime = PinyinIme::new_builtin(UserDb::new(64));
         // F2 must pass through to terminal; CapsLock / Ctrl+Space / Shift+Space toggle IME
@@ -1338,18 +1350,20 @@ mod tests {
         }
     }
 
-    fn cached_dict(pages: usize) -> PrdbDict<PsramCachedDict<CountingSource, MockPsram>> {
+    fn cached_dict(
+        board: &Board,
+        pages: usize,
+    ) -> PrdbDict<PsramCachedDict<CountingSource, BoardPsram>> {
         let backing = CountingSource(SliceDictSource(BUILTIN_DICT_BYTES), 0);
-        let psram = MockPsram::new(8 * 1024 * 1024);
+        let psram = board.psram(8 * 1024 * 1024);
         PrdbDict::open(PsramCachedDict::new(backing, psram, 4 * 1024 * 1024, pages)).unwrap()
     }
 
-    #[test]
-    fn psram_cached_dict_matches_slice_dict() {
+    fn psram_cached_dict_matches_slice_dict(board: &Board) {
         let mut plain = PrdbDict::open(SliceDictSource(BUILTIN_DICT_BYTES)).unwrap();
         // The dictionary has ~240 pages: small caches keep evicting them.
         for pages in [2, 6, 64, 1024] {
-            let mut cached = cached_dict(pages);
+            let mut cached = cached_dict(board, pages);
             for word in ["n", "ni", "nihao", "zhongg", "w", "wo", "women", "sh", "shurufa", "nihao"] {
                 assert_eq!(cached.lookup_full(word, 48), plain.lookup_full(word, 48), "{word}");
                 assert_eq!(cached.lookup_abbr(word, 12), plain.lookup_abbr(word, 12), "{word}");
@@ -1358,10 +1372,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn two_pages_of_the_same_slot_stay_cached_together() {
+    fn two_pages_of_the_same_slot_stay_cached_together(board: &Board) {
         let backing = CountingSource(SliceDictSource(BUILTIN_DICT_BYTES), 0);
-        let mut cache = PsramCachedDict::new(backing, MockPsram::new(64 * 1024), 0, 8);
+        let mut cache = PsramCachedDict::new(backing, board.psram(64 * 1024), 0, 8);
         let mut read = |page: usize| {
             let before = cache.backing.1;
             let mut out = [0u8; 16];
@@ -1377,7 +1390,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn exact_lookup_finds_every_key() {
         let mut dict = PrdbDict::open(SliceDictSource(BUILTIN_DICT_BYTES)).unwrap();
         for (index_off, dir_off, count) in [

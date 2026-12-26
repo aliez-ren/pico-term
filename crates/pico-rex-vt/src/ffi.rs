@@ -13,9 +13,6 @@ pub const GHOSTTY_UNSUPPORTED: GhosttyResult = -5;
 
 // Opaque handles
 pub type GhosttyTerminal = *mut c_void;
-pub type GhosttyRenderState = *mut c_void;
-pub type GhosttyRenderStateRowIterator = *mut c_void;
-pub type GhosttyRenderStateRowCells = *mut c_void;
 pub type GhosttySnapshotDecoder = *mut c_void;
 
 // Allocator interface (mirrors GhosttyAllocatorVtable / GhosttyAllocator)
@@ -72,13 +69,6 @@ pub struct GhosttyColorRgb {
 }
 
 #[repr(C)]
-pub struct GhosttyCodepointBuffer {
-    pub ptr: *mut u32,
-    pub cap: usize,
-    pub len: usize,
-}
-
-#[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct GhosttyStyleColor {
     pub tag: u8,
@@ -95,6 +85,22 @@ pub struct GhosttyStyle {
     pub reserved: u16,
 }
 
+impl GhosttyStyle {
+    pub const DEFAULT: Self = {
+        let none = GhosttyStyleColor {
+            tag: 0,
+            value: [0; 3],
+        };
+        Self {
+            fg_color: none,
+            bg_color: none,
+            underline_color: none,
+            flags: 0,
+            reserved: 0,
+        }
+    };
+}
+
 pub const GHOSTTY_STYLE_FLAG_BOLD: u16 = 1 << 0;
 pub const GHOSTTY_STYLE_FLAG_ITALIC: u16 = 1 << 1;
 pub const GHOSTTY_STYLE_FLAG_FAINT: u16 = 1 << 2;
@@ -103,36 +109,7 @@ pub const GHOSTTY_STYLE_FLAG_INVISIBLE: u16 = 1 << 5;
 pub const GHOSTTY_STYLE_FLAG_STRIKETHROUGH: u16 = 1 << 6;
 pub const GHOSTTY_STYLE_UNDERLINE_MASK: u16 = 0x7 << 8;
 
-// Render state enums
-pub type GhosttyRenderStateDirty = c_int;
-pub const GHOSTTY_RENDER_STATE_DIRTY_FALSE: GhosttyRenderStateDirty = 0;
-pub const GHOSTTY_RENDER_STATE_DIRTY_PARTIAL: GhosttyRenderStateDirty = 1;
-pub const GHOSTTY_RENDER_STATE_DIRTY_FULL: GhosttyRenderStateDirty = 2;
-
-pub type GhosttyRenderStateData = c_int;
-pub const GHOSTTY_RENDER_STATE_DATA_COLS: GhosttyRenderStateData = 1;
-pub const GHOSTTY_RENDER_STATE_DATA_ROWS: GhosttyRenderStateData = 2;
-pub const GHOSTTY_RENDER_STATE_DATA_DIRTY: GhosttyRenderStateData = 3;
-pub const GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR: GhosttyRenderStateData = 4;
-pub const GHOSTTY_RENDER_STATE_DATA_COLOR_BACKGROUND: GhosttyRenderStateData = 5;
-pub const GHOSTTY_RENDER_STATE_DATA_COLOR_FOREGROUND: GhosttyRenderStateData = 6;
-pub const GHOSTTY_RENDER_STATE_DATA_COLOR_CURSOR: GhosttyRenderStateData = 7;
-pub const GHOSTTY_RENDER_STATE_DATA_CURSOR_VISUAL_STYLE: GhosttyRenderStateData = 10;
-pub const GHOSTTY_RENDER_STATE_DATA_CURSOR_VISIBLE: GhosttyRenderStateData = 11;
-pub const GHOSTTY_RENDER_STATE_DATA_CURSOR_VIEWPORT_HAS_VALUE: GhosttyRenderStateData = 14;
-pub const GHOSTTY_RENDER_STATE_DATA_CURSOR_VIEWPORT_X: GhosttyRenderStateData = 15;
-pub const GHOSTTY_RENDER_STATE_DATA_CURSOR_VIEWPORT_Y: GhosttyRenderStateData = 16;
-
-pub type GhosttyRenderStateRowData = c_int;
-pub const GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY: GhosttyRenderStateRowData = 1;
-pub const GHOSTTY_RENDER_STATE_ROW_DATA_CELLS: GhosttyRenderStateRowData = 3;
-
-pub type GhosttyRenderStateRowCellsData = c_int;
-pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE: GhosttyRenderStateRowCellsData = 2;
-pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF: GhosttyRenderStateRowCellsData = 4;
-pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR: GhosttyRenderStateRowCellsData = 5;
-pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR: GhosttyRenderStateRowCellsData = 6;
-
+// Cursor shapes
 pub type GhosttyCursorStyle = c_int;
 pub const GHOSTTY_CURSOR_STYLE_BAR: GhosttyCursorStyle = 0;
 pub const GHOSTTY_CURSOR_STYLE_BLOCK: GhosttyCursorStyle = 1;
@@ -148,24 +125,83 @@ pub const GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES: GhosttyTerminalOption = 28;
 pub type GhosttyTerminalBellFn =
     unsafe extern "C" fn(terminal: GhosttyTerminal, userdata: *mut c_void);
 
-// Terminal scroll viewport
-pub type GhosttyTerminalScrollViewportTag = c_int;
-pub const GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP: GhosttyTerminalScrollViewportTag = 0;
-pub const GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM: GhosttyTerminalScrollViewportTag = 1;
-pub const GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA: GhosttyTerminalScrollViewportTag = 2;
+// Terminal data
+pub type GhosttyTerminalData = c_int;
+pub const GHOSTTY_TERMINAL_DATA_COLS: GhosttyTerminalData = 1;
+pub const GHOSTTY_TERMINAL_DATA_ROWS: GhosttyTerminalData = 2;
+pub const GHOSTTY_TERMINAL_DATA_CURSOR_X: GhosttyTerminalData = 3;
+pub const GHOSTTY_TERMINAL_DATA_CURSOR_Y: GhosttyTerminalData = 4;
+pub const GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE: GhosttyTerminalData = 7;
+pub const GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS: GhosttyTerminalData = 15;
+pub const GHOSTTY_TERMINAL_DATA_COLOR_FOREGROUND: GhosttyTerminalData = 18;
+pub const GHOSTTY_TERMINAL_DATA_COLOR_BACKGROUND: GhosttyTerminalData = 19;
+pub const GHOSTTY_TERMINAL_DATA_COLOR_CURSOR: GhosttyTerminalData = 20;
+pub const GHOSTTY_TERMINAL_DATA_COLOR_PALETTE: GhosttyTerminalData = 21;
+pub const GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE: GhosttyTerminalData = 32;
+pub const GHOSTTY_TERMINAL_DATA_MODE: GhosttyTerminalData = 37;
+/// From patches/libghostty-vt/0004-read-screen-from-terminal.patch.
+pub const GHOSTTY_TERMINAL_DATA_CURSOR_VISUAL_STYLE: GhosttyTerminalData = 1000;
 
 #[repr(C)]
-pub union GhosttyTerminalScrollViewportValue {
-    pub delta: isize,
-    pub row: usize,
+pub struct GhosttyTerminalModeConfig {
+    pub mode: u16,
+    pub value: bool,
+}
+/// DECSCNM: swaps the default foreground and background.
+pub const GHOSTTY_MODE_REVERSE_COLORS: u16 = 5;
+
+// Grid references
+pub type GhosttyPointTag = c_int;
+pub const GHOSTTY_POINT_TAG_VIEWPORT: GhosttyPointTag = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GhosttyPointCoordinate {
+    pub x: u16,
+    pub y: u32,
+}
+
+#[repr(C)]
+pub union GhosttyPointValue {
+    pub coordinate: GhosttyPointCoordinate,
     pub _padding: [u64; 2],
 }
 
 #[repr(C)]
-pub struct GhosttyTerminalScrollViewport {
-    pub tag: GhosttyTerminalScrollViewportTag,
-    pub value: GhosttyTerminalScrollViewportValue,
+pub struct GhosttyPoint {
+    pub tag: GhosttyPointTag,
+    pub value: GhosttyPointValue,
 }
+
+/// One cell of the terminal, until the terminal changes.
+#[repr(C)]
+pub struct GhosttyGridRef {
+    pub node: *mut c_void,
+    pub x: u16,
+    pub y: u16,
+}
+
+pub type GhosttyCell = u64;
+
+#[repr(C)]
+pub struct GhosttyCellsView {
+    pub ptr: *const GhosttyCell,
+    pub len: usize,
+}
+
+pub type GhosttyCellData = c_int;
+pub const GHOSTTY_CELL_DATA_CODEPOINT: GhosttyCellData = 1;
+pub const GHOSTTY_CELL_DATA_CONTENT_TAG: GhosttyCellData = 2;
+pub const GHOSTTY_CELL_DATA_STYLE_ID: GhosttyCellData = 6;
+pub const GHOSTTY_CELL_DATA_COLOR_PALETTE: GhosttyCellData = 10;
+pub const GHOSTTY_CELL_DATA_COLOR_RGB: GhosttyCellData = 11;
+
+pub type GhosttyCellContentTag = c_int;
+pub const GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE: GhosttyCellContentTag = 2;
+pub const GHOSTTY_CELL_CONTENT_BG_COLOR_RGB: GhosttyCellContentTag = 3;
+
+pub const GHOSTTY_STYLE_COLOR_PALETTE: u8 = 1;
+pub const GHOSTTY_STYLE_COLOR_RGB: u8 = 2;
 
 // Snapshot decoder options & data
 pub type GhosttySnapshotDecoderOption = c_int;
@@ -198,57 +234,30 @@ unsafe extern "C" {
         cell_height_px: u32,
     ) -> GhosttyResult;
     pub fn ghostty_terminal_vt_write(terminal: GhosttyTerminal, data: *const u8, len: usize);
-    pub fn ghostty_terminal_scroll_viewport(
+    pub fn ghostty_terminal_get(
         terminal: GhosttyTerminal,
-        behavior: GhosttyTerminalScrollViewport,
-    ) -> GhosttyResult;
-
-    // Render state
-    pub fn ghostty_render_state_new(
-        allocator: *const GhosttyAllocator,
-        state: *mut GhosttyRenderState,
-    ) -> GhosttyResult;
-    pub fn ghostty_render_state_free(state: GhosttyRenderState);
-    pub fn ghostty_render_state_update(
-        state: GhosttyRenderState,
-        terminal: GhosttyTerminal,
-    ) -> GhosttyResult;
-    pub fn ghostty_render_state_clean(state: GhosttyRenderState) -> GhosttyResult;
-    pub fn ghostty_render_state_get(
-        state: GhosttyRenderState,
-        data: GhosttyRenderStateData,
+        data: GhosttyTerminalData,
         out: *mut c_void,
     ) -> GhosttyResult;
 
-    // Row iterator
-    pub fn ghostty_render_state_row_iterator_new(
-        allocator: *const GhosttyAllocator,
-        out_iterator: *mut GhosttyRenderStateRowIterator,
+    // Grid references
+    pub fn ghostty_terminal_grid_ref(
+        terminal: GhosttyTerminal,
+        point: GhosttyPoint,
+        out_ref: *mut GhosttyGridRef,
     ) -> GhosttyResult;
-    pub fn ghostty_render_state_row_iterator_free(iterator: GhosttyRenderStateRowIterator);
-    pub fn ghostty_render_state_row_iterator_next(
-        iterator: GhosttyRenderStateRowIterator,
-    ) -> bool;
-    pub fn ghostty_render_state_row_iterator_next_dirty(
-        iterator: GhosttyRenderStateRowIterator,
-        out_y: *mut u16,
-    ) -> bool;
-    pub fn ghostty_render_state_row_get(
-        iterator: GhosttyRenderStateRowIterator,
-        data: GhosttyRenderStateRowData,
-        out: *mut c_void,
+    /// From patches/libghostty-vt/0004-read-screen-from-terminal.patch.
+    pub fn ghostty_grid_ref_row_cells(
+        grid_ref: *const GhosttyGridRef,
+        out_cells: *mut GhosttyCellsView,
     ) -> GhosttyResult;
-
-    // Row cells iterator
-    pub fn ghostty_render_state_row_cells_new(
-        allocator: *const GhosttyAllocator,
-        out_cells: *mut GhosttyRenderStateRowCells,
+    pub fn ghostty_grid_ref_style(
+        grid_ref: *const GhosttyGridRef,
+        out_style: *mut GhosttyStyle,
     ) -> GhosttyResult;
-    pub fn ghostty_render_state_row_cells_free(cells: GhosttyRenderStateRowCells);
-    pub fn ghostty_render_state_row_cells_next(cells: GhosttyRenderStateRowCells) -> bool;
-    pub fn ghostty_render_state_row_cells_get(
-        cells: GhosttyRenderStateRowCells,
-        data: GhosttyRenderStateRowCellsData,
+    pub fn ghostty_cell_get(
+        cell: GhosttyCell,
+        data: GhosttyCellData,
         out: *mut c_void,
     ) -> GhosttyResult;
 

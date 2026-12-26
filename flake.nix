@@ -38,10 +38,10 @@
             else if pkgs.zigpkgs ? "0.17.0" then pkgs.zigpkgs."0.17.0"
             else pkgs.zig;
 
-          # libghostty-vt with patches/libghostty-vt/*.patch, as a static library. On macOS its build
+          # libghostty-vt for the RP2350, with patches/libghostty-vt/*.patch. On macOS its build
           # runs /usr/bin/xcrun, so it needs Nix's sandbox off, which is the default there.
-          libghostty-vt = { target, zigFlags }: stdenv.mkDerivation (finalAttrs: {
-            pname = "libghostty-vt-${target}";
+          libghostty-vt = stdenv.mkDerivation (finalAttrs: {
+            pname = "libghostty-vt";
             version = "1.1.0";
 
             src = pkgs.fetchurl {
@@ -62,8 +62,8 @@
               runHook preBuild
               export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-cache"
               zig build --system "$deps" --prefix "$PWD/zig-out" \
-                -Dsimd=false -Dvt-features=-all,+snapshot,+render-state,+input-encode \
-                ${lib.escapeShellArgs zigFlags}
+                -Dsimd=false -Dvt-features=-all,+snapshot,+grid-introspection,+input-encode \
+                -Dtarget=thumb-freestanding-eabihf -Dcpu=cortex_m33+fp_armv8d16sp -Doptimize=ReleaseSmall
               runHook postBuild
             '';
             installPhase = ''
@@ -73,7 +73,7 @@
               cp -r zig-out/include "$out/"
               runHook postInstall
             '';
-            # Nothing in a static library needs it, and the host's strip does not know the RP2350.
+            # Nothing in a static library needs it, and this computer's strip does not know the RP2350.
             dontFixup = true;
           });
 
@@ -89,15 +89,7 @@
           };
         in
         {
-          libghostty-vt-rp2350 = libghostty-vt {
-            target = "rp2350";
-            zigFlags = [ "-Dtarget=thumb-freestanding-eabihf" "-Dcpu=cortex_m33" "-Doptimize=ReleaseSmall" ];
-          };
-
-          libghostty-vt-host = libghostty-vt {
-            target = "host";
-            zigFlags = [ "-Dcpu=baseline" "-Doptimize=ReleaseFast" ];
-          };
+          inherit libghostty-vt;
 
           # An instruction-level RP2350 and PicoCalc emulator, with patches/picocalc-sim/*.patch.
           picocalc-sim = stdenv.mkDerivation (finalAttrs: {
@@ -147,8 +139,6 @@
 
       devShells = forAllSystems (pkgs:
         let
-          libghostty = self.packages.${pkgs.stdenv.hostPlatform.system};
-
           rustToolchain = pkgs.rust-bin.stable.latest.default.override {
             extensions = [
               "rust-src"
@@ -180,9 +170,8 @@
               pkgs.websocat
             ];
 
-            # crates/pico-rex-vt links these.
-            LIBGHOSTTY_VT_RP2350 = libghostty.libghostty-vt-rp2350;
-            LIBGHOSTTY_VT_HOST = libghostty.libghostty-vt-host;
+            # crates/pico-rex-vt links this.
+            LIBGHOSTTY_VT = self.packages.${pkgs.stdenv.hostPlatform.system}.libghostty-vt;
 
             CFLAGS = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin "-Wno-error=unguarded-availability -mmacosx-version-min=14.0";
 

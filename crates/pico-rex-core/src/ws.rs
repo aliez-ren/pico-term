@@ -1,7 +1,6 @@
 //! Minimal `#![no_std]` + `alloc` RFC 6455 WebSocket client framing & handshake.
 //!
-//! Transport-agnostic: works identically over `embassy-net` TCP sockets on RP2350
-//! and over `std::net::TcpStream` in host tests.
+//! Transport-agnostic: the caller moves the bytes.
 
 use alloc::format;
 use alloc::string::String;
@@ -366,11 +365,18 @@ impl WsDecoder {
     }
 }
 
-#[cfg(test)]
-mod tests {
+/// Runs on the board. See `scripts/test.sh`.
+#[cfg(feature = "selftest")]
+pub mod tests {
     use super::*;
+    use pico_rex_vt::{Test, test_list};
 
-    #[test]
+    pub const TESTS: &[Test] = &test_list![
+        upgrade_request_and_response,
+        frame_roundtrip_and_fragmentation,
+        streaming_binary_frame_yields_incremental_chunks_without_buffering,
+    ];
+
     fn upgrade_request_and_response() {
         let req = build_upgrade_request("192.168.1.50:7297", "/api/control", "rex.control.v1", &[7u8; 16]);
         assert!(req.starts_with("GET /api/control HTTP/1.1\r\n"));
@@ -381,7 +387,6 @@ mod tests {
         assert_eq!(&resp[end..], b"EXTRA");
     }
 
-    #[test]
     fn frame_roundtrip_and_fragmentation() {
         let frame = encode_text("hello rex!", [0x12, 0x34, 0x56, 0x78]);
         let mut dec = WsDecoder::new(64 * 1024);
@@ -405,7 +410,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn streaming_binary_frame_yields_incremental_chunks_without_buffering() {
         // 200-byte unmasked binary frame header (len7=126, len=200)
         let mut dec = WsDecoder::new(64); // max_frame_bytes < 200: streaming ignores cap!

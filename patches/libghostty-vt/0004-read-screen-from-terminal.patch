@@ -1,0 +1,110 @@
+Read the screen from the terminal without a render state.
+
+Upstream's render state copies the whole screen: 100-350 KiB at 80x39. pico-rex reads it through
+grid references instead, for which this adds:
+
+- ghostty_grid_ref_row_cells: all cells of a row at once.
+- GHOSTTY_TERMINAL_DATA_CURSOR_VISUAL_STYLE. The number stays clear of upstream's.
+
+--- a/include/ghostty/vt/grid_ref.h
++++ b/include/ghostty/vt/grid_ref.h
+@@ -123,6 +123,15 @@
+                                     GhosttyCell *out_cell);
+ 
+ /**
++ * Get all cells of the row that a grid reference is in, without copying them.
++ * They are valid until the terminal changes.
++ *
++ * @ingroup grid_ref
++ */
++GHOSTTY_API GhosttyResult ghostty_grid_ref_row_cells(const GhosttyGridRef *ref,
++                                    GhosttyCellsView *out_cells);
++
++/**
+  * Get the row from a grid reference.
+  *
+  * @param ref Pointer to the grid reference (NULL returns
+--- a/include/ghostty/vt/terminal.h
++++ b/include/ghostty/vt/terminal.h
+@@ -3122,6 +3122,13 @@
+    * Output type: bool *
+    */
+   GHOSTTY_TERMINAL_DATA_MODIFY_OTHER_KEYS_STATE_2 = 44,
++
++  /**
++   * The shape of the cursor, which programs set with DECSCUSR.
++   *
++   * Output type: GhosttyCursorStyle *
++   */
++  GHOSTTY_TERMINAL_DATA_CURSOR_VISUAL_STYLE = 1000,
+   GHOSTTY_TERMINAL_DATA_MAX_VALUE = GHOSTTY_ENUM_MAX_VALUE,
+ } GhosttyTerminalData;
+ 
+--- a/src/lib_vt.zig
++++ b/src/lib_vt.zig
+@@ -388,6 +388,7 @@
+         @export(&c.kitty_graphics_placement_source_rect, .{ .name = "ghostty_kitty_graphics_placement_source_rect" });
+         @export(&c.kitty_graphics_placement_render_info, .{ .name = "ghostty_kitty_graphics_placement_render_info" });
+         @export(&c.grid_ref_cell, .{ .name = "ghostty_grid_ref_cell" });
++        @export(&c.grid_ref_row_cells, .{ .name = "ghostty_grid_ref_row_cells" });
+         @export(&c.grid_ref_row, .{ .name = "ghostty_grid_ref_row" });
+         @export(&c.grid_ref_graphemes, .{ .name = "ghostty_grid_ref_graphemes" });
+         @export(&c.grid_ref_hyperlink_uri, .{ .name = "ghostty_grid_ref_hyperlink_uri" });
+--- a/src/terminal/c/grid_ref.zig
++++ b/src/terminal/c/grid_ref.zig
+@@ -63,6 +63,19 @@
+     return .success;
+ }
+ 
++/// The cells of the whole row, wherever the reference is in it.
++pub fn grid_ref_row_cells(
++    ref_: ?*const CGridRef,
++    out: ?*cell_c.CellsView,
++) callconv(lib.calling_conv) Result {
++    if (comptime !lib.feature(.grid_introspection)) return .unsupported;
++    const ref = ref_ orelse return .invalid_value;
++    const p = ref.toPin() orelse return .invalid_value;
++    const cells = p.node.page().getCells(p.rowAndCell().row);
++    if (out) |o| o.* = .{ .ptr = @ptrCast(cells.ptr), .len = cells.len };
++    return .success;
++}
++
+ pub fn grid_ref_row(
+     ref_: ?*const CGridRef,
+     out: ?*row_c.CRow,
+--- a/src/terminal/c/main.zig
++++ b/src/terminal/c/main.zig
+@@ -262,6 +262,7 @@
+ pub const unicode_grapheme_width = unicode.grapheme_width;
+ 
+ pub const grid_ref_cell = grid_ref.grid_ref_cell;
++pub const grid_ref_row_cells = grid_ref.grid_ref_row_cells;
+ pub const grid_ref_row = grid_ref.grid_ref_row;
+ pub const grid_ref_graphemes = grid_ref.grid_ref_graphemes;
+ pub const grid_ref_hyperlink_uri = grid_ref.grid_ref_hyperlink_uri;
+--- a/src/terminal/c/terminal.zig
++++ b/src/terminal/c/terminal.zig
+@@ -1982,6 +1982,7 @@
+     memory_usage = 42,
+     mouse_shift_capture = 43,
+     modify_other_keys_state_2 = 44,
++    cursor_visual_style = 1000,
+ 
+     _,
+ 
+@@ -2001,6 +2002,7 @@
+             .modify_other_keys_state_2,
+             => bool,
+             .mouse_shape => mouse.Shape,
++            .cursor_visual_style => CursorStyle,
+             .active_screen => TerminalScreen,
+             .kitty_keyboard_flags => u8,
+             .scrollbar => TerminalScrollbar,
+@@ -2091,6 +2093,7 @@
+         .cursor_pending_wrap => out.* = t.screens.active.cursor.pending_wrap,
+         .active_screen => out.* = t.screens.active_key,
+         .cursor_visible => out.* = t.modes.get(.cursor_visible),
++        .cursor_visual_style => out.* = CursorStyle.fromZig(t.screens.active.cursor.cursor_style),
+         .kitty_keyboard_flags => out.* = @as(u8, t.screens.active.kitty_keyboard.current().int()),
+         .scrollbar => out.* = t.screens.active.pages.scrollbar().cval(),
+         .cursor_sgr_style => out.* = .fromStyle(t.screens.active.cursor.style),

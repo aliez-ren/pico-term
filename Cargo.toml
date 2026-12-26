@@ -5,6 +5,8 @@ members = [
     "crates/pico-rex-core",
     "crates/picocalc-chassis",
 ]
+# The other crates are only for the RP2350.
+default-members = ["crates/picocalc-chassis"]
 exclude = [
     "firmware",
 ]

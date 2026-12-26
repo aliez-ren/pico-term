@@ -8,7 +8,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use pico_rex_vt::{DirtyState, RenderState, Rgb, Terminal, VtError, memory_stats};
+use pico_rex_vt::{Rgb, Terminal, VtError, memory_stats};
 use serde_json::Value;
 
 use crate::config::{
@@ -50,7 +50,7 @@ pub struct HalServerInfo {
     pub state: ServerConnState,
 }
 
-/// Platform Hardware Abstraction Layer (implemented by the RP2350 Embassy HAL and by the host tests).
+/// Platform Hardware Abstraction Layer (implemented by the RP2350 Embassy HAL and by the tests).
 #[allow(async_fn_in_trait)]
 pub trait PlatformHal {
     type Display: DisplaySink;
@@ -266,7 +266,7 @@ pub struct PsramScrollback {
     to_oldest: bool,
     /// Topmost visible line index (`0 ..= max_top`).
     pub top_line: usize,
-    /// Default `(fg, bg)` of the live terminal, whose `RenderState` is freed while browsing.
+    /// Default `(fg, bg)` of the live terminal.
     default_colors: (Rgb, Rgb),
 }
 
@@ -476,7 +476,6 @@ pub struct PicoRexApp<D: DictSource> {
     renderer: StripRenderer,
     theme: ThemeMode,
     active_notice: Option<RexNotification>,
-    rs: Option<RenderState>,
     ime: PinyinIme<D>,
     tree: TreePickerState,
     bootstrapped_servers: Vec<String>,
@@ -495,7 +494,6 @@ impl<D: DictSource> PicoRexApp<D> {
             renderer: StripRenderer::new(),
             theme: ThemeMode::Dark,
             active_notice: None,
-            rs: None,
             ime,
             tree: TreePickerState::new(),
             bootstrapped_servers: Vec::new(),
@@ -661,11 +659,10 @@ impl<D: DictSource> PicoRexApp<D> {
         new_panes.into_iter().next().ok_or(())
     }
 
-    /// Immediately drops any active `RenderState`, `Terminal`, `SnapshotAssembler`,
+    /// Immediately drops any active `Terminal`, `SnapshotAssembler`,
     /// and `PsramScrollback` so `libghostty-vt` live RAM drops back to 0 bytes before
     /// opening another pane or switching servers.
     fn release_terminal_resources(&mut self) {
-        self.rs = None;
         if matches!(self.mode, AppMode::Terminal { .. }) {
             self.mode = AppMode::Picker {
                 status: String::new(),
@@ -849,7 +846,7 @@ impl<D: DictSource> PicoRexApp<D> {
     }
 
     async fn open_pane<H: PlatformHal>(&mut self, hal: &mut H, pane: PaneEntry) -> Result<(), ()> {
-        // Free any previous RenderState / Terminal BEFORE allocating RPC JSON or snapshots.
+        // Free any previous Terminal BEFORE allocating RPC JSON or snapshots.
         self.release_terminal_resources();
         self.clear_notice_if_matches(&pane.server_id, &pane.block_id);
 
@@ -943,7 +940,7 @@ impl<D: DictSource> PicoRexApp<D> {
         status: &str,
         restore_selection: bool,
     ) -> bool {
-        // Release Terminal + RenderState FIRST so SRAM is clean before RPCs & fetch_sessions.
+        // Release Terminal FIRST so SRAM is clean before RPCs & fetch_sessions.
         self.release_terminal_resources();
         self.ime.clear();
         self.ime_bar_dirty = false;
@@ -1257,7 +1254,7 @@ impl<D: DictSource> PicoRexApp<D> {
             return true;
         }
 
-        // Release current pane's Terminal + RenderState FIRST, then close stream & disown.
+        // Release current pane's Terminal FIRST, then close stream & disown.
         self.release_terminal_resources();
         self.ime.clear();
         self.ime_bar_dirty = false;
@@ -1773,13 +1770,10 @@ impl<D: DictSource> PicoRexApp<D> {
             return Err(());
         }
 
-        // The live screen stays hidden while browsing history. Free its render cache (~100 KiB)
-        // before the fetch; `step_terminal` rebuilds it when the live screen is drawn again.
-        let default_colors = self
-            .rs
-            .take()
-            .map(|rs| rs.default_colors())
-            .unwrap_or((Rgb::WHITE, Rgb::BLACK));
+        let default_colors = match &self.mode {
+            AppMode::Terminal { term: Some(term), .. } => term.default_colors(),
+            _ => (Rgb::WHITE, Rgb::BLACK),
+        };
 
         // Reads go back from the end, so ask for little of the beginning.
         let fmt_val = Self::rpc(
@@ -2108,8 +2102,7 @@ impl<D: DictSource> PicoRexApp<D> {
                                     total_bytes,
                                     history_pending,
                                 })) => {
-                                    // Normalize terminal to our actual screen dims BEFORE RenderState
-                                    // allocates its row/cell buffers (prevents desktop 134x73 OOM!).
+                                    // The renderer only draws our actual screen dims.
                                     let _ = terminal.resize(
                                         TERM_COLS,
                                         TERM_ROWS,
@@ -2247,46 +2240,27 @@ impl<D: DictSource> PicoRexApp<D> {
         // Nothing is received while a frame is drawn, so after each one leave as much time to the
         // network: otherwise a burst of output is drawn a few KiB at a time.
         let mut redrew_bar = false;
-        let has_term = matches!(self.mode, AppMode::Terminal { term: Some(_), .. });
         let draw_start = hal.now_us();
-        if has_term && (self.need_full_redraw || draw_start >= self.next_live_draw_us) {
-            if self.rs.is_none() {
-                match RenderState::new() {
-                    Ok(rs) => self.rs = Some(rs),
-                    Err(e) => {
-                        let (live, peak) = memory_stats();
-                        let msg = format!("RS init: {e:?} ({}K/{}K)", live / 1024, peak / 1024);
-                        return self.leave_pane(hal, pane_clone, &msg, false).await;
-                    }
+        let mut draw_error = None;
+        if let AppMode::Terminal { term: Some(term), .. } = &mut self.mode {
+            let full = self.need_full_redraw;
+            if full || (draw_start >= self.next_live_draw_us && term.take_changed()) {
+                match self.renderer.draw_terminal(hal.display_mut(), term, full) {
+                    Ok(rows) => redrew_bar = full || rows > 0,
+                    Err(e) => draw_error = Some(format!("Draw: {e:?}")),
                 }
             }
-            let update_res = match (&self.mode, self.rs.as_mut()) {
-                (AppMode::Terminal { term: Some(t), .. }, Some(rs)) => Some(rs.update(t)),
-                _ => None,
-            };
-            match update_res {
-                Some(Ok(dirty)) => {
-                    if self.need_full_redraw || dirty != DirtyState::Clean {
-                        let full = self.need_full_redraw || dirty == DirtyState::Full;
-                        if let Some(rs) = self.rs.as_mut() {
-                            let _ = self.renderer.draw_terminal(hal.display_mut(), rs, full);
-                        }
-                        self.draw_term_status_bar(hal, &pane_clone);
-                        self.need_full_redraw = false;
-                        self.ime_bar_dirty = false;
-                        redrew_bar = true;
-                        let now = hal.now_us();
-                        let pause = (now - draw_start).min(LIVE_DRAW_PAUSE_MAX_US);
-                        self.next_live_draw_us = now + pause;
-                    }
-                }
-                Some(Err(e)) => {
-                    let (live, peak) = memory_stats();
-                    let msg = format!("RS upd: {e:?} ({}K/{}K)", live / 1024, peak / 1024);
-                    return self.leave_pane(hal, pane_clone, &msg, false).await;
-                }
-                None => {}
-            }
+        }
+        if let Some(msg) = draw_error {
+            return self.leave_pane(hal, pane_clone, &msg, false).await;
+        }
+        if redrew_bar {
+            self.draw_term_status_bar(hal, &pane_clone);
+            self.need_full_redraw = false;
+            self.ime_bar_dirty = false;
+            let now = hal.now_us();
+            let pause = (now - draw_start).min(LIVE_DRAW_PAUSE_MAX_US);
+            self.next_live_draw_us = now + pause;
         }
         if self.ime_bar_dirty && !redrew_bar {
             self.draw_term_status_bar(hal, &pane_clone);
@@ -2297,46 +2271,129 @@ impl<D: DictSource> PicoRexApp<D> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    extern crate std;
-
+/// Runs on the board. See `scripts/test.sh`.
+#[cfg(feature = "selftest")]
+pub mod tests {
     use super::*;
-    use crate::psram::{MockPsram, PICOCALC_PSRAM_BYTES};
-    use crate::renderer::{SCREEN_H, SCREEN_W, STATUS_BAR_Y};
+    use crate::psram::PICOCALC_PSRAM_BYTES;
+    use crate::renderer::STATUS_BAR_Y;
+    use crate::selftest::{Board, BoardPsram};
     use alloc::collections::VecDeque;
-    use alloc::vec;
+    use core::fmt::Write;
+    use pico_rex_vt::{Test, test_list};
 
-    /// Keeps the pixels. Each strip takes 1 ms.
+    pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
+        scrollback_holds_the_newest_lines_of_any_history,
+        scrollback_opens_with_only_the_newest_text,
+        scrollback_segments_may_start_inside_a_character,
+        output_bursts_are_drawn_in_few_frames_and_up_to_the_end,
+        heap_stays_within_budget,
+    ];
+
+    /// Keeps a hash of each strip's pixels, at its `y`. Each strip takes 1 ms.
     struct TestDisplay {
         clock_us: u64,
         strips: usize,
-        pixels: Vec<u16>,
-    }
-    impl TestDisplay {
-        fn new() -> Self {
-            Self {
-                clock_us: 0,
-                strips: 0,
-                pixels: vec![0; SCREEN_W * SCREEN_H],
-            }
-        }
+        pixels: Vec<u64>,
     }
     impl DisplaySink for TestDisplay {
-        fn push_strip(&mut self, y: u16, height: u16, rgb565: &[u16]) {
-            let at = y as usize * SCREEN_W;
-            let n = height as usize * SCREEN_W;
-            self.pixels[at..at + n].copy_from_slice(&rgb565[..n]);
+        fn push_strip(&mut self, y: u16, _height: u16, rgb565: &[u16]) {
+            self.pixels[y as usize] = rgb565.iter().fold(0, |hash, &pixel| {
+                (hash ^ pixel as u64).wrapping_mul(0x100_0000_01B3)
+            });
             self.strips += 1;
             self.clock_us += 1000;
         }
     }
 
+    /// Text too large for the heap, in PSRAM that the app uses only for the dictionary, which
+    /// these tests have in flash.
+    #[derive(Clone)]
+    struct Blob {
+        psram: BoardPsram,
+        len: usize,
+    }
+
+    impl Blob {
+        const BASE: usize = 5 * 1024 * 1024;
+
+        fn read(&self, offset: usize, len: usize) -> Vec<u8> {
+            let mut out = alloc::vec![0; len.min(self.len - offset)];
+            assert!(self.psram.clone().read(Self::BASE + offset, &mut out));
+            out
+        }
+
+        fn is_char_boundary(&self, offset: usize) -> bool {
+            self.read(offset, 1).first().is_none_or(|byte| byte & 0xC0 != 0x80)
+        }
+
+        /// Start and length of the lines that scrollback must hold once loaded.
+        fn newest_lines(&self) -> VecDeque<(usize, usize)> {
+            let window = self.len.saturating_sub(SCROLLBACK_PSRAM_CAP);
+            let mut lines = VecDeque::new();
+            let (mut start, mut last) = (0, 0);
+            // Lines at the end without text do not count.
+            let (mut newest_text, mut skipped) = (0, 0);
+            let mut end_line = |start: usize, end: usize, last: u8| {
+                if start < window {
+                    return;
+                }
+                let len = end - start - (end > start && last == b'\r') as usize;
+                lines.push_back((start, len));
+                if len > 0 {
+                    newest_text = skipped + lines.len();
+                }
+                // Enough for the empty lines that these tests have at the end.
+                if lines.len() > SCROLLBACK_MAX_LINES + 8 {
+                    lines.pop_front();
+                    skipped += 1;
+                }
+            };
+            for offset in (0..self.len).step_by(4096) {
+                for (i, byte) in self.read(offset, 4096).into_iter().enumerate() {
+                    if byte == b'\n' {
+                        end_line(start, offset + i, last);
+                        start = offset + i + 1;
+                    }
+                    last = byte;
+                }
+            }
+            end_line(start, self.len, last);
+            lines.truncate(newest_text - skipped);
+            lines.split_off(lines.len().saturating_sub(SCROLLBACK_MAX_LINES))
+        }
+    }
+
+    impl Write for Blob {
+        fn write_str(&mut self, text: &str) -> core::fmt::Result {
+            let at = Self::BASE + self.len;
+            self.len += text.len();
+            self.psram.write(at, text.as_bytes()).then_some(()).ok_or(core::fmt::Error)
+        }
+    }
+
+    fn blob<T: core::fmt::Display>(board: &Board, parts: impl IntoIterator<Item = T>) -> Blob {
+        let mut blob = Blob {
+            psram: board.psram(PICOCALC_PSRAM_BYTES),
+            len: 0,
+        };
+        let mut buf = String::new();
+        for part in parts {
+            write!(buf, "{part}").unwrap();
+            if buf.len() >= 4096 {
+                blob.write_str(&buf).unwrap();
+                buf.clear();
+            }
+        }
+        blob.write_str(&buf).unwrap();
+        blob
+    }
+
     /// Serves `blob` like Rex server: reads end on a character boundary, but each stray
     /// continuation byte at the start of a read is replaced with U+FFFD.
     struct BlobHal {
-        blob: String,
-        psram: MockPsram,
+        blob: Blob,
+        psram: BoardPsram,
         display: TestDisplay,
         output: VecDeque<Vec<u8>>,
         /// `(requested offset, starts on a character boundary)` per `blob_read`.
@@ -2345,23 +2402,23 @@ mod tests {
 
     impl BlobHal {
         fn read(&self, offset: usize, max_bytes: usize) -> (String, bool) {
-            let mut end = (offset + max_bytes).min(self.blob.len());
+            let mut end = (offset + max_bytes).min(self.blob.len);
             while !self.blob.is_char_boundary(end) {
                 end -= 1;
             }
-            let data = String::from_utf8_lossy(&self.blob.as_bytes()[offset..end]).into_owned();
-            (data, end == self.blob.len())
+            let data = self.blob.read(offset, end - offset);
+            (String::from_utf8_lossy(&data).into_owned(), end == self.blob.len)
         }
     }
 
     impl PlatformHal for BlobHal {
         type Display = TestDisplay;
-        type Psram = MockPsram;
+        type Psram = BoardPsram;
 
         fn display_mut(&mut self) -> &mut TestDisplay {
             &mut self.display
         }
-        fn psram_mut(&mut self) -> &mut MockPsram {
+        fn psram_mut(&mut self) -> &mut BoardPsram {
             &mut self.psram
         }
         fn servers(&self) -> Vec<HalServerInfo> {
@@ -2384,7 +2441,7 @@ mod tests {
                 "com.superlogical.terminal.modes" => Ok(serde_json::json!({"screen": "primary"})),
                 "com.superlogical.terminal.format" => {
                     let (content, _) = self.read(0, max_bytes);
-                    let total = self.blob.len();
+                    let total = self.blob.len;
                     Ok(serde_json::json!({"id": 1, "content": content, "total": total}))
                 }
                 "com.superlogical.terminal.blob_read" => {
@@ -2445,17 +2502,21 @@ mod tests {
         PicoRexApp::new(ime, AppConfig::default()).unwrap()
     }
 
-    fn test_hal(blob: String) -> BlobHal {
+    fn test_hal(blob: Blob) -> BlobHal {
         BlobHal {
+            psram: blob.psram.clone(),
             blob,
-            psram: MockPsram::new(PICOCALC_PSRAM_BYTES),
-            display: TestDisplay::new(),
+            display: TestDisplay {
+                clock_us: 0,
+                strips: 0,
+                pixels: alloc::vec![0; crate::renderer::SCREEN_H],
+            },
             output: VecDeque::new(),
             reads: Vec::new(),
         }
     }
 
-    fn open(blob: String) -> (BlobHal, Option<PsramScrollback>) {
+    fn open(blob: Blob) -> (BlobHal, Option<PsramScrollback>) {
         let mut hal = test_hal(blob);
         hal.psram.write(SCROLLBACK_PSRAM_BASE - 4, b"LIVE");
         hal.psram.write(SCROLLBACK_PSRAM_BASE + 1024 * 1024, b"DICT");
@@ -2475,59 +2536,44 @@ mod tests {
         assert_eq!(&guard, b"DICT");
     }
 
-    /// The lines of `text` that scrollback must hold once loaded.
-    fn newest_lines(text: &str) -> Vec<&str> {
-        let window = text.len().saturating_sub(SCROLLBACK_PSRAM_CAP);
-        let mut start = 0;
-        let mut lines: Vec<&str> = text
-            .split('\n')
-            .filter(|line| {
-                let whole = start >= window;
-                start += line.len() + 1;
-                whole
-            })
-            .map(|line| line.strip_suffix('\r').unwrap_or(line))
-            .collect();
-        while lines.last() == Some(&"") {
-            lines.pop();
-        }
-        lines.split_off(lines.len().saturating_sub(SCROLLBACK_MAX_LINES))
-    }
-
-    fn assert_holds_newest_lines(blob: &str) {
-        let (mut hal, sb) = open(String::from(blob));
+    /// Returns the number of reads that started inside a character.
+    fn assert_holds_newest_lines(blob: Blob) -> usize {
+        let (mut hal, sb) = open(blob);
         let mut sb = sb.expect("scrollback available");
         load_all(&mut hal, &mut sb);
-        let want = newest_lines(blob);
-        let got = sb.read_line_range(&mut hal.psram, 0, usize::MAX);
-        assert_eq!(got.len(), want.len());
-        for (i, (got, want)) in got.iter().zip(&want).enumerate() {
+        let want = hal.blob.newest_lines();
+        assert_eq!(sb.line_count, want.len());
+        for (i, (start, len)) in want.into_iter().enumerate() {
             // Only this much of a line can be shown.
-            assert_eq!(got, &want[..want.len().min(4096)], "line {i}");
+            let want = hal.blob.read(start, len.min(4096));
+            let got = sb.read_line_range(&mut hal.psram, i, i + 1);
+            assert!(got[0].as_bytes() == want, "line {i}: {:?}", got[0]);
         }
+        hal.reads.iter().filter(|read| !read.1).count()
     }
 
-    #[test]
-    fn scrollback_holds_the_newest_lines_of_any_history() {
-        let numbered = |n: usize| -> String {
-            (1..=n).map(|i| format!("build step {i}\r\n")).collect()
-        };
+    fn scrollback_holds_the_newest_lines_of_any_history(board: &Board) {
+        fn numbered(n: usize) -> impl Iterator<Item = String> {
+            (1..=n).map(|i| format!("build step {i}\r\n"))
+        }
+        let text = |text: &str| core::iter::once(String::from(text));
         // Fits in one response, fits the line index, wraps the line index.
-        assert_holds_newest_lines(&(0..45).map(|_| "x\r\n").collect::<String>());
-        assert_holds_newest_lines(&numbered(300));
-        assert_holds_newest_lines(&numbered(30_000));
+        assert_holds_newest_lines(blob(board, (0..45).map(|_| "x\r\n")));
+        assert_holds_newest_lines(blob(board, numbered(300)));
+        assert_holds_newest_lines(blob(board, numbered(30_000)));
         // Empty lines count, except those after the newest text.
-        assert_holds_newest_lines(&(numbered(50) + "\r\n\r\n" + &numbered(20) + "\r\n\r\n"));
+        let gaps = numbered(50).chain(text("\r\n\r\n")).chain(numbered(20)).chain(text("\r\n\r\n"));
+        assert_holds_newest_lines(blob(board, gaps));
         // More text than the text area holds, in fewer lines than the index holds.
-        assert_holds_newest_lines(&(0..4000).map(|i| format!("{i:0>398}\r\n")).collect::<String>());
+        assert_holds_newest_lines(blob(board, (0..4000).map(|i| format!("{i:0>398}\r\n"))));
         // A line longer than several segments.
-        assert_holds_newest_lines(&(numbered(100) + &"\u{1b}[1m".repeat(9000) + "\r\n" + &numbered(100)).replace("\u{1b}[1m\u{1b}[1m", "ab"));
+        let long = text(&"ab".repeat(18_000)).chain(text("\r\n"));
+        assert_holds_newest_lines(blob(board, numbered(100).chain(long).chain(numbered(100))));
     }
 
-    #[test]
-    fn scrollback_opens_with_only_the_newest_text() {
-        let blob: String = (0..40_000).map(|i| format!("build step {i}\r\n")).collect();
-        let total = blob.len();
+    fn scrollback_opens_with_only_the_newest_text(board: &Board) {
+        let blob = blob(board, (0..40_000).map(|i| format!("build step {i}\r\n")));
+        let total = blob.len;
         let (mut hal, sb) = open(blob);
         let mut sb = sb.unwrap();
         assert_eq!(hal.reads.len(), 1, "one read covers the first view");
@@ -2547,25 +2593,19 @@ mod tests {
         assert!(hal.reads.len() < 12, "{} reads", hal.reads.len());
     }
 
-    #[test]
-    fn scrollback_segments_may_start_inside_a_character() {
+    fn scrollback_segments_may_start_inside_a_character(board: &Board) {
         let line = "40000 编译输出中文测试😀\r\n";
-        let text: String = (0..1200).map(|i| format!("{i} 编译输出中文测试😀\r\n")).collect();
         // Segments are measured from the end, so grow the tail byte by byte across a whole line
         // to make their starts hit every alignment.
         let mut misaligned = 0;
         for pad in 1..=line.len() {
-            let blob = format!("{text}{}", "x".repeat(pad));
-            assert_holds_newest_lines(&blob);
-            let (mut hal, sb) = open(blob);
-            load_all(&mut hal, &mut sb.unwrap());
-            misaligned += hal.reads.iter().filter(|r| !r.1).count();
+            let text = (0..1200).map(|i| format!("{i} 编译输出中文测试😀\r\n"));
+            misaligned += assert_holds_newest_lines(blob(board, text.chain([String::from("x").repeat(pad)])));
         }
         assert!(misaligned > 0, "test must cover reads that start inside a character");
     }
 
-    #[test]
-    fn output_bursts_are_drawn_in_few_frames_and_up_to_the_end() {
+    fn output_bursts_are_drawn_in_few_frames_and_up_to_the_end(board: &Board) {
         let mut app = test_app();
         app.mode = AppMode::Terminal {
             pane: test_pane(),
@@ -2575,7 +2615,7 @@ mod tests {
             loading_idle_ticks: 0,
             sync_skipped_bytes: 0,
         };
-        let mut hal = test_hal(String::new());
+        let mut hal = test_hal(blob(board, [""]));
         let mut step = |hal: &mut BlobHal, full: bool| {
             app.need_full_redraw |= full;
             let before = hal.display.strips;
@@ -2598,8 +2638,8 @@ mod tests {
             step(&mut hal, false);
         }
         assert_eq!(step(&mut hal, false), 0);
-        // Without the status bar, whose memory figure depends on the tests running alongside.
-        let screen = |hal: &BlobHal| hal.display.pixels[..STATUS_BAR_Y * SCREEN_W].to_vec();
+        // Without the status bar, whose memory figure may change.
+        let screen = |hal: &BlobHal| hal.display.pixels[..STATUS_BAR_Y].to_vec();
         let shown = screen(&hal);
         assert_eq!(step(&mut hal, true), frame);
         assert!(shown == screen(&hal), "the last frame is out of date");
@@ -2615,65 +2655,22 @@ mod tests {
         assert_eq!(step(&mut hal, true), frame);
     }
 
-    /// Counts what each test thread allocates, `libghostty-vt` included.
-    struct CountingAlloc;
+    /// Most of the firmware's 384 KiB heap that a pane may take. Each server connection needs
+    /// about 24 KiB of the rest.
+    const PANE_HEAP_BUDGET: usize = 192 * 1024;
 
-    std::thread_local! {
-        /// `(live, peak)` bytes. Live goes below zero when a thread frees another one's memory.
-        static HEAP_USE: core::cell::Cell<(isize, isize)> = const { core::cell::Cell::new((0, 0)) };
-    }
+    /// Of a computer: 200 rows of history and the alternate screen, colored like `colored` below.
+    const BOTH_SCREENS: &[u8] = include_bytes!("../assets/selftest/both-screens.snap");
 
-    fn count_heap(change: isize) {
-        // The thread may be exiting.
-        let _ = HEAP_USE.try_with(|heap| {
-            let (live, peak) = heap.get();
-            heap.set((live + change, peak.max(live + change)));
-        });
-    }
+    fn heap_stays_within_budget(board: &Board) {
+        // Each line changes color ten times, like highlighted code.
+        let word = |i: usize| format!("\x1b[38;5;{};48;5;{}mword123", i % 256, i % 251);
+        let line = |y: usize| (0..10).map(|x| word(x * 11 + y * 7)).collect::<String>() + "\x1b[0m\r\n";
+        let mut hal = test_hal(blob(board, (0..5000).map(line)));
 
-    // `realloc` stays the default one: allocate, copy, free, as the firmware's heap does.
-    unsafe impl core::alloc::GlobalAlloc for CountingAlloc {
-        unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
-            count_heap(layout.size() as isize);
-            unsafe { std::alloc::System.alloc(layout) }
-        }
-        unsafe fn dealloc(&self, ptr: *mut u8, layout: core::alloc::Layout) {
-            count_heap(-(layout.size() as isize));
-            unsafe { std::alloc::System.dealloc(ptr, layout) }
-        }
-    }
-
-    #[global_allocator]
-    static COUNTING_ALLOC: CountingAlloc = CountingAlloc;
-
-    /// Most heap the app may use here. The firmware's 384 KiB also hold what this does not count:
-    /// terminal pages, which `libghostty-vt` maps from the system on a computer, and about 24 KiB
-    /// per server connection.
-    const APP_HEAP_BUDGET: usize = 208 * 1024;
-
-    #[test]
-    fn heap_stays_within_budget() {
-        // Each line changes color ten times, like highlighted code. `RenderState` takes 32 more
-        // bytes per change: at one per cell it does not fit in the firmware's heap.
-        let colored = |lines: usize| -> String {
-            let word = |i: usize| format!("\x1b[38;5;{};48;5;{}mword123", i % 256, i % 251);
-            let line = |y: usize| (0..10).map(|x| word(x * 11 + y * 7)).collect::<String>();
-            (0..lines).map(|y| line(y) + "\x1b[0m\r\n").collect()
-        };
-        let mut hal = test_hal(colored(5000));
-        let snapshot = {
-            let mut server = Terminal::new(TERM_COLS, TERM_ROWS).unwrap();
-            server.set_scrollback_limit(4 * 1024 * 1024).unwrap();
-            server.vt_write(colored(400).as_bytes());
-            server.vt_write(b"\x1b[?1049h");
-            server.vt_write(colored(TERM_ROWS as usize).as_bytes());
-            server.encode_snapshot(16 * 1024 * 1024).unwrap()
-        };
-        let live_output = colored(60);
-
-        let start = HEAP_USE.get().0;
-        HEAP_USE.set((start, start));
-        let used = || (HEAP_USE.get().1 - start) as usize;
+        let start = (board.heap_use)().0;
+        (board.reset_heap_peak)();
+        let used = || (board.heap_use)().1 - start;
         let mut app = test_app();
         app.mode = AppMode::Terminal {
             pane: test_pane(),
@@ -2688,29 +2685,30 @@ mod tests {
             sync_skipped_bytes: 0,
         };
         let mut feed = |app: &mut TestApp, bytes: &[u8]| {
-            for chunk in bytes.chunks(4096) {
-                hal.output.push_back(chunk.to_vec());
-                assert!(block_on(app.step(&mut hal)));
-                if let AppMode::Picker { status } = &app.mode {
-                    panic!("left the pane: {status}");
-                }
+            hal.output.push_back(bytes.to_vec());
+            assert!(block_on(app.step(&mut hal)));
+            if let AppMode::Picker { status } = &app.mode {
+                panic!("left the pane: {status}");
             }
         };
-        feed(&mut app, &snapshot);
+        for chunk in BOTH_SCREENS.chunks(4096) {
+            feed(&mut app, chunk);
+        }
         assert!(matches!(app.mode, AppMode::Terminal { assembler: None, term: Some(_), .. }));
         let opened = used();
-        feed(&mut app, live_output.as_bytes());
+        (0..60).for_each(|y| feed(&mut app, line(y).as_bytes()));
         feed(&mut app, b"\x1b[?1049l");
-        feed(&mut app, live_output.as_bytes());
+        (0..60).for_each(|y| feed(&mut app, line(y).as_bytes()));
         let live = used();
-        assert!(app.rs.is_some());
         let mut sb = block_on(app.open_scrollback(&mut hal, &test_pane())).unwrap().unwrap();
         while !sb.complete {
             block_on(TestApp::load_older_scrollback(&mut hal, &test_pane(), &mut sb)).unwrap();
         }
         let peak = used();
 
-        std::println!("app heap: {opened} opening a pane, {live} with output, {peak} with scrollback");
-        assert!(peak <= APP_HEAP_BUDGET, "{peak} bytes of heap, {APP_HEAP_BUDGET} allowed");
+        assert!(
+            peak <= PANE_HEAP_BUDGET,
+            "{PANE_HEAP_BUDGET} bytes of heap allowed: {opened} opening a pane, {live} with output, {peak} with scrollback"
+        );
     }
 }

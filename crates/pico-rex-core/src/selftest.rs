@@ -1,0 +1,65 @@
+//! The tests of this crate and `pico-rex-vt`, for `firmware/src/bin/selftest.rs` to run on the board.
+
+use alloc::rc::Rc;
+use core::cell::RefCell;
+
+use pico_rex_vt::Test;
+
+use crate::psram::PsramStore;
+
+pub const TESTS: &[&[Test]] = &[
+    pico_rex_vt::tests::TESTS,
+    crate::config::tests::TESTS,
+    crate::font::tests::TESTS,
+    crate::ime::tests::TESTS,
+    crate::page_trim::tests::TESTS,
+    crate::protocol::tests::TESTS,
+    crate::renderer::tests::TESTS,
+    crate::ws::tests::TESTS,
+];
+
+/// Tests that need more of the board than its processor.
+pub const BOARD_TESTS: &[&[Test<fn(&Board)>]] = &[
+    crate::psram::tests::BOARD_TESTS,
+    crate::ime::tests::BOARD_TESTS,
+    crate::snapshot_stream::tests::BOARD_TESTS,
+    crate::app::tests::BOARD_TESTS,
+];
+
+pub struct Board {
+    pub psram: Rc<RefCell<dyn PsramStore>>,
+    /// Bytes of heap in use now, and the most since `reset_heap_peak`.
+    pub heap_use: fn() -> (usize, usize),
+    pub reset_heap_peak: fn(),
+}
+
+impl Board {
+    /// The first `capacity` bytes of the PSRAM.
+    pub fn psram(&self, capacity: usize) -> BoardPsram {
+        assert!(capacity <= self.psram.borrow().capacity(), "PSRAM not found");
+        BoardPsram {
+            store: self.psram.clone(),
+            capacity,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct BoardPsram {
+    store: Rc<RefCell<dyn PsramStore>>,
+    capacity: usize,
+}
+
+impl PsramStore for BoardPsram {
+    fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    fn read(&mut self, addr: usize, dst: &mut [u8]) -> bool {
+        addr + dst.len() <= self.capacity && self.store.borrow_mut().read(addr, dst)
+    }
+
+    fn write(&mut self, addr: usize, src: &[u8]) -> bool {
+        addr + src.len() <= self.capacity && self.store.borrow_mut().write(addr, src)
+    }
+}

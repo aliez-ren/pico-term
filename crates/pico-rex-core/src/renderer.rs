@@ -6,7 +6,7 @@
 //! - Optional (`font-boutique9`): BoutiqueBitmap 9x9, **10 px** line height (`5x10` cell, **32 rows** =
 //!   **64x31** terminal with two-pass proportional line fitting + 10 px bottom status bar, 6.25 KiB strip buffer)
 
-use pico_rex_vt::{CursorInfo, CursorShape, RenderState, Rgb, VtError};
+use pico_rex_vt::{CursorShape, Rgb, Terminal, VtError};
 
 use crate::config::{
     SRV_ACTION_NEW, SRV_ACTION_SAVE_CONNECT, SRV_FIELD_LABELS, SRV_FIELD_PASS, SRV_LIST_START,
@@ -161,6 +161,8 @@ pub struct StripRenderer {
     /// Single 8- or 10-pixel-tall RGB565 strip buffer (5.0 KiB or 6.25 KiB).
     buf: [u16; SCREEN_W * LINE_H],
     theme: ThemeMode,
+    /// What each terminal row on the display was drawn from (see `Screen::row_hash`).
+    row_hashes: [u64; TERM_ROWS as usize],
 }
 
 impl Default for StripRenderer {
@@ -174,6 +176,7 @@ impl StripRenderer {
         Self {
             buf: [0u16; SCREEN_W * LINE_H],
             theme: ThemeMode::Dark,
+            row_hashes: [0; TERM_ROWS as usize],
         }
     }
 
@@ -667,21 +670,24 @@ impl StripRenderer {
         }
     }
 
-    /// Renders dirty (or all) terminal rows from `RenderState` using a unified two-pass
+    /// Renders the terminal rows that changed since the last call (or all) using a unified two-pass
     /// proportional line-fitting layout shared across all compiled fonts:
     /// - Grid graphics (Box/Block/Braille) stay pinned to `col * CELL_W`
     /// - Right-aligned text runs pull smoothly into preceding blank gaps so they never clip
     /// - Overflowing dense text runs gently tighten word spaces (and 1px blank glyph margins)
     ///   so full `TERM_COLS` lines fit cleanly inside `320 px` on both `80x39` and `64x31`.
+    ///
+    /// Returns how many rows it drew.
     pub fn draw_terminal<D: DisplaySink>(
         &mut self,
         sink: &mut D,
-        rs: &mut RenderState,
+        term: &Terminal,
         full_redraw: bool,
-    ) -> Result<(), VtError> {
-        let (_, default_bg) = rs.default_colors();
+    ) -> Result<usize, VtError> {
+        let screen = term.screen();
+        let (_, default_bg) = screen.default_colors();
         let default_bg_565 = default_bg.to_rgb565();
-        let cursor: CursorInfo = rs.cursor();
+        let cursor = screen.cursor();
         let fallback_cursor = if is_light_rgb(default_bg) {
             Rgb { r: 37, g: 99, b: 205 }
         } else {
@@ -689,18 +695,27 @@ impl StripRenderer {
         };
         let cursor_color = cursor.color.unwrap_or(fallback_cursor).to_rgb565();
 
-        let (cols, rows) = rs.dims();
+        let (cols, rows) = screen.dims();
         let max_cols = cols.min(TERM_COLS);
         let max_rows = rows.min(TERM_ROWS);
 
         let mut row_cells = [RowCell::BLANK; MAX_ROW_CELLS];
+        let mut drawn = 0;
 
-        rs.visit_rows(!full_redraw, |y, cells| {
-            if y >= max_rows {
-                return;
+        for y in 0..max_rows {
+            let cursor_look = if cursor.visible && cursor.y == y {
+                1 << 63 | (cursor.shape as u64) << 32 | (cursor_color as u64) << 16 | cursor.x as u64
+            } else {
+                0
+            };
+            let hash = screen.row_hash(y, cursor_look)?;
+            if !full_redraw && self.row_hashes[y as usize] == hash {
+                continue;
             }
-            self.fill_strip(default_bg_565);
+            self.row_hashes[y as usize] = hash;
+            drawn += 1;
 
+            let mut cells = screen.row(y)?;
             let mut n_cells = 0usize;
             let mut x: u16 = 0;
             let mut skip_spacer = false;
@@ -743,6 +758,7 @@ impl StripRenderer {
                 x += 1;
             }
 
+            self.fill_strip(default_bg_565);
             self.render_fitted_row(
                 &row_cells[..n_cells],
                 default_bg,
@@ -753,7 +769,7 @@ impl StripRenderer {
 
             let screen_y = (TERM_ORIGIN_Y + (y as usize) * CELL_H) as u16;
             sink.push_strip(screen_y, LINE_H as u16, &self.buf);
-        })?;
+        }
 
         if full_redraw && max_rows < TERM_ROWS {
             self.fill_strip(default_bg_565);
@@ -763,8 +779,7 @@ impl StripRenderer {
             }
         }
 
-        rs.clean()?;
-        Ok(())
+        Ok(drawn)
     }
 
     /// Unified two-pass row renderer used by both `draw_terminal` and `draw_scrollback`.
@@ -1831,10 +1846,21 @@ impl StripRenderer {
     }
 }
 
-#[cfg(test)]
-mod tests {
+/// Runs on the board. See `scripts/test.sh`.
+#[cfg(feature = "selftest")]
+pub mod tests {
     use super::*;
     use pico_rex_vt::Terminal;
+    use pico_rex_vt::{Test, test_list};
+
+    pub const TESTS: &[Test] = &test_list![
+        no_black_gap_after_narrow_text_in_colored_bar,
+        ime_status_bar_reuses_bottom_strip_only,
+        scrollback_renders_ansi_truecolor_and_256_colors,
+        right_aligned_segment_pulls_into_blank_gap_without_clipping,
+        powerline_pill_has_no_black_gap_before_right_separator,
+        theme_mode_switches_picker_and_status_bar_palette,
+    ];
 
     struct CaptureSink {
         row0: [u16; SCREEN_W * LINE_H],
@@ -1848,18 +1874,15 @@ mod tests {
         }
     }
 
-    #[test]
     fn no_black_gap_after_narrow_text_in_colored_bar() {
         let mut term = Terminal::new(TERM_COLS, TERM_ROWS).unwrap();
         term.vt_write(b"\x1b[48;2;30;50;70m hi        \x1b[0m");
-        let mut rs = RenderState::new().unwrap();
-        let _ = rs.update(&term).unwrap();
 
         let mut renderer = StripRenderer::new();
         let mut sink = CaptureSink {
             row0: [0u16; SCREEN_W * LINE_H],
         };
-        renderer.draw_terminal(&mut sink, &mut rs, true).unwrap();
+        renderer.draw_terminal(&mut sink, &term, true).unwrap();
 
         let bar_bg = Rgb { r: 30, g: 50, b: 70 }.to_rgb565();
         // Bottom scanline has no glyph ink for 'h'/'i'; every pixel in 0..32 must be bar_bg!
@@ -1873,7 +1896,6 @@ mod tests {
         }
     }
 
-    #[test]
     fn ime_status_bar_reuses_bottom_strip_only() {
         use crate::ime::{ImeAction, PinyinIme, UserDb};
         use crate::key::Key;
@@ -1906,7 +1928,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn scrollback_renders_ansi_truecolor_and_256_colors() {
         let mut renderer = StripRenderer::new();
         let mut sink = CaptureSink {
@@ -1921,7 +1942,6 @@ mod tests {
         assert_eq!(sink.row0[0], expected);
     }
 
-    #[test]
     fn right_aligned_segment_pulls_into_blank_gap_without_clipping() {
         let mut term = Terminal::new(TERM_COLS, TERM_ROWS).unwrap();
         let left = "? for shortcuts";
@@ -1931,18 +1951,16 @@ mod tests {
         let pad = (TERM_COLS as usize).saturating_sub(left.chars().count() + right.chars().count());
         let line = alloc::format!("{left}{}{right}", " ".repeat(pad));
         term.vt_write(line.as_bytes());
-        let mut rs = RenderState::new().unwrap();
-        let _ = rs.update(&term).unwrap();
 
         let mut renderer = StripRenderer::new();
         let mut sink = CaptureSink {
             row0: [0u16; SCREEN_W * LINE_H],
         };
-        renderer.draw_terminal(&mut sink, &mut rs, true).unwrap();
+        renderer.draw_terminal(&mut sink, &term, true).unwrap();
 
         // The final 'h' of "high" must have lit foreground pixels near the right edge (`310..320`),
         // proving the right-aligned segment pulled cleanly into the gap instead of clipping.
-        let (_, default_bg) = rs.default_colors();
+        let (_, default_bg) = term.default_colors();
         let bg_565 = default_bg.to_rgb565();
         let mut lit_cols = 0usize;
         for x in (SCREEN_W - 10)..SCREEN_W {
@@ -1956,23 +1974,20 @@ mod tests {
         );
     }
 
-    #[test]
     fn powerline_pill_has_no_black_gap_before_right_separator() {
         let mut term = Terminal::new(TERM_COLS, TERM_ROWS).unwrap();
         // Pill with narrow text ("hi") inside colored background followed by Powerline right cap ``
         // (fg = pill blue, bg = default) and a Powerline right triangle `` transitioning to green.
         let prompt = "\x1b[38;2;40;90;160m\u{E0B6}\x1b[48;2;40;90;160;38;2;255;255;255mhi\x1b[48;2;50;140;90;38;2;40;90;160m\u{E0B0}\x1b[48;2;50;140;90;38;2;255;255;255m!\x1b[0;38;2;50;140;90m\u{E0B4}\x1b[0m";
         term.vt_write(prompt.as_bytes());
-        let mut rs = RenderState::new().unwrap();
-        let _ = rs.update(&term).unwrap();
 
         let mut renderer = StripRenderer::new();
         let mut sink = CaptureSink {
             row0: [0u16; SCREEN_W * LINE_H],
         };
-        renderer.draw_terminal(&mut sink, &mut rs, true).unwrap();
+        renderer.draw_terminal(&mut sink, &term, true).unwrap();
 
-        let (_, default_bg) = rs.default_colors();
+        let (_, default_bg) = term.default_colors();
         let default_bg_565 = default_bg.to_rgb565();
         let blue = Rgb { r: 40, g: 90, b: 160 }.to_rgb565();
         let green = Rgb { r: 50, g: 140, b: 90 }.to_rgb565();
@@ -1992,7 +2007,6 @@ mod tests {
         assert_eq!(sink.row0[(LINE_H - 1) * SCREEN_W + (CELL_W * 5 - 1)], green);
     }
 
-    #[test]
     fn theme_mode_switches_picker_and_status_bar_palette() {
         let mut renderer = StripRenderer::new();
         let mut dark_sink = CaptureSink {

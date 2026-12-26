@@ -310,11 +310,16 @@ fn clean_grid(grid: &mut [u8], rows: u16) -> Result<Vec<u16>, SnapshotError> {
     Ok(used)
 }
 
-#[cfg(test)]
-mod tests {
+/// Runs on the board. See `scripts/test.sh`.
+#[cfg(feature = "selftest")]
+pub mod tests {
     use super::*;
+    use pico_rex_vt::{Test, test_list};
 
-    #[test]
+    pub const TESTS: &[Test] = &test_list![
+        crc32c_matches_the_published_check_value,
+    ];
+
     fn crc32c_matches_the_published_check_value() {
         assert_eq!(!crc32c_update(!0, b"123456789"), 0xE306_9283);
     }

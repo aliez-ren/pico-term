@@ -7,52 +7,11 @@ use alloc::vec::Vec;
 
 pub const PICOCALC_PSRAM_BYTES: usize = 8 * 1024 * 1024;
 
-/// Byte-addressable external block store (PIO QSPI PSRAM on PicoCalc, RAM Vec in host tests).
+/// Byte-addressable external block store (PIO QSPI PSRAM on PicoCalc).
 pub trait PsramStore {
     fn capacity(&self) -> usize;
     fn read(&mut self, addr: usize, dst: &mut [u8]) -> bool;
     fn write(&mut self, addr: usize, src: &[u8]) -> bool;
-}
-
-/// Host test mock backed by a heap `Vec<u8>`.
-pub struct MockPsram {
-    mem: Vec<u8>,
-}
-
-impl MockPsram {
-    pub fn new(bytes: usize) -> Self {
-        Self {
-            mem: vec![0u8; bytes],
-        }
-    }
-}
-
-impl PsramStore for MockPsram {
-    fn capacity(&self) -> usize {
-        self.mem.len()
-    }
-
-    fn read(&mut self, addr: usize, dst: &mut [u8]) -> bool {
-        let Some(end) = addr.checked_add(dst.len()) else {
-            return false;
-        };
-        if end > self.mem.len() {
-            return false;
-        }
-        dst.copy_from_slice(&self.mem[addr..end]);
-        true
-    }
-
-    fn write(&mut self, addr: usize, src: &[u8]) -> bool {
-        let Some(end) = addr.checked_add(src.len()) else {
-            return false;
-        };
-        if end > self.mem.len() {
-            return false;
-        }
-        self.mem[addr..end].copy_from_slice(src);
-        true
-    }
 }
 
 /// Byte queue in a range of PSRAM.
@@ -109,13 +68,20 @@ impl PsramQueue {
     }
 }
 
-#[cfg(test)]
-mod tests {
+/// Runs on the board. See `scripts/test.sh`.
+#[cfg(feature = "selftest")]
+pub mod tests {
     use super::*;
+    use pico_rex_vt::{Test, test_list};
+    use crate::selftest::Board;
 
-    #[test]
-    fn queue_returns_bytes_in_order_across_the_end_of_its_area() {
-        let mut psram = MockPsram::new(300);
+    pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
+        queue_returns_bytes_in_order_across_the_end_of_its_area,
+        queue_without_psram_accepts_nothing,
+    ];
+
+    fn queue_returns_bytes_in_order_across_the_end_of_its_area(board: &Board) {
+        let mut psram = board.psram(300);
         psram.write(0, &[0xEE; 300]);
         let mut queue = PsramQueue::new(100..200);
         let (mut next_in, mut next_out) = (0u8, 0u8);
@@ -144,9 +110,8 @@ mod tests {
         assert_eq!(outside, [0xEE; 200]);
     }
 
-    #[test]
-    fn queue_without_psram_accepts_nothing() {
-        let mut psram = MockPsram::new(0);
+    fn queue_without_psram_accepts_nothing(board: &Board) {
+        let mut psram = board.psram(0);
         let mut queue = PsramQueue::new(100..200);
         assert_eq!(queue.free(&psram), 0);
         assert!(!queue.push(&mut psram, b"x"));

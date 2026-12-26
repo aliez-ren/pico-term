@@ -1954,11 +1954,20 @@ pub fn decode_data_welcome(bytes: &[u8]) -> Result<DataWelcome, ProtocolError> {
     })
 }
 
-#[cfg(test)]
-mod tests {
+/// Runs on the board. See `scripts/test.sh`.
+#[cfg(feature = "selftest")]
+pub mod tests {
     use super::*;
+    use pico_rex_vt::{Test, test_list};
 
-    #[test]
+    pub const TESTS: &[Test] = &test_list![
+        data_hello_and_welcome_roundtrip,
+        control_hello_is_compact,
+        parse_session_view_and_build_tree_rows,
+        theme_payload_and_app_client_filter,
+        parse_rex_notifications_for_desktop_and_program_status,
+    ];
+
     fn data_hello_and_welcome_roundtrip() {
         let ticket = URL_SAFE_NO_PAD.encode([0xABu8; 16]);
         let hello = encode_data_hello(&ticket).unwrap();
@@ -1976,14 +1985,12 @@ mod tests {
         assert_eq!(w.nonce, 42);
     }
 
-    #[test]
     fn control_hello_is_compact() {
         let h = encode_control_hello("other", Some("picocalc"), None);
         assert!(h.len() < 512);
         assert!(h.contains("\"type\":\"hello\""));
     }
 
-    #[test]
     fn parse_session_view_and_build_tree_rows() {
         let raw: Value = serde_json::json!({
             "view": {
@@ -2106,7 +2113,6 @@ mod tests {
         assert_eq!(srv_collapsed.len(), 8);
     }
 
-    #[test]
     fn theme_payload_and_app_client_filter() {
         let dark = serde_json::to_value(TerminalSetThemePayload {
             session_id: "session:1",
@@ -2156,7 +2162,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn parse_rex_notifications_for_desktop_and_program_status() {
         let desk = serde_json::json!({
             "type": "session_event",

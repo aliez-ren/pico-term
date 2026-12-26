@@ -5,4 +5,8 @@ edition = "2024"
 license = "MIT"
 description = "no_std Rust bindings to libghostty-vt for pico-rex"
 
+[features]
+# Tests, which run on the board. See scripts/test.sh.
+selftest = []
+
 [dependencies]

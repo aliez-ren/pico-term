@@ -317,134 +317,140 @@ impl SnapshotAssembler {
     }
 }
 
-#[cfg(test)]
-mod tests {
+/// Runs on the board. See `scripts/test.sh`.
+#[cfg(feature = "selftest")]
+pub mod tests {
     use super::*;
-    use crate::psram::MockPsram;
+    use crate::selftest::Board;
     use alloc::format;
     use alloc::string::String;
-    use pico_rex_vt::RenderState;
+    use pico_rex_vt::{Test, test_list};
 
-    /// What a user sees: text and colors of each cell, plus the cursor.
-    fn screen(term: &Terminal) -> Vec<String> {
-        let mut rs = RenderState::new().unwrap();
-        rs.update(term).unwrap();
-        let mut rows = Vec::new();
-        rs.visit_rows(false, |_, cells| {
-            let mut row = String::new();
-            while let Some(cell) = cells.next_cell() {
-                row.push_str(&format!("{cell:?}"));
+    pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
+        oversized_active_page_restores_the_same_screen,
+        damaged_oversized_page_is_rejected,
+        skip_to_finish_handles_huge_history_with_zero_buffering,
+    ];
+
+    /// `write_lines` to a terminal of a computer, whose pages hold more rows than the board's.
+    const PAGE_60_ROWS: &[u8] = include_bytes!("../assets/selftest/page-60-rows.snap");
+    const PAGE_400_ROWS: &[u8] = include_bytes!("../assets/selftest/page-400-rows.snap");
+
+    /// What a user sees: text and colors of each cell.
+    fn assert_same_screen(a: &Terminal, b: &Terminal, case: &str) {
+        let (a, b) = (a.screen(), b.screen());
+        assert_eq!(a.dims(), b.dims());
+        for y in 0..a.dims().1 {
+            let (mut a, mut b) = (a.row(y).unwrap(), b.row(y).unwrap());
+            for x in 0.. {
+                let cell = a.next_cell();
+                assert_eq!(cell, b.next_cell(), "{case}: row {y}, column {x}");
+                if cell.is_none() {
+                    break;
+                }
             }
-            rows.push(row);
-        })
-        .unwrap();
-        rows
+        }
     }
 
-    /// Where the terminal holds the accents of "e\u{301}", which the screen does not show: the
-    /// encoded grapheme entries (row, column, codepoint count, codepoint).
-    fn accents(term: &Terminal) -> Vec<Vec<u8>> {
-        term.encode_snapshot(16 * 1024 * 1024)
+    /// The rows and columns of the accents of "e\u{301}", which the screen does not show: the
+    /// start of the encoded grapheme entries (row, column, codepoint count, codepoint).
+    fn accents(term: &Terminal) -> Vec<(u16, u16)> {
+        term.encode_snapshot(64 * 1024)
             .unwrap()
             .windows(10)
             .filter(|w| w[4..] == [1, 0, 0x01, 0x03, 0, 0])
-            .map(<[u8]>::to_vec)
+            .map(|w| (u16::from_le_bytes([w[0], w[1]]), u16::from_le_bytes([w[2], w[3]])))
             .collect()
     }
 
-    fn test_server() -> Terminal {
-        let mut server = Terminal::new(80, 39).unwrap();
-        server.set_scrollback_limit(64 * 1024 * 1024).unwrap();
-        server
+    fn write_lines(rows: usize, unique_styles: bool) -> Terminal {
+        let mut term = Terminal::new(80, 39).unwrap();
+        // The heap has no room for 400 rows.
+        term.set_scrollback_limit(0).unwrap();
+        for i in 0..rows {
+            let mut line = String::new();
+            for col in 0..12 {
+                let k = if unique_styles { i * 12 + col } else { col };
+                line.push_str(&format!("\x1b[38;2;{};{};90m测{:02}", k % 256, k / 256 % 256, col));
+            }
+            // Graphemes and hyperlinks take the page's other tables.
+            line.push_str("\x1b[0me\u{301}👩\u{200d}💻");
+            line.push_str(&format!("\x1b]8;;http://x/{i}\x1b\\L\x1b]8;id=a{i};http://y\x1b\\M\x1b]8;;\x1b\\"));
+            line.push_str("\r\n");
+            term.vt_write(line.as_bytes());
+        }
+        term.vt_write(b"$ ");
+        term
     }
 
-    fn assert_restores_screen(server: &Terminal, history: usize, spills: bool) {
-        let mut stream = server.encode_snapshot(16 * 1024 * 1024).unwrap();
-        let snapshot_len = stream.len();
-        let (expected, _) = Terminal::from_snapshot(&stream, Some(0)).unwrap();
-        stream.extend_from_slice(b"live");
-
-        for chunk_len in [137, 4096, stream.len()] {
-            let mut psram = MockPsram::new(4 * 1024 * 1024);
-            let mut asm = SnapshotAssembler::new(160 * 1024, Some(0), 0..4 * 1024 * 1024);
-            let (mut term, mut tail, mut end) = (None, None, 0);
-            for chunk in stream.chunks(chunk_len) {
-                match asm.push(&mut psram, chunk).unwrap() {
-                    Some(SnapshotEvent::Ready {
-                        terminal,
-                        tail_vt,
-                        history_pending,
-                        ..
-                    }) => {
-                        term = Some(terminal);
-                        if !history_pending {
-                            tail = Some(tail_vt);
+    fn oversized_active_page_restores_the_same_screen(board: &Board) {
+        let small = write_lines(20, true).encode_snapshot(64 * 1024).unwrap();
+        for (rows, unique_styles, snapshot, spills) in [
+            (20, true, &small[..], false),
+            (60, false, PAGE_60_ROWS, true),
+            (400, true, PAGE_400_ROWS, true),
+        ] {
+            let expected = write_lines(rows, unique_styles);
+            for chunk_len in [137, 1000, 4096] {
+                let mut psram = board.psram(4 * 1024 * 1024);
+                assert!(psram.write(0, &[0; 2]));
+                let mut asm = SnapshotAssembler::new(160 * 1024, Some(0), 0..4 * 1024 * 1024);
+                let (mut term, mut tail, mut end) = (None, None, 0);
+                let mut chunks = snapshot.chunks(chunk_len).peekable();
+                while let Some(chunk) = chunks.next() {
+                    let mut chunk = chunk.to_vec();
+                    if chunks.peek().is_none() {
+                        chunk.extend_from_slice(b"live");
+                    }
+                    match asm.push(&mut psram, &chunk).unwrap() {
+                        Some(SnapshotEvent::Ready {
+                            terminal,
+                            tail_vt,
+                            history_pending,
+                            ..
+                        }) => {
+                            term = Some(terminal);
+                            if !history_pending {
+                                tail = Some(tail_vt);
+                            }
                         }
+                        Some(SnapshotEvent::Finished {
+                            tail_vt,
+                            total_bytes,
+                        }) => {
+                            tail = Some(tail_vt);
+                            end = total_bytes;
+                        }
+                        None => {}
                     }
-                    Some(SnapshotEvent::Finished {
-                        tail_vt,
-                        total_bytes,
-                    }) => {
-                        tail = Some(tail_vt);
-                        end = total_bytes;
-                    }
-                    None => {}
                 }
+                let term = term.unwrap();
+                assert_same_screen(&term, &expected, &format!("{rows} rows in chunks of {chunk_len}"));
+                // Restored pages have room for 64 graphemes, two for each line.
+                let kept = rows.min(32) as u16;
+                assert!(accents(&term).into_iter().eq((0..kept).map(|y| (y, 48))), "{rows} rows");
+                assert!(b"live".starts_with(&tail.unwrap()));
+                assert!(end <= snapshot.len());
+                let mut start = [0u8; 2];
+                psram.read(0, &mut start);
+                assert_eq!(start != [0, 0], spills, "{rows} rows, PSRAM use");
             }
-            let term = term.unwrap();
-            assert_eq!(screen(&term), screen(&expected), "{history} rows");
-            assert_eq!(accents(&term), accents(&expected), "{history} rows");
-            assert!(!accents(&term).is_empty());
-            assert!(b"live".starts_with(&tail.unwrap()));
-            assert!(end <= snapshot_len);
-            let mut start = [0u8; 2];
-            psram.read(0, &mut start);
-            assert_eq!(start != [0, 0], spills, "{history} rows, PSRAM use");
         }
     }
 
-    #[test]
-    fn oversized_active_page_restores_the_same_screen() {
-        for (rows, unique_styles, spills) in
-            [(20, true, false), (60, false, true), (400, true, true), (4000, true, true)]
-        {
-            let mut server = test_server();
-            for i in 0..rows {
-                let mut line = String::new();
-                for col in 0..12 {
-                    let k = if unique_styles { i * 12 + col } else { col };
-                    line.push_str(&format!("\x1b[38;2;{};{};90m测{:02}", k % 256, k / 256 % 256, col));
-                }
-                // Graphemes and hyperlinks take the page's other tables.
-                line.push_str("\x1b[0me\u{301}👩\u{200d}💻");
-                line.push_str(&format!("\x1b]8;;http://x/{i}\x1b\\L\x1b]8;id=a{i};http://y\x1b\\M\x1b]8;;\x1b\\"));
-                line.push_str("\r\n");
-                server.vt_write(line.as_bytes());
-            }
-            server.vt_write(b"$ ");
-            assert_restores_screen(&server, rows, spills);
-        }
-    }
-
-    #[test]
-    fn damaged_oversized_page_is_rejected() {
-        let mut server = test_server();
-        for i in 0..200 {
-            server.vt_write(format!("\x1b[31m{i:0>79}\r\n").as_bytes());
-        }
-        let mut stream = server.encode_snapshot(16 * 1024 * 1024).unwrap();
-        let middle = stream.len() / 2;
-        stream[middle] ^= 1;
-        let mut psram = MockPsram::new(4 * 1024 * 1024);
+    fn damaged_oversized_page_is_rejected(board: &Board) {
+        let mut psram = board.psram(4 * 1024 * 1024);
         let mut asm = SnapshotAssembler::new(160 * 1024, Some(0), 0..4 * 1024 * 1024);
-        assert!(matches!(
-            asm.push(&mut psram, &stream),
-            Err(SnapshotError::InvalidEnvelope)
-        ));
+        let middle = PAGE_400_ROWS.len() / 2 / 4096;
+        let result = PAGE_400_ROWS.chunks(4096).enumerate().find_map(|(i, chunk)| {
+            let mut chunk = chunk.to_vec();
+            chunk[0] ^= (i == middle) as u8;
+            asm.push(&mut psram, &chunk).transpose()
+        });
+        assert!(matches!(result, Some(Err(SnapshotError::InvalidEnvelope))));
     }
 
-    #[test]
-    fn skip_to_finish_handles_huge_history_with_zero_buffering() {
+    fn skip_to_finish_handles_huge_history_with_zero_buffering(board: &Board) {
         let mut asm = SnapshotAssembler {
             phase: Phase::SkippingToFinish {
                 hdr: [0u8; RECORD_HEADER_LEN],
@@ -459,25 +465,24 @@ mod tests {
         };
 
         // Feed a 256 KiB history record (tag=3) + FINISH (tag=6) + live tail_vt in 137-byte chunks
-        let mut stream = Vec::new();
-        stream.extend_from_slice(&3u16.to_le_bytes());
-        stream.extend_from_slice(&(256 * 1024u32).to_le_bytes());
-        stream.extend_from_slice(&0u32.to_le_bytes());
-        stream.resize(stream.len() + 256 * 1024, 0xAA);
-        stream.extend_from_slice(&TAG_FINISH.to_le_bytes());
-        stream.extend_from_slice(&0u32.to_le_bytes());
-        stream.extend_from_slice(&0u32.to_le_bytes());
-        stream.extend_from_slice(b"LIVE_VT_TAIL");
+        let record = |tag: u16, len: u32| {
+            [&tag.to_le_bytes()[..], &len.to_le_bytes(), &[0; 4]].concat()
+        };
+        let start = record(3, 256 * 1024);
+        let end = [&record(TAG_FINISH, 0)[..], b"LIVE_VT_TAIL"].concat();
+        let mut stream = start
+            .into_iter()
+            .chain(core::iter::repeat_n(0xAA, 256 * 1024))
+            .chain(end);
 
-        let mut psram = MockPsram::new(0);
+        let mut psram = board.psram(0);
         let mut finished = None;
-        for chunk in stream.chunks(137) {
-            if let Some(ev) = asm.push(&mut psram, chunk).unwrap() {
-                finished = Some(ev);
-                break;
-            }
+        while finished.is_none() {
+            let chunk: Vec<u8> = stream.by_ref().take(137).collect();
+            assert!(!chunk.is_empty(), "must finish after 256 KiB history");
+            finished = asm.push(&mut psram, &chunk).unwrap();
         }
-        match finished.expect("must finish after 256 KiB history") {
+        match finished.unwrap() {
             SnapshotEvent::Finished {
                 tail_vt,
                 total_bytes,

@@ -729,11 +729,16 @@ impl ServerConfigState {
     }
 }
 
-#[cfg(test)]
-mod tests {
+/// Runs on the board. See `scripts/test.sh`.
+#[cfg(feature = "selftest")]
+pub mod tests {
     use super::*;
+    use pico_rex_vt::{Test, test_list};
 
-    #[test]
+    pub const TESTS: &[Test] = &test_list![
+        wifi_and_server_config_roundtrip_and_profiles,
+    ];
+
     fn wifi_and_server_config_roundtrip_and_profiles() {
         // 1. Wi-Fi page editing + AP selection
         let mut wst = WifiConfigState::new(PicoConfig::default(), "Init", false);

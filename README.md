@@ -29,11 +29,11 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
 ### 1. Enter Nix DevShell & Fetch Dependencies
 
 ```sh
-nix develop   # the first time, this also builds libghostty-vt for the RP2350 and for this computer
+nix develop   # the first time, this also builds libghostty-vt for the RP2350
 ./scripts/fetch-cyw43-firmware.sh
 ```
 
-`flake.nix` pins libghostty-vt and applies `patches/libghostty-vt/`. See [Changing the patches](#5-changing-the-patches).
+`flake.nix` pins libghostty-vt and applies `patches/libghostty-vt/`. See [Changing the patches](#6-changing-the-patches).
 
 ### 2. Run the Firmware in the Emulator
 
@@ -51,7 +51,7 @@ nix develop   # the first time, this also builds libghostty-vt for the RP2350 an
 
 - **TF card**: `poc/sd.img`, created on the first run with Wi-Fi configured and, if you built it, the full Rime dictionary. It keeps your settings between runs; `--new-card` starts over.
 - **Network**: the emulated PicoCalc reaches this computer's `127.0.0.1` at **`10.0.2.2`**, and other machines at their usual addresses. To use Rex on this Mac, turn on *System Settings → General → Sharing → Remote Login*, then add a server (`C`) with host `10.0.2.2`.
-- **Changing the emulator**: see [Changing the patches](#5-changing-the-patches).
+- **Changing the emulator**: see [Changing the patches](#6-changing-the-patches).
 - **What it does not show**: radio range and interference, real SD card and Wi-Fi timing, and power problems still need the device.
 
 Controls:
@@ -94,13 +94,23 @@ Hold **BOOTSEL** on the Pico 2 W, plug in USB, and copy `pico-rex.uf2` to the `R
 - Settings are persisted on the FAT32 TF card at `/PICO-REX/CONFIG.JSN` (strict FAT 8.3 short filename), immediately after Wi-Fi connects and whenever a server profile is saved.
 - For key-based SSH authentication (instead of SSH password), copy your OpenSSH Ed25519 private key to `/PICO-REX/SSH.KEY` on the TF card.
 
-### 5. Changing the Patches
+### 5. Running the Tests
 
-`nix build .#picocalc-sim`, `.#libghostty-vt-rp2350` and `.#libghostty-vt-host` build the pinned sources with every patch in `patches/<name>/`, in order. To work on the sources, unpack them in a shell of their own:
+```sh
+./scripts/test.sh                    # with both fonts
+./scripts/test.sh --font chill7
+cargo test                           # crates/picocalc-chassis, the only crate for the computer
+```
+
+Everything else is built only for the RP2350, so `test.sh` builds the tests as firmware (`firmware/src/bin/selftest.rs`) and runs them in the emulator, on the same libghostty-vt, heap and PSRAM driver as the real thing. Each `tests` module lists its tests in `TESTS` or `BOARD_TESTS`; one missing from the list does not compile.
+
+### 6. Changing the Patches
+
+`nix build .#picocalc-sim` and `.#libghostty-vt` build the pinned sources with every patch in `patches/<name>/`, in order. To work on the sources, unpack them in a shell of their own:
 
 ```sh
 mkdir -p poc/edit && cd poc/edit
-nix develop ../..#picocalc-sim          # or ../..#libghostty-vt-rp2350
+nix develop ../..#picocalc-sim          # or ../..#libghostty-vt
 runPhase unpackPhase                    # enters the sources
 git init -q && git add -Af . && git commit -qm upstream
 runPhase patchPhase && git add -A && git commit -qm patches

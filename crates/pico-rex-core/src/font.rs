@@ -1599,11 +1599,18 @@ pub fn is_wide_char(ch: char) -> bool {
     )
 }
 
-#[cfg(test)]
-mod tests {
+/// Runs on the board. See `scripts/test.sh`.
+#[cfg(feature = "selftest")]
+pub mod tests {
     use super::*;
+    use pico_rex_vt::{Test, test_list};
 
-    #[test]
+    pub const TESTS: &[Test] = &test_list![
+        lookup_finds_exactly_the_atlas_characters,
+        ascii_table_matches_the_general_lookup,
+        proportional_ascii_wide_cjk_and_tui_symbols,
+    ];
+
     fn lookup_finds_exactly_the_atlas_characters() {
         let parts = |g: Glyph| (g.advance, g.rows);
         // A space has its own advance.
@@ -1618,7 +1625,6 @@ mod tests {
         assert_eq!(next, GLYPH_COUNT, "atlas must be sorted for the search");
     }
 
-    #[test]
     fn ascii_table_matches_the_general_lookup() {
         for ch in (0..=0xFFu8).map(char::from) {
             let general = procedural_grid(ch)
@@ -1632,7 +1638,6 @@ mod tests {
         }
     }
 
-    #[test]
     fn proportional_ascii_wide_cjk_and_tui_symbols() {
         #[cfg(not(feature = "font-boutique9"))]
         {

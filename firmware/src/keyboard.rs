@@ -17,6 +17,7 @@ use pico_term_core::key::Key;
 static KEY_CH: Channel<CriticalSectionRawMutex, Key, 16> = Channel::new();
 /// Cached battery percentage (`0..=100`), or `0xFF` if not yet read.
 static BATTERY_PCT: AtomicU8 = AtomicU8::new(0xFF);
+static CHARGING: AtomicBool = AtomicBool::new(false);
 /// Whether Caps Lock is on, as the keyboard said last.
 static CAPS_LOCK: AtomicBool = AtomicBool::new(false);
 /// Brightness of the screen and the keys to set, from 0 to 255.
@@ -45,6 +46,11 @@ pub fn try_poll_key() -> Option<Key> {
 pub fn cached_battery_pct() -> Option<u8> {
     let v = BATTERY_PCT.load(Ordering::Relaxed);
     if v <= 100 { Some(v) } else { None }
+}
+
+/// Whether the battery has more than `percent`, or is being charged.
+pub fn battery_lasts(percent: u8) -> bool {
+    CHARGING.load(Ordering::Relaxed) || cached_battery_pct().is_none_or(|pct| pct > percent)
 }
 
 /// Whether Caps Lock is on.
@@ -191,6 +197,7 @@ impl<'a> PicoCalcKeyboard<'a> {
             .write_read_async(KBD_ADDR, [REG_ID_BAT], &mut buf)
             .await
             .ok()?;
+        CHARGING.store(buf[1] & 0x80 != 0, Ordering::Relaxed);
         Some(buf[1] & 0x7F)
     }
 

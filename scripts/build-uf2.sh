@@ -40,15 +40,30 @@ check_memory() {
   return $failed
 }
 
+# While firmware/src/update.rs overwrites the flash, it may only call what is in RAM (0x2...), or what
+# it has a pointer to, in ROM. Neither may it have an address in the flash, nor get there by a thunk.
+check_update() {
+  local name code
+  for name in write_flash ram_give_up ram_load ram_bar ram_lcd; do
+    code="$(llvm-objdump -d --no-show-raw-insn --disassemble-symbols="$name" "$1")"
+    if ! grep -qE '^2[0-9a-f]{7} <' <<<"$code" ||
+      grep -iE 'thunk|panic|0x10[0-3][0-9a-f]{5}\b|movt.*#0x10[0-3][0-9a-f]\b|\.word.*0x10[0-3]' <<<"$code"; then
+      echo "$name needs the flash that it overwrites" >&2
+      return 1
+    fi
+  done
+}
+
 "$ROOT_DIR/scripts/fetch-cyw43-firmware.sh"
 "$ROOT_DIR/scripts/link-tailfeather.sh"
 
 (
   cd "$ROOT_DIR/firmware"
   echo "Building RP2350 firmware ..."
-  cargo build --release
+  PICO_TERM_BUILD="${PICO_TERM_BUILD:-$(git describe --always --exclude '*' --dirty=+)}" cargo build --release
   ELF="target/thumbv8m.main-none-eabihf/release/pico-term-fw"
   check_memory "$ELF"
+  check_update "$ELF"
   picotool uf2 convert -t elf "$ELF" "$OUT_UF2" --family rp2350-arm-s
   picotool info -a "$OUT_UF2"
 )

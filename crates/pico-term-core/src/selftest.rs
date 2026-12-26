@@ -22,6 +22,7 @@ pub const TESTS: &[&[Test]] = &[
     crate::renderer::tests::TESTS,
     crate::tailscale::tests::TESTS,
     crate::ui::tests::TESTS,
+    crate::update::tests::TESTS,
     crate::ws::tests::TESTS,
 ];
 
@@ -31,6 +32,7 @@ pub const BOARD_TESTS: &[&[BoardTest]] = &[
     crate::ime::tests::BOARD_TESTS,
     crate::snapshot_stream::tests::BOARD_TESTS,
     crate::app::tests::BOARD_TESTS,
+    crate::update::tests::BOARD_TESTS,
 ];
 
 pub type BoardTest = Test<fn(&Board)>;

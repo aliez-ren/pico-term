@@ -1,6 +1,9 @@
 MEMORY {
     /* Raspberry Pi Pico 2 W (RP2350A): 4 MB QSPI Flash + 520 KB on-chip SRAM */
-    FLASH : ORIGIN = 0x10000000, LENGTH = 4096K
+    FLASH : ORIGIN = 0x10000000, LENGTH = 2560K
+    /* The fonts and the dictionary. They stay where they are when the code changes, so that an
+       update over Wi-Fi does not have to write them again. */
+    ASSETS : ORIGIN = 0x10280000, LENGTH = 1536K
     RAM   : ORIGIN = 0x20000000, LENGTH = 512K
     SRAM8 : ORIGIN = 0x20080000, LENGTH = 4K
     SRAM9 : ORIGIN = 0x20081000, LENGTH = 4K
@@ -28,6 +31,14 @@ SECTIONS {
         __bi_entries_end = .;
     } > FLASH
 } INSERT AFTER .text;
+
+SECTIONS {
+    .assets : ALIGN(4)
+    {
+        KEEP(*(.assets .assets.*));
+        . = ALIGN(4);
+    } > ASSETS
+} INSERT AFTER .rodata;
 
 SECTIONS {
     .end_block : ALIGN(4)

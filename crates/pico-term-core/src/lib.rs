@@ -26,4 +26,5 @@ pub mod snapshot_stream;
 pub mod splash;
 pub mod tailscale;
 pub mod ui;
+pub mod update;
 pub mod ws;

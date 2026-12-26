@@ -324,6 +324,21 @@ impl PicoCalcDisplay {
         }
     }
 
+    /// Waits until everything is on the screen, and turns Core 1 off. Nothing can be drawn after.
+    // `&mut self`: only who has the display may stop it.
+    #[allow(clippy::unused_self)]
+    pub fn stop(&mut self) {
+        const PSM_FRCE_OFF: *mut u32 = 0x4001_8004 as *mut u32;
+        const PROC1: u32 = 1 << 24;
+        while STRIP_RING.head.load(Ordering::Relaxed) != STRIP_RING.tail.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        unsafe {
+            write_volatile(PSM_FRCE_OFF, read_volatile(PSM_FRCE_OFF) | PROC1);
+            while read_volatile(PSM_FRCE_OFF) & PROC1 == 0 {}
+        }
+    }
+
     #[inline]
     fn hash_strip(pixels: &[u16]) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;

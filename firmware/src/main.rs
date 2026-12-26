@@ -26,8 +26,10 @@ mod sdcard;
 mod server_pool;
 mod ssh;
 mod tailscale;
+mod update;
 mod ws_client;
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::rc::Rc;
@@ -63,6 +65,7 @@ use pico_term_core::protocol::{RexNotification, ServerConnState};
 use pico_term_core::psram::{PsramQueue, PsramStore};
 use pico_term_core::renderer::StripRenderer;
 use pico_term_core::tailscale::{TailscaleRequest, TailscaleView};
+use pico_term_core::update::{Firmware, SECTOR, Sector};
 
 use crate::display::{PicoCalcDisplay, PicoCalcDisplayHw};
 use crate::keyboard::PicoCalcKeyboard;
@@ -204,6 +207,8 @@ struct HwCtx {
     tailscale: &'static Tailscale,
     last_activity: Instant,
     wifi_power_save: bool,
+    /// The server and the file on it to update from.
+    update: Option<(RexServerProfile, String)>,
 }
 
 impl HwCtx {
@@ -229,7 +234,7 @@ impl HwCtx {
     fn about(&self) -> Vec<(&'static str, String)> {
         let psram_mb = self.psram.capacity() / (1024 * 1024);
         alloc::vec![
-            ("Version", String::from(env!("CARGO_PKG_VERSION"))),
+            ("Version", String::from(update::VERSION)),
             ("TF card", String::from(if self.sd.is_some() { "yes" } else { "none: settings are lost" })),
             ("PSRAM", format!("{psram_mb} MB")),
         ]
@@ -934,6 +939,11 @@ impl PlatformHal for MultiServerHal<'_> {
     fn tailscale_request(&mut self, request: TailscaleRequest) {
         self.hw.tailscale.request(request);
     }
+
+    fn update_firmware(&mut self, config_idx: usize, file: &str) {
+        let server = self.hw.cfg.servers.get(config_idx);
+        self.hw.update = server.map(|server| (server.clone(), String::from(file)));
+    }
 }
 
 /// Runs the Wi-Fi page until there is a network to join, or it is time to try the last one again.
@@ -950,6 +960,89 @@ async fn run_wifi_page(
     while app.step(&mut hal).await {
         if retry && hal.hw.last_activity.max(opened).elapsed() >= WIFI_RETRY {
             break;
+        }
+    }
+}
+
+/// Less may not last until the end of an update.
+const UPDATE_MIN_BATTERY: u8 = 20;
+
+/// Gets a new firmware and installs it, which does not return, or says why not.
+async fn run_update(
+    app: &mut PicoTermApp<FirmwareDictSource>,
+    hw: &mut HwCtx,
+    dialer: Dialer,
+    (server, file): (RexServerProfile, String),
+) {
+    hw.mark_active().await;
+    let message = match get_update(app, hw, dialer, &server, &file).await {
+        Ok(Some((firmware, sectors))) => {
+            app.draw_splash(&mut hw.display, &format!("Installing {}…", firmware.version));
+            app.draw_status_bar(&mut hw.display, "Do not switch it off", "");
+            let _ = with_timeout(Duration::from_secs(2), hw.wifi_ctrl.leave()).await;
+            hw.display.stop();
+            unsafe { update::install(&firmware, sectors) }
+        }
+        Ok(None) => return,
+        Err(message) => message,
+    };
+    app.draw_splash(&mut hw.display, &message);
+    app.draw_status_bar(&mut hw.display, "Any key: go on", "");
+    next_key().await;
+}
+
+/// The key that is pressed next.
+async fn next_key() -> Key {
+    while keyboard::try_poll_key().is_some() {}
+    loop {
+        if let Some(key) = keyboard::try_poll_key() {
+            return key;
+        }
+        Timer::after(Duration::from_millis(10)).await;
+    }
+}
+
+/// Returns the firmware that is in the PSRAM and what of it is new, unless the user does not want
+/// it.
+async fn get_update(
+    app: &mut PicoTermApp<FirmwareDictSource>,
+    hw: &mut HwCtx,
+    dialer: Dialer,
+    server: &RexServerProfile,
+    file: &str,
+) -> Result<Option<(Firmware, Vec<Sector>)>, String> {
+    let ssh_key = hw.load_ssh_key();
+    app.draw_splash(&mut hw.display, &format!("Getting {file} from {}…", server.display_name()));
+    app.draw_status_bar(&mut hw.display, "Connecting…", "");
+    let mut shown = 0;
+    let (display, psram) = (&mut hw.display, &mut hw.psram);
+    let progress = |done: usize, total: usize| {
+        // Not for each packet.
+        if done >= shown + 64 * 1024 || done == total {
+            shown = done;
+            let text = format!("{} of {} KB", done / 1024, total / 1024);
+            app.draw_status_bar(display, &text, "Esc: stop");
+        }
+    };
+    let firmware =
+        update::download(dialer, server, &ssh_key, hw.sd.is_some(), file, psram, progress).await?;
+    let sectors = update::changes(&firmware);
+    if sectors.is_empty() {
+        return Err(format!("{} is what runs already", firmware.version));
+    }
+    let kb = sectors.len() * SECTOR / 1024;
+    app.draw_splash(&mut hw.display, &format!("Install {} over {}?", firmware.version, update::VERSION));
+    app.draw_status_bar(&mut hw.display, &format!("Enter: install, {kb} KB are new"), "Esc: not now");
+    loop {
+        match next_key().await {
+            Key::Enter if keyboard::battery_lasts(UPDATE_MIN_BATTERY) => {
+                return Ok(Some((firmware, sectors)));
+            }
+            Key::Enter => {
+                app.draw_status_bar(&mut hw.display, "The battery is low: plug it in first", "Esc: not now");
+            }
+            Key::Esc | Key::F(1) => return Ok(None),
+            _ => {}
         }
     }
 }
@@ -1167,6 +1260,7 @@ async fn main(spawner: Spawner) {
         tailscale,
         last_activity: Instant::now(),
         wifi_power_save: false,
+        update: None,
     };
 
     // Each round is one network: joining it, then the app with all its servers.
@@ -1213,5 +1307,10 @@ async fn main(spawner: Spawner) {
         app.shutdown(&mut hal).await;
         pool.disconnect_all();
         Timer::after(Duration::from_millis(100)).await;
+        if let Some(from) = hw.update.take() {
+            // The servers take a moment to give their memory back.
+            Timer::after(Duration::from_secs(1)).await;
+            Box::pin(run_update(app, &mut hw, dialer, from)).await;
+        }
     }
 }

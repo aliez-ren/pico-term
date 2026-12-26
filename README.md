@@ -122,6 +122,8 @@ No compile-time credential environment variables are required—Wi-Fi and Rex se
 
 Hold **BOOTSEL** on the Pico 2 W, plug in USB, and copy `pico-term.uf2` to the `RP2350` mass-storage drive (or flash with `picotool load -f pico-term.uf2`).
 
+Later versions can come over Wi-Fi: see *Update* below. The first one with *Update* in its settings has to be flashed over USB.
+
 ### 4. Settings on the Device
 
 - **Wi-Fi (`W`)**: On the first start, and when the network cannot be joined, the PicoCalc shows the networks nearby. `Enter` on one asks for its password; those of networks that worked are remembered. `R` scans again. If the network was only out of reach, it tries again every 20 seconds.
@@ -131,6 +133,11 @@ Hold **BOOTSEL** on the Pico 2 W, plug in USB, and copy `pico-term.uf2` to the `
   - `Name`: what the list shows (`◆` connected, `◇` not)
   - `Runs`: `Rex` or `herdr-core`
 - **Settings (`S`)**: theme, text size, light of the screen and the keys, sound, and the way to all other pages.
+- **Update (`S`, then *Update*)**: gets a new `pico-term.uf2` from a server that is reached over SSH, and installs it.
+  - `File` is in your home folder there, or a whole path. The build leaves it in this repository, so `~/Projects/pico-term/pico-term.uf2` for example.
+  - It is read completely into the PSRAM and checked first. Then the screen says which version it is and asks; until you press `Enter` nothing is changed.
+  - Only what differs is written, not the fonts and the dictionary as long as they are the same. Below 20 % of battery it has to be plugged in.
+  - If the power fails while it writes, nothing starts any more, but nothing is broken either: the Pico shows up as the `RP2350` drive over USB, and takes `pico-term.uf2` as in step 3. The settings are on the TF card.
 - **herdr-core**: Set `Runs` to `herdr-core` to use the terminals of [herdr-core](https://github.com/herdrdev/herdr-core) instead of Rex. It needs SSH (`ws://` is for Rex only) and `hc` on the server, in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin` or the `PATH` of SSH commands. The tree groups the terminals by machine, `N` starts a shell, and a program that reports it is blocked, done or failed shows up as a notification.
   - When another client gives the open terminal its own size, the screen here is garbled until you press a key, which takes the size back.
   - `Home` goes back up to 4096 lines, fewer if they take more than 992 KiB.

@@ -18,6 +18,10 @@ pub fn main() {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
         println!("cargo:rustc-env=BUILD_EPOCH={}", now.as_secs());
     }
+    // What to call this build in the settings.
+    println!("cargo:rerun-if-env-changed=PICO_TERM_BUILD");
+    let build = env::var("PICO_TERM_BUILD").unwrap_or_else(|_| String::from("dev"));
+    println!("cargo:rustc-env=PICO_TERM_BUILD={build}");
     // A certificate authority to trust instead of the public ones, for scripts/test-tailscale.sh.
     println!("cargo:rustc-check-cfg=cfg(test_ca)");
     println!("cargo:rerun-if-env-changed=CA_DER");

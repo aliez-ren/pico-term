@@ -116,11 +116,19 @@ impl FontSize {
 
     const fn data(self) -> &'static [u8] {
         match self {
-            Self::Px8 => include_bytes!("../assets/fusion_8px.bin"),
-            Self::Px10 => include_bytes!("../assets/fusion_10px.bin"),
+            Self::Px8 => &FONT_8,
+            Self::Px10 => &FONT_10,
         }
     }
 }
+
+// See `ASSETS` in the firmware's memory.x.
+#[unsafe(link_section = ".assets")]
+static FONT_8: [u8; include_bytes!("../assets/fusion_8px.bin").len()] =
+    *include_bytes!("../assets/fusion_8px.bin");
+#[unsafe(link_section = ".assets")]
+static FONT_10: [u8; include_bytes!("../assets/fusion_10px.bin").len()] =
+    *include_bytes!("../assets/fusion_10px.bin");
 
 /// `FontSize::line_h` rows of pixels, with the leftmost one in the highest bit.
 pub type Glyph = [u16; MAX_LINE_H];

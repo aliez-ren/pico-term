@@ -22,7 +22,11 @@ use crate::psram::PsramStore;
 
 /// Built-in Tier A RP2350 Flash dictionary compiled from Rime `rime-ice`
 /// (`8105.dict.yaml` + top 24,000 words from `base.dict.yaml`).
-pub static BUILTIN_DICT_BYTES: &[u8] = include_bytes!("../assets/ime_builtin.bin");
+pub static BUILTIN_DICT_BYTES: &[u8] = &BUILTIN_DICT;
+// See `ASSETS` in the firmware's memory.x.
+#[unsafe(link_section = ".assets")]
+static BUILTIN_DICT: [u8; include_bytes!("../assets/ime_builtin.bin").len()] =
+    *include_bytes!("../assets/ime_builtin.bin");
 
 const PRDB_MAGIC: &[u8; 4] = b"PRDB";
 const PRDB_HEADER_LEN: usize = 48;

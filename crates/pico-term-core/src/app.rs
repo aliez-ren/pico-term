@@ -21,7 +21,7 @@ use crate::ime::{DictSource, ImeAction, PinyinIme};
 use crate::key::Key;
 use crate::pages::{
     FormAction, HelpPage, ServerForm, ServersAction, ServersPage, SettingsAction, SettingsPage,
-    WifiAction, WifiPage, server_look,
+    UpdateAction, UpdatePage, WifiAction, WifiPage, server_look,
 };
 use crate::prediction::Prediction;
 use crate::protocol::{
@@ -218,6 +218,10 @@ pub trait PlatformHal {
     }
 
     fn tailscale_request(&mut self, _request: TailscaleRequest) {}
+
+    /// Notes to get a new firmware from this file on the server with this index in the
+    /// configuration, once the app stops for it.
+    fn update_firmware(&mut self, _config_idx: usize, _file: &str) {}
 }
 
 /// Platform memory limits for `PicoTermApp` (defaults match PicoCalc hardware constraints).
@@ -279,6 +283,7 @@ enum Page {
     Servers(ServersPage),
     Server(ServerForm),
     Tailscale(TailscalePage),
+    Update(UpdatePage),
     Help(HelpPage),
 }
 
@@ -291,6 +296,7 @@ impl Page {
             Self::Servers(page) => &mut page.selection.top,
             Self::Server(page) => &mut page.selection.top,
             Self::Tailscale(page) => &mut page.selection.top,
+            Self::Update(page) => &mut page.selection.top,
             Self::Help(page) => &mut page.top,
         }
     }
@@ -976,6 +982,7 @@ impl<D: DictSource> PicoTermApp<D> {
             Page::Servers(page) => page.view(state),
             Page::Server(page) => page.view(),
             Page::Tailscale(page) => page.view(),
+            Page::Update(page) => page.view(),
             Page::Help(page) => page.view(),
         };
         // Questions and mistakes are more important.
@@ -1124,8 +1131,8 @@ impl<D: DictSource> PicoTermApp<D> {
     // ------------------------------------------------------------------------
 
     /// Executes one frame/tick of the application loop.
-    /// Returns `true` to continue running, or `false` if the network is lost or another one is to
-    /// be joined.
+    /// Returns `true` to continue running, or `false` if the network is lost, another one is to be
+    /// joined, or a new firmware is to be installed.
     pub async fn step<H: PlatformHal>(&mut self, hal: &mut H) -> bool {
         if !matches!(self.mode, AppMode::Pages(_)) && hal.is_network_lost() {
             if let AppMode::Terminal { pane, .. } = &self.mode {
@@ -1420,7 +1427,7 @@ impl<D: DictSource> PicoTermApp<D> {
         true
     }
 
-    /// Returns whether to go on, or else to join another network.
+    /// Returns whether to go on, or else to join another network or to update.
     async fn page_key<H: PlatformHal>(&mut self, hal: &mut H, key: Key) -> bool {
         let visible = view_rows(self.renderer.font());
         let AppMode::Pages(pages) = &mut self.mode else {
@@ -1483,6 +1490,20 @@ impl<D: DictSource> PicoTermApp<D> {
                 let on = page.on;
                 self.tailscale_action(hal, action, on);
             }
+            Some(Page::Update(page)) => match page.handle_key(key) {
+                UpdateAction::None => {}
+                UpdateAction::Redraw => self.need_full_redraw = true,
+                UpdateAction::Back => self.close_page(hal),
+                UpdateAction::Start(server, file) => {
+                    let mut cfg = hal.load_config();
+                    if cfg.update_file != file {
+                        cfg.update_file.clone_from(&file);
+                        hal.save_config(&cfg);
+                    }
+                    hal.update_firmware(server, &file);
+                    return false;
+                }
+            },
         }
         true
     }
@@ -1514,6 +1535,9 @@ impl<D: DictSource> PicoTermApp<D> {
                 self.open_page(Page::Tailscale(TailscalePage::new(hal.load_config().tailscale)));
             }
             SettingsAction::Help => self.open_page(Page::Help(HelpPage { top: 0 })),
+            SettingsAction::Update => {
+                self.open_page(Page::Update(UpdatePage::new(&hal.load_config())));
+            }
         }
     }
 

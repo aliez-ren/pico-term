@@ -91,8 +91,10 @@ fn crash(what: fmt::Arguments) -> ! {
 }
 
 /// Restarts all of the chip but its oscillators, as the Pico SDK's `watchdog_reboot` does. The
-/// memory keeps its contents.
-fn restart() -> ! {
+/// memory keeps its contents. Inline, as `update` needs it in RAM.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+pub fn restart() -> ! {
     const PSM_WDSEL: *mut u32 = 0x4001_8008 as *mut u32;
     const ALL_BUT_ROSC_AND_XOSC: u32 = 0x01FF_FFF3;
     const WATCHDOG_CTRL: *mut u32 = 0x400D_8000 as *mut u32;

@@ -216,6 +216,8 @@ pub struct PicoConfig {
     pub key_light: u8,
     /// Whether bells and notifications make a sound.
     pub sound: bool,
+    /// The new firmware on the server that it was read from last.
+    pub update_file: String,
     // Legacy single-server fields (auto-migrated into `servers` on load).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub ssh_host: String,
@@ -241,6 +243,7 @@ impl Default for PicoConfig {
             screen_light: 70,
             key_light: 20,
             sound: true,
+            update_file: String::from("pico-term.uf2"),
             ssh_host: String::new(),
             ssh_user: String::new(),
             ssh_pass: String::new(),

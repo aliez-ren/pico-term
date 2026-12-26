@@ -205,7 +205,7 @@ impl Tailscale {
             loop {
                 match &self.view.borrow().state {
                     TailscaleState::Ready(_) => return Ok(()),
-                    TailscaleState::Login(_) => return Err("log in first (C, Tailscale)".to_string()),
+                    TailscaleState::Login(_) => return Err("log in first (S, Tailscale)".to_string()),
                     TailscaleState::Approval => return Err("not approved yet".to_string()),
                     TailscaleState::Failed(error) => return Err(error.clone()),
                     TailscaleState::Off | TailscaleState::Starting(_) => {}

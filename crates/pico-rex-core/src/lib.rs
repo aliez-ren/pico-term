@@ -12,6 +12,7 @@ pub mod herdr;
 pub mod ime;
 pub mod key;
 pub mod page_trim;
+pub mod prediction;
 pub mod protocol;
 pub mod psram;
 pub mod renderer;

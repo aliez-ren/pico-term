@@ -14,6 +14,7 @@ pub const TESTS: &[&[Test]] = &[
     crate::herdr::tests::TESTS,
     crate::ime::tests::TESTS,
     crate::page_trim::tests::TESTS,
+    crate::prediction::tests::TESTS,
     crate::protocol::tests::TESTS,
     crate::renderer::tests::TESTS,
     crate::tailscale::tests::TESTS,

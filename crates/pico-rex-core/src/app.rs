@@ -19,6 +19,7 @@ use crate::config::{
 use crate::font::FontSize;
 use crate::ime::{DictSource, ImeAction, PinyinIme};
 use crate::key::Key;
+use crate::prediction::Prediction;
 use crate::protocol::{
     PaneEntry, PickerRowKind, RexNotification, ServerConnState, TreePickerState,
 };
@@ -301,6 +302,7 @@ pub struct PicoRexApp<D: DictSource> {
     mode: AppMode,
     cfg: AppConfig,
     need_full_redraw: bool,
+    prediction: Prediction,
     /// New output is not drawn before this time ([`PlatformHal::now_us`]).
     next_live_draw_us: u64,
     ime_bar_dirty: bool,
@@ -322,6 +324,7 @@ impl<D: DictSource> PicoRexApp<D> {
             },
             cfg,
             need_full_redraw: true,
+            prediction: Prediction::default(),
             next_live_draw_us: 0,
             ime_bar_dirty: false,
             last_battery: None,
@@ -561,6 +564,7 @@ impl<D: DictSource> PicoRexApp<D> {
     /// Opens the pane's output, which starts with what is on its screen.
     async fn open_stream<H: PlatformHal>(&mut self, hal: &mut H, pane: PaneEntry) -> Result<(), ()> {
         self.release_terminal_resources();
+        self.prediction.reset();
         let term = backend::open_stream(hal, &pane, self.theme, self.renderer.font()).await?;
 
         let open_msg = format!("Opening {}/{}...", pane.session_label, pane.title);
@@ -1475,6 +1479,31 @@ impl<D: DictSource> PicoRexApp<D> {
             .draw_status_bar(hal.display_mut(), SCROLLBACK_HINT, &label);
     }
 
+    /// Sends what was typed, and leaves the pane and returns false if that fails. All of it is one
+    /// request, and the next one waits for the answer: Rex does not keep the order of several.
+    async fn send_typed<H: PlatformHal>(
+        &mut self,
+        hal: &mut H,
+        pane: &PaneEntry,
+        typed: &mut String,
+    ) -> bool {
+        if typed.is_empty() {
+            return true;
+        }
+        if !self.need_full_redraw
+            && self.prediction.take_changed()
+            && let AppMode::Terminal { term: Some(term), .. } = &self.mode
+        {
+            // The next frame tells if this fails.
+            let _ = self.renderer.draw_terminal(hal.display_mut(), term, &self.prediction, false);
+        }
+        if backend::write_input(hal, pane, &core::mem::take(typed)).await.is_err() {
+            self.leave_pane(hal, pane.clone(), "Server disconnected", false).await;
+            return false;
+        }
+        true
+    }
+
     async fn step_terminal<H: PlatformHal>(&mut self, hal: &mut H) -> bool {
         let pane_clone = match &self.mode {
             AppMode::Terminal { pane, .. } => pane.clone(),
@@ -1482,7 +1511,11 @@ impl<D: DictSource> PicoRexApp<D> {
         };
 
         // 1. Drain keyboard events (F1: picker; F2..F10: switch pane; CapsLock: IME; PageUp: scrollback)
+        let mut typed = String::new();
         while let Some(key) = hal.poll_key().await {
+            if matches!(key, Key::F(_) | Key::PageUp) && !self.send_typed(hal, &pane_clone, &mut typed).await {
+                return true;
+            }
             if key == Key::F(1) {
                 return self.leave_pane(hal, pane_clone, "Returned to picker", true).await;
             }
@@ -1579,13 +1612,23 @@ impl<D: DictSource> PicoRexApp<D> {
             }
 
             let to_send: Option<String> = match self.ime.handle_key(key) {
-                ImeAction::PassThrough => key.to_vt_string(),
+                ImeAction::PassThrough => {
+                    match (&self.mode, key) {
+                        (AppMode::Terminal { term: Some(term), .. }, Key::Char(ch)) => {
+                            let cols = self.renderer.font().cols();
+                            self.prediction.type_char(term, cols, ch, hal.now_us());
+                        }
+                        _ => self.prediction.reset(),
+                    }
+                    key.to_vt_string()
+                }
                 ImeAction::Consumed => {
                     self.ime_bar_dirty = true;
                     None
                 }
                 ImeAction::Commit(text) => {
                     self.ime_bar_dirty = true;
+                    self.prediction.reset();
                     if self.ime.userdb().is_dirty() {
                         let bytes = self.ime.userdb().to_bytes();
                         if hal.save_userdb(&bytes) {
@@ -1595,13 +1638,10 @@ impl<D: DictSource> PicoRexApp<D> {
                     Some(text)
                 }
             };
-            if let Some(seq) = to_send
-                && backend::write_input(hal, &pane_clone, &seq).await.is_err()
-                {
-                    return self
-                        .leave_pane(hal, pane_clone, "Server disconnected", false)
-                        .await;
-                }
+            typed.extend(to_send);
+        }
+        if !self.send_typed(hal, &pane_clone, &mut typed).await {
+            return true;
         }
 
         // 2. Drain available `/api/data` binary chunks (even while viewing scrollback!)
@@ -1795,6 +1835,10 @@ impl<D: DictSource> PicoRexApp<D> {
             return true;
         }
 
+        if let AppMode::Terminal { term: Some(term), .. } = &self.mode {
+            self.prediction.check(term, hal.now_us());
+        }
+
         // Nothing is received while a frame is drawn, so after each one leave as much time to the
         // network: otherwise a burst of output is drawn a few KiB at a time.
         let mut redrew_bar = false;
@@ -1802,8 +1846,12 @@ impl<D: DictSource> PicoRexApp<D> {
         let mut draw_error = None;
         if let AppMode::Terminal { term: Some(term), .. } = &mut self.mode {
             let full = self.need_full_redraw;
-            if full || (draw_start >= self.next_live_draw_us && term.take_changed()) {
-                match self.renderer.draw_terminal(hal.display_mut(), term, full) {
+            if full
+                || (draw_start >= self.next_live_draw_us
+                    && (term.take_changed() | self.prediction.take_changed()))
+            {
+                let display = hal.display_mut();
+                match self.renderer.draw_terminal(display, term, &self.prediction, full) {
                     Ok(rows) => redrew_bar = full || rows > 0,
                     Err(e) => draw_error = Some(format!("Draw: {e:?}")),
                 }

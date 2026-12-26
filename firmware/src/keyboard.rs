@@ -41,9 +41,12 @@ pub async fn kbd_task(mut kbd: PicoCalcKeyboard<'static>) -> ! {
     let mut last_bat = Instant::now();
 
     loop {
-        if let Some(key) = kbd.poll_key().await {
-            let _ = KEY_CH.try_send(key);
-            // Keep draining immediately while keys are queued in the STM32 FIFO.
+        if let Some((state, code)) = kbd.poll_event().await {
+            if let Some(key) = kbd.key(state, code) {
+                let _ = KEY_CH.try_send(key);
+            }
+            // Keep draining immediately while there is something in the STM32 FIFO: after Shift, or
+            // a key that was let go, comes the one that was just pressed.
             continue;
         }
         if last_bat.elapsed() >= Duration::from_secs(10) {
@@ -123,6 +126,12 @@ impl<'a> PicoCalcKeyboard<'a> {
 
     /// Polls one entry from the STM32 keyboard FIFO and translates it to `pico_rex_core::key::Key`.
     pub async fn poll_key(&mut self) -> Option<Key> {
+        let (state, code) = self.poll_event().await?;
+        self.key(state, code)
+    }
+
+    /// State and code of the next entry in the STM32 keyboard FIFO.
+    async fn poll_event(&mut self) -> Option<(u8, u8)> {
         let mut buf = [0u8; 2];
         self.i2c
             .write_read_async(KBD_ADDR, [REG_ID_FIF], &mut buf)
@@ -138,7 +147,10 @@ impl<'a> PicoCalcKeyboard<'a> {
             return None;
         }
         self.last_raw = (state, code);
+        Some((state, code))
+    }
 
+    fn key(&mut self, state: u8, code: u8) -> Option<Key> {
         match code {
             MOD_CTRL => {
                 self.ctrl = state == STATE_PRESSED || state == STATE_HOLD;

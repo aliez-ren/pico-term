@@ -12,6 +12,7 @@ use crate::config::{
 };
 use crate::font::{FontSize, Glyph, MAX_LINE_H, glyph, ui_glyph};
 use crate::ime::ImeBarView;
+use crate::prediction::Prediction;
 use crate::protocol::{PickerRow, PickerRowKind, ServerConnState};
 use crate::tailscale::{TS_LIST_START, TailscalePage, TailscaleState};
 
@@ -694,12 +695,17 @@ impl StripRenderer {
         &mut self,
         sink: &mut D,
         term: &Terminal,
+        prediction: &Prediction,
         full_redraw: bool,
     ) -> Result<usize, VtError> {
         let screen = term.screen();
         let (_, default_bg) = screen.default_colors();
         let default_bg_565 = default_bg.to_rgb565();
-        let cursor = screen.cursor();
+        let mut cursor = screen.cursor();
+        let predicted = prediction.shown();
+        if let Some((x, _, text)) = predicted {
+            cursor.x = x + text.len() as u16;
+        }
         let fallback_cursor = if is_light_rgb(default_bg) {
             Rgb { r: 37, g: 99, b: 205 }
         } else {
@@ -724,7 +730,13 @@ impl StripRenderer {
             } else {
                 0
             };
-            let hash = screen.row_hash(y, cursor_look)?;
+            let predicted = predicted.filter(|&(_, row, _)| row == y);
+            let seed = predicted.map_or(cursor_look, |(.., text)| {
+                text.iter().fold(cursor_look, |seed, &ch| {
+                    (seed ^ u64::from(ch)).wrapping_mul(0x100_0000_01B3)
+                })
+            });
+            let hash = screen.row_hash(y, seed)?;
             if !full_redraw && self.row_hashes[y as usize] == hash {
                 continue;
             }
@@ -735,9 +747,14 @@ impl StripRenderer {
             let mut n_cells = 0usize;
             let mut x: u16 = 0;
 
-            while let Some(cell) = cells.next_cell() {
+            while let Some(mut cell) = cells.next_cell() {
                 if x >= max_cols {
                     break;
+                }
+                if let Some((start, _, text)) = predicted
+                    && let Some(&ch) = x.checked_sub(start).and_then(|i| text.get(usize::from(i)))
+                {
+                    cell.ch = ch.into();
                 }
                 if cell.width == 0 {
                     x += 1;
@@ -1877,7 +1894,7 @@ pub mod tests {
         term.vt_write(b"\x1b[?25l");
         term.vt_write(output.as_bytes());
         let mut sink = CaptureSink::new();
-        renderer(font).draw_terminal(&mut sink, &term, true).unwrap();
+        renderer(font).draw_terminal(&mut sink, &term, &Prediction::default(), true).unwrap();
         (sink.row0, term.default_colors().1.to_rgb565())
     }
 

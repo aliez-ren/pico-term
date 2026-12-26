@@ -1383,7 +1383,7 @@ impl PlatformHal for SimHal {
         self.data_handle = None; // Drop immediately shuts down stream & joins reader thread
     }
 
-    async fn poll_data_chunk(&mut self) -> Result<DataPoll, ()> {
+    async fn poll_data_chunk(&mut self, _wait: bool) -> Result<DataPoll, ()> {
         let Some(rx) = self.data_rx.as_ref() else {
             return Ok(DataPoll::None);
         };

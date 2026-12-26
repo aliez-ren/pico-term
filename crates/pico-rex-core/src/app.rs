@@ -117,7 +117,9 @@ pub trait PlatformHal {
     async fn close_data_stream(&mut self);
 
     /// Polls the next binary chunk (or close notification) from `/api/data`.
-    async fn poll_data_chunk(&mut self) -> Result<DataPoll, ()>;
+    /// When `wait` is `false`, returns immediately if no chunk is already buffered
+    /// (avoiding artificial trailing timeouts after a burst before rendering).
+    async fn poll_data_chunk(&mut self, wait: bool) -> Result<DataPoll, ()>;
 
     /// Requests connecting an additional (or disconnected) saved server `config_idx` into the
     /// multi-server pool without tearing down already-connected servers.
@@ -1951,8 +1953,8 @@ impl<D: DictSource> PicoRexApp<D> {
         } else {
             32
         };
-        for _ in 0..max_chunks {
-            match hal.poll_data_chunk().await {
+        for chunk_idx in 0..max_chunks {
+            match hal.poll_data_chunk(chunk_idx == 0).await {
                 Ok(DataPoll::None) => break,
                 Ok(DataPoll::Closed) | Err(()) => {
                     close_reason = Some(String::from(

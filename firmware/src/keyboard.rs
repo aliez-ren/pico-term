@@ -5,9 +5,56 @@
 //! - SCL : GP7 (I2C1)
 //! - I2C Address : 0x1F (7-bit) @ 10 kHz
 
+use core::sync::atomic::{AtomicU8, Ordering};
+
 use embassy_rp::i2c::{Async, Config as I2cConfig, I2c};
 use embassy_rp::peripherals::I2C1;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::channel::Channel;
+use embassy_time::{Duration, Instant, Timer};
 use pico_rex_core::key::Key;
+
+static KEY_CH: Channel<CriticalSectionRawMutex, Key, 16> = Channel::new();
+/// Cached battery percentage (`0..=100`), or `0xFF` if not yet read.
+static BATTERY_PCT: AtomicU8 = AtomicU8::new(0xFF);
+
+/// Instant non-blocking key dequeue (0 us vs ~5 ms for a 10 kHz I2C poll).
+#[inline]
+pub fn try_poll_key() -> Option<Key> {
+    KEY_CH.try_receive().ok()
+}
+
+/// Instant non-blocking cached battery percentage read (refreshed every 10s by `kbd_task`).
+#[inline]
+pub fn cached_battery_pct() -> Option<u8> {
+    let v = BATTERY_PCT.load(Ordering::Relaxed);
+    if v <= 100 { Some(v) } else { None }
+}
+
+/// Background I2C1 keyboard & battery poller so 10 kHz I2C transactions never stall
+/// terminal rendering or SSH/WS packet draining.
+#[embassy_executor::task]
+pub async fn kbd_task(mut kbd: PicoCalcKeyboard<'static>) -> ! {
+    if let Some(pct) = kbd.battery_pct().await {
+        BATTERY_PCT.store(pct.min(100), Ordering::Relaxed);
+    }
+    let mut last_bat = Instant::now();
+
+    loop {
+        if let Some(key) = kbd.poll_key().await {
+            let _ = KEY_CH.try_send(key);
+            // Keep draining immediately while keys are queued in the STM32 FIFO.
+            continue;
+        }
+        if last_bat.elapsed() >= Duration::from_secs(10) {
+            if let Some(pct) = kbd.battery_pct().await {
+                BATTERY_PCT.store(pct.min(100), Ordering::Relaxed);
+            }
+            last_bat = Instant::now();
+        }
+        Timer::after(Duration::from_millis(12)).await;
+    }
+}
 
 const KBD_ADDR: u8 = 0x1F;
 const REG_ID_BKL: u8 = 0x05;

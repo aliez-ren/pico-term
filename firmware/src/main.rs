@@ -56,7 +56,7 @@ use pico_rex_core::protocol::{RexNotification, ServerConnState};
 use pico_rex_core::psram::PsramStore;
 use pico_rex_core::renderer::StripRenderer;
 
-use crate::display::PicoCalcDisplay;
+use crate::display::{PicoCalcDisplay, PicoCalcDisplayHw};
 use crate::keyboard::PicoCalcKeyboard;
 use crate::psram::PioPsram;
 use crate::sdcard::{SdCardStorage, SdRimeSource};
@@ -177,10 +177,13 @@ async fn scan_cyw43_aps(control: &mut cyw43::Control<'_>) -> Vec<WifiAp> {
     aps
 }
 
+/// Idle duration before automatically switching CYW43439 Wi-Fi from `Performance`
+/// to `PowerSave` (wakes back to `Performance` immediately on any key, data, or RPC).
+const WIFI_IDLE_POWERSAVE_SECS: u64 = 15;
+
 /// Hardware peripherals shared between offline config pages and online multi-server Rex sessions.
 struct HwCtx<'a> {
-    display: &'a mut PicoCalcDisplay<'static>,
-    kbd: &'a mut PicoCalcKeyboard<'static>,
+    display: &'a mut PicoCalcDisplay,
     psram: &'a mut SharedPsram,
     sd: Option<&'a Rc<RefCell<SdCardStorage>>>,
     wifi_ctrl: &'a mut cyw43::Control<'static>,
@@ -188,6 +191,8 @@ struct HwCtx<'a> {
     net_status: &'a mut String,
     wifi_reconnect_requested: bool,
     server_reconnect_requested: bool,
+    last_activity: Instant,
+    wifi_power_save: bool,
 }
 
 impl HwCtx<'_> {
@@ -195,6 +200,30 @@ impl HwCtx<'_> {
         self.sd
             .map(|sd| sd.borrow_mut().load_ssh_key())
             .unwrap_or_default()
+    }
+
+    /// Marks user/network activity and wakes CYW43439 back to `Performance` if sleeping.
+    async fn mark_active(&mut self) {
+        self.last_activity = Instant::now();
+        if self.wifi_power_save {
+            self.wifi_ctrl
+                .set_power_management(cyw43::PowerManagementMode::Performance)
+                .await;
+            self.wifi_power_save = false;
+        }
+    }
+
+    /// Drops CYW43439 into `PowerSave` after `WIFI_IDLE_POWERSAVE_SECS` of inactivity
+    /// to cut radio power and heat while keeping TCP keep-alive connections online.
+    async fn maybe_enter_power_save(&mut self) {
+        if !self.wifi_power_save
+            && self.last_activity.elapsed() >= Duration::from_secs(WIFI_IDLE_POWERSAVE_SECS)
+        {
+            self.wifi_ctrl
+                .set_power_management(cyw43::PowerManagementMode::PowerSave)
+                .await;
+            self.wifi_power_save = true;
+        }
     }
 }
 
@@ -204,7 +233,7 @@ struct OfflineConfigHal<'a, 'b> {
 }
 
 impl<'a, 'b> PlatformHal for OfflineConfigHal<'a, 'b> {
-    type Display = PicoCalcDisplay<'static>;
+    type Display = PicoCalcDisplay;
     type Psram = SharedPsram;
 
     fn display_mut(&mut self) -> &mut Self::Display {
@@ -220,16 +249,17 @@ impl<'a, 'b> PlatformHal for OfflineConfigHal<'a, 'b> {
     }
 
     async fn poll_key(&mut self) -> Option<Key> {
-        if let Some(k) = self.hw.kbd.poll_key().await {
+        if let Some(k) = keyboard::try_poll_key() {
+            self.hw.mark_active().await;
             Some(k)
         } else {
-            Timer::after(Duration::from_millis(15)).await;
+            Timer::after(Duration::from_millis(10)).await;
             None
         }
     }
 
     async fn battery_pct(&mut self) -> Option<u8> {
-        self.hw.kbd.battery_pct().await
+        keyboard::cached_battery_pct()
     }
 
     fn beep(&mut self) {
@@ -259,7 +289,7 @@ impl<'a, 'b> PlatformHal for OfflineConfigHal<'a, 'b> {
 
     async fn close_data_stream(&mut self) {}
 
-    async fn poll_data_chunk(&mut self) -> Result<DataPoll, ()> {
+    async fn poll_data_chunk(&mut self, _wait: bool) -> Result<DataPoll, ()> {
         Ok(DataPoll::None)
     }
 
@@ -291,6 +321,7 @@ impl<'a, 'b> PlatformHal for OfflineConfigHal<'a, 'b> {
     }
 
     async fn scan_wifi(&mut self) -> Vec<WifiAp> {
+        self.hw.mark_active().await;
         scan_cyw43_aps(self.hw.wifi_ctrl).await
     }
 
@@ -344,7 +375,7 @@ impl<'a, 'b> MultiServerHal<'a, 'b> {
 }
 
 impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
-    type Display = PicoCalcDisplay<'static>;
+    type Display = PicoCalcDisplay;
     type Psram = SharedPsram;
 
     fn display_mut(&mut self) -> &mut Self::Display {
@@ -377,11 +408,15 @@ impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
     }
 
     async fn poll_key(&mut self) -> Option<Key> {
-        self.hw.kbd.poll_key().await
+        let key = keyboard::try_poll_key();
+        if key.is_some() {
+            self.hw.mark_active().await;
+        }
+        key
     }
 
     async fn battery_pct(&mut self) -> Option<u8> {
-        self.hw.kbd.battery_pct().await
+        keyboard::cached_battery_pct()
     }
 
     fn beep(&mut self) {
@@ -398,6 +433,7 @@ impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
         method: &str,
         payload: &Value,
     ) -> Result<Value, ()> {
+        self.hw.mark_active().await;
         let idx = self.pool.find_slot_by_id(server_id).ok_or(())?;
         self.pool.touch_slot(idx);
         let slot = &self.pool.slots[idx];
@@ -438,10 +474,17 @@ impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
 
         let first = collect();
         if !first.is_empty() {
+            self.hw.mark_active().await;
             return first;
         }
         Timer::after(Duration::from_millis(4)).await;
-        collect()
+        let second = collect();
+        if !second.is_empty() {
+            self.hw.mark_active().await;
+        } else {
+            self.hw.maybe_enter_power_save().await;
+        }
+        second
     }
 
     fn poll_notifications(&mut self) -> Vec<RexNotification> {
@@ -453,6 +496,7 @@ impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
     }
 
     async fn open_data_stream(&mut self, server_id: &str, ticket: &str) -> Result<(), ()> {
+        self.hw.mark_active().await;
         self.close_data_stream().await;
         let idx = self.pool.find_slot_by_id(server_id).ok_or(())?;
         self.pool.touch_slot(idx);
@@ -493,14 +537,20 @@ impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
         }
     }
 
-    async fn poll_data_chunk(&mut self) -> Result<DataPoll, ()> {
+    async fn poll_data_chunk(&mut self, wait: bool) -> Result<DataPoll, ()> {
         let Some(idx) = self.active_data_slot else {
+            if wait {
+                Timer::after(Duration::from_millis(4)).await;
+                self.hw.maybe_enter_power_save().await;
+            }
             return Ok(DataPoll::None);
         };
         let slot = &self.pool.slots[idx];
         if let Ok(item) = slot.data_ch.try_receive() {
             if matches!(item, DataPoll::Closed) {
                 self.active_data_slot = None;
+            } else {
+                self.hw.mark_active().await;
             }
             return Ok(item);
         }
@@ -508,18 +558,27 @@ impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
             self.active_data_slot = None;
             return Ok(DataPoll::Closed);
         }
-        match with_timeout(Duration::from_millis(4), slot.data_ch.receive()).await {
+        if !wait {
+            return Ok(DataPoll::None);
+        }
+        match with_timeout(Duration::from_millis(3), slot.data_ch.receive()).await {
             Ok(item) => {
                 if matches!(item, DataPoll::Closed) {
                     self.active_data_slot = None;
+                } else {
+                    self.hw.mark_active().await;
                 }
                 Ok(item)
             }
-            Err(_) => Ok(DataPoll::None),
+            Err(_) => {
+                self.hw.maybe_enter_power_save().await;
+                Ok(DataPoll::None)
+            }
         }
     }
 
     async fn connect_server(&mut self, config_idx: usize) -> Result<(), String> {
+        self.hw.mark_active().await;
         let Some(prof) = self.hw.cfg.servers.get(config_idx).cloned() else {
             return Err(String::from("Invalid server index"));
         };
@@ -561,6 +620,7 @@ impl<'a, 'b> PlatformHal for MultiServerHal<'a, 'b> {
     }
 
     async fn scan_wifi(&mut self) -> Vec<WifiAp> {
+        self.hw.mark_active().await;
         scan_cyw43_aps(self.hw.wifi_ctrl).await
     }
 
@@ -636,24 +696,26 @@ async fn main(spawner: Spawner) {
 
     let p = embassy_rp::init(Default::default());
 
-    // 1. Initialize 320x320 SPI1 LCD
-    let mut display = PicoCalcDisplay::new(
-        p.SPI1, p.PIN_10, p.PIN_11, p.PIN_13, p.PIN_14, p.PIN_15,
+    // 1. Initialize 320x320 SPI1 LCD and offload 75 MHz 16-bit DMA blitting to RP2350 Core 1
+    let mut display_hw = PicoCalcDisplayHw::new(
+        p.SPI1, p.DMA_CH1, p.PIN_10, p.PIN_11, p.PIN_13, p.PIN_14, p.PIN_15,
     );
-    display.init().await;
+    display_hw.init().await;
+    let mut display = PicoCalcDisplay::spawn_on_core1(p.CORE1, display_hw);
 
     // Draw initial boot splash with a scoped StripRenderer (0 bytes kept across `.await`!).
     {
         let mut boot_renderer = StripRenderer::new();
         boot_renderer.draw_status_screen(&mut display, "PICO-REX (RP2350)", "Booting hardware...");
-        boot_renderer.draw_status_bar(&mut display, "Init I2C + PSRAM + SD...", "libghostty-vt");
+        boot_renderer.draw_status_bar(&mut display, "Init I2C + PSRAM + SD...", "Core1 DMA");
     }
 
-    // 2. Initialize STM32 I2C1 keyboard & backlight, and spawn PicoCalc PWM speaker task
+    // 2. Initialize STM32 I2C1 keyboard & backlight (background task) + PWM speaker task
     let i2c = I2c::new_async(p.I2C1, p.PIN_7, p.PIN_6, Irqs, PicoCalcKeyboard::i2c_config());
     let mut kbd = PicoCalcKeyboard::new(i2c);
     kbd.set_lcd_backlight(180).await;
     kbd.set_kbd_backlight(40).await;
+    spawner.spawn(keyboard::kbd_task(kbd).unwrap());
     spawner
         .spawn(audio::audio_task(p.PWM_SLICE5, p.PIN_26, p.PIN_27).unwrap());
 
@@ -772,7 +834,6 @@ async fn main(spawner: Spawner) {
             pool.disconnect_all();
             let mut hw = HwCtx {
                 display: &mut display,
-                kbd: &mut kbd,
                 psram: &mut psram,
                 sd: sd_storage.as_ref(),
                 wifi_ctrl: &mut control,
@@ -780,6 +841,8 @@ async fn main(spawner: Spawner) {
                 net_status: &mut net_status,
                 wifi_reconnect_requested: false,
                 server_reconnect_requested: false,
+                last_activity: Instant::now(),
+                wifi_power_save: false,
             };
             run_offline_wifi_config(&mut app, &mut hw, "Select Scan or enter Wi-Fi").await;
             continue;
@@ -787,6 +850,9 @@ async fn main(spawner: Spawner) {
 
         // 2. Join (or switch) Wi-Fi network if not yet joined to `cfg.wifi_ssid`
         if joined_ssid != cfg.wifi_ssid || !stack.is_config_up() {
+            control
+                .set_power_management(cyw43::PowerManagementMode::Performance)
+                .await;
             pool.disconnect_all();
             if !joined_ssid.is_empty() {
                 let _ = with_timeout(Duration::from_secs(3), control.leave()).await;
@@ -857,7 +923,6 @@ async fn main(spawner: Spawner) {
                 net_status = String::from(status);
                 let mut hw = HwCtx {
                     display: &mut display,
-                    kbd: &mut kbd,
                     psram: &mut psram,
                     sd: sd_storage.as_ref(),
                     wifi_ctrl: &mut control,
@@ -865,6 +930,8 @@ async fn main(spawner: Spawner) {
                     net_status: &mut net_status,
                     wifi_reconnect_requested: false,
                     server_reconnect_requested: false,
+                    last_activity: Instant::now(),
+                    wifi_power_save: false,
                 };
                 run_offline_wifi_config(&mut app, &mut hw, err_msg).await;
                 continue;
@@ -881,7 +948,6 @@ async fn main(spawner: Spawner) {
                 net_status = String::from("DHCP timeout");
                 let mut hw = HwCtx {
                     display: &mut display,
-                    kbd: &mut kbd,
                     psram: &mut psram,
                     sd: sd_storage.as_ref(),
                     wifi_ctrl: &mut control,
@@ -889,6 +955,8 @@ async fn main(spawner: Spawner) {
                     net_status: &mut net_status,
                     wifi_reconnect_requested: false,
                     server_reconnect_requested: false,
+                    last_activity: Instant::now(),
+                    wifi_power_save: false,
                 };
                 run_offline_wifi_config(&mut app, &mut hw, "DHCP timeout! Check router/2.4GHz")
                     .await;
@@ -911,7 +979,6 @@ async fn main(spawner: Spawner) {
         let Some(primary_profile) = cfg.active_profile().cloned() else {
             let mut hw = HwCtx {
                 display: &mut display,
-                kbd: &mut kbd,
                 psram: &mut psram,
                 sd: sd_storage.as_ref(),
                 wifi_ctrl: &mut control,
@@ -919,6 +986,8 @@ async fn main(spawner: Spawner) {
                 net_status: &mut net_status,
                 wifi_reconnect_requested: false,
                 server_reconnect_requested: false,
+                last_activity: Instant::now(),
+                wifi_power_save: false,
             };
             run_offline_server_config(&mut app, &mut hw, "Add a Rex Server to connect").await;
             if hw.wifi_reconnect_requested {
@@ -974,7 +1043,6 @@ async fn main(spawner: Spawner) {
         if let Some(err_msg) = primary_err {
             let mut hw = HwCtx {
                 display: &mut display,
-                kbd: &mut kbd,
                 psram: &mut psram,
                 sd: sd_storage.as_ref(),
                 wifi_ctrl: &mut control,
@@ -982,6 +1050,8 @@ async fn main(spawner: Spawner) {
                 net_status: &mut net_status,
                 wifi_reconnect_requested: false,
                 server_reconnect_requested: false,
+                last_activity: Instant::now(),
+                wifi_power_save: false,
             };
             run_offline_server_config(&mut app, &mut hw, &err_msg).await;
             if hw.wifi_reconnect_requested {
@@ -1006,7 +1076,6 @@ async fn main(spawner: Spawner) {
         // 5. Run the unified multi-server `PicoRexApp` session loop.
         let mut hw = HwCtx {
             display: &mut display,
-            kbd: &mut kbd,
             psram: &mut psram,
             sd: sd_storage.as_ref(),
             wifi_ctrl: &mut control,
@@ -1014,6 +1083,8 @@ async fn main(spawner: Spawner) {
             net_status: &mut net_status,
             wifi_reconnect_requested: false,
             server_reconnect_requested: false,
+            last_activity: Instant::now(),
+            wifi_power_save: false,
         };
         let mut hal = MultiServerHal {
             hw: &mut hw,

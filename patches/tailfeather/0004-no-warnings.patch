@@ -1,0 +1,14 @@
+Build without warnings: `pending` never returns, so neither did the `return` around it.
+
+diff --git a/crates/tailfeather-reactor/src/runtime/read_ahead.rs b/crates/tailfeather-reactor/src/runtime/read_ahead.rs
+--- a/crates/tailfeather-reactor/src/runtime/read_ahead.rs
++++ b/crates/tailfeather-reactor/src/runtime/read_ahead.rs
+@@ -67,7 +67,7 @@
+                 waker.wake();
+             }
+             if self.closed.get().is_some() {
+-                return core::future::pending().await;
++                core::future::pending::<()>().await;
+             }
+         }
+     }

@@ -15,29 +15,22 @@ fi
 [[ -f "$ROOT_DIR/poc/cyw43-firmware/nvram_rp2040.txt" ]] || "$ROOT_DIR/scripts/fetch-cyw43-firmware.sh"
 [[ -e "$ROOT_DIR/firmware/vendor/tailfeather" ]] || "$ROOT_DIR/scripts/link-tailfeather.sh"
 
-# Shows the output only if it fails: tailfeather, which is not ours to fix, has a warning.
-clippy() {
-  local out
-  out="$(cargo clippy --quiet --color "$COLOR" "$@" -- -D warnings 2>&1)" || {
-    echo "$out" >&2
-    exit 1
-  }
-}
-COLOR=never
-[[ ! -t 2 ]] || COLOR=always
+# `-D warnings` is only for our own crates. This is for those in firmware/vendor too, which
+# clippy does not check, but the compiler does.
+export CARGO_BUILD_WARNINGS=deny
 
 cd "$ROOT_DIR"
 echo "Clippy: picocalc-chassis ..."
-clippy -p picocalc-chassis --all-targets
+cargo clippy --quiet -p picocalc-chassis --all-targets -- -D warnings
 for font in chill7 boutique9; do
   # Without the tests and with them: some code is only for one of the two.
   for tests in "" selftest; do
     echo "Clippy: firmware, $font${tests:+, $tests} ..."
-    clippy -p pico-rex-vt -p pico-rex-core --target "$TARGET" --no-default-features \
-      --features "pico-rex-core/font-$font${tests:+,pico-rex-core/$tests}"
+    cargo clippy --quiet -p pico-rex-vt -p pico-rex-core --target "$TARGET" --no-default-features \
+      --features "pico-rex-core/font-$font${tests:+,pico-rex-core/$tests}" -- -D warnings
     (
       cd firmware
-      clippy --release --no-default-features --features "font-$font${tests:+,$tests}"
+      cargo clippy --quiet --release --no-default-features --features "font-$font${tests:+,$tests}" -- -D warnings
     )
   done
 done

@@ -1926,7 +1926,9 @@ mod tests {
     fn right_aligned_segment_pulls_into_blank_gap_without_clipping() {
         let mut term = Terminal::new(TERM_COLS, TERM_ROWS).unwrap();
         let left = "? for shortcuts";
-        let right = "auto · Gemini Neon · high";
+        // Wide right-aligned run whose natural proportional width exceeds `right.len() * CELL_W`
+        // on both `chill7` (4px cell) and `boutique9` (5px cell), exercising gap pull-left.
+        let right = "WWWWWWWWWW · Gemini Neon · high";
         let pad = (TERM_COLS as usize).saturating_sub(left.chars().count() + right.chars().count());
         let line = alloc::format!("{left}{}{right}", " ".repeat(pad));
         term.vt_write(line.as_bytes());

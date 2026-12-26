@@ -7,6 +7,8 @@ differently, and stopped on these:
 - PIO: the OSR is empty (shift count 32) after reset, so the first autopull waits for data.
 - PIO: the fast path for the CYW43 gSPI program stops at the end of a transfer, leaving the
   program's `wait 1 pin` and `irq` to run as instructions.
+- SPI: a frame of more than 8 bits reaches the device as its high byte then its low byte. The
+  low byte was the high one again, which gave 16-bit pixels the wrong colours.
 - CYW43: 32-bit little-endian words on the bus, the status word after every transfer when
   STATUS_ENABLE is set, and a JOIN event when joining a network.
 - SD card: raising CS abandons a half-sent command only. embedded-hal's SpiDevice raises it
@@ -120,6 +122,19 @@ index fda3d2a..d161d01 100644
      if (w->out_bit == 0)
          w->out_cur = w->out_pos < w->out_len ? w->out[w->out_pos] : 0;
      int bit = (w->out_cur >> (7 - w->out_bit)) & 1;
+diff --git a/emu/devices.c b/emu/devices.c
+index f9dcd8b..736a9f5 100644
+--- a/emu/devices.c
++++ b/emu/devices.c
+@@ -128,7 +128,7 @@ void devices_spi_frame(chip_t *m, int bus, uint16_t mosi, int bits, uint16_t *mi
+             continue;
+         if (bits > 8) {
+             uint8_t hi = d->xfer(d->ctx, (uint8_t)(mosi >> (bits - 8)));
+-            uint8_t lo = d->xfer(d->ctx, (uint8_t)(mosi << (16 - bits) >> 8));
++            uint8_t lo = d->xfer(d->ctx, (uint8_t)(mosi << (16 - bits)));
+             in &= (uint16_t)(((hi << 8) | lo) >> (16 - bits));
+         } else {
+             in &= d->xfer(d->ctx, (uint8_t)(mosi << (8 - bits)));
 diff --git a/emu/pio.c b/emu/pio.c
 index 7e9b421..f6a75cd 100644
 --- a/emu/pio.c

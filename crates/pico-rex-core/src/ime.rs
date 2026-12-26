@@ -1149,8 +1149,8 @@ impl<S: DictSource> PinyinIme<S> {
 
     /// Handles a key event in Terminal mode.
     pub fn handle_key(&mut self, key: Key) -> ImeAction {
-        // CapsLock, Ctrl+Space, or Shift+Space toggles Chinese / English mode
-        if matches!(key, Key::CapsLock | Key::Ctrl(' ') | Key::ShiftSpace) {
+        // Ctrl+Space or Shift+Space toggles Chinese / English mode
+        if matches!(key, Key::Ctrl(' ') | Key::ShiftSpace) {
             if self.enabled {
                 self.enabled = false;
                 if self.is_composing() {
@@ -1306,7 +1306,7 @@ pub mod tests {
 
     fn builtin_dict_queries_words_abbr_sentence_and_userdb() {
         let mut ime = PinyinIme::new_builtin(UserDb::new(64));
-        // F2 must pass through to terminal; CapsLock / Ctrl+Space / Shift+Space toggle IME
+        // F2 must pass through to terminal; Ctrl+Space / Shift+Space toggle IME
         assert_eq!(ime.handle_key(Key::F(2)), ImeAction::PassThrough);
         assert!(!ime.is_enabled());
 
@@ -1314,7 +1314,7 @@ pub mod tests {
         assert!(ime.is_enabled());
         assert_eq!(ime.handle_key(Key::ShiftSpace), ImeAction::Consumed);
         assert!(!ime.is_enabled());
-        assert_eq!(ime.handle_key(Key::CapsLock), ImeAction::Consumed);
+        assert_eq!(ime.handle_key(Key::Ctrl(' ')), ImeAction::Consumed);
         assert!(ime.is_enabled());
 
         // Full pinyin: "zhongwen" -> "中文"

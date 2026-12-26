@@ -1456,7 +1456,7 @@ pub mod tests {
         }
 
         let mut ime = PinyinIme::new_builtin(UserDb::new(32));
-        assert_eq!(ime.handle_key(Key::CapsLock), ImeAction::Consumed);
+        assert_eq!(ime.handle_key(Key::ShiftSpace), ImeAction::Consumed);
         for c in "zhongwen".chars() {
             assert_eq!(ime.handle_key(Key::Char(c)), ImeAction::Consumed);
         }

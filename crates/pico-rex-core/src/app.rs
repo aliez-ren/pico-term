@@ -1689,7 +1689,7 @@ impl<D: DictSource> PicoRexApp<D> {
             _ => return true,
         };
 
-        // 1. Drain keyboard events (F1: picker; F2..F10, Break: switch pane; CapsLock: IME;
+        // 1. Drain keyboard events (F1: picker; F2..F10, Break: switch pane; Ctrl+Space: IME;
         //    PageUp: scrollback)
         let mut typed = String::new();
         while let Some(key) = hal.poll_key().await {
@@ -1761,7 +1761,7 @@ impl<D: DictSource> PicoRexApp<D> {
                             sb.to_oldest = !sb.complete && !sb.stalled;
                             self.need_full_redraw = true;
                         }
-                        Key::End | Key::Esc | Key::Char('q' | 'G') => {
+                        Key::End | Key::Esc | Key::Char('q' | 'Q' | 'G') => {
                             *scrollback = None;
                             self.need_full_redraw = true;
                         }

@@ -731,7 +731,7 @@ const KEYS: &[(&str, &str)] = &[
     ("F2-F10", "Switch to that pane"),
     ("Shift+Esc", "To the pane with news, or the one before"),
     ("Shift+↑", "Scroll back; Esc returns"),
-    ("CapsLock", "Chinese input, also Ctrl+Space"),
+    ("Ctrl+Space", "Chinese input, also Shift+Space"),
     ("", "For the program in it"),
     ("Alt+F1-F10", "F1 to F10"),
     ("Ctrl+Tab", "Shift+Tab"),
@@ -749,7 +749,7 @@ impl HelpPage {
     pub fn handle_key(&mut self, key: Key, visible: usize) -> Option<bool> {
         let last = KEYS.len().saturating_sub(visible);
         let to = match key {
-            Key::Esc | Key::F(1) | Key::Enter | Key::Char('?' | 'q') => return Some(true),
+            Key::Esc | Key::F(1) | Key::Enter | Key::Char('?' | 'q' | 'Q') => return Some(true),
             Key::Up => self.top.saturating_sub(1),
             Key::Down => self.top + 1,
             Key::PageUp | Key::Home => 0,

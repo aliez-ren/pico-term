@@ -100,8 +100,6 @@ python3 -m http.server -d dist 8000
 
 `dist/` is static files, for any web server and any folder on it. The emulator runs in a Web Worker, and so does the server that the firmware connects to: `web/demo-server.js` speaks the Rex protocol for the shells of a small Linux (`web/linux/`) on the PC emulator [v86](https://github.com/copy/v86). Nothing leaves the browser, and that Linux has no network.
 
-`.github/workflows/pages.yml` puts the page on GitHub Pages on each push to `main`, after *Settings → Pages → Source* is set to *GitHub Actions*.
-
 ### 2b. Full Rime `rime-ice` Dictionary on 32 GB TF Card (Optional)
 
 The firmware embeds a 967 KiB built-in dictionary (~31k words, works with no TF card). To unlock the complete 888,253-word `rime-ice` dictionary + persistent user frequency learning on PicoCalc:

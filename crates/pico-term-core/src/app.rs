@@ -2842,7 +2842,7 @@ pub mod tests {
         assert_eq!(hal.saved.screen_light, light);
         hal.keys.push_back(Key::Esc);
         assert!(block_on(app.step(&mut hal)));
-        assert_eq!(hal.saved.screen_light, light + 10);
+        assert_eq!(hal.saved.screen_light, light + 4);
     }
 
     /// Steps until nothing is left to read, as long as no key is pressed.

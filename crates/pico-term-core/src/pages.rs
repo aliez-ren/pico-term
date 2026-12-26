@@ -102,21 +102,21 @@ impl SettingsPage {
             return if moved { SettingsAction::Redraw } else { SettingsAction::None };
         }
         // From one end, `Enter` goes on at the other.
-        let step = |value: u8| match key {
-            Key::Left => value.saturating_sub(5),
+        let step = |value: u8, by: u8| match key {
+            Key::Left => value.saturating_sub(by),
             Key::Enter if value >= 100 => 0,
-            _ => (value + 5).min(100),
+            _ => (value + by).min(100),
         };
         match (key, self.selection.at) {
             (Key::Esc | Key::F(1), _) => SettingsAction::Back,
             (Key::Enter | Key::Left | Key::Right, Self::THEME) => SettingsAction::Theme,
             (Key::Enter | Key::Left | Key::Right, Self::FONT) => SettingsAction::Font,
             (Key::Enter | Key::Left | Key::Right, Self::SCREEN_LIGHT) => {
-                self.cfg.screen_light = step(self.cfg.screen_light);
+                self.cfg.screen_light = step(self.cfg.screen_light, 2);
                 SettingsAction::Changed
             }
             (Key::Enter | Key::Left | Key::Right, Self::KEY_LIGHT) => {
-                self.cfg.key_light = step(self.cfg.key_light);
+                self.cfg.key_light = step(self.cfg.key_light, 10);
                 SettingsAction::Changed
             }
             (Key::Enter | Key::Left | Key::Right, Self::SOUND) => {
@@ -1041,16 +1041,19 @@ pub mod tests {
     fn settings_stay_in_range() {
         let mut page = SettingsPage::new(PicoConfig::default(), Vec::new());
         page.selection.at = SettingsPage::SCREEN_LIGHT;
-        for _ in 0..20 {
+        for _ in 0..50 {
             assert_eq!(page.handle_key(Key::Left), SettingsAction::Changed);
         }
         assert_eq!(page.cfg.screen_light, 0);
-        for _ in 0..20 {
+        for _ in 0..50 {
             page.handle_key(Key::Right);
         }
         assert_eq!(page.cfg.screen_light, 100);
         page.handle_key(Key::Enter);
         assert_eq!(page.cfg.screen_light, 0);
+        page.selection.at = SettingsPage::KEY_LIGHT;
+        page.handle_key(Key::Right);
+        assert_eq!(page.cfg.key_light, PicoConfig::default().key_light + 10);
         // Each thing to select has its row.
         for (at, label) in [(0, "Theme"), (4, "Sound"), (5, "Wi-Fi"), (7, "Tailscale"), (8, "Keys"), (9, "Update")] {
             page.selection.at = at;

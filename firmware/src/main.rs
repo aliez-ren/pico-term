@@ -785,11 +785,12 @@ fn init_ime_and_app(
         })
         .unwrap_or_else(|| UserDb::new(256));
 
-    // Upper PSRAM (4 MB..6 MB): 4 KiB page cache (512 slots -> 2 MB cache, -2 KiB SRAM tags)
+    // Upper PSRAM (4 MB..8 MB): 4 KiB page cache (1024 slots, 2 KiB of SRAM for their tags).
+    // With half the slots, familiar words need about twice as many TF card reads.
     let ime = if let Some(sd_src) =
         sd_storage.and_then(|sd| SdRimeSource::new(Rc::clone(sd)))
     {
-        let cached = PsramCachedDict::new(sd_src, psram.clone(), 4 * 1024 * 1024, 512);
+        let cached = PsramCachedDict::new(sd_src, psram.clone(), 4 * 1024 * 1024, 1024);
         if let Some(dict) = PrdbDict::open(FirmwareDictSource::SdCached(cached)) {
             PinyinIme::new(dict, userdb, "SD")
         } else {

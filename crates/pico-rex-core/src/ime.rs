@@ -62,22 +62,26 @@ impl DictSource for SliceDictSource {
     }
 }
 
-/// Direct-mapped 4 KiB page cache over a `PsramStore` (upper 4 MB of PicoCalc's
+/// Two-way set-associative 4 KiB page cache over a `PsramStore` (upper 4 MB of PicoCalc's
 /// 8 MB PIO PSRAM) accelerating random lookups into a large TF-card `RIME.BIN`.
 pub struct PsramCachedDict<B, P> {
     backing: B,
     psram: P,
     base_addr: usize,
-    tags: Vec<u32>,
+    /// File page held by each slot. A page goes to one of two neighbouring slots, and the first
+    /// one's [`NEWER_WAY`] bit tells which was used last. With one slot per page, a word whose
+    /// lookup needs two pages of the same slot would read the card every time.
+    tags: Vec<u16>,
     page_buf: Box<[u8; 4096]>,
 }
 
-const INVALID_PAGE_TAG: u32 = u32::MAX;
+const NEWER_WAY: u16 = 1 << 15;
+const INVALID_PAGE_TAG: u16 = NEWER_WAY - 1;
 const CACHE_PAGE_SIZE: usize = 4096;
 
 impl<B: DictSource, P: PsramStore> PsramCachedDict<B, P> {
     pub fn new(backing: B, psram: P, base_addr: usize, num_pages: usize) -> Self {
-        let slots = num_pages.max(1);
+        let slots = (num_pages & !1).max(2);
         Self {
             backing,
             psram,
@@ -109,20 +113,25 @@ impl<B: DictSource, P: PsramStore> DictSource for PsramCachedDict<B, P> {
         if end > total_len {
             return false;
         }
-        if self.psram.capacity() < self.base_addr + self.tags.len() * CACHE_PAGE_SIZE {
+        if self.psram.capacity() < self.base_addr + self.tags.len() * CACHE_PAGE_SIZE
+            || total_len > INVALID_PAGE_TAG as usize * CACHE_PAGE_SIZE
+        {
             return self.backing.read_at(offset, out);
         }
 
         let mut pos = offset;
         let mut written = 0usize;
         while written < out.len() {
-            let page_idx = (pos / CACHE_PAGE_SIZE) as u32;
+            let page_idx = (pos / CACHE_PAGE_SIZE) as u16;
             let in_page = pos % CACHE_PAGE_SIZE;
             let chunk = (CACHE_PAGE_SIZE - in_page).min(out.len() - written);
-            let slot = (page_idx as usize) % self.tags.len();
+            let first = (page_idx as usize) % (self.tags.len() / 2) * 2;
+            let hit = (0..2).find(|way| self.tags[first + way] & !NEWER_WAY == page_idx);
+            let way = hit.unwrap_or((self.tags[first] & NEWER_WAY == 0) as usize);
+            let slot = first + way;
             let psram_page_addr = self.base_addr + slot * CACHE_PAGE_SIZE;
 
-            if self.tags[slot] != page_idx {
+            if hit.is_none() {
                 let page_off = (page_idx as usize) * CACHE_PAGE_SIZE;
                 let avail = (total_len - page_off).min(CACHE_PAGE_SIZE);
                 if !self.backing.read_at(page_off, &mut self.page_buf[..avail]) {
@@ -134,6 +143,7 @@ impl<B: DictSource, P: PsramStore> DictSource for PsramCachedDict<B, P> {
                 self.psram.write(psram_page_addr, &self.page_buf[..]);
                 self.tags[slot] = page_idx;
             }
+            self.tags[first] = self.tags[first] & !NEWER_WAY | (way as u16 * NEWER_WAY);
 
             self.psram.read(
                 psram_page_addr + in_page,
@@ -312,6 +322,10 @@ impl<S: DictSource> PrdbDict<S> {
         let (b_start, b_end) = Self::bucket_for_exact(key)?;
         let (mut lo, mut hi) = self.read_dir_range(dir_off, b_start, b_end)?;
         hi = hi.min(count);
+        if key.len() <= 2 {
+            // The bucket holds the keys that start with `key`, so `key` itself comes first.
+            hi = hi.min(lo + 1);
+        }
         let mut kbuf = [0u8; 32];
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
@@ -398,7 +412,10 @@ impl<S: DictSource> PrdbDict<S> {
         hi = hi.min(self.hdr.full_count);
         let range_end = hi;
 
-        // Lower bound for `pbytes`
+        // Lower bound for `pbytes`: the start of the bucket if that is all it selects.
+        if pbytes.len() <= 2 {
+            hi = lo;
+        }
         let mut kbuf = [0u8; 32];
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
@@ -1309,17 +1326,83 @@ mod tests {
         assert!(reloaded.lookup("woshizhongguoren").iter().any(|e| e.word == "我是中国人"));
     }
 
+    /// Counts reads from the backing store (the TF card).
+    struct CountingSource(SliceDictSource, usize);
+    impl DictSource for CountingSource {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+        fn read_at(&mut self, offset: usize, out: &mut [u8]) -> bool {
+            self.1 += 1;
+            self.0.read_at(offset, out)
+        }
+    }
+
+    fn cached_dict(pages: usize) -> PrdbDict<PsramCachedDict<CountingSource, MockPsram>> {
+        let backing = CountingSource(SliceDictSource(BUILTIN_DICT_BYTES), 0);
+        let psram = MockPsram::new(8 * 1024 * 1024);
+        PrdbDict::open(PsramCachedDict::new(backing, psram, 4 * 1024 * 1024, pages)).unwrap()
+    }
+
     #[test]
     fn psram_cached_dict_matches_slice_dict() {
-        let psram = MockPsram::new(8 * 1024 * 1024);
-        let cached = PsramCachedDict::new(
-            SliceDictSource(BUILTIN_DICT_BYTES),
-            psram,
-            4 * 1024 * 1024,
-            1024,
+        let mut plain = PrdbDict::open(SliceDictSource(BUILTIN_DICT_BYTES)).unwrap();
+        // The dictionary has ~240 pages: small caches keep evicting them.
+        for pages in [2, 6, 64, 1024] {
+            let mut cached = cached_dict(pages);
+            for word in ["n", "ni", "nihao", "zhongg", "w", "wo", "women", "sh", "shurufa", "nihao"] {
+                assert_eq!(cached.lookup_full(word, 48), plain.lookup_full(word, 48), "{word}");
+                assert_eq!(cached.lookup_abbr(word, 12), plain.lookup_abbr(word, 12), "{word}");
+                assert_eq!(cached.lookup_prefix(word, 8, 3), plain.lookup_prefix(word, 8, 3), "{word}");
+            }
+        }
+    }
+
+    #[test]
+    fn two_pages_of_the_same_slot_stay_cached_together() {
+        let backing = CountingSource(SliceDictSource(BUILTIN_DICT_BYTES), 0);
+        let mut cache = PsramCachedDict::new(backing, MockPsram::new(64 * 1024), 0, 8);
+        let mut read = |page: usize| {
+            let before = cache.backing.1;
+            let mut out = [0u8; 16];
+            assert!(cache.read_at(page * CACHE_PAGE_SIZE + 100, &mut out));
+            assert_eq!(out, BUILTIN_DICT_BYTES[page * CACHE_PAGE_SIZE + 100..][..16]);
+            cache.backing.1 > before
+        };
+        // Pages 1, 5 and 9 share a slot pair. The one used longest ago makes room.
+        let loads = [1, 5, 1, 5, 1, 9, 1, 9, 5, 9, 1].map(|page| read(page));
+        assert_eq!(
+            loads,
+            [true, true, false, false, false, true, false, false, true, false, true]
         );
-        let mut dict = PrdbDict::open(cached).expect("open cached PRDB");
-        let hits = dict.lookup_full("nihao", 5);
-        assert!(hits.iter().any(|(w, _)| w == "你好"), "got {hits:?}");
+    }
+
+    #[test]
+    fn exact_lookup_finds_every_key() {
+        let mut dict = PrdbDict::open(SliceDictSource(BUILTIN_DICT_BYTES)).unwrap();
+        for (index_off, dir_off, count) in [
+            (dict.hdr.full_index_off, dict.hdr.full_dir_off, dict.hdr.full_count),
+            (dict.hdr.abbr_index_off, dict.hdr.abbr_dir_off, dict.hdr.abbr_count),
+        ] {
+            for i in 0..count {
+                let rec = dict.read_record(index_off, i).unwrap();
+                let mut key = [0u8; 32];
+                let len = dict.read_key_bytes(rec, &mut key).unwrap();
+                let found = dict.lookup_exact_table(index_off, dir_off, count, &key[..len]);
+                assert_eq!(found.map(|r| r.blob_off), Some(rec.blob_off), "{i}");
+            }
+        }
+        // Prefixes of one or two letters skip the search, longer ones do not.
+        for prefix in ["n", "ni", "nih", "zh", "zho"] {
+            let hits = dict.lookup_prefix(prefix, usize::MAX, 1);
+            let mut keys = 0;
+            for i in 0..dict.hdr.full_count {
+                let rec = dict.read_record(dict.hdr.full_index_off, i).unwrap();
+                let mut key = [0u8; 32];
+                let len = dict.read_key_bytes(rec, &mut key).unwrap();
+                keys += (len > prefix.len() && key[..len].starts_with(prefix.as_bytes())) as usize;
+            }
+            assert_eq!(hits.len(), keys, "{prefix}");
+        }
     }
 }

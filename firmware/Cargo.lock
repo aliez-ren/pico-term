@@ -1815,6 +1815,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "miniz_oxide",
+ "pico-term-image",
  "pico-term-vt",
  "qrcodegen-no-heap",
  "serde",
@@ -1854,6 +1855,13 @@ dependencies = [
  "sunset-async",
  "tailfeather",
  "tailfeather-reactor",
+]
+
+[[package]]
+name = "pico-term-image"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide",
 ]
 
 [[package]]

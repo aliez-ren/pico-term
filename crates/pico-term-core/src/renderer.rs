@@ -7,8 +7,10 @@ use pico_term_vt::{CursorShape, Rgb, Terminal, VtError, char_width, grapheme_wid
 
 use crate::config::ThemeMode;
 use crate::font::{FontSize, Glyph, MAX_LINE_H, glyph, ui_glyph};
+use crate::images::{Images, is_image_cell};
 use crate::ime::ImeBarView;
 use crate::prediction::Prediction;
+use crate::psram::PsramStore;
 use crate::splash;
 use crate::tailscale::Qr;
 use crate::ui::{Bar, Field, Hint, Row, Tone, View, fit, scroll_to, view_rows};
@@ -489,7 +491,8 @@ impl StripRenderer {
         }
     }
 
-    /// Renders the terminal rows that changed since the last call (or all).
+    /// Renders the terminal rows that changed since the last call (or all), with its images, whose
+    /// pixels are in the PSRAM.
     ///
     /// Returns how many rows it drew.
     pub fn draw_terminal<D: DisplaySink>(
@@ -497,6 +500,7 @@ impl StripRenderer {
         sink: &mut D,
         term: &Terminal,
         prediction: &Prediction,
+        mut images: Option<(&Images, &mut dyn PsramStore)>,
         full_redraw: bool,
     ) -> Result<usize, VtError> {
         let screen = term.screen();
@@ -520,6 +524,8 @@ impl StripRenderer {
         let max_rows = rows.min(screen_rows);
 
         let mut row_cells = [RowCell::BLANK; MAX_ROW_CELLS];
+        let mut image_cells = ['\0'; MAX_ROW_CELLS];
+        let revision = images.as_ref().map_or(0, |(images, _)| images.revision());
         let mut drawn = 0;
 
         for y in 0..max_rows {
@@ -537,7 +543,7 @@ impl StripRenderer {
                     (seed ^ u64::from(ch)).wrapping_mul(0x100_0000_01B3)
                 })
             });
-            let hash = screen.row_hash(y, seed)?;
+            let hash = screen.row_hash(y, seed ^ revision << 34)?;
             if !full_redraw && self.row_hashes[y as usize] == hash {
                 continue;
             }
@@ -547,6 +553,7 @@ impl StripRenderer {
             let mut cells = screen.row(y)?;
             let mut n_cells = 0usize;
             let mut x: u16 = 0;
+            let mut has_images = false;
 
             while let Some(mut cell) = cells.next_cell() {
                 if x >= max_cols {
@@ -565,6 +572,14 @@ impl StripRenderer {
                 let is_cursor = cursor.visible
                     && cursor.y == y
                     && (cursor.x == x || (wide && cursor.x == x + 1));
+                if is_image_cell(cell.ch) {
+                    // The cursor stays in sight.
+                    if !is_cursor && let Some(image) = image_cells.get_mut(usize::from(x)) {
+                        *image = cell.ch;
+                        has_images = true;
+                    }
+                    cell.ch = ' ';
+                }
 
                 if n_cells < MAX_ROW_CELLS {
                     row_cells[n_cells] = RowCell {
@@ -586,6 +601,14 @@ impl StripRenderer {
 
             self.fill_strip(default_bg_565);
             self.render_row(&row_cells[..n_cells], default_bg, cursor.shape, cursor_color);
+            if has_images && let Some((images, psram)) = &mut images {
+                let mut x = 0;
+                while x < image_cells.len() {
+                    let left = x * self.font.cell_w();
+                    x += images.draw(*psram, &image_cells[x..], &mut self.buf, left, self.font);
+                }
+                image_cells.fill('\0');
+            }
             self.push_row(sink, y.into());
         }
 
@@ -1433,7 +1456,7 @@ pub mod tests {
         term.vt_write(b"\x1b[?25l");
         term.vt_write(output.as_bytes());
         let mut sink = CaptureSink::new();
-        renderer(font).draw_terminal(&mut sink, &term, &Prediction::default(), true).unwrap();
+        renderer(font).draw_terminal(&mut sink, &term, &Prediction::default(), None, true).unwrap();
         (sink.row0, term.default_colors().1.to_rgb565())
     }
 

@@ -17,6 +17,7 @@ use serde_json::Value;
 use crate::backend;
 use crate::config::{PicoConfig, RexServerProfile, ThemeMode, WifiAp};
 use crate::font::FontSize;
+use crate::images::Images;
 use crate::ime::{DictSource, ImeAction, PinyinIme};
 use crate::key::Key;
 use crate::pages::{
@@ -69,6 +70,7 @@ pub trait PlatformHal {
 
     fn display_mut(&mut self) -> &mut Self::Display;
     fn psram_mut(&mut self) -> &mut Self::Psram;
+    fn display_and_psram(&mut self) -> (&mut Self::Display, &mut Self::Psram);
 
     /// Ordered list of all managed / saved Rex servers and their live connection states.
     fn servers(&self) -> Vec<HalServerInfo>;
@@ -260,8 +262,9 @@ impl AppConfig {
 }
 
 /// Layout of PicoCalc's 8 MiB PSRAM:
-/// - `0x000000 .. 0x200000` (2 MiB): one oversized snapshot PAGE record while a pane opens; for
-///   herdr-core, the upper half takes turns with the area for `PsramScrollback`
+/// - `0x000000 .. 0x200000` (2 MiB): one oversized snapshot PAGE record while a pane opens. Then,
+///   the lower half has the pixels of images; for herdr-core, the upper half takes turns with the
+///   area for `PsramScrollback`
 /// - `0x200000 .. 0x300000` (1 MiB): live terminal output that arrives while an RPC is pending
 /// - `0x300000 .. 0x400000` (1 MiB): `PsramScrollback` (992 KiB server history text + 32 KiB line index)
 /// - `0x400000 .. 0x800000` (4 MiB): `PsramCachedDict` (TF-card Rime dictionary cache)
@@ -276,8 +279,12 @@ const TOAST_US: u64 = 4_000_000;
 const NOTICE_US: u64 = 8_000_000;
 /// How often [`Preview`] is read again.
 const PREVIEW_PAUSE_US: u64 = 1_000_000;
+/// How long images stay before the first time, unless a key is pressed.
+const PREVIEW_IMAGES_PAUSE_US: u64 = 5_000_000;
 /// Time for the program to answer what was typed.
 const PREVIEW_ECHO_US: u64 = 50_000;
+/// The least time between two snapshots that images need.
+const RESYNC_PAUSE_US: u64 = 5_000_000;
 /// The list is read again only when no key was pressed for this long, as that takes a while, and
 /// not more often than that.
 const REFRESH_IDLE_US: u64 = 400_000;
@@ -509,6 +516,10 @@ pub struct PicoTermApp<D: DictSource> {
     cfg: AppConfig,
     need_full_redraw: bool,
     prediction: Prediction,
+    /// Of the open pane.
+    images: Images,
+    /// No new snapshot for the sake of an image before this time.
+    next_resync_us: u64,
     /// New output is not drawn before this time ([`PlatformHal::now_us`]).
     next_live_draw_us: u64,
     ime_bar_dirty: bool,
@@ -541,6 +552,8 @@ impl<D: DictSource> PicoTermApp<D> {
             cfg,
             need_full_redraw: true,
             prediction: Prediction::default(),
+            images: Images::new(),
+            next_resync_us: 0,
             next_live_draw_us: 0,
             ime_bar_dirty: false,
             last_battery: None,
@@ -593,6 +606,7 @@ impl<D: DictSource> PicoTermApp<D> {
         if matches!(self.mode, AppMode::Terminal { .. }) {
             self.mode = AppMode::Picker;
         }
+        self.images.clear(self.renderer.font());
     }
 
     fn apply_config(&mut self, cfg: &PicoConfig) {
@@ -1758,7 +1772,9 @@ impl<D: DictSource> PicoTermApp<D> {
         {
             let term = preview.screen.as_ref().unwrap_or(term);
             // The next frame tells if this fails.
-            let _ = self.renderer.draw_terminal(hal.display_mut(), term, &self.prediction, false);
+            let (display, psram) = hal.display_and_psram();
+            let images = Some((&self.images, psram as &mut dyn PsramStore));
+            let _ = self.renderer.draw_terminal(display, term, &self.prediction, images, false);
         }
         if backend::write_input(hal, pane, &core::mem::take(typed)).await.is_err() {
             self.leave_pane(hal, pane.clone(), Some("Lost the connection")).await;
@@ -1963,7 +1979,7 @@ impl<D: DictSource> PicoTermApp<D> {
                     {
                         *loading_idle_ticks = 0;
                         if let Some(asm) = assembler.as_mut() {
-                            match asm.push(hal.psram_mut(), &bytes) {
+                            match asm.push(hal.psram_mut(), &mut self.images, &bytes) {
                                 Ok(Some(SnapshotEvent::Ready {
                                     mut terminal,
                                     tail_vt,
@@ -1978,16 +1994,21 @@ impl<D: DictSource> PicoTermApp<D> {
                                         font.cell_w() as u32,
                                         font.line_h() as u32,
                                     );
-                                    if !tail_vt.is_empty() {
-                                        terminal.vt_write(&tail_vt);
-                                    }
+                                    self.images.show_listed(&mut terminal);
+                                    self.images.write(hal.psram_mut(), &mut terminal, &tail_vt);
                                     // Arm BEL callback only after snapshot + tail catch-up so
                                     // opening a pane never replays stale bells.
                                     terminal.enable_bell();
                                     *term = Some(terminal);
                                     *sync_skipped_bytes = total_bytes;
                                     if history_pending {
-                                        preview.next_us = hal.now_us() + PREVIEW_PAUSE_US;
+                                        // It has no images.
+                                        let pause = if self.images.is_shown() {
+                                            PREVIEW_IMAGES_PAUSE_US
+                                        } else {
+                                            PREVIEW_PAUSE_US
+                                        };
+                                        preview.next_us = hal.now_us() + pause;
                                     } else {
                                         *assembler = None;
                                     }
@@ -2002,7 +2023,7 @@ impl<D: DictSource> PicoTermApp<D> {
                                     if let Some(t) = term.as_mut()
                                         && !tail_vt.is_empty()
                                     {
-                                        t.vt_write(&tail_vt);
+                                        self.images.write(hal.psram_mut(), t, &tail_vt);
                                         if t.take_bell() {
                                             bell_rang = true;
                                         }
@@ -2035,7 +2056,7 @@ impl<D: DictSource> PicoTermApp<D> {
                                 }
                             }
                         } else if let Some(t) = term.as_mut() {
-                            t.vt_write(&bytes);
+                            self.images.write(hal.psram_mut(), t, &bytes);
                             if t.take_bell() {
                                 bell_rang = true;
                             }
@@ -2083,6 +2104,12 @@ impl<D: DictSource> PicoTermApp<D> {
             return true;
         }
 
+        // An image that only the server can read. Its snapshot has the pixels.
+        if hal.now_us() >= self.next_resync_us && self.images.take_wants_snapshot() {
+            self.next_resync_us = hal.now_us() + RESYNC_PAUSE_US;
+            lost = true;
+        }
+
         // Start again from a new snapshot, but not before the user is done with the history.
         if lost && !matches!(self.mode, AppMode::Terminal { scrollback: Some(_), .. }) {
             if self.open_stream(hal, pane_clone.clone()).await.is_err() {
@@ -2124,10 +2151,11 @@ impl<D: DictSource> PicoTermApp<D> {
             let full = self.need_full_redraw;
             if full
                 || (draw_start >= self.next_live_draw_us
-                    && (term.take_changed() | self.prediction.take_changed()))
+                    && (term.take_changed() | self.prediction.take_changed() | self.images.take_changed()))
             {
-                let display = hal.display_mut();
-                match self.renderer.draw_terminal(display, term, &self.prediction, full) {
+                let (display, psram) = hal.display_and_psram();
+                let images = Some((&self.images, psram as &mut dyn PsramStore));
+                match self.renderer.draw_terminal(display, term, &self.prediction, images, full) {
                     Ok(rows) => redrew_bar = full || rows > 0,
                     Err(e) => draw_error = Some(format!("Draw: {e:?}")),
                 }
@@ -2158,6 +2186,7 @@ impl<D: DictSource> PicoTermApp<D> {
 #[cfg(feature = "selftest")]
 pub mod tests {
     use super::*;
+    use crate::images::{self, tests::FULL_HD_PNG};
     use crate::agent::Agent;
     use crate::psram::PICOCALC_PSRAM_BYTES;
     use crate::scrollback::{
@@ -2180,6 +2209,7 @@ pub mod tests {
         screen_stays_current_while_history_arrives,
         old_servers_show_the_snapshot_while_history_arrives,
         preview_stays_within_heap_budget,
+        images_stay_until_the_preview,
         heap_stays_within_budget,
         config_pages_let_other_tasks_run,
         settings_are_saved_when_leaving,
@@ -2368,6 +2398,9 @@ pub mod tests {
 
         fn display_mut(&mut self) -> &mut TestDisplay {
             &mut self.display
+        }
+        fn display_and_psram(&mut self) -> (&mut TestDisplay, &mut BoardPsram) {
+            (&mut self.display, &mut self.psram)
         }
         fn psram_mut(&mut self) -> &mut BoardPsram {
             &mut self.psram
@@ -2909,6 +2942,33 @@ pub mod tests {
         assert_eq!(hal.typed, "xx");
     }
 
+    fn images_stay_until_the_preview(board: &Board) {
+        let mut app = test_app();
+        let mut hal = test_hal(blob(board, ["$ "]));
+        let has_preview = |app: &TestApp| {
+            matches!(&app.mode, AppMode::Terminal { preview: Preview { screen: Some(_), .. }, .. })
+        };
+        let rest = open_without_history(&mut app, &mut hal, images::tests::SNAPSHOT);
+        // It would show the text alone.
+        wait_us(&mut app, &mut hal, 2 * PREVIEW_PAUSE_US);
+        assert!(app.images.is_shown() && !has_preview(&app));
+        hal.keys.push_back(Key::Char('x'));
+        wait_us(&mut app, &mut hal, PREVIEW_ECHO_US + 50_000);
+        assert!(has_preview(&app));
+        assert!(!app.images.has_pixels());
+        for chunk in rest.chunks(2048) {
+            hal.output.push_back(chunk.to_vec());
+        }
+        wait_us(&mut app, &mut hal, 200_000);
+        assert!(matches!(&app.mode, AppMode::Terminal { assembler: None, .. }) && !has_preview(&app));
+        assert!(app.images.has_pixels());
+        assert_eq!(row_text(&app, 1), "line 0");
+        let shown = hal.display.pixels.clone();
+        app.need_full_redraw = true;
+        assert!(block_on(app.step(&mut hal)));
+        assert!(shown == hal.display.pixels, "the display is out of date");
+    }
+
     fn preview_stays_within_heap_budget(board: &Board) {
         let word = |i: usize| format!("\x1b[38;5;{};48;5;{}mwo", i % 256, i % 251);
         let line = |y: usize| {
@@ -2974,6 +3034,9 @@ pub mod tests {
         feed(&mut app, b"\x1b[?1049l");
         (0..60).for_each(|y| feed(&mut app, line(y).as_bytes()));
         let live = used();
+        images::tests::send("a=T,f=100,c=80,r=23", FULL_HD_PNG, |bytes| feed(&mut app, bytes));
+        let image = used();
+        assert!(app.images.has_pixels());
         let mut sb = block_on(open_history(&mut hal, &app)).unwrap().unwrap();
         while !sb.complete {
             block_on(backend::load_older_scrollback(&mut hal, &test_pane(), &mut sb)).unwrap();
@@ -2982,7 +3045,7 @@ pub mod tests {
 
         assert!(
             peak <= PANE_HEAP_BUDGET,
-            "{PANE_HEAP_BUDGET} bytes of heap allowed: {opened} opening a pane, {live} with output, {peak} with scrollback"
+            "{PANE_HEAP_BUDGET} bytes of heap allowed: {opened} opening a pane, {live} with output, {image} with an image, {peak} with scrollback"
         );
     }
 
@@ -3316,8 +3379,13 @@ pub mod tests {
         while !hal.output.is_empty() {
             assert!(block_on(app.step(&mut hal)));
         }
-        let peak = (board.heap_use)().1 - start;
         assert!(row_text(&app, 0).starts_with("word123word123"));
+        images::tests::send("a=T,f=100,c=80,r=23", FULL_HD_PNG, |bytes| {
+            hal.output.push_back(bytes.to_vec());
+            assert!(block_on(app.step(&mut hal)));
+        });
+        assert!(app.images.has_pixels());
+        let peak = (board.heap_use)().1 - start;
         assert!(peak <= PANE_HEAP_BUDGET, "{PANE_HEAP_BUDGET} bytes of heap allowed: {peak}");
     }
 }

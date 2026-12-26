@@ -1,0 +1,14 @@
+[package]
+name = "pico-term-image"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "no_std decoder that makes RGB565 pixels of images while they arrive"
+
+# Its own crate, because Cargo.toml of the firmware can only make whole crates fast instead of small.
+
+[dependencies]
+miniz_oxide = { version = "0.9", default-features = false }
+
+[lints]
+workspace = true

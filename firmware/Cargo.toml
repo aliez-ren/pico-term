@@ -118,3 +118,5 @@ crypto_box = { opt-level = 3 }
 # Drawing the screen.
 pico-term-core = { opt-level = 2 }
 pico-term-vt = { opt-level = 2 }
+# Unpacking images.
+pico-term-image = { opt-level = 3 }

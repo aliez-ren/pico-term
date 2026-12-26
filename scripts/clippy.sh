@@ -25,7 +25,7 @@ cargo clippy --quiet -p picocalc-chassis --all-targets -- -D warnings
 # Without the tests and with them: some code is only for one of the two.
 for tests in "" selftest; do
   echo "Clippy: firmware${tests:+, $tests} ..."
-  cargo clippy --quiet -p pico-term-vt -p pico-term-core --target "$TARGET" \
+  cargo clippy --quiet -p pico-term-vt -p pico-term-core -p pico-term-image --target "$TARGET" \
     ${tests:+--features "pico-term-core/$tests"} -- -D warnings
   (
     cd firmware

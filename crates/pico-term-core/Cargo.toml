@@ -12,6 +12,7 @@ selftest = ["pico-term-vt/selftest"]
 [dependencies]
 pico-term-vt = { path = "../pico-term-vt" }
 qrcodegen-no-heap = "1.8"
+pico-term-image = { path = "../pico-term-image" }
 base64 = { version = "0.22", default-features = false, features = ["alloc"] }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }

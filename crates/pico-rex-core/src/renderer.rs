@@ -1106,6 +1106,27 @@ impl RowCell {
     };
 }
 
+/// Adds blank cells from `col` up to `to_col` or the end of the row.
+fn push_blanks(
+    cells: &mut [RowCell; MAX_ROW_CELLS],
+    n_cells: &mut usize,
+    col: &mut usize,
+    to_col: usize,
+    fg: Rgb,
+    bg: Rgb,
+) {
+    while *col < to_col.min(TERM_COLS as usize) && *n_cells < MAX_ROW_CELLS {
+        cells[*n_cells] = RowCell {
+            col: *col as u16,
+            fg,
+            bg,
+            ..RowCell::BLANK
+        };
+        *n_cells += 1;
+        *col += 1;
+    }
+}
+
 /// Active ANSI SGR style tracked while rendering `format: "vt"` scrollback lines.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct AnsiStyle {
@@ -1374,10 +1395,19 @@ impl StripRenderer {
                         while j < bytes.len() && !(0x40..=0x7E).contains(&bytes[j]) {
                             j += 1;
                         }
-                        if j < bytes.len() && bytes[j] == b'm' {
-                            if let Ok(params) = core::str::from_utf8(&bytes[start..j]) {
+                        let params = core::str::from_utf8(&bytes[start..j]).unwrap_or("");
+                        match bytes.get(j) {
+                            Some(b'm') => {
                                 apply_sgr_params(style, params, is_light_rgb(default_bg));
                             }
+                            // The server moves the cursor over cells that were never written
+                            // instead of sending spaces. They have no style.
+                            Some(b'C') => {
+                                let n = params.parse::<usize>().unwrap_or(1).max(1);
+                                let to = col.saturating_add(n);
+                                push_blanks(&mut row_cells, &mut n_cells, &mut col, to, default_fg, default_bg);
+                            }
+                            _ => {}
                         }
                         i = (j + 1).min(bytes.len());
                         continue;
@@ -1412,22 +1442,8 @@ impl StripRenderer {
 
             if ch == '\t' {
                 let next_col = (col + 8) & !7;
-                while col < next_col && col < TERM_COLS as usize && n_cells < MAX_ROW_CELLS {
-                    row_cells[n_cells] = RowCell {
-                        col: col as u16,
-                        ch: ' ',
-                        fg: default_fg,
-                        bg: style.bg.unwrap_or(default_bg),
-                        bold: false,
-                        faint: false,
-                        underline: false,
-                        invisible: false,
-                        wide: false,
-                        is_cursor: false,
-                    };
-                    n_cells += 1;
-                    col += 1;
-                }
+                let bg = style.bg.unwrap_or(default_bg);
+                push_blanks(&mut row_cells, &mut n_cells, &mut col, next_col, default_fg, bg);
                 continue;
             }
             if (ch as u32) < 0x20
@@ -1857,6 +1873,7 @@ pub mod tests {
         no_black_gap_after_narrow_text_in_colored_bar,
         ime_status_bar_reuses_bottom_strip_only,
         scrollback_renders_ansi_truecolor_and_256_colors,
+        scrollback_shows_cursor_moves_as_blank_cells,
         right_aligned_segment_pulls_into_blank_gap_without_clipping,
         powerline_pill_has_no_black_gap_before_right_separator,
         theme_mode_switches_picker_and_status_bar_palette,
@@ -1940,6 +1957,27 @@ pub mod tests {
         renderer.draw_scrollback(&mut sink, &[], &lines, 0, 1, default_fg, default_bg);
         let expected = Rgb { r: 240, g: 114, b: 54 }.to_rgb565();
         assert_eq!(sink.row0[0], expected);
+    }
+
+    fn scrollback_shows_cursor_moves_as_blank_cells() {
+        fn draw(line: &str) -> alloc::vec::Vec<u16> {
+            let mut sink = CaptureSink {
+                row0: [0u16; SCREEN_W * LINE_H],
+            };
+            let lines = [alloc::string::String::from(line)];
+            StripRenderer::new().draw_scrollback(&mut sink, &[], &lines, 0, 1, Rgb::WHITE, Rgb::BLACK);
+            sink.row0.to_vec()
+        }
+        for (moves, spaces) in [
+            ("\x1b[6Cfn\x1b[1Crun(\x1b[C&self)", "      fn run( &self)"),
+            // Skipped cells do not take the current background.
+            ("\x1b[44ma\x1b[3Cb", "\x1b[44ma\x1b[0m   \x1b[44mb"),
+            // A move past the end of the row.
+            ("ab\x1b[999Cc", "ab"),
+        ] {
+            assert!(draw(moves) == draw(spaces), "{moves:?} looks different from {spaces:?}");
+        }
+        assert!(draw("\x1b[6Cfn") != draw("fn"));
     }
 
     fn right_aligned_segment_pulls_into_blank_gap_without_clipping() {

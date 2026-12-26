@@ -324,7 +324,8 @@ impl PicoCalcDisplay {
         }
     }
 
-    /// Waits until everything is on the screen, and turns Core 1 off. Nothing can be drawn after.
+    /// Waits until everything is on the screen, and resets Core 1, which then waits in the boot ROM.
+    /// Nothing can be drawn after.
     // `&mut self`: only who has the display may stop it.
     #[allow(clippy::unused_self)]
     pub fn stop(&mut self) {
@@ -336,6 +337,9 @@ impl PicoCalcDisplay {
         unsafe {
             write_volatile(PSM_FRCE_OFF, read_volatile(PSM_FRCE_OFF) | PROC1);
             while read_volatile(PSM_FRCE_OFF) & PROC1 == 0 {}
+            // This outlives a restart by the watchdog, and the boot ROM of the RP2350 A2 hangs if it
+            // is not 0 then (erratum RP2350-E19).
+            write_volatile(PSM_FRCE_OFF, read_volatile(PSM_FRCE_OFF) & !PROC1);
         }
     }
 

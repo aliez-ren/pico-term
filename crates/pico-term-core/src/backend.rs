@@ -8,6 +8,7 @@ use pico_term_vt::{Rgb, Terminal};
 use crate::app::PlatformHal;
 use crate::config::{ServerKind, ThemeMode};
 use crate::font::FontSize;
+use crate::herdr::FirstPaint;
 use crate::protocol::{MachineNode, New, PaneEntry, SessionNode, TerminalSetThemeArgs};
 use crate::scrollback::PsramScrollback;
 use crate::{herdr, rex, spaces};
@@ -122,16 +123,20 @@ pub(crate) async fn release_pane<H: PlatformHal>(hal: &mut H, pane: &PaneEntry) 
 }
 
 /// Opens the pane's output. Returns the terminal to write it to, or `None` if it starts with a
-/// snapshot to make one from.
+/// snapshot to make one from. `history` is how many lines from before the screen the terminal should
+/// get, if it keeps them.
 pub(crate) async fn open_stream<H: PlatformHal>(
     hal: &mut H,
     pane: &PaneEntry,
     theme: ThemeMode,
     font: FontSize,
-) -> Result<Option<Terminal>, ()> {
+    history: usize,
+) -> Result<Option<(Terminal, FirstPaint)>, ()> {
     match ServerKind::of_server_id(&pane.server_id) {
         ServerKind::Rex => rex::open_stream(hal, pane).await.map(|()| None),
-        ServerKind::HerdrCore => herdr::open_stream(hal, pane, theme, font).await.map(Some),
+        ServerKind::HerdrCore => {
+            herdr::open_stream(hal, pane, theme, font, history).await.map(Some)
+        }
     }
 }
 
@@ -224,24 +229,22 @@ pub(crate) async fn open_scrollback<H: PlatformHal>(
     pane: &PaneEntry,
     default_colors: (Rgb, Rgb),
     font: FontSize,
-    on_alternate_screen: bool,
 ) -> Result<Option<PsramScrollback>, ()> {
     match ServerKind::of_server_id(&pane.server_id) {
         ServerKind::Rex => rex::open_scrollback(hal, pane, default_colors, font).await,
-        ServerKind::HerdrCore => {
-            herdr::open_scrollback(hal, pane, default_colors, font, on_alternate_screen).await
-        }
+        // The terminal keeps it.
+        ServerKind::HerdrCore => Ok(None),
     }
 }
 
-/// Fetches older history. Returns whether `sb` changed.
+/// Fetches older history.
 pub(crate) async fn load_older_scrollback<H: PlatformHal>(
     hal: &mut H,
     pane: &PaneEntry,
     sb: &mut PsramScrollback,
-) -> Result<bool, ()> {
+) -> Result<(), ()> {
     match ServerKind::of_server_id(&pane.server_id) {
-        ServerKind::Rex => rex::load_older_scrollback(hal, pane, sb).await.map(|()| true),
-        ServerKind::HerdrCore => herdr::load_older_scrollback(hal, pane, sb).await,
+        ServerKind::Rex => rex::load_older_scrollback(hal, pane, sb).await,
+        ServerKind::HerdrCore => Err(()),
     }
 }

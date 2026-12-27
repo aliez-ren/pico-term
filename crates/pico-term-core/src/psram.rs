@@ -4,26 +4,36 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 pub const PICOCALC_PSRAM_BYTES: usize = 8 * 1024 * 1024;
 
-/// Byte-addressable external block store (PIO QSPI PSRAM on PicoCalc).
-pub trait PsramStore {
-    fn capacity(&self) -> usize;
-    fn read(&mut self, addr: usize, dst: &mut [u8]) -> bool;
-    fn write(&mut self, addr: usize, src: &[u8]) -> bool;
-}
+const KIB: usize = 1024;
+/// Layout of the PSRAM: live output that arrives while an RPC is pending, for the
+/// [`crate::app::PlatformHal`]'s queue.
+pub const LIVE_DATA_PSRAM_AREA: Range<usize> = 0..1024 * KIB;
+/// The screen of the terminal that is not visible.
+pub const PARKED_PSRAM_AREA: Range<usize> = 1024 * KIB..1280 * KIB;
+/// The snapshot of a Rex pane's screen while the pane opens.
+pub const SNAPSHOT_PSRAM_AREA: Range<usize> = 1280 * KIB..3072 * KIB;
+/// The history of a Rex pane, as text: see [`crate::scrollback::PsramScrollback`].
+pub const SCROLLBACK_PSRAM_AREA: Range<usize> = 3072 * KIB..4096 * KIB;
+/// What scrolled out of a herdr-core pane, which needs neither of the two before.
+pub const HISTORY_PSRAM_AREA: Range<usize> = SNAPSHOT_PSRAM_AREA.start..SCROLLBACK_PSRAM_AREA.end;
+// The other 4 MiB are for `crate::ime::PsramCachedDict`, the Rime dictionary from the SD card.
+
+pub use pico_term_vt::PsramStore;
 
 /// Byte queue in a range of PSRAM.
 pub struct PsramQueue {
-    area: core::ops::Range<usize>,
+    area: Range<usize>,
     head: usize,
     len: usize,
 }
 
 impl PsramQueue {
     #[must_use]
-    pub fn new(area: core::ops::Range<usize>) -> Self {
+    pub fn new(area: Range<usize>) -> Self {
         Self {
             area,
             head: 0,

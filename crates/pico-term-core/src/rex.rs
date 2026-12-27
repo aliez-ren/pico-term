@@ -292,8 +292,6 @@ pub(crate) async fn read_screen<H: PlatformHal>(
     font: FontSize,
     screen: &mut Option<Terminal>,
 ) -> Result<bool, ()> {
-    // Not left behind half read.
-    let term = screen.take();
     let args = TerminalFormatArgs {
         format: "vt",
         max_bytes: SCREEN_MAX_RESPONSE as u32,
@@ -308,11 +306,9 @@ pub(crate) async fn read_screen<H: PlatformHal>(
     let first: TerminalFormatResponse = serde_json::from_value(resp).map_err(|_| ())?;
     let (id, total) = (first.id, first.total.unwrap_or(0));
 
-    let mut term = match term {
-        Some(term) => term,
-        None => backend::new_terminal(theme, font).ok_or(())?,
-    };
-    term.vt_write(b"\x1bc");
+    // Not left behind half read, and there is no memory for a second one.
+    *screen = None;
+    let mut term = backend::new_terminal(theme, font).ok_or(())?;
     let mut text = first.content;
     let (mut offset, mut line_feeds) = (0, 0);
     loop {

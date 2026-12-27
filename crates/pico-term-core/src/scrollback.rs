@@ -1,18 +1,20 @@
-//! Terminal history kept in PSRAM while the user browses it.
+//! Browsing the history of a terminal.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use pico_term_vt::Rgb;
 
 use crate::font::FontSize;
-use crate::herdr::Growth;
-use crate::psram::PsramStore;
+use crate::psram::{PsramStore, SCROLLBACK_PSRAM_AREA};
 use crate::text;
 
-pub(crate) const SCROLLBACK_PSRAM_BASE: usize = 3 * 1024 * 1024;
-pub(crate) const SCROLLBACK_PSRAM_CAP: usize = 1024 * 1024 - SCROLLBACK_INDEX_BYTES;
+pub(crate) const SCROLLBACK_PSRAM_BASE: usize = SCROLLBACK_PSRAM_AREA.start;
+pub(crate) const SCROLLBACK_PSRAM_CAP: usize = SCROLLBACK_PSRAM_AREA.end
+    - SCROLLBACK_PSRAM_BASE
+    - SCROLLBACK_INDEX_BYTES;
 pub(crate) const SCROLLBACK_MAX_LINES: usize = 4096;
 /// One line index entry: little-endian `u32` text offset + `u32` byte length.
 pub(crate) const SCROLLBACK_INDEX_ENTRY: usize = 8;
@@ -26,6 +28,99 @@ pub(crate) const SCROLLBACK_MAX_RESPONSE: usize = 12 * 1024;
 pub(crate) const SCROLLBACK_CONTEXT_LINES: usize = 4;
 /// Older lines are fetched in the background while fewer than this many pages remain above the view.
 const SCROLLBACK_LOOKAHEAD_PAGES: usize = 4;
+
+/// What the user moves the view by.
+#[derive(Clone, Copy)]
+pub(crate) enum Scroll {
+    Up(usize),
+    Down(usize),
+    ToOldest,
+}
+
+/// Returns the topmost line after `Scroll::Down(by)`, or `None` if that is back at the live screen,
+/// which starts at line `live`.
+fn scroll_down(top: usize, by: usize, live: usize) -> Option<usize> {
+    let stays = if by == 1 { top < live } else { top + by < live };
+    stays.then_some(top + by)
+}
+
+/// The history that the user browses.
+pub(crate) enum Scrollback {
+    /// Of a Rex pane, whose terminal has none.
+    Text(PsramScrollback),
+    /// That of the terminal.
+    Lines(LineView),
+}
+
+/// The part of a terminal's history that is on our screen (see
+/// [`Terminal::lines`](pico_term_vt::Terminal::lines)).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum LineView {
+    /// It starts with this line.
+    Line(u32),
+    /// It starts this many lines before the end, or with the oldest line.
+    FromEnd(u32),
+}
+
+impl LineView {
+    pub(crate) const OLDEST: Self = Self::FromEnd(u32::MAX);
+    /// Stands for the lines while they arrive. No terminal has that many.
+    const UNKNOWN: Range<u32> = 0..u32::MAX / 2;
+
+    /// The view above the live screen.
+    pub(crate) fn above_live(font: FontSize) -> Self {
+        Self::FromEnd(u32::from(font.rows()) + font.page_step() as u32)
+    }
+
+    /// Stays at the same line from now on, although output follows.
+    pub(crate) fn settle(&mut self, lines: &Range<u32>, font: FontSize) {
+        if *self != Self::OLDEST {
+            *self = Self::Line(self.top(lines, font));
+        }
+    }
+
+    pub(crate) fn top(self, lines: &Range<u32>, font: FontSize) -> u32 {
+        let live = lines.end.saturating_sub(font.rows().into()).max(lines.start);
+        match self {
+            Self::Line(line) => line,
+            Self::FromEnd(count) => lines.end.saturating_sub(count),
+        }
+        .clamp(lines.start, live)
+    }
+
+    /// `lines` is `None` while they arrive. Returns whether the user goes on browsing.
+    pub(crate) fn scroll(&mut self, scroll: Scroll, lines: Option<Range<u32>>, font: FontSize) -> bool {
+        let is_known = lines.is_some();
+        let lines = lines.unwrap_or(Self::UNKNOWN);
+        let top = self.top(&lines, font);
+        let top = match scroll {
+            Scroll::Up(by) => top.saturating_sub(by as u32).max(lines.start),
+            Scroll::Down(by) => {
+                let live = lines.end.saturating_sub(font.rows().into());
+                match scroll_down(top as usize, by, live as usize) {
+                    Some(top) => top as u32,
+                    None => return false,
+                }
+            }
+            Scroll::ToOldest => {
+                *self = Self::OLDEST;
+                return true;
+            }
+        };
+        *self = if is_known { Self::Line(top) } else { Self::FromEnd(lines.end - top) };
+        true
+    }
+}
+
+/// `L1-39/200` for lines 1 to 39, `-39/200+` if there are older ones than these 200: line numbers
+/// count from the oldest one.
+pub(crate) fn position_label(shown: Range<usize>, count: usize, complete: bool) -> String {
+    if complete {
+        format!("L{}-{}/{count}", shown.start + 1, shown.end)
+    } else {
+        format!("-{}/{count}+", count - shown.end)
+    }
+}
 
 /// Scrollback text fetched on demand, newest part first: `PageUp` shows a screen after a few KiB
 /// however long the history is, and older text follows as the user scrolls towards it. Both the
@@ -55,8 +150,6 @@ pub struct PsramScrollback {
     pub(crate) stalled: bool,
     /// Home was pressed: keep loading, then show the oldest line.
     pub(crate) to_oldest: bool,
-    /// How to get older text from a server that cannot continue where it stopped.
-    pub(crate) growth: Option<Growth>,
     /// Topmost visible line index (`0 ..= max_top`).
     pub top_line: usize,
     /// Default `(fg, bg)` of the live terminal.
@@ -87,7 +180,6 @@ impl PsramScrollback {
             complete: false,
             stalled: false,
             to_oldest: false,
-            growth: None,
             top_line: 0,
             default_colors,
             joins_characters: false,
@@ -179,6 +271,23 @@ impl PsramScrollback {
         self.line_count.saturating_sub(self.font.rows().into())
     }
 
+    /// Returns whether the user goes on browsing.
+    pub(crate) fn scroll(&mut self, scroll: Scroll) -> bool {
+        self.to_oldest = false;
+        match scroll {
+            Scroll::Up(by) => self.top_line = self.top_line.saturating_sub(by),
+            Scroll::Down(by) => match scroll_down(self.top_line, by, self.max_top_line()) {
+                Some(top) => self.top_line = top,
+                None => return false,
+            },
+            Scroll::ToOldest => {
+                self.top_line = 0;
+                self.to_oldest = !self.complete && !self.stalled;
+            }
+        }
+        true
+    }
+
     /// Whether older text should be fetched now.
     pub(crate) fn wants_older(&self) -> bool {
         !self.complete
@@ -199,18 +308,13 @@ impl PsramScrollback {
 
     pub(crate) fn position_label(&self) -> String {
         let last = (self.top_line + usize::from(self.font.rows())).min(self.line_count);
-        if self.complete {
-            format!("L{}-{}/{}", self.top_line + 1, last, self.line_count)
-        } else if self.to_oldest && self.growth.is_some() {
-            text::HISTORY_LOADING.into()
-        } else if self.to_oldest {
+        if self.to_oldest && !self.complete {
             // Loading ends when either the line index or the text area is full.
             let loaded = (self.total - self.loaded_from) * 100 / (self.total - self.window_start);
             let lines = self.line_count * 100 / SCROLLBACK_MAX_LINES;
             text::history_loading(loaded.max(lines))
         } else {
-            // Line numbers count from the oldest line, which is not known yet.
-            format!("-{}/{}+", self.line_count - last, self.line_count)
+            position_label(self.top_line..last, self.line_count, self.complete)
         }
     }
 

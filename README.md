@@ -143,7 +143,7 @@ Later versions can come over Wi-Fi: see *Update* below. The first one with *Upda
   - This only reads the app's own document, and labels the terminals that it starts with `herdr.space` and `herdr.tab`. Without the app, sessions are made of these labels alone.
   - `No session` has the terminals that the app does not show, such as those that agents started for themselves.
   - When another client gives the open terminal its own size, the screen here is garbled until you press a key, which takes the size back.
-  - `Home` goes back up to 4096 lines, fewer if they take more than 992 KiB.
+  - `PageUp` has the last 150 lines at once. For older ones, and for `Home`, the pane is read again from the server, with up to 4096 lines, or as many as fit into 2.75 MiB: about 3600 with 80 columns, fewer if they have many colors.
 - **Tailscale (`S`, then *Tailscale*)**: Turn it on and scan the QR code with a phone to add the PicoCalc to your network. `Enter` on a device fills in a new server with its address; servers at `100.64.0.0/10` are reached through Tailscale, all others as before.
   - The PicoCalc only makes connections. It asks for the list of devices when it starts, when you refresh, and when a server does not answer; in between, Tailscale shows it as offline.
   - After a start, the first connection takes about 12 seconds longer than on the local network.

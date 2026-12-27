@@ -7,7 +7,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use alloc::format;
 
-use pico_term_vt::{Rgb, Terminal};
+use pico_term_vt::Terminal;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::{Value, json};
@@ -15,17 +15,13 @@ use serde_json::{Value, json};
 use crate::agent::program_name;
 use crate::backend;
 use crate::font::FontSize;
-use crate::app::{HistoryPoll, PlatformHal};
+use crate::app::PlatformHal;
 use crate::config::ThemeMode;
 use crate::protocol::{
     BlockNode, MachineNode, New, PaneEntry, ProgramStatus, RexNotification, ServerConnState, SessionNode,
     StatusChange, TerminalBlockMeta, TerminalSetThemeArgs, collect_ordered_panes, format_pane_display_title, status_summary,
 };
-use crate::psram::PsramStore;
-use crate::scrollback::{
-    PsramScrollback, SCROLLBACK_INDEX_BYTES, SCROLLBACK_MAX_LINES,
-    SCROLLBACK_PSRAM_BASE, SCROLLBACK_PSRAM_CAP,
-};
+use crate::psram::{HISTORY_PSRAM_AREA, PsramStore};
 use crate::spaces::{self, Document, Labels};
 use crate::text;
 
@@ -296,44 +292,6 @@ pub fn parse_event(server_id: &str, line: &[u8]) -> Event {
     }
     event
 }
-
-/// Reduces the first paint of a stream to text for [`PsramScrollback`], and finds its end.
-#[derive(Default)]
-pub struct HistoryFilter {
-    last: u8,
-    matched: usize,
-}
-
-impl HistoryFilter {
-    /// The paint ends by saying whether the program wants key events like those of Windows.
-    const END: &'static [u8] = b"\x1b[?9001";
-
-    /// Returns the text in `bytes`, and whether the paint ends there.
-    pub fn push(&mut self, bytes: &[u8]) -> (Vec<u8>, bool) {
-        let mut text = Vec::with_capacity(bytes.len());
-        for &byte in bytes {
-            // Line feeds in a row scroll the history off the screen. Empty lines end in CR LF.
-            if byte != b'\n' || self.last != b'\n' {
-                text.push(byte);
-            }
-            self.last = byte;
-            if byte != Self::END[self.matched] {
-                self.matched = 0;
-            }
-            if byte == Self::END[self.matched] {
-                self.matched += 1;
-                if self.matched == Self::END.len() {
-                    self.matched = 0;
-                    return (text, true);
-                }
-            }
-        }
-        (text, false)
-    }
-}
-
-/// The screen starts with this where the history ends.
-const SCREEN_START: &[u8] = b"\x1b[H\x1b[2J";
 
 async fn call<H: PlatformHal, T: for<'de> Deserialize<'de>>(
     hal: &mut H,
@@ -624,15 +582,19 @@ pub(crate) async fn close_session<H: PlatformHal>(
     if panes.iter().any(is_left) { Err(()) } else { Ok(()) }
 }
 
-/// Attaches to a terminal, which takes our size. Returns the terminal to write the stream to: it
-/// starts with what paints the screen.
+/// Attaches to a terminal, which takes our size. Returns the terminal to write the stream to, which
+/// starts with [`FirstPaint`]. That has up to `history` lines from before the screen.
 pub(crate) async fn open_stream<H: PlatformHal>(
     hal: &mut H,
     pane: &PaneEntry,
     theme: ThemeMode,
     font: FontSize,
-) -> Result<Terminal, ()> {
-    let term = backend::new_terminal(theme, font).ok_or(())?;
+    history: usize,
+) -> Result<(Terminal, FirstPaint), ()> {
+    let mut term = backend::new_terminal(theme, font).ok_or(())?;
+    if hal.psram_mut().capacity() >= HISTORY_PSRAM_AREA.end {
+        term.keep_history(HISTORY_PSRAM_AREA).map_err(|_| ())?;
+    }
     let params = json!({
         "terminal": pane.block_id,
         "cols": font.cols(),
@@ -640,158 +602,83 @@ pub(crate) async fn open_stream<H: PlatformHal>(
         "display": display(theme, font),
         // Asks for in-band size reports to come from the core, as we send none.
         "size_control": true,
+        "history": history,
     });
     hal.open_data_stream(&pane.server_id, &params.to_string()).await?;
-    Ok(term)
+    let give_up_us = hal.now_us() + FirstPaint::GIVE_UP_US;
+    Ok((term, FirstPaint { history, matched: Some(0), give_up_us, has_oldest: false }))
 }
 
-/// Lines of history to ask for first, enough to show and scroll a little, and then.
-const FIRST_LINES: usize = 150;
-const MORE_LINES: usize = 1000;
-
-/// Older history can only be had together with all that is newer, so it replaces what is shown.
-pub(crate) struct Growth {
+/// What paints the terminal's history and then its screen, when a stream opens.
+pub(crate) struct FirstPaint {
     /// Lines of history asked for.
-    lines: usize,
-    /// Lines being fetched now, if any.
-    fetching: Option<usize>,
+    history: usize,
+    /// How much of [`Self::END`] was just there. `None` after the end.
+    matched: Option<usize>,
+    /// When not to wait for more any longer.
+    give_up_us: u64,
+    /// There is no older history than what it had.
+    has_oldest: bool,
 }
 
-/// History being fetched must not touch what is shown, so this area is used in turns. The other
-/// use of it is for snapshots, which herdr-core does not send.
-const SECOND_PSRAM_BASE: usize = 1024 * 1024;
+impl FirstPaint {
+    /// Lines of history to ask for first: enough to scroll a little, and soon there. Older history
+    /// can only be had together with all that is newer, by opening the stream again.
+    pub(crate) const FIRST_LINES: usize = 150;
+    const MORE_LINES: usize = 1000;
+    const MOST_LINES: usize = 4096;
 
-async fn start_history<H: PlatformHal>(
-    hal: &mut H,
-    pane: &PaneEntry,
-    font: FontSize,
-    lines: usize,
-    base: usize,
-) -> Result<(), ()> {
-    // Only another stream has the history in color.
-    let params = json!({
-        "terminal": pane.block_id,
-        "cols": font.cols(),
-        "rows": font.rows(),
-        "observe": true,
-        "history": lines,
-    });
-    let area = base..base + SCROLLBACK_PSRAM_CAP;
-    hal.start_history(&pane.server_id, &params.to_string(), area).await
-}
+    /// It ends by saying whether the program wants key events like those of Windows.
+    const END: &'static [u8] = b"\x1b[?9001";
+    const GIVE_UP_US: u64 = 10_000_000;
 
-/// Indexes the text of a first paint with up to `lines` of history. Returns `None` if there is
-/// no history.
-fn index_history<P: PsramStore>(
-    psram: &mut P,
-    base: usize,
-    len: usize,
-    lines: usize,
-    default_colors: (Rgb, Rgb),
-    font: FontSize,
-) -> Option<PsramScrollback> {
-    let mut sb = PsramScrollback::new(base, len, None, default_colors, font);
-    sb.index_loaded(psram, 0, true);
-    let mut start = [0; SCREEN_START.len()];
-    let history = (0..sb.line_count).rev().find(|&line| {
-        let (offset, len) = sb.line(psram, line);
-        len >= start.len() && psram.read(base + offset, &mut start) && start == SCREEN_START
-    })?;
-    sb.complete = history < lines || sb.line_count == SCROLLBACK_MAX_LINES;
-    sb.growth = Some(Growth {
-        lines,
-        fetching: None,
-    });
-    Some(sb)
-}
-
-/// Returns `Ok(None)` if there is no history, or a full-screen program that has its own.
-pub(crate) async fn open_scrollback<H: PlatformHal>(
-    hal: &mut H,
-    pane: &PaneEntry,
-    default_colors: (Rgb, Rgb),
-    font: FontSize,
-    on_alternate_screen: bool,
-) -> Result<Option<PsramScrollback>, ()> {
-    if on_alternate_screen {
-        return Ok(None);
+    pub(crate) fn is_arriving(&self) -> bool {
+        self.matched.is_some()
     }
-    if hal.psram_mut().capacity()
-        < SCROLLBACK_PSRAM_BASE + SCROLLBACK_PSRAM_CAP + SCROLLBACK_INDEX_BYTES
-    {
-        return Err(());
-    }
-    start_history(hal, pane, font, FIRST_LINES, SCROLLBACK_PSRAM_BASE).await?;
-    let deadline = hal.now_us() + 10_000_000;
-    let len = loop {
-        match hal.poll_history(true).await {
-            HistoryPoll::Done(len) => break len,
-            HistoryPoll::Failed => return Err(()),
-            HistoryPoll::Pending if hal.now_us() >= deadline => return Err(()),
-            HistoryPoll::Pending => {}
-        }
-    };
-    let psram = hal.psram_mut();
-    let sb = index_history(psram, SCROLLBACK_PSRAM_BASE, len, FIRST_LINES, default_colors, font);
-    Ok(sb.filter(|sb| sb.line_count > usize::from(font.rows())).map(|mut sb| {
-        sb.top_line = sb.max_top_line().saturating_sub(font.page_step());
-        sb
-    }))
-}
 
-/// Fetches more history while the user goes on browsing. Returns whether `sb` changed.
-pub(crate) async fn load_older_scrollback<H: PlatformHal>(
-    hal: &mut H,
-    pane: &PaneEntry,
-    sb: &mut PsramScrollback,
-) -> Result<bool, ()> {
-    let base = if sb.base_addr == SCROLLBACK_PSRAM_BASE {
-        SECOND_PSRAM_BASE
-    } else {
-        SCROLLBACK_PSRAM_BASE
-    };
-    let to_oldest = sb.to_oldest;
-    let growth = sb.growth.as_mut().ok_or(())?;
-    let Some(lines) = growth.fetching else {
-        let lines = if to_oldest || growth.lines >= MORE_LINES {
-            SCROLLBACK_MAX_LINES
-        } else {
-            MORE_LINES
+    /// Follows the output after `term` took it, or that there was none. Returns whether the paint
+    /// just ended.
+    pub(crate) fn ends_with(&mut self, output: &[u8], term: &Terminal, now_us: u64) -> bool {
+        let Some(matched) = &mut self.matched else {
+            return false;
         };
-        start_history(hal, pane, sb.font, lines, base).await?;
-        growth.fetching = Some(lines);
-        return Ok(false);
-    };
-    let len = match hal.poll_history(false).await {
-        HistoryPoll::Pending => return Ok(false),
-        HistoryPoll::Failed => return Err(()),
-        HistoryPoll::Done(len) => len,
-    };
-    let psram = hal.psram_mut();
-    let mut longer = index_history(psram, base, len, lines, sb.default_colors, sb.font).ok_or(())?;
-    longer.top_line = same_place(psram, sb, &longer);
-    longer.to_oldest = to_oldest;
-    longer.joins_characters = sb.joins_characters;
-    *sb = longer;
-    Ok(true)
-}
+        let ended = output.iter().any(|&byte| {
+            if byte != Self::END[*matched] {
+                *matched = 0;
+            }
+            *matched += usize::from(byte == Self::END[*matched]);
+            *matched == Self::END.len()
+        });
+        if !output.is_empty() {
+            self.give_up_us = now_us + Self::GIVE_UP_US;
+        }
+        if !ended && now_us < self.give_up_us {
+            return false;
+        }
+        self.matched = None;
+        let lines = term.lines().len() - usize::from(term.screen().dims().1);
+        self.has_oldest = self.history >= Self::MOST_LINES
+            || !term.on_alternate_screen() && lines < self.history;
+        true
+    }
 
-/// The line of `new` that shows what `old` shows at its top. It is as far from the end, unless
-/// output arrived between the two.
-fn same_place<P: PsramStore>(
-    psram: &mut P,
-    old: &PsramScrollback,
-    new: &PsramScrollback,
-) -> usize {
-    const COMPARED_LINES: usize = 6;
-    const MAX_NEW_OUTPUT: usize = 500;
-    let from_end = old.line_count - old.top_line;
-    let expected = new.line_count.saturating_sub(from_end).min(new.max_top_line());
-    let shown = old.read_line_range(psram, old.top_line, old.top_line + COMPARED_LINES);
-    (expected.saturating_sub(MAX_NEW_OUTPUT)..=expected)
-        .rev()
-        .find(|&top| new.read_line_range(psram, top, top + COMPARED_LINES) == shown)
-        .unwrap_or(expected)
+    /// How much of the history `term` has, if there is as much as was asked for.
+    pub(crate) fn percent(&self, term: &Terminal) -> usize {
+        (term.lines().end as usize * 100 / self.history).min(100)
+    }
+
+    pub(crate) fn has_oldest(&self) -> bool {
+        self.has_oldest
+    }
+
+    /// Lines to ask for if that was not enough.
+    pub(crate) fn more_lines(&self, to_oldest: bool) -> usize {
+        if to_oldest || self.history >= Self::MORE_LINES {
+            Self::MOST_LINES
+        } else {
+            Self::MORE_LINES
+        }
+    }
 }
 
 /// Runs on the board. See `scripts/test.sh`.
@@ -806,7 +693,7 @@ pub mod tests {
         messages_too_long_to_keep_are_skipped,
         responses_say_which_stream_they_opened,
         events_tell_what_changed,
-        history_filter_drops_what_scrolls_the_history_away,
+        the_first_paint_ends_wherever_the_output_is_cut,
     ];
 
     fn hello_is_told_from_other_lines() {
@@ -933,20 +820,21 @@ pub mod tests {
         assert_eq!(parse_event("srv", missed).refresh, Refresh::Now);
     }
 
-    fn history_filter_drops_what_scrolls_the_history_away() {
-        let paint = b"\x18\x1b[?47l\x1b[H\x1b[2Jold\r\n\r\nolder\x1b[0m\r\n\n\n\n\x1b[H\x1b[2Jnew\x1b[?90\x1b[?9001l\rlive\n\n";
-        let want = b"\x18\x1b[?47l\x1b[H\x1b[2Jold\r\n\r\nolder\x1b[0m\r\n\x1b[H\x1b[2Jnew\x1b[?90\x1b[?9001";
+    fn the_first_paint_ends_wherever_the_output_is_cut() {
+        let paint = b"\x18\x1b[H\x1b[2Jold\x1b[?90\x1b\x1b[?9001l";
+        let end = paint.len() - 1;
+        let term = Terminal::new(80, 39).unwrap();
         for piece in 1..=paint.len() {
-            let mut filter = HistoryFilter::default();
-            let mut text = Vec::new();
-            for piece in paint.chunks(piece) {
-                let (more, ended) = filter.push(piece);
-                text.extend(more);
-                if ended {
-                    break;
-                }
+            let mut first = FirstPaint { history: 150, matched: Some(0), give_up_us: 5, has_oldest: false };
+            for (i, part) in paint.chunks(piece).enumerate() {
+                let from = i * piece;
+                let ends = (from..from + piece).contains(&(end - 1));
+                assert_eq!(first.ends_with(part, &term, 0), ends, "{from} in pieces of {piece}");
             }
-            assert!(text == want, "pieces of {piece}");
+            assert!(!first.is_arriving() && first.has_oldest());
         }
+        let mut first = FirstPaint { history: 150, matched: Some(0), give_up_us: 5, has_oldest: false };
+        assert!(!first.ends_with(b"", &term, 4));
+        assert!(first.ends_with(b"", &term, 5));
     }
 }

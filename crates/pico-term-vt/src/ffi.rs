@@ -149,6 +149,7 @@ pub const GHOSTTY_TERMINAL_DATA_ROWS: GhosttyTerminalData = 2;
 pub const GHOSTTY_TERMINAL_DATA_CURSOR_X: GhosttyTerminalData = 3;
 pub const GHOSTTY_TERMINAL_DATA_CURSOR_Y: GhosttyTerminalData = 4;
 pub const GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE: GhosttyTerminalData = 7;
+pub const GHOSTTY_TERMINAL_DATA_TOTAL_ROWS: GhosttyTerminalData = 14;
 pub const GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS: GhosttyTerminalData = 15;
 pub const GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN: GhosttyTerminalData = 6;
 pub const GHOSTTY_TERMINAL_DATA_COLOR_FOREGROUND: GhosttyTerminalData = 18;
@@ -175,6 +176,8 @@ pub const GHOSTTY_MODE_GRAPHEME_CLUSTER: u16 = 2027;
 // Grid references
 pub type GhosttyPointTag = c_int;
 pub const GHOSTTY_POINT_TAG_VIEWPORT: GhosttyPointTag = 1;
+/// All rows that the terminal still has.
+pub const GHOSTTY_POINT_TAG_SCREEN: GhosttyPointTag = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -202,6 +205,20 @@ pub struct GhosttyGridRef {
     pub x: u16,
     pub y: u16,
 }
+
+/// Takes pages of a terminal. From patches/libghostty-vt/0008-pages-outside-of-sram.patch.
+#[repr(C)]
+pub struct GhosttyPageStore {
+    pub userdata: *mut c_void,
+    pub write: unsafe extern "C" fn(*mut c_void, c_int, usize, *const u8, usize) -> bool,
+    pub read: unsafe extern "C" fn(*mut c_void, c_int, usize, *mut u8, usize) -> bool,
+    pub retire: Option<GhosttyPageRetireFn>,
+    pub clear: Option<unsafe extern "C" fn(*mut c_void, usize)>,
+}
+
+/// Gets the node of a page, its memory, and how many rows it has.
+pub type GhosttyPageRetireFn =
+    unsafe extern "C" fn(*mut c_void, *const u8, usize, *const u8, usize, usize);
 
 pub type GhosttyCell = u64;
 
@@ -264,6 +281,11 @@ unsafe extern "C" {
         cell_width_px: u32,
         cell_height_px: u32,
     ) -> GhosttyResult;
+    /// From patches/libghostty-vt/0008-pages-outside-of-sram.patch.
+    pub fn ghostty_terminal_set_page_store(
+        terminal: GhosttyTerminal,
+        store: *const GhosttyPageStore,
+    );
     pub fn ghostty_terminal_vt_write(terminal: GhosttyTerminal, data: *const u8, len: usize);
     pub fn ghostty_terminal_get(
         terminal: GhosttyTerminal,
@@ -282,6 +304,8 @@ unsafe extern "C" {
         grid_ref: *const GhosttyGridRef,
         out_cells: *mut GhosttyCellsView,
     ) -> GhosttyResult;
+    /// From patches/libghostty-vt/0008-pages-outside-of-sram.patch.
+    pub fn ghostty_page_attach(node: *mut c_void, memory: *mut u8);
     pub fn ghostty_grid_ref_style(
         grid_ref: *const GhosttyGridRef,
         out_style: *mut GhosttyStyle,
@@ -318,6 +342,11 @@ unsafe extern "C" {
         option: GhosttySnapshotDecoderOption,
         value: *const c_void,
     ) -> GhosttyResult;
+    /// From patches/libghostty-vt/0008-pages-outside-of-sram.patch.
+    pub fn ghostty_snapshot_decoder_set_page_store(
+        decoder: GhosttySnapshotDecoder,
+        store: *const GhosttyPageStore,
+    );
     pub fn ghostty_snapshot_decoder_ready(
         decoder: GhosttySnapshotDecoder,
         terminal: *mut GhosttyTerminal,

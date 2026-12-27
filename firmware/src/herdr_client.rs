@@ -5,22 +5,22 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use embassy_futures::select::{Either4, select3, select4};
+use embassy_futures::select::{Either4, select, select4};
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use embedded_io_async::{Read, Write};
 use serde_json::Value;
 
 use pico_term_core::app::DataPoll;
 use pico_term_core::herdr::{
-    CLOSE, CREDIT, DATA, FrameDecoder, HELLO, HistoryFilter, Incoming, MAX_MESSAGE, Refresh,
-    ResponseHead, encode_frame, encode_request, hello_accepted, parse_event,
+    CLOSE, CREDIT, DATA, FrameDecoder, HELLO, Incoming, MAX_MESSAGE, Refresh, ResponseHead,
+    encode_frame, encode_request, hello_accepted, parse_event,
 };
 use pico_term_core::protocol::{RexNotification, ServerConnState};
 use pico_term_core::i18n::Text;
 use pico_term_core::text;
 
 use crate::server_pool::{
-    HistoryItem, LIVE_CREDIT_STEP, RpcReply, ServerPool, ServerSlot, WorkerCmd, flush_pending_data,
+    LIVE_CREDIT_STEP, RpcReply, ServerPool, ServerSlot, WorkerCmd, flush_pending_data,
     pending_data_can_move,
 };
 use crate::ssh::SshFailReason;
@@ -32,7 +32,6 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Reading stops while the app has yet to take this much terminal output. It always does soon:
 /// during a call, whose response may be behind that output, the app moves it to PSRAM.
 const MAX_PENDING_DATA: usize = 8 * 1024;
-const MAX_PENDING_HISTORY: usize = 2;
 /// Small pieces of output are put together up to this size.
 const CHUNK: usize = 2048;
 
@@ -50,7 +49,6 @@ enum Call {
     Subscribe,
     Rpc,
     OpenData { terminal: String, size: (u16, u16) },
-    OpenHistory { generation: u8 },
 }
 
 struct Live {
@@ -60,13 +58,6 @@ struct Live {
     size: (u16, u16),
     /// Another client gave the terminal its own size, so its output does not fit our screen.
     foreign_size: bool,
-}
-
-struct History {
-    channel: u32,
-    generation: u8,
-    filter: HistoryFilter,
-    consumed: u32,
 }
 
 #[derive(Default)]
@@ -87,10 +78,8 @@ struct Connection<'a, C> {
     last_id: u32,
     call: Option<(u32, Instant, Call)>,
     live: Option<Live>,
-    history: Option<History>,
     events: Events,
     pending_data: VecDeque<DataPoll>,
-    pending_history: VecDeque<HistoryItem>,
 }
 
 /// Runs a connected slot. Returns `Ok(Some(cmd))` if interrupted by a newer `Connect` command,
@@ -117,10 +106,8 @@ pub async fn serve_herdr_slot<C: Read + Write>(
         last_id: 0,
         call: None,
         live: None,
-        history: None,
         events: Events::default(),
         pending_data: VecDeque::new(),
-        pending_history: VecDeque::new(),
     };
     conn.start_call(Call::Subscribe, "events.subscribe", "{}").await?;
     let mut decoder = FrameDecoder::default();
@@ -135,7 +122,7 @@ pub async fn serve_herdr_slot<C: Read + Write>(
     }
 
     loop {
-        conn.pass_on_output();
+        flush_pending_data(slot, &mut conn.pending_data);
         conn.send_live_credit().await?;
         let room = conn.has_room();
         let wake_at = conn.wake_at();
@@ -143,7 +130,6 @@ pub async fn serve_herdr_slot<C: Read + Write>(
             io,
             live,
             pending_data,
-            pending_history,
             ..
         } = &mut conn;
         let read = async {
@@ -152,14 +138,8 @@ pub async fn serve_herdr_slot<C: Read + Write>(
             }
             io.read(&mut buf).await
         };
-        let app_took_something = select3(
+        let app_took_something = select(
             pending_data_can_move(slot, pending_data),
-            async {
-                if pending_history.is_empty() {
-                    core::future::pending::<()>().await;
-                }
-                core::future::poll_fn(|cx| pool.history_ch.poll_ready_to_send(cx)).await;
-            },
             async {
                 if live.is_none() {
                     core::future::pending::<()>().await;
@@ -237,13 +217,6 @@ impl<C: Read + Write> Connection<'_, C> {
                 let size = (number("cols"), number("rows"));
                 self.start_call(Call::OpenData { terminal, size }, "terminal.attach", &request).await
             }
-            WorkerCmd::OpenHistory {
-                request,
-                generation,
-            } => {
-                self.close_history().await?;
-                self.start_call(Call::OpenHistory { generation }, "terminal.attach", &request).await
-            }
             WorkerCmd::Write(input) => match &self.live {
                 Some(live) => {
                     let frame = encode_frame(live.channel, DATA, &input);
@@ -252,7 +225,6 @@ impl<C: Read + Write> Connection<'_, C> {
                 None => Ok(()),
             },
             WorkerCmd::CloseData => {
-                self.close_history().await?;
                 self.close_live().await?;
                 self.slot.close_data_done.signal(());
                 Ok(())
@@ -269,14 +241,6 @@ impl<C: Read + Write> Connection<'_, C> {
         self.pool.live_consumed.set(0);
         match self.live.take() {
             Some(live) => self.send(&encode_frame(live.channel, CLOSE, &[])).await,
-            None => Ok(()),
-        }
-    }
-
-    async fn close_history(&mut self) -> Res<()> {
-        self.pending_history.clear();
-        match self.history.take() {
-            Some(history) => self.send(&encode_frame(history.channel, CLOSE, &[])).await,
             None => Ok(()),
         }
     }
@@ -318,15 +282,6 @@ impl<C: Read + Write> Connection<'_, C> {
                 self.slot.status.borrow_mut().data_open = true;
                 self.slot.open_data_resp.signal(Ok(()));
             }
-            Call::OpenHistory { generation } if head.channel().is_some() => {
-                self.history = head.channel().map(|channel| History {
-                    channel,
-                    generation,
-                    filter: HistoryFilter::default(),
-                    consumed: 0,
-                });
-                self.slot.rpc_resp.signal(Ok(RpcReply::Json(Vec::new())));
-            }
             call => {
                 self.call = Some((0, Instant::now(), call));
                 return self.fail_call();
@@ -339,7 +294,7 @@ impl<C: Read + Write> Connection<'_, C> {
         match self.call.take() {
             Some((.., Call::Subscribe)) => return fail(text::HC_NO_EVENTS),
             Some((.., Call::OpenData { .. })) => self.slot.open_data_resp.signal(Err(())),
-            Some((.., Call::Rpc | Call::OpenHistory { .. })) => self.slot.rpc_resp.signal(Err(())),
+            Some((.., Call::Rpc)) => self.slot.rpc_resp.signal(Err(())),
             None => {}
         }
         Ok(())
@@ -352,19 +307,6 @@ impl<C: Read + Write> Connection<'_, C> {
                     last.extend_from_slice(bytes);
                 }
                 _ => self.pending_data.push_back(DataPoll::Chunk(bytes.to_vec())),
-            }
-        } else if let Some(history) = self.history.as_mut().filter(|h| h.channel == channel) {
-            let generation = history.generation;
-            let (text, ended) = history.filter.push(bytes);
-            self.pending_history.push_back(HistoryItem::Text(generation, text));
-            history.consumed += bytes.len() as u32;
-            if ended {
-                self.history = None;
-                self.pending_history.push_back(HistoryItem::End(generation, true));
-                return self.send(&encode_frame(channel, CLOSE, &[])).await;
-            } else if history.consumed >= LIVE_CREDIT_STEP {
-                let consumed = core::mem::take(&mut history.consumed);
-                return self.send_credit(channel, consumed).await;
             }
         } else if self.events.channel == Some(channel) {
             for part in bytes.split_inclusive(|&byte| byte == b'\n') {
@@ -390,8 +332,6 @@ impl<C: Read + Write> Connection<'_, C> {
         if self.live.take_if(|live| live.channel == channel).is_some() {
             self.pending_data.push_back(DataPoll::Closed);
             self.slot.status.borrow_mut().data_open = false;
-        } else if let Some(history) = self.history.take_if(|h| h.channel == channel) {
-            self.pending_history.push_back(HistoryItem::End(history.generation, false));
         } else if self.events.channel == Some(channel) {
             return fail(text::HC_NO_EVENTS);
         }
@@ -458,18 +398,6 @@ impl<C: Read + Write> Connection<'_, C> {
         Ok(())
     }
 
-    fn pass_on_output(&mut self) {
-        flush_pending_data(self.slot, &mut self.pending_data);
-        while let Some(item) = self.pending_history.pop_front() {
-            if let Err(embassy_sync::channel::TrySendError::Full(item)) =
-                self.pool.history_ch.try_send(item)
-            {
-                self.pending_history.push_front(item);
-                return;
-            }
-        }
-    }
-
     fn has_room(&self) -> bool {
         let pending: usize = self
             .pending_data
@@ -479,7 +407,7 @@ impl<C: Read + Write> Connection<'_, C> {
                 _ => 0,
             })
             .sum();
-        pending < MAX_PENDING_DATA && self.pending_history.len() < MAX_PENDING_HISTORY
+        pending < MAX_PENDING_DATA
     }
 
     async fn send_live_credit(&mut self) -> Res<()> {

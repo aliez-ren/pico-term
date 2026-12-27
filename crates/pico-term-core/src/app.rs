@@ -10,6 +10,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
+use core::ops::Range;
 
 use pico_term_vt::{Rgb, Terminal, VtError, memory_stats};
 use serde_json::Value;
@@ -17,6 +18,7 @@ use serde_json::Value;
 use crate::backend;
 use crate::config::{PicoConfig, RexServerProfile, ThemeMode, WifiAp};
 use crate::font::FontSize;
+use crate::herdr::FirstPaint;
 use crate::i18n::{self, Language, Text};
 use crate::ime::{DictSource, ImeAction, PinyinIme};
 use crate::key::Key;
@@ -30,9 +32,9 @@ use crate::protocol::{
     New, PaneEntry, PickerRow, PickerRowKind, RexNotification, ServerConnState, ServerNode,
     StatusChange, TreePickerState,
 };
-use crate::psram::PsramStore;
-use crate::renderer::{DisplaySink, PartSink, StripRenderer};
-use crate::scrollback::PsramScrollback;
+use crate::psram::{PARKED_PSRAM_AREA, PsramStore, SNAPSHOT_PSRAM_AREA};
+use crate::renderer::{DisplaySink, PartSink, StripRenderer, scroll_thumb};
+use crate::scrollback::{LineView, Scroll, Scrollback, position_label};
 use crate::snapshot_stream::{SnapshotAssembler, SnapshotError, SnapshotEvent};
 use crate::tailscale::{TailscaleAction, TailscalePage, TailscaleRequest, TailscaleView};
 use crate::text;
@@ -45,14 +47,6 @@ pub enum DataPoll {
     /// There was no room for some output, so nothing more comes until the stream is opened again.
     Lost,
     Closed,
-}
-
-/// State of the history that [`PlatformHal::start_history`] asked for.
-pub enum HistoryPoll {
-    Pending,
-    /// This many bytes of text are in PSRAM.
-    Done(usize),
-    Failed,
 }
 
 /// Snapshot of one managed Rex server slot reported by the HAL to `PicoTermApp`.
@@ -157,23 +151,6 @@ pub trait PlatformHal {
         Err(())
     }
 
-    /// Starts to fetch history into `area` of the PSRAM, instead of any that was still coming.
-    /// `request` has the parameters of herdr-core's `terminal.attach`. The text is what
-    /// [`HistoryFilter`](crate::herdr::HistoryFilter) makes of the first paint.
-    async fn start_history(
-        &mut self,
-        _server_id: &str,
-        _request: &str,
-        _area: core::ops::Range<usize>,
-    ) -> Result<(), ()> {
-        Err(())
-    }
-
-    /// Returns whether all the history arrived, after a few milliseconds if `wait` is set.
-    async fn poll_history(&mut self, _wait: bool) -> HistoryPoll {
-        HistoryPoll::Failed
-    }
-
     /// Immediately closes the active `/api/data` stream (WS Close + socket/channel teardown).
     async fn close_data_stream(&mut self);
 
@@ -275,15 +252,6 @@ impl AppConfig {
     }
 }
 
-/// Layout of PicoCalc's 8 MiB PSRAM:
-/// - `0x000000 .. 0x200000` (2 MiB): one oversized snapshot PAGE record while a pane opens; for
-///   herdr-core, the upper half takes turns with the area for `PsramScrollback`
-/// - `0x200000 .. 0x300000` (1 MiB): live terminal output that arrives while an RPC is pending
-/// - `0x300000 .. 0x400000` (1 MiB): `PsramScrollback` (992 KiB server history text + 32 KiB line index)
-/// - `0x400000 .. 0x800000` (4 MiB): `PsramCachedDict` (SD-card Rime dictionary cache)
-const SNAPSHOT_PSRAM_AREA: core::ops::Range<usize> = 0..2 * 1024 * 1024;
-/// Queue area for [`PlatformHal`] implementations (see the layout above).
-pub const LIVE_DATA_PSRAM_AREA: core::ops::Range<usize> = 2 * 1024 * 1024..3 * 1024 * 1024;
 /// Longest pause between two frames of the live screen (usually as long as drawing took).
 const LIVE_DRAW_PAUSE_MAX_US: u64 = 100_000;
 
@@ -337,20 +305,83 @@ enum AppMode {
         pane: PaneEntry,
         assembler: Option<SnapshotAssembler>,
         term: Option<Terminal>,
-        scrollback: Option<PsramScrollback>,
+        /// For a terminal that keeps its history. The stream starts with it.
+        first_paint: Option<FirstPaint>,
+        scrollback: Option<Scrollback>,
         loading_idle_ticks: u16,
         sync_skipped_bytes: usize,
         preview: Preview,
     },
 }
 
-/// What is on the pane's screen while its history is still arriving. Output comes only after that,
-/// so `term` has to stay as it was in the snapshot, and the user would not see what they type.
+/// While the pane's history is still arriving, its output has to wait, and the user would not see
+/// what they type. So what is on its screen is read now and then.
 #[derive(Default)]
 struct Preview {
-    screen: Option<Terminal>,
+    /// Whether `term` shows that instead of the snapshot, which the output needs. There is no
+    /// memory for both.
+    shown: bool,
     /// When to read it again.
     next_us: u64,
+}
+
+/// Decodes the snapshot that [`Preview`] took the place of. `term` is what shows that.
+fn restore_snapshot<H: PlatformHal>(
+    hal: &mut H,
+    asm: &SnapshotAssembler,
+    term: &mut Option<Terminal>,
+    font: FontSize,
+) -> Result<(), SnapshotError> {
+    *term = None;
+    let mut terminal = asm.decode_again(hal.psram_mut())?;
+    fit_to_screen(hal, &mut terminal, font);
+    terminal.enable_bell();
+    *term = Some(terminal);
+    Ok(())
+}
+
+/// The renderer only draws our actual screen dims.
+fn fit_to_screen<H: PlatformHal>(hal: &mut H, term: &mut Terminal, font: FontSize) {
+    let size = (font.cols(), font.rows());
+    let cell = (font.cell_w() as u32, font.line_h() as u32);
+    let _ = term.resize(hal.psram_mut(), PARKED_PSRAM_AREA, size, cell);
+}
+
+/// Draws a part of the terminal's history. Returns which lines, and how many there are.
+async fn draw_lines<H: PlatformHal>(
+    hal: &mut H,
+    renderer: &mut StripRenderer,
+    term: &mut Terminal,
+    view: LineView,
+) -> Result<(Range<usize>, usize), VtError> {
+    let font = renderer.font();
+    let lines = term.lines();
+    let top = view.top(&lines, font);
+    let end = lines.end.min(top + u32::from(font.rows()));
+    let first = (top - lines.start) as usize;
+    let thumb = scroll_thumb(first, lines.len(), font.rows().into());
+    let mut line = top;
+    while line < end {
+        let page = term.load_history(hal.psram_mut(), line)?;
+        let part = line..page.as_ref().map_or(end, |page| page.rows().end.min(end));
+        let row = (line - top) as usize;
+        line = part.end;
+        let (renderer, term, thumb) = (&mut *renderer, &mut *term, &thumb);
+        hal.draw(move |display| renderer.draw_lines(display, term, page.as_ref(), part, row, thumb))
+            .await?;
+    }
+    Ok((first..(end - lines.start) as usize, lines.len()))
+}
+
+/// Why the pane cannot be shown.
+fn snapshot_problem(err: SnapshotError) -> String {
+    let (live, peak) = memory_stats();
+    match err {
+        SnapshotError::TooLarge => text::SCREEN_TOO_LARGE.into(),
+        SnapshotError::InvalidEnvelope => text::SCREEN_DAMAGED.into(),
+        SnapshotError::Vt(VtError::OutOfMemory) => text::out_of_memory(live / 1024, peak / 1024),
+        SnapshotError::Vt(other) => text::cannot_show(&format!("{other:?}")),
+    }
 }
 
 /// What a notice says, and about which pane.
@@ -856,7 +887,7 @@ impl<D: DictSource> PicoTermApp<D> {
         self.draw_opening_bar(hal, &pane);
         backend::claim_pane(hal, &pane, self.theme, self.renderer.font()).await;
         let id = Some((pane.server_id.clone(), pane.block_id.clone()));
-        self.open_stream(hal, pane).await?;
+        self.open_stream(hal, pane, FirstPaint::FIRST_LINES).await?;
         if self.last_pane != id {
             self.previous_pane = core::mem::replace(&mut self.last_pane, id);
         }
@@ -865,11 +896,19 @@ impl<D: DictSource> PicoTermApp<D> {
         Ok(())
     }
 
-    /// Opens the pane's output, which starts with what is on its screen.
-    async fn open_stream<H: PlatformHal>(&mut self, hal: &mut H, pane: PaneEntry) -> Result<(), ()> {
+    /// Opens the pane's output, which starts with what is on its screen. `history` is how many lines
+    /// from before that the terminal should get, if it keeps them.
+    async fn open_stream<H: PlatformHal>(
+        &mut self,
+        hal: &mut H,
+        pane: PaneEntry,
+        history: usize,
+    ) -> Result<(), ()> {
         self.release_terminal_resources();
         self.prediction.reset();
-        let term = backend::open_stream(hal, &pane, self.theme, self.renderer.font()).await?;
+        let font = self.renderer.font();
+        let (term, first_paint) =
+            backend::open_stream(hal, &pane, self.theme, font, history).await?.unzip();
         self.mode = AppMode::Terminal {
             pane,
             assembler: term.is_none().then(|| {
@@ -880,6 +919,7 @@ impl<D: DictSource> PicoTermApp<D> {
                 )
             }),
             term,
+            first_paint,
             scrollback: None,
             loading_idle_ticks: 0,
             sync_skipped_bytes: 0,
@@ -1835,51 +1875,96 @@ impl<D: DictSource> PicoTermApp<D> {
         }
     }
 
-    /// Default `(foreground, background)` of the pane's terminal, and whether it shows the
-    /// alternate screen.
-    fn live_screen(&self) -> ((Rgb, Rgb), bool) {
-        match &self.mode {
-            AppMode::Terminal { term: Some(term), .. } => {
-                (term.default_colors(), term.on_alternate_screen())
+    /// Opens the history above the screen. Returns false if the program should get `PageUp` instead:
+    /// there is no history, or the program has the whole screen and scrolls by itself.
+    async fn open_history<H: PlatformHal>(
+        &mut self,
+        hal: &mut H,
+        pane: &PaneEntry,
+    ) -> Result<bool, ()> {
+        let AppMode::Terminal { term, first_paint, scrollback, .. } = &mut self.mode else {
+            return Ok(false);
+        };
+        let font = self.renderer.font();
+        *scrollback = if let (Some(term), Some(first_paint)) = (&term, first_paint) {
+            let has_history = term.lines().len() > usize::from(font.rows());
+            let can_scroll = !term.on_alternate_screen() && has_history;
+            (first_paint.is_arriving() || can_scroll)
+                .then(|| Scrollback::Lines(LineView::above_live(font)))
+        } else {
+            let colors = term.as_ref().map_or((Rgb::WHITE, Rgb::BLACK), Terminal::default_colors);
+            let mut text = backend::open_scrollback(hal, pane, colors, font).await?;
+            if let Some(text) = &mut text {
+                text.joins_characters = term.as_ref().is_some_and(Terminal::joins_characters);
             }
-            _ => ((Rgb::WHITE, Rgb::BLACK), false),
-        }
+            text.map(Scrollback::Text)
+        };
+        self.need_full_redraw |= scrollback.is_some();
+        Ok(scrollback.is_some())
     }
 
     /// Reads the screen again if it is time to, while its output has to wait for the history.
-    async fn read_preview<H: PlatformHal>(&mut self, hal: &mut H, pane: &PaneEntry) {
-        let AppMode::Terminal { assembler: Some(_), term: Some(_), preview, .. } = &mut self.mode
-        else {
-            return;
+    /// Fails if the screen cannot be shown any more.
+    async fn read_preview<H: PlatformHal>(
+        &mut self,
+        hal: &mut H,
+        pane: &PaneEntry,
+    ) -> Result<(), SnapshotError> {
+        let AppMode::Terminal { assembler: Some(asm), term, preview, .. } = &mut self.mode else {
+            return Ok(());
         };
-        if hal.now_us() < preview.next_us {
-            return;
+        if term.is_none() || !asm.can_decode_again() || hal.now_us() < preview.next_us {
+            return Ok(());
         }
-        let (font, had_screen) = (self.renderer.font(), preview.screen.is_some());
-        let read = backend::read_screen(hal, pane, self.theme, font, &mut preview.screen).await;
-        self.need_full_redraw |= had_screen && preview.screen.is_none();
+        let font = self.renderer.font();
+        let read = backend::read_screen(hal, pane, self.theme, font, term).await;
+        preview.shown |= read == Ok(true);
         preview.next_us = match read {
             Ok(false) => u64::MAX,
             Ok(true) | Err(()) => hal.now_us() + PREVIEW_PAUSE_US,
         };
+        if term.is_none() {
+            restore_snapshot(hal, asm, term, font)?;
+            preview.shown = false;
+            self.need_full_redraw = true;
+        }
+        Ok(())
     }
 
-    /// Fetches one more segment of older history if the user is getting close to it.
+    /// Fetches older history if the user is getting close to it.
     async fn load_scrollback_ahead<H: PlatformHal>(&mut self, hal: &mut H, pane: &PaneEntry) {
-        let AppMode::Terminal {
-            scrollback: Some(sb),
-            ..
-        } = &mut self.mode
+        let font = self.renderer.font();
+        let AppMode::Terminal { term, first_paint, scrollback: Some(scrollback), .. } = &mut self.mode
         else {
             return;
+        };
+        let sb = match scrollback {
+            Scrollback::Text(sb) => sb,
+            Scrollback::Lines(view) => {
+                let (Some(term), Some(first_paint)) = (term, first_paint) else {
+                    return;
+                };
+                let lines = term.lines();
+                let top = view.top(&lines, font);
+                if first_paint.is_arriving() || first_paint.has_oldest() || top > lines.start {
+                    return;
+                }
+                let to_oldest = *view == LineView::OLDEST;
+                let view = if to_oldest { *view } else { LineView::FromEnd(lines.end - top) };
+                let history = first_paint.more_lines(to_oldest);
+                if self.open_stream(hal, pane.clone(), history).await.is_err() {
+                    self.leave_pane(hal, pane.clone(), Some(text::CLOSED.get())).await;
+                } else if let AppMode::Terminal { scrollback, .. } = &mut self.mode {
+                    *scrollback = Some(Scrollback::Lines(view));
+                }
+                return;
+            }
         };
         if !sb.wants_older() {
             return;
         }
-        match backend::load_older_scrollback(hal, pane, sb).await {
-            Ok(true) => {}
-            Ok(false) => return,
-            Err(()) => sb.stalled = true,
+        if backend::load_older_scrollback(hal, pane, sb).await.is_err() {
+            sb.stalled = true;
         }
         if sb.to_oldest {
             sb.top_line = 0;
@@ -1895,35 +1980,53 @@ impl<D: DictSource> PicoTermApp<D> {
     }
 
     async fn draw_scrollback_screen<H: PlatformHal>(&mut self, hal: &mut H) {
-        let AppMode::Terminal {
-            scrollback: Some(sb),
-            ..
-        } = &self.mode
+        let AppMode::Terminal { term, first_paint, scrollback: Some(scrollback), .. } =
+            &mut self.mode
         else {
             return;
         };
-        let ctx_lines = sb.read_context_lines(hal.psram_mut());
-        let lines = sb.read_visible_lines(hal.psram_mut());
-        // Older lines still to come push the visible ones down the scroll bar.
-        let total = sb.estimated_line_count();
-        let top = sb.top_line + (total - sb.line_count());
-        let (default_fg, default_bg) = sb.default_colors;
-        let joins_characters = sb.joins_characters;
         let renderer = &mut self.renderer;
-        hal.draw(|display| {
-            renderer.draw_scrollback(
-                display,
-                &ctx_lines,
-                &lines,
-                top,
-                total,
-                default_fg,
-                default_bg,
-                joins_characters,
-            );
-        })
-        .await;
-        let label = sb.position_label();
+        let label = match scrollback {
+            Scrollback::Text(sb) => {
+                let ctx_lines = sb.read_context_lines(hal.psram_mut());
+                let lines = sb.read_visible_lines(hal.psram_mut());
+                // Older lines still to come push the visible ones down the scroll bar.
+                let total = sb.estimated_line_count();
+                let top = sb.top_line + (total - sb.line_count());
+                let (default_fg, default_bg) = sb.default_colors;
+                let joins_characters = sb.joins_characters;
+                hal.draw(|display| {
+                    renderer.draw_scrollback(
+                        display,
+                        &ctx_lines,
+                        &lines,
+                        top,
+                        total,
+                        default_fg,
+                        default_bg,
+                        joins_characters,
+                    );
+                })
+                .await;
+                sb.position_label()
+            }
+            Scrollback::Lines(view) => {
+                let (Some(term), Some(first_paint)) = (term, first_paint) else {
+                    return;
+                };
+                if first_paint.is_arriving() {
+                    // What was there before stays on the screen.
+                    text::history_loading(first_paint.percent(term))
+                } else {
+                    match draw_lines(hal, renderer, term, *view).await {
+                        Ok((shown, count)) => {
+                            position_label(shown, count, first_paint.has_oldest())
+                        }
+                        Err(err) => text::cannot_show(&format!("{err:?}")),
+                    }
+                }
+            }
+        };
         self.draw_history_bar(hal, &label);
     }
 
@@ -1950,9 +2053,9 @@ impl<D: DictSource> PicoTermApp<D> {
         }
         if !self.need_full_redraw
             && self.prediction.take_changed()
-            && let AppMode::Terminal { term: Some(term), preview, .. } = &mut self.mode
+            && let AppMode::Terminal { term: Some(term), first_paint, .. } = &mut self.mode
+            && !first_paint.as_ref().is_some_and(FirstPaint::is_arriving)
         {
-            let term = preview.screen.as_mut().unwrap_or(term);
             let (renderer, prediction) = (&mut self.renderer, &self.prediction);
             // The next frame tells if this fails.
             let _ = hal
@@ -2021,51 +2124,33 @@ impl<D: DictSource> PicoTermApp<D> {
             );
             if in_scrollback {
                 let mut exit_and_forward = false;
-                if let AppMode::Terminal { scrollback, .. } = &mut self.mode
+                self.need_full_redraw = true;
+                if let AppMode::Terminal { scrollback, term, first_paint, .. } = &mut self.mode
                     && let Some(sb) = scrollback.as_mut()
                 {
-                    sb.to_oldest = false;
-                    match key {
-                        Key::PageUp => {
-                            sb.top_line = sb.top_line.saturating_sub(sb.font.page_step());
-                            self.need_full_redraw = true;
-                        }
-                        Key::Up | Key::Char('k') => {
-                            sb.top_line = sb.top_line.saturating_sub(1);
-                            self.need_full_redraw = true;
-                        }
-                        Key::PageDown => {
-                            let max_top = sb.max_top_line();
-                            if sb.top_line + sb.font.page_step() >= max_top {
-                                *scrollback = None;
-                            } else {
-                                sb.top_line += sb.font.page_step();
-                            }
-                            self.need_full_redraw = true;
-                        }
-                        Key::Down | Key::Char('j') => {
-                            let max_top = sb.max_top_line();
-                            if sb.top_line >= max_top {
-                                *scrollback = None;
-                            } else {
-                                sb.top_line += 1;
-                            }
-                            self.need_full_redraw = true;
-                        }
-                        Key::Home | Key::Char('g') => {
-                            sb.top_line = 0;
-                            sb.to_oldest = !sb.complete && !sb.stalled;
-                            self.need_full_redraw = true;
-                        }
-                        Key::End | Key::Esc | Key::Char('q' | 'Q' | 'G') => {
-                            *scrollback = None;
-                            self.need_full_redraw = true;
-                        }
+                    let font = self.renderer.font();
+                    let scroll = match key {
+                        Key::PageUp => Some(Scroll::Up(font.page_step())),
+                        Key::Up | Key::Char('k') => Some(Scroll::Up(1)),
+                        Key::PageDown => Some(Scroll::Down(font.page_step())),
+                        Key::Down | Key::Char('j') => Some(Scroll::Down(1)),
+                        Key::Home | Key::Char('g') => Some(Scroll::ToOldest),
+                        Key::End | Key::Esc | Key::Char('q' | 'Q' | 'G') => None,
                         _ => {
-                            *scrollback = None;
-                            self.need_full_redraw = true;
                             exit_and_forward = true;
+                            None
                         }
+                    };
+                    let goes_on = scroll.is_some_and(|scroll| match sb {
+                        Scrollback::Text(sb) => sb.scroll(scroll),
+                        Scrollback::Lines(view) => {
+                            let is_arriving = first_paint.as_ref().is_some_and(FirstPaint::is_arriving);
+                            let lines = term.as_ref().filter(|_| !is_arriving).map(Terminal::lines);
+                            view.scroll(scroll, lines, font)
+                        }
+                    });
+                    if !goes_on {
+                        *scrollback = None;
                     }
                 }
                 if !exit_and_forward {
@@ -2073,21 +2158,11 @@ impl<D: DictSource> PicoTermApp<D> {
                 }
             }
 
-            // PageUp outside IME composition enters PSRAM scrollback (primary screen only)
+            // PageUp outside IME composition opens the history
             if key == Key::PageUp && !self.ime.is_composing() {
-                let (colors, alternate) = self.live_screen();
-                let font = self.renderer.font();
-                match backend::open_scrollback(hal, &pane_clone, colors, font, alternate).await {
-                    Ok(Some(mut sb)) => {
-                        if let AppMode::Terminal { scrollback, term, .. } = &mut self.mode {
-                            sb.joins_characters =
-                                term.as_ref().is_some_and(Terminal::joins_characters);
-                            *scrollback = Some(sb);
-                            self.need_full_redraw = true;
-                        }
-                        continue;
-                    }
-                    Ok(None) => {}
+                match self.open_history(hal, &pane_clone).await {
+                    Ok(true) => continue,
+                    Ok(false) => {}
                     // Stay on the live screen. If the server is gone, its data stream says so.
                     Err(()) => {
                         self.need_full_redraw = true;
@@ -2099,8 +2174,7 @@ impl<D: DictSource> PicoTermApp<D> {
             let to_send: Option<String> = match self.ime.handle_key(key) {
                 ImeAction::PassThrough => {
                     let mut app_cursor = false;
-                    if let AppMode::Terminal { term: Some(term), preview, .. } = &self.mode {
-                        let term = preview.screen.as_ref().unwrap_or(term);
+                    if let AppMode::Terminal { term: Some(term), .. } = &self.mode {
                         app_cursor = term.app_cursor_keys();
                         if let Key::Char(ch) = key {
                             let cols = self.renderer.font().cols();
@@ -2160,6 +2234,7 @@ impl<D: DictSource> PicoTermApp<D> {
                     if let AppMode::Terminal {
                         assembler,
                         term,
+                        first_paint,
                         scrollback,
                         loading_idle_ticks,
                         sync_skipped_bytes,
@@ -2176,16 +2251,10 @@ impl<D: DictSource> PicoTermApp<D> {
                                     total_bytes,
                                     history_pending,
                                 })) => {
-                                    // The renderer only draws our actual screen dims.
-                                    let font = self.renderer.font();
-                                    let _ = terminal.resize(
-                                        font.cols(),
-                                        font.rows(),
-                                        font.cell_w() as u32,
-                                        font.line_h() as u32,
-                                    );
+                                    fit_to_screen(hal, &mut terminal, self.renderer.font());
                                     if !tail_vt.is_empty() {
-                                        terminal.vt_write(&tail_vt);
+                                        let psram = hal.psram_mut();
+                                        terminal.vt_write_with(psram, PARKED_PSRAM_AREA, &tail_vt);
                                     }
                                     // Arm BEL callback only after snapshot + tail catch-up so
                                     // opening a pane never replays stale bells.
@@ -2205,44 +2274,62 @@ impl<D: DictSource> PicoTermApp<D> {
                                     tail_vt,
                                     total_bytes,
                                 })) => {
+                                    if preview.shown {
+                                        let font = self.renderer.font();
+                                        if let Err(err) = restore_snapshot(hal, asm, term, font) {
+                                            close_reason = Some(snapshot_problem(err));
+                                            break;
+                                        }
+                                        self.need_full_redraw = true;
+                                    }
                                     if let Some(t) = term.as_mut()
                                         && !tail_vt.is_empty()
                                     {
-                                        t.vt_write(&tail_vt);
+                                        t.vt_write_with(hal.psram_mut(), PARKED_PSRAM_AREA, &tail_vt);
                                         if t.take_bell() {
                                             bell_rang = true;
                                         }
                                     }
                                     *sync_skipped_bytes = total_bytes;
                                     *assembler = None;
-                                    self.need_full_redraw |= preview.screen.is_some();
                                     *preview = Preview::default();
                                     self.ime_bar_dirty = true;
                                 }
                                 Ok(None) => {}
                                 Err(err) => {
-                                    let (live, peak) = memory_stats();
-                                    let msg: String = match err {
-                                        SnapshotError::TooLarge => text::SCREEN_TOO_LARGE.into(),
-                                        SnapshotError::InvalidEnvelope => text::SCREEN_DAMAGED.into(),
-                                        SnapshotError::Vt(VtError::OutOfMemory) => {
-                                            text::out_of_memory(live / 1024, peak / 1024)
-                                        }
-                                        SnapshotError::Vt(other) => {
-                                            text::cannot_show(&format!("{other:?}"))
-                                        }
-                                    };
-                                    close_reason = Some(msg);
+                                    close_reason = Some(snapshot_problem(err));
                                     break;
                                 }
                             }
                         } else if let Some(t) = term.as_mut() {
-                            t.vt_write(&bytes);
-                            if t.take_bell() {
-                                bell_rang = true;
+                            t.vt_write_with(hal.psram_mut(), PARKED_PSRAM_AREA, &bytes);
+                            let is_old = first_paint.as_ref().is_some_and(FirstPaint::is_arriving);
+                            bell_rang |= t.take_bell() && !is_old;
+                            if let Some(paint) = first_paint {
+                                self.need_full_redraw |= paint.ends_with(&bytes, t, hal.now_us());
                             }
                         }
                     }
+                }
+            }
+        }
+
+        let mut is_arriving = false;
+        if let AppMode::Terminal {
+            term: Some(term), first_paint: Some(paint), scrollback, ..
+        } = &mut self.mode
+        {
+            self.need_full_redraw |= paint.ends_with(b"", term, hal.now_us());
+            is_arriving = paint.is_arriving();
+            // The bar says how much there is.
+            self.need_full_redraw |= is_arriving && got_chunk && scrollback.is_some();
+            if !is_arriving && let Some(Scrollback::Lines(view)) = scrollback {
+                if term.on_alternate_screen() {
+                    // The program has the whole screen now, and no history.
+                    *scrollback = None;
+                    self.need_full_redraw = true;
+                } else {
+                    view.settle(&term.lines(), self.renderer.font());
                 }
             }
         }
@@ -2286,14 +2373,15 @@ impl<D: DictSource> PicoTermApp<D> {
         }
 
         // Start again from a new snapshot, but not before the user is done with the history.
-        if lost && !matches!(self.mode, AppMode::Terminal { scrollback: Some(_), .. }) {
-            if self.open_stream(hal, pane_clone.clone()).await.is_err() {
+        if lost && (is_arriving || !matches!(self.mode, AppMode::Terminal { scrollback: Some(_), .. })) {
+            let history = FirstPaint::FIRST_LINES;
+            if self.open_stream(hal, pane_clone.clone(), history).await.is_err() {
                 self.leave_pane(hal, pane_clone, Some(text::CLOSED.get())).await;
             }
             return true;
         }
 
-        // 3. Render either the PSRAM scrollback viewer or the live terminal + status bar
+        // 3. Render either the history or the live terminal + status bar
         if matches!(
             self.mode,
             AppMode::Terminal {
@@ -2310,9 +2398,19 @@ impl<D: DictSource> PicoTermApp<D> {
             return true;
         }
 
-        self.read_preview(hal, &pane_clone).await;
-        if let AppMode::Terminal { term: Some(term), preview, .. } = &self.mode {
-            let term = preview.screen.as_ref().unwrap_or(term);
+        if is_arriving {
+            if self.need_full_redraw {
+                self.draw_opening_bar(hal, &pane_clone);
+                self.need_full_redraw = false;
+            }
+            return true;
+        }
+
+        if let Err(err) = self.read_preview(hal, &pane_clone).await {
+            self.leave_pane(hal, pane_clone, Some(&snapshot_problem(err))).await;
+            return true;
+        }
+        if let AppMode::Terminal { term: Some(term), .. } = &self.mode {
             self.prediction.check(term, hal.now_us());
         }
 
@@ -2321,8 +2419,7 @@ impl<D: DictSource> PicoTermApp<D> {
         let mut redrew_bar = false;
         let draw_start = hal.now_us();
         let mut draw_error = None;
-        if let AppMode::Terminal { term: Some(term), preview, .. } = &mut self.mode {
-            let term = preview.screen.as_mut().unwrap_or(term);
+        if let AppMode::Terminal { term: Some(term), .. } = &mut self.mode {
             let full = self.need_full_redraw;
             if full
                 || (draw_start >= self.next_live_draw_us
@@ -2367,7 +2464,8 @@ pub mod tests {
     use crate::protocol::ProgramStatus;
     use crate::psram::PICOCALC_PSRAM_BYTES;
     use crate::scrollback::{
-        SCROLLBACK_MAX_LINES, SCROLLBACK_PSRAM_BASE, SCROLLBACK_PSRAM_CAP, SCROLLBACK_SEGMENT_BYTES,
+        PsramScrollback, SCROLLBACK_MAX_LINES, SCROLLBACK_PSRAM_BASE, SCROLLBACK_PSRAM_CAP,
+        SCROLLBACK_SEGMENT_BYTES,
     };
     use crate::selftest::{Board, BoardPsram};
     use alloc::string::ToString;
@@ -2400,7 +2498,7 @@ pub mod tests {
         herdr_core_terminals_are_listed_as_in_the_herdr_app,
         herdr_core_sessions_are_made_and_closed_as_in_the_herdr_app,
         herdr_core_pane_shows_output_and_takes_input,
-        herdr_core_history_grows_behind_the_view,
+        herdr_core_history_is_that_of_the_terminal,
         homepage_switches_the_font,
         herdr_core_pane_stays_within_heap_budget,
     ];
@@ -2574,15 +2672,30 @@ pub mod tests {
         /// Parameters of the streams opened.
         attached: Vec<Value>,
         input: Vec<u8>,
-        /// Lines of the history and the screen together.
+        /// Lines of the history and the screen together. The first paint of a stream has them,
+        /// unless there are none.
         lines: usize,
-        /// Lines of history in each paint asked for.
-        history_reads: Vec<u64>,
-        /// Length of the last one in PSRAM, and how often to ask before it is there.
-        history: (usize, usize),
     }
 
     impl FakeHerdr {
+        /// What herdr-core sends first.
+        fn paint(&self, history: usize) -> String {
+            let screen = self.lines.saturating_sub(ROWS);
+            let first = screen.saturating_sub(history);
+            let mut paint = String::from("\x18\x1b[!p\x1b[H\x1b[2J");
+            for i in first..self.lines {
+                if i == screen && first < screen {
+                    paint += "\x1b[0m\r";
+                    paint += &"\n".repeat(ROWS + 1);
+                    paint += "\x1b[H\x1b[2J";
+                } else if i > first {
+                    paint += "\r\n";
+                }
+                paint += &herdr_line(i);
+            }
+            paint + "\x1b[39;9H\x1b[?9001l"
+        }
+
         fn answer(&mut self, method: &str, params: &Value) -> Result<Value, ()> {
             let terminal = params["terminal"].as_str().unwrap_or("");
             Ok(match method {
@@ -2695,50 +2808,6 @@ pub mod tests {
             self.herdr.input.extend_from_slice(input);
             Ok(())
         }
-        async fn start_history(
-            &mut self,
-            _server_id: &str,
-            request: &str,
-            area: core::ops::Range<usize>,
-        ) -> Result<(), ()> {
-            let request: Value = serde_json::from_str(request).unwrap();
-            assert_eq!(request["observe"], true);
-            let wanted = request["history"].as_u64().unwrap();
-            self.herdr.history_reads.push(wanted);
-            let screen = self.herdr.lines.saturating_sub(ROWS);
-            let first = screen.saturating_sub(wanted as usize);
-            let mut filter = crate::herdr::HistoryFilter::default();
-            let mut len = 0;
-            let mut send = |piece: &str| {
-                let (text, ended) = filter.push(piece.as_bytes());
-                assert!(len + text.len() <= area.len());
-                assert!(self.psram.write(area.start + len, &text));
-                len += text.len();
-                ended
-            };
-            send("\x18\x1b[!p\x1b[H\x1b[2J");
-            for i in first..self.herdr.lines {
-                if i == screen && first < screen {
-                    send("\x1b[0m\r");
-                    send(&"\n".repeat(ROWS + 1));
-                    send("\x1b[H\x1b[2J");
-                } else if i > first {
-                    send("\r\n");
-                }
-                send(&herdr_line(i));
-            }
-            assert!(send("\x1b[39;9H\x1b[?9001l"));
-            self.herdr.history = (len, 3);
-            Ok(())
-        }
-        async fn poll_history(&mut self, _wait: bool) -> HistoryPoll {
-            let (len, pending) = &mut self.herdr.history;
-            if *pending > 0 {
-                *pending -= 1;
-                return HistoryPoll::Pending;
-            }
-            HistoryPoll::Done(*len)
-        }
         async fn control_rpc_raw(
             &mut self,
             _server_id: &str,
@@ -2818,7 +2887,13 @@ pub mod tests {
         }
         async fn open_data_stream(&mut self, server_id: &str, request: &str) -> Result<(), ()> {
             if server_id == HERDR {
-                self.herdr.attached.push(serde_json::from_str(request).unwrap());
+                let request: Value = serde_json::from_str(request).unwrap();
+                self.output.clear();
+                if self.herdr.lines > 0 {
+                    let paint = self.herdr.paint(request["history"].as_u64().unwrap() as usize);
+                    self.output.extend(paint.as_bytes().chunks(1000).map(<[u8]>::to_vec));
+                }
+                self.herdr.attached.push(request);
                 return Ok(());
             }
             if server_id == REX {
@@ -2887,10 +2962,10 @@ pub mod tests {
     }
 
     fn row_text(app: &TestApp, y: u16) -> String {
-        let AppMode::Terminal { term: Some(term), preview, .. } = &app.mode else {
+        let AppMode::Terminal { term: Some(term), .. } = &app.mode else {
             panic!("no terminal");
         };
-        let screen = preview.screen.as_ref().unwrap_or(term).screen();
+        let screen = term.screen();
         let mut row = screen.row(y).unwrap();
         let text: String = core::iter::from_fn(|| row.next_cell()).map(|cell| cell.ch).collect();
         String::from(text.trim_end())
@@ -2928,8 +3003,10 @@ pub mod tests {
     }
 
     async fn open_history(hal: &mut BlobHal, app: &TestApp) -> Result<Option<PsramScrollback>, ()> {
-        let (colors, alternate) = app.live_screen();
-        backend::open_scrollback(hal, &test_pane(), colors, app.renderer.font(), alternate).await
+        let AppMode::Terminal { term: Some(term), .. } = &app.mode else {
+            return backend::open_scrollback(hal, &test_pane(), (Rgb::WHITE, Rgb::BLACK), app.renderer.font()).await;
+        };
+        backend::open_scrollback(hal, &test_pane(), term.default_colors(), app.renderer.font()).await
     }
 
     fn open(blob: Blob) -> (BlobHal, Option<PsramScrollback>) {
@@ -3027,6 +3104,7 @@ pub mod tests {
             pane: test_pane(),
             assembler: None,
             term: Some(Terminal::new(FontSize::Px8.cols(), FontSize::Px8.rows()).unwrap()),
+            first_paint: None,
             scrollback: None,
             loading_idle_ticks: 0,
             sync_skipped_bytes: 0,
@@ -3093,7 +3171,8 @@ pub mod tests {
             pane: test_pane(),
             assembler: None,
             term: Some(live("old")),
-            scrollback: sb,
+            first_paint: None,
+            scrollback: sb.map(Scrollback::Text),
             loading_idle_ticks: 0,
             sync_skipped_bytes: 0,
             preview: Preview::default(),
@@ -3131,6 +3210,7 @@ pub mod tests {
                 SNAPSHOT_PSRAM_AREA,
             )),
             term: None,
+            first_paint: None,
             scrollback: None,
             loading_idle_ticks: 0,
             sync_skipped_bytes: 0,
@@ -3181,11 +3261,13 @@ pub mod tests {
         app.need_full_redraw = true;
         assert!(block_on(app.step(&mut hal)));
         assert!(shown == hal.display.pixels, "the display is out of date");
-        let AppMode::Terminal { preview: Preview { screen: Some(screen), .. }, .. } = &app.mode else {
+        let AppMode::Terminal { preview: Preview { shown: true, .. }, term: Some(term), .. } = &app.mode
+        else {
             panic!("no preview");
         };
         let expected = backend::new_terminal(app.theme, FontSize::Px8).unwrap();
-        assert_eq!(screen.default_colors(), expected.default_colors());
+        assert_eq!(term.default_colors(), expected.default_colors());
+        drop(expected);
 
         // What is typed shows up soon, and nothing is left of the screen before. Keys follow the
         // modes that the program has now.
@@ -3199,10 +3281,7 @@ pub mod tests {
         // The output that waited applies to the snapshot, not to what was shown meanwhile.
         hal.output.push_back([rest, b"pwd\r\n/root"].concat());
         wait_us(&mut app, &mut hal, 200_000);
-        let AppMode::Terminal { assembler: None, preview, .. } = &app.mode else {
-            panic!("still waiting for the history");
-        };
-        assert!(preview.screen.is_none());
+        assert!(matches!(app.mode, AppMode::Terminal { assembler: None, .. }), "still waiting");
         assert_eq!([0, 1].map(|y| row_text(&app, y)), ["$ pwd", "/root"]);
         let shown = hal.display.pixels.clone();
         app.need_full_redraw = true;
@@ -3248,7 +3327,7 @@ pub mod tests {
 
     /// Most of the firmware's 408 KiB heap that a pane may take. Each server connection needs
     /// about 24 KiB of the rest.
-    const PANE_HEAP_BUDGET: usize = 192 * 1024;
+    const PANE_HEAP_BUDGET: usize = 112 * 1024;
 
     /// Of a computer: 200 rows of history and the alternate screen, colored like `colored` below.
     const BOTH_SCREENS: &[u8] = include_bytes!("../assets/selftest/both-screens.snap");
@@ -3271,6 +3350,7 @@ pub mod tests {
                 SNAPSHOT_PSRAM_AREA,
             )),
             term: None,
+            first_paint: None,
             scrollback: None,
             loading_idle_ticks: 0,
             sync_skipped_bytes: 0,
@@ -4046,84 +4126,131 @@ pub mod tests {
             let attached = hal.herdr.attached.pop().unwrap();
             assert_eq!((&attached["cols"], &attached["rows"]), (&size.0.into(), &size.1.into()));
             assert_eq!(attached["display"]["cell"], serde_json::json!(cell));
-            hal.output.push_back(b"\x1b[999;999Hx".to_vec());
+            hal.output.push_back(b"\x1b[999;999Hx\x1b[?9001l".to_vec());
             assert!(block_on(app.step(&mut hal)));
             assert_eq!(row_text(&app, size.1 - 1).len(), usize::from(size.0));
 
             // History pages are as long as the screen.
-            hal.herdr.lines = 3000;
+            for i in 0..100 {
+                hal.output.push_back(format!("\r\n{}", herdr_line(i)).into_bytes());
+                assert!(block_on(app.step(&mut hal)));
+            }
             hal.keys.push_back(Key::PageUp);
+            let before = hal.display.strips;
             assert!(block_on(app.step(&mut hal)));
-            let AppMode::Terminal { scrollback: Some(sb), .. } = &app.mode else {
-                panic!("not browsing");
-            };
-            let shown = sb.read_visible_lines(&mut hal.psram);
-            assert_eq!(shown.len(), usize::from(size.1));
-            assert_eq!(shown[0], herdr_line(3000 - usize::from(size.1) - font.page_step()));
+            assert_eq!(hal.display.strips - before, font.screen_rows());
+            let above_live = usize::from(size.1) + font.page_step();
+            assert_eq!(history_top(&app, &mut hal), format!("line {}", 100 - above_live));
         }
     }
 
-    fn herdr_core_history_grows_behind_the_view(board: &Board) {
+    /// The text of the topmost line of the history on the screen.
+    fn history_top(app: &TestApp, hal: &mut BlobHal) -> String {
+        let AppMode::Terminal { term: Some(term), scrollback: Some(Scrollback::Lines(view)), .. } =
+            &app.mode
+        else {
+            panic!("not browsing");
+        };
+        let line = view.top(&term.lines(), app.renderer.font());
+        let page = term.load_history(&mut hal.psram, line).unwrap();
+        let screen = term.screen();
+        let mut cells = screen.line(page.as_ref(), line).unwrap();
+        let text: String = core::iter::from_fn(|| cells.next_cell()).map(|cell| cell.ch).collect();
+        String::from(text.trim_end())
+    }
+
+    fn herdr_core_history_is_that_of_the_terminal(board: &Board) {
         let mut app = test_app();
         let mut hal = test_hal(blob(board, [""]));
-        let line = herdr_line;
-        hal.herdr.lines = 3000;
-        app.mode = AppMode::Terminal {
-            pane: herdr_pane(),
-            assembler: None,
-            term: Some(Terminal::new(FontSize::Px8.cols(), FontSize::Px8.rows()).unwrap()),
-            scrollback: None,
-            loading_idle_ticks: 0,
-            sync_skipped_bytes: 0,
-            preview: Preview::default(),
-        };
-        let top = |app: &TestApp, hal: &mut BlobHal| {
-            let AppMode::Terminal { scrollback: Some(sb), .. } = &app.mode else {
-                panic!("not browsing");
-            };
-            sb.read_visible_lines(&mut hal.psram)[0].clone()
-        };
+        let line = |i: usize| format!("line {i}");
         let press = |app: &mut TestApp, hal: &mut BlobHal, key| {
             hal.keys.push_back(key);
-            // The first step draws, the others fetch.
-            for _ in 0..8 {
+            assert!(block_on(app.step(hal)));
+        };
+        // Until nothing more happens.
+        let settle = |app: &mut TestApp, hal: &mut BlobHal| {
+            for _ in 0..2 {
                 assert!(block_on(app.step(hal)));
+                while !hal.output.is_empty() {
+                    assert!(block_on(app.step(hal)));
+                }
             }
         };
-
+        let asked = |hal: &BlobHal| -> Vec<u64> {
+            hal.herdr.attached.iter().map(|request| request["history"].as_u64().unwrap()).collect()
+        };
+        hal.herdr.lines = 3000;
         let live = 3000 - ROWS;
-        press(&mut app, &mut hal, Key::PageUp);
-        assert_eq!(hal.herdr.history_reads, [150]);
-        assert_eq!(top(&app, &mut hal), line(live - PAGE_STEP));
-
-        // Coming near the end of it fetches more, which changes nothing on the screen, although
-        // the program goes on writing.
-        hal.herdr.lines += 100;
-        for page in 2..=9 {
-            press(&mut app, &mut hal, Key::PageUp);
-            assert_eq!(top(&app, &mut hal), line(live - page * PAGE_STEP));
-        }
-        assert_eq!(hal.herdr.history_reads, [150, 1000]);
-
-        press(&mut app, &mut hal, Key::Home);
-        assert_eq!(hal.herdr.history_reads, [150, 1000, 4096]);
-        assert!(top(&app, &mut hal).ends_with(&line(0)));
-        for _ in 0..8 {
+        block_on(app.open_pane(&mut hal, herdr_pane())).unwrap();
+        // The history is not seen on its way.
+        let strips = hal.display.strips;
+        while hal.output.len() > 1 {
             assert!(block_on(app.step(&mut hal)));
         }
-        assert_eq!(hal.herdr.history_reads.len(), 3, "there is no more to fetch");
+        assert!(hal.display.strips <= strips + 1, "{} strips", hal.display.strips - strips);
+        settle(&mut app, &mut hal);
+        assert_eq!((row_text(&app, 0), row_text(&app, 38)), (line(live), line(2999)));
 
-        // A program without history gets the key, and so does one on the alternate screen.
+        // A blank line is between the history and the screen.
+        press(&mut app, &mut hal, Key::PageUp);
+        assert_eq!(history_top(&app, &mut hal), line(live + 1 - PAGE_STEP));
+        // Output does not move the view.
+        for i in 3000..3100 {
+            hal.output.push_back(format!("\r\n{}", herdr_line(i)).into_bytes());
+        }
+        hal.herdr.lines += 100;
+        settle(&mut app, &mut hal);
+        assert_eq!(history_top(&app, &mut hal), line(live + 1 - PAGE_STEP));
+        for page in 2..=7 {
+            press(&mut app, &mut hal, Key::PageUp);
+            settle(&mut app, &mut hal);
+            assert_eq!(history_top(&app, &mut hal), line(live + 1 - page * PAGE_STEP));
+        }
+        assert_eq!(asked(&hal), [150]);
+
+        // Older history replaces it. The keys pressed meanwhile count.
+        press(&mut app, &mut hal, Key::PageUp);
+        assert_eq!(history_top(&app, &mut hal), line(live - 150));
+        assert!(block_on(app.step(&mut hal)));
+        assert_eq!(asked(&hal), [150, 1000]);
+        press(&mut app, &mut hal, Key::Up);
+        settle(&mut app, &mut hal);
+        assert_eq!(history_top(&app, &mut hal), line(live - 151));
+        assert_eq!(asked(&hal), [150, 1000]);
+
+        press(&mut app, &mut hal, Key::Home);
+        settle(&mut app, &mut hal);
+        assert_eq!(asked(&hal), [150, 1000, 4096]);
+        assert_eq!(history_top(&app, &mut hal), line(0));
+        press(&mut app, &mut hal, Key::Up);
+        settle(&mut app, &mut hal);
+        assert_eq!(asked(&hal).len(), 3, "there is no more to fetch");
+        press(&mut app, &mut hal, Key::PageDown);
+        assert_eq!(history_top(&app, &mut hal), line(PAGE_STEP));
         press(&mut app, &mut hal, Key::Esc);
+        settle(&mut app, &mut hal);
+        assert_eq!(row_text(&app, 38), line(3099));
+
+        // PageDown gets back to the live screen.
+        press(&mut app, &mut hal, Key::PageUp);
+        history_top(&app, &mut hal);
+        press(&mut app, &mut hal, Key::PageDown);
+        assert!(matches!(app.mode, AppMode::Terminal { scrollback: None, .. }));
+
+        // A program that takes the whole screen ends browsing, and gets the key.
+        press(&mut app, &mut hal, Key::PageUp);
+        hal.output.push_back(b"\x1b[?1049h".to_vec());
+        settle(&mut app, &mut hal);
+        assert!(matches!(app.mode, AppMode::Terminal { scrollback: None, .. }));
         assert_eq!(hal.herdr.input, b"");
-        hal.herdr.lines = 20;
         press(&mut app, &mut hal, Key::PageUp);
         assert_eq!(hal.herdr.input, b"\x1b[5~");
-        hal.output.push_back(b"\x1b[?1049h".to_vec());
+        // So does one without history.
+        hal.herdr.lines = 20;
+        block_on(app.open_pane(&mut hal, herdr_pane())).unwrap();
+        settle(&mut app, &mut hal);
         press(&mut app, &mut hal, Key::PageUp);
-        press(&mut app, &mut hal, Key::PageUp);
-        assert_eq!(hal.herdr.input, b"\x1b[5~".repeat(3));
-        assert_eq!(hal.herdr.history_reads.len(), 5);
+        assert_eq!(hal.herdr.input, b"\x1b[5~\x1b[5~");
     }
 
     fn herdr_core_pane_stays_within_heap_budget(board: &Board) {
@@ -4134,8 +4261,12 @@ pub mod tests {
         let start = (board.heap_use)().0;
         (board.reset_heap_peak)();
         block_on(app.open_pane(&mut hal, herdr_pane())).unwrap();
+        hal.output.push_back(b"\x1b[?9001l".to_vec());
         for y in 0..160 {
             if y == 80 {
+                hal.keys.push_back(Key::PageUp);
+                assert!(block_on(app.step(&mut hal)));
+                assert!(history_top(&app, &mut hal).starts_with("word123word123"));
                 hal.output.push_back(b"\x1b[?1049h\x1b[H".to_vec());
             }
             hal.output.push_back((line(y) + "\r\n").into_bytes());

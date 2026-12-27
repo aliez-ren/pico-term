@@ -79,13 +79,8 @@ pub enum WorkerCmd {
         request: String,
     },
     CloseData,
-    /// Input for the terminal stream (herdr-core only, like the next one).
+    /// Input for the terminal stream (herdr-core only).
     Write(Vec<u8>),
-    /// Fetches history into `ServerPool::history_ch`, and answers on `rpc_resp`.
-    OpenHistory {
-        request: String,
-        generation: u8,
-    },
 }
 
 #[derive(Debug)]
@@ -93,14 +88,6 @@ pub enum RpcReply {
     Value(Value),
     /// The whole message from herdr-core.
     Json(Vec<u8>),
-}
-
-/// Part of the history that `WorkerCmd::OpenHistory` with this generation asked for.
-#[derive(Debug)]
-pub enum HistoryItem {
-    Text(u8, Vec<u8>),
-    /// Whether all of it came.
-    End(u8, bool),
 }
 
 #[derive(Clone)]
@@ -211,7 +198,6 @@ impl ServerSlot {
 
 pub struct ServerPool {
     pub slots: [ServerSlot; MAX_CONCURRENT_SERVERS],
-    pub history_ch: Channel<NoopRawMutex, HistoryItem, 4>,
     /// Bytes of the open terminal stream that the app took and herdr-core does not know of yet.
     pub live_consumed: Cell<u32>,
     /// Set when they reach [`LIVE_CREDIT_STEP`].
@@ -223,7 +209,6 @@ impl ServerPool {
     pub const fn new() -> Self {
         Self {
             slots: [const { ServerSlot::new() }; MAX_CONCURRENT_SERVERS],
-            history_ch: Channel::new(),
             live_consumed: Cell::new(0),
             live_credit: Signal::new(),
             use_counter: RefCell::new(0),
@@ -888,7 +873,6 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
                 slot.close_data_done.signal(());
             }
             Step::DataFlushed | Step::Cmd(WorkerCmd::Write(_)) => {}
-            Step::Cmd(WorkerCmd::OpenHistory { .. }) => slot.rpc_resp.signal(Err(())),
         }
     }
 }
@@ -1058,7 +1042,7 @@ pub async fn server_worker_task(
                 st.has_event = true;
                 continue;
             }
-            WorkerCmd::Rpc { .. } | WorkerCmd::OpenHistory { .. } => {
+            WorkerCmd::Rpc { .. } => {
                 slot.rpc_resp.signal(Err(()));
                 continue;
             }

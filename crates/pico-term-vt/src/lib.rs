@@ -9,14 +9,18 @@ extern crate alloc;
 pub mod allocator;
 pub mod ffi;
 mod shims;
+mod store;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ffi::c_void;
+use core::ops::Range;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 pub use allocator::{memory_stats, reset_peak_memory};
+pub use store::{HistoryPage, PsramStore};
+use store::{Context, History};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VtError {
@@ -137,6 +141,8 @@ pub struct Terminal {
     /// Heap-pinned bell flag so `GHOSTTY_TERMINAL_OPT_USERDATA` stays valid across moves.
     bell_pending: Box<AtomicBool>,
     changed: bool,
+    /// See [`Terminal::keep_history`].
+    history: Option<Box<History>>,
 }
 
 // Safety: `raw` belongs to this alone, and libghostty-vt has no state besides it. The allocator works
@@ -154,11 +160,16 @@ impl Terminal {
                 rows,
             )
         })?;
-        Ok(Self {
+        Ok(Self::from_raw(raw))
+    }
+
+    fn from_raw(raw: ffi::GhosttyTerminal) -> Self {
+        Self {
             raw,
             bell_pending: Box::new(AtomicBool::new(false)),
             changed: true,
-        })
+            history: None,
+        }
     }
 
     /// Restores a terminal from a `GHOSTSNP` binary snapshot.
@@ -184,24 +195,36 @@ impl Terminal {
         Self::decode(&DecoderGuard(decoder), max_history_pages)
     }
 
-    /// Like [`Terminal::from_snapshot`] with `Some(0)`, for a snapshot that is not in SRAM.
+    /// Like [`Terminal::from_snapshot`] with `Some(0)`, for a snapshot that is not in SRAM. If the
+    /// alternate screen is visible, the other one goes to PSRAM (see [`Terminal::vt_write_with`]).
     ///
     /// `read` fills the start of a buffer and returns that length: 0 at the end of the snapshot,
     /// `None` if reading failed.
-    pub fn from_snapshot_reader<F>(mut read: F) -> Result<Self, VtError>
+    pub fn from_snapshot_reader<P, F>(
+        psram: &mut P,
+        parked: Range<usize>,
+        read: F,
+    ) -> Result<Self, VtError>
     where
-        F: FnMut(&mut [u8]) -> Option<usize>,
+        P: PsramStore,
+        F: FnMut(&mut P, &mut [u8]) -> Option<usize>,
     {
-        unsafe extern "C" fn call<F: FnMut(&mut [u8]) -> Option<usize>>(
+        struct Source<P, F> {
+            psram: *mut P,
+            read: F,
+        }
+
+        unsafe extern "C" fn call<P, F: FnMut(&mut P, &mut [u8]) -> Option<usize>>(
             userdata: *mut c_void,
             buffer: *mut u8,
             capacity: usize,
             out_read: *mut usize,
         ) -> bool {
-            // `userdata` is the `read` below, which outlives the decoder.
-            let read = unsafe { &mut *userdata.cast::<F>() };
+            // `userdata` is the `source` below, which outlives the decoder. Nothing else uses the
+            // PSRAM until this returns.
+            let source = unsafe { &mut *userdata.cast::<Source<P, F>>() };
             let buffer = unsafe { core::slice::from_raw_parts_mut(buffer, capacity) };
-            match read(buffer) {
+            match (source.read)(unsafe { &mut *source.psram }, buffer) {
                 Some(n) => {
                     unsafe { *out_read = n.min(capacity) };
                     true
@@ -210,9 +233,13 @@ impl Terminal {
             }
         }
 
+        let psram: *mut P = psram;
+        let mut context = Context::new(psram, parked, None);
+        let store = context.as_page_store();
+        let mut source = Source { psram, read };
         let reader = ffi::GhosttyReader {
-            read: call::<F>,
-            userdata: (&raw mut read).cast(),
+            read: call::<P, F>,
+            userdata: (&raw mut source).cast(),
         };
         let mut decoder: ffi::GhosttySnapshotDecoder = ptr::null_mut();
         VtError::check(unsafe {
@@ -222,7 +249,27 @@ impl Terminal {
                 reader,
             )
         })?;
-        Ok(Self::decode(&DecoderGuard(decoder), Some(0))?.0)
+        let guard = DecoderGuard(decoder);
+        unsafe { ffi::ghostty_snapshot_decoder_set_page_store(decoder, &raw const store) };
+        // With a store, this leaves no scrollback.
+        Self::decode_ready(&guard)
+    }
+
+    /// Decodes what the snapshot has before its history.
+    fn decode_ready(guard: &DecoderGuard) -> Result<Self, VtError> {
+        // Disable Kitty image storage on embedded targets.
+        let zero_u64: u64 = 0;
+        let _ = unsafe {
+            ffi::ghostty_snapshot_decoder_set(
+                guard.0,
+                ffi::GHOSTTY_SNAPSHOT_DECODER_OPT_KITTY_IMAGE_STORAGE_LIMIT,
+                (&raw const zero_u64).cast(),
+            )
+        };
+
+        let mut term_raw: ffi::GhosttyTerminal = ptr::null_mut();
+        VtError::check(unsafe { ffi::ghostty_snapshot_decoder_ready(guard.0, &raw mut term_raw) })?;
+        Ok(Self::from_raw(term_raw))
     }
 
     fn decode(
@@ -231,23 +278,7 @@ impl Terminal {
     ) -> Result<(Self, usize), VtError> {
         let decoder = guard.0;
 
-        // Disable Kitty image storage on embedded targets.
-        let zero_u64: u64 = 0;
-        let _ = unsafe {
-            ffi::ghostty_snapshot_decoder_set(
-                decoder,
-                ffi::GHOSTTY_SNAPSHOT_DECODER_OPT_KITTY_IMAGE_STORAGE_LIMIT,
-                (&raw const zero_u64).cast(),
-            )
-        };
-
-        let mut term_raw: ffi::GhosttyTerminal = ptr::null_mut();
-        VtError::check(unsafe { ffi::ghostty_snapshot_decoder_ready(decoder, &raw mut term_raw) })?;
-        let mut terminal = Self {
-            raw: term_raw,
-            bell_pending: Box::new(AtomicBool::new(false)),
-            changed: true,
-        };
+        let mut terminal = Self::decode_ready(guard)?;
 
         // The snapshot also restores the server's scrollback limit (~64 MiB). Left in place,
         // live output adds a ~32 KiB page every ~40 rows until the RP2350 heap is exhausted.
@@ -375,6 +406,8 @@ impl Terminal {
         self.bell_pending.swap(false, Ordering::Relaxed)
     }
 
+    /// For a terminal whose program does not switch between the screens, and that has no history.
+    /// See [`Self::vt_write_with`].
     pub fn vt_write(&mut self, data: &[u8]) {
         if !data.is_empty() {
             self.changed = true;
@@ -382,17 +415,76 @@ impl Terminal {
         }
     }
 
-    pub fn resize(
+    /// Writes output to the terminal. `parked` is the part of the PSRAM that has the screen that is
+    /// not visible: there is not enough SRAM for both. It has to be the same every time.
+    pub fn vt_write_with<P: PsramStore>(
         &mut self,
-        cols: u16,
-        rows: u16,
-        cell_width_px: u32,
-        cell_height_px: u32,
+        psram: &mut P,
+        parked: Range<usize>,
+        data: &[u8],
+    ) {
+        self.with_store(psram, parked, |term| term.vt_write(data));
+    }
+
+    /// `psram` and `parked` as in [`Self::vt_write_with`].
+    pub fn resize<P: PsramStore>(
+        &mut self,
+        psram: &mut P,
+        parked: Range<usize>,
+        (cols, rows): (u16, u16),
+        (cell_width_px, cell_height_px): (u32, u32),
     ) -> Result<(), VtError> {
         self.changed = true;
-        VtError::check(unsafe {
-            ffi::ghostty_terminal_resize(self.raw, cols, rows, cell_width_px, cell_height_px)
+        self.with_store(psram, parked, |term| {
+            VtError::check(unsafe {
+                ffi::ghostty_terminal_resize(term.raw, cols, rows, cell_width_px, cell_height_px)
+            })
         })
+    }
+
+    fn with_store<P: PsramStore, R>(
+        &mut self,
+        psram: &mut P,
+        parked: Range<usize>,
+        work: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let mut history = self.history.take();
+        let mut context = Context::new(psram, parked, history.as_deref_mut());
+        let store = context.as_page_store();
+        unsafe { ffi::ghostty_terminal_set_page_store(self.raw, &raw const store) };
+        let result = work(self);
+        unsafe { ffi::ghostty_terminal_set_page_store(self.raw, ptr::null()) };
+        self.history = history;
+        result
+    }
+
+    /// Keeps what scrolls out of the primary screen in this part of the PSRAM, as much as fits.
+    pub fn keep_history(&mut self, area: Range<usize>) -> Result<(), VtError> {
+        self.history = Some(Box::new(History::new(area)?));
+        // As few pages as the terminal can work with.
+        self.set_scrollback_limit(1)
+    }
+
+    /// The numbers of the lines of the history and, at the end, of the primary screen, which must
+    /// be visible. A line keeps its number until the program clears the history.
+    #[must_use]
+    pub fn lines(&self) -> Range<u32> {
+        let stored = self.history.as_ref().map_or(0..0, |history| history.rows());
+        let rows = self.get(ffi::GHOSTTY_TERMINAL_DATA_TOTAL_ROWS, 0usize);
+        stored.start..stored.end + rows as u32
+    }
+
+    /// Reads the part of the history with this line. Returns `None` for a line that is still in
+    /// SRAM, so that [`Screen::line`] has it.
+    pub fn load_history<P: PsramStore>(
+        &self,
+        psram: &mut P,
+        line: u32,
+    ) -> Result<Option<HistoryPage>, VtError> {
+        match &self.history {
+            Some(history) if line < history.rows().end => history.load(psram, line).map(Some),
+            _ => Ok(None),
+        }
     }
 
     /// Returns whether the screen may have changed since the last call.
@@ -556,27 +648,50 @@ impl<'a> Screen<'a> {
 
     /// The cells of row `y` of the screen, from left to right.
     pub fn row(&self, y: u16) -> Result<RowCells<'_>, VtError> {
+        self.cells(self.grid_ref(ffi::GHOSTTY_POINT_TAG_VIEWPORT, y.into())?)
+    }
+
+    /// The cells of a line, numbered as in [`Terminal::lines`]. `page` is what
+    /// [`Terminal::load_history`] returned for it.
+    pub fn line<'b>(
+        &'b self,
+        page: Option<&'b HistoryPage>,
+        line: u32,
+    ) -> Result<RowCells<'b>, VtError> {
+        let at = if let Some(page) = page {
+            page.grid_ref(line).ok_or(VtError::NoValue)?
+        } else {
+            let stored = self.term.history.as_ref().map_or(0, |history| history.rows().end);
+            let y = line.checked_sub(stored).ok_or(VtError::NoValue)?;
+            self.grid_ref(ffi::GHOSTTY_POINT_TAG_SCREEN, y)?
+        };
+        self.cells(at)
+    }
+
+    fn grid_ref(&self, tag: ffi::GhosttyPointTag, y: u32) -> Result<ffi::GhosttyGridRef, VtError> {
         let mut at = ffi::GhosttyGridRef {
             node: ptr::null_mut(),
             x: 0,
             y: 0,
         };
         let point = ffi::GhosttyPoint {
-            tag: ffi::GHOSTTY_POINT_TAG_VIEWPORT,
+            tag,
             value: ffi::GhosttyPointValue {
-                coordinate: ffi::GhosttyPointCoordinate {
-                    x: 0,
-                    y: u32::from(y),
-                },
+                coordinate: ffi::GhosttyPointCoordinate { x: 0, y },
             },
-        };
-        let mut view = ffi::GhosttyCellsView {
-            ptr: ptr::null(),
-            len: 0,
         };
         VtError::check(unsafe {
             ffi::ghostty_terminal_grid_ref(self.term.raw, point, &raw mut at)
         })?;
+        Ok(at)
+    }
+
+    /// `at` is the start of a row, whose page has to stay while `self` is borrowed.
+    fn cells(&self, at: ffi::GhosttyGridRef) -> Result<RowCells<'_>, VtError> {
+        let mut view = ffi::GhosttyCellsView {
+            ptr: ptr::null(),
+            len: 0,
+        };
         VtError::check(unsafe { ffi::ghostty_grid_ref_row_cells(&raw const at, &raw mut view) })?;
         Ok(RowCells {
             screen: self,
@@ -779,7 +894,142 @@ pub mod tests {
         cells_know_their_width,
         row_hash_changes_with_what_the_row_shows,
         repeats_and_many_styles_show,
+        the_other_screen_goes_to_psram,
+        history_goes_to_psram,
+        history_is_cleared_with_the_terminal,
     ];
+
+    /// Stands for the PSRAM.
+    struct Ram(Vec<u8>);
+
+    impl PsramStore for Ram {
+        fn capacity(&self) -> usize {
+            self.0.len()
+        }
+        fn read(&mut self, addr: usize, dst: &mut [u8]) -> bool {
+            self.0.get(addr..addr + dst.len()).map(|src| dst.copy_from_slice(src)).is_some()
+        }
+        fn write(&mut self, addr: usize, src: &[u8]) -> bool {
+            self.0.get_mut(addr..addr + src.len()).map(|dst| dst.copy_from_slice(src)).is_some()
+        }
+    }
+
+    fn colored(i: usize) -> alloc::string::String {
+        alloc::format!("\x1b[38;5;{}mline {i} 中\x1b[0m e\u{301} \x1b]8;;http://x/{i}\x1b\\L\x1b]8;;\x1b\\", i % 200)
+    }
+
+    fn assert_same_rows(a: &Terminal, b: &Terminal, case: &str) {
+        let (a, b) = (a.screen(), b.screen());
+        for y in 0..a.dims().1 {
+            let (mut a, mut b) = (a.row(y).unwrap(), b.row(y).unwrap());
+            while let Some(cell) = a.next_cell() {
+                assert_eq!(Some(cell), b.next_cell(), "{case}: row {y}");
+            }
+        }
+        let (a, b) = (a.cursor(), b.cursor());
+        assert_eq!((a.x, a.y), (b.x, b.y), "{case}");
+    }
+
+    fn the_other_screen_goes_to_psram() {
+        const AREA: usize = 128 * 1024;
+        // No room, and room for each screen.
+        for (size, frees) in [(16, false), (AREA, true)] {
+            let mut ram = Ram(alloc::vec![0; size]);
+            let (mut term, mut both) =
+                (Terminal::new(53, 25).unwrap(), Terminal::new(53, 25).unwrap());
+            let mut write = |term: &mut Terminal, both: &mut Terminal, text: &str| {
+                term.vt_write_with(&mut ram, 0..size, text.as_bytes());
+                both.vt_write(text.as_bytes());
+                assert_same_rows(term, both, text);
+            };
+            for i in 0..40 {
+                write(&mut term, &mut both, &(colored(i) + "\r\n"));
+            }
+            let start = memory_stats().0;
+            write(&mut term, &mut both, "\x1b[31m\x1b[?1049hvim");
+            let grown = memory_stats().0 - start;
+            // `both` has a second screen now.
+            write(&mut term, &mut both, &colored(7));
+            for text in ["\x1b[?1049l\x1b[1mshell", "\x1b[?47h", "\x1b[5;5Hx", "\x1b[?47l\r\n", "\x1b[?1047h"] {
+                write(&mut term, &mut both, text);
+            }
+            assert_eq!(grown < 32 * 1024, frees, "{grown} bytes");
+            // Both have to be there for this.
+            for (cols, rows) in [(40, 30), (53, 25)] {
+                term.resize(&mut ram, 0..size, (cols, rows), (6, 12)).unwrap();
+                both.resize(&mut Ram(Vec::new()), 0..0, (cols, rows), (6, 12)).unwrap();
+            }
+            let mut write = |term: &mut Terminal, both: &mut Terminal, text: &str| {
+                term.vt_write_with(&mut ram, 0..size, text.as_bytes());
+                both.vt_write(text.as_bytes());
+                assert_same_rows(term, both, text);
+            };
+            write(&mut term, &mut both, "\x1b[?1047l$ ");
+            write(&mut term, &mut both, "\x1b[?1049hvim");
+            // The primary screen is in the PSRAM now.
+            write(&mut term, &mut both, "\x1bcnew");
+            write(&mut term, &mut both, "\x1b[?1049hvim");
+        }
+    }
+
+    fn history_text(term: &Terminal, ram: &mut Ram, line: u32) -> alloc::string::String {
+        let page = term.load_history(ram, line).expect("read history");
+        let screen = term.screen();
+        let mut cells = screen.line(page.as_ref(), line).expect("read line");
+        core::iter::from_fn(|| cells.next_cell()).map(|cell| cell.ch).collect()
+    }
+
+    fn history_goes_to_psram() {
+        let mut ram = Ram(alloc::vec![0; 100 * 1024]);
+        let (parked, area) = (0..0, 1000..100 * 1024);
+        let mut term = Terminal::new(53, 25).unwrap();
+        term.keep_history(area).unwrap();
+        let mut most = 0;
+        for i in 0..1000usize {
+            term.vt_write_with(&mut ram, parked.clone(), (colored(i) + "\r\n").as_bytes());
+            let lines = term.lines();
+            assert_eq!(lines.end as usize, (i + 2).max(25), "after line {i}");
+            // Nothing is lost until the PSRAM is full.
+            assert!(lines.start == 0 || lines.len() > 80, "{lines:?} after line {i}");
+            most = most.max(lines.len());
+            if i % 97 == 0 || i == 999 {
+                for line in lines.clone().step_by(7).chain([(i as u32)]) {
+                    let text = history_text(&term, &mut ram, line);
+                    let expected =
+                        if line as usize <= i { alloc::format!("line {line} 中") } else { alloc::string::String::new() };
+                    assert!(text.starts_with(&expected), "line {line} of {i}: {text:?}");
+                }
+                assert!(term.load_history(&mut ram, lines.start.wrapping_sub(1)).is_ok_and(|page| page.is_none()) || lines.start > 0);
+            }
+        }
+        assert!(most < 400);
+        // The colors are there too.
+        let line = term.lines().start + 3;
+        let page = term.load_history(&mut ram, line).unwrap();
+        let mut expected = Terminal::new(53, 25).unwrap();
+        expected.vt_write(colored(line as usize).as_bytes());
+        let (screen, wanted) = (term.screen(), expected.screen());
+        let (mut a, mut b) = (screen.line(page.as_ref(), line).unwrap(), wanted.row(0).unwrap());
+        for _ in 0..53 {
+            assert_eq!(a.next_cell().unwrap(), b.next_cell().unwrap());
+        }
+    }
+
+    fn history_is_cleared_with_the_terminal() {
+        let mut ram = Ram(alloc::vec![0; 100 * 1024]);
+        let mut term = Terminal::new(53, 25).unwrap();
+        term.keep_history(0..100 * 1024).unwrap();
+        for clear in ["\x1b[3J", "\x1bc"] {
+            for i in 0..100 {
+                term.vt_write_with(&mut ram, 0..0, alloc::format!("line {i}\r\n").as_bytes());
+            }
+            assert!(term.lines().len() > 100);
+            term.vt_write_with(&mut ram, 0..0, clear.as_bytes());
+            assert_eq!(term.lines().len(), 25, "after {clear:?}");
+            let start = term.lines().start;
+            assert!(term.load_history(&mut ram, start).unwrap().is_none());
+        }
+    }
 
     fn terminal_write_and_render() {
         reset_peak_memory();
@@ -852,7 +1102,8 @@ pub mod tests {
         server.vt_write(b"primary\x1b[?1049halternate");
         let snapshot = server.encode_snapshot(64 * 1024).expect("encode snapshot");
         let restore = |mut rest: &[u8]| {
-            Terminal::from_snapshot_reader(|dst| {
+            let mut ram = Ram(alloc::vec![0; 64 * 1024]);
+            Terminal::from_snapshot_reader(&mut ram, 0..64 * 1024, |_, dst| {
                 let n = dst.len().min(rest.len()).min(100);
                 dst[..n].copy_from_slice(&rest[..n]);
                 rest = &rest[n..];
@@ -870,7 +1121,7 @@ pub mod tests {
             }
         }
         assert!(rejected > 20);
-        assert!(Terminal::from_snapshot_reader(|_| None).is_err());
+        assert!(Terminal::from_snapshot_reader(&mut Ram(Vec::new()), 0..0, |_, _| None).is_err());
     }
 
     fn row_hash_changes_with_what_the_row_shows() {

@@ -1,0 +1,520 @@
+Keep pages that are not needed now outside of the SRAM.
+
+The PicoCalc has 8 MiB of PSRAM, which is not in the address space: it is read and written in blocks.
+Pages refer to their memory with offsets, so they can go there as they are, and come back to
+another address.
+
+- PageList: `Store`, callbacks for such memory. `park` moves the memory of all pages there and
+  `unpark` brings it back. Pages of the primary screen's history go to `retire` before they are freed.
+- Screen: the cursor points into a page, so `park` and `unpark` set that again. `cursorCopy` does not
+  touch the page of the screen that the cursor comes from.
+- Terminal: with `page_store`, `switchScreen` parks the screen that goes and unparks the one that
+  comes. `resize` needs both.
+- snapshot: with `page_store`, the decoder parks the screen that is not active before it decodes the
+  other one, and leaves out scrollback.
+- page: a standard page holds 80x14 cells, not 80x40, and no hyperlinks until it needs them. History
+  leaves in whole pages, so a screen with a scrollback of one page takes less memory.
+- C: ghostty_terminal_set_page_store, ghostty_snapshot_decoder_set_page_store and ghostty_page_attach,
+  which makes a copy of a retired page usable for grid references. pico-term-vt declares them.
+
+diff --git a/src/lib_vt.zig b/src/lib_vt.zig
+--- a/src/lib_vt.zig
++++ b/src/lib_vt.zig
+@@ -316,6 +316,7 @@ comptime {
+         @export(&c.terminal_reset, .{ .name = "ghostty_terminal_reset" });
+         @export(&c.terminal_resize, .{ .name = "ghostty_terminal_resize" });
+         @export(&c.terminal_set, .{ .name = "ghostty_terminal_set" });
++        @export(&c.terminal_set_page_store, .{ .name = "ghostty_terminal_set_page_store" });
+         @export(&c.terminal_vt_write, .{ .name = "ghostty_terminal_vt_write" });
+         @export(&c.terminal_vt_write_until, .{ .name = "ghostty_terminal_vt_write_until" });
+         @export(&c.terminal_scroll_viewport, .{ .name = "ghostty_terminal_scroll_viewport" });
+@@ -365,6 +366,7 @@ comptime {
+         @export(&c.snapshot_decoder_new_buf, .{ .name = "ghostty_snapshot_decoder_new_buf" });
+         @export(&c.snapshot_decoder_free, .{ .name = "ghostty_snapshot_decoder_free" });
+         @export(&c.snapshot_decoder_set, .{ .name = "ghostty_snapshot_decoder_set" });
++        @export(&c.snapshot_decoder_set_page_store, .{ .name = "ghostty_snapshot_decoder_set_page_store" });
+         @export(&c.snapshot_decoder_get, .{ .name = "ghostty_snapshot_decoder_get" });
+         @export(&c.snapshot_decoder_get_multi, .{ .name = "ghostty_snapshot_decoder_get_multi" });
+         @export(&c.snapshot_decoder_ready, .{ .name = "ghostty_snapshot_decoder_ready" });
+@@ -389,6 +391,7 @@ comptime {
+         @export(&c.kitty_graphics_placement_render_info, .{ .name = "ghostty_kitty_graphics_placement_render_info" });
+         @export(&c.grid_ref_cell, .{ .name = "ghostty_grid_ref_cell" });
+         @export(&c.grid_ref_row_cells, .{ .name = "ghostty_grid_ref_row_cells" });
++        @export(&c.page_attach, .{ .name = "ghostty_page_attach" });
+         @export(&c.grid_ref_row, .{ .name = "ghostty_grid_ref_row" });
+         @export(&c.grid_ref_graphemes, .{ .name = "ghostty_grid_ref_graphemes" });
+         @export(&c.grid_ref_hyperlink_uri, .{ .name = "ghostty_grid_ref_hyperlink_uri" });
+diff --git a/src/terminal/PageList.zig b/src/terminal/PageList.zig
+--- a/src/terminal/PageList.zig
++++ b/src/terminal/PageList.zig
+@@ -398,9 +398,44 @@ pub const MemoryPool = struct {
+     }
+ };
+ 
++/// Memory outside of the address space, such as a PSRAM chip that is read and written in blocks.
++///
++/// C: GhosttyPageStore
++pub const Store = extern struct {
++    userdata: ?*anyopaque,
++
++    /// Keeps bytes at the offset `at` of the space for `screen` (a `ScreenSet.Key`). Returns false if
++    /// there is no room for them.
++    write: *const fn (?*anyopaque, screen: c_int, at: usize, [*]const u8, len: usize) callconv(.c) bool,
++
++    /// Reads them again.
++    read: *const fn (?*anyopaque, screen: c_int, at: usize, [*]u8, len: usize) callconv(.c) bool,
++
++    /// Takes the oldest page of the primary screen's history, with this many rows, which is about to
++    /// be freed: its node and its memory. See `grid_ref.page_attach`.
++    retire: ?*const fn (
++        ?*anyopaque,
++        node: [*]const u8,
++        node_len: usize,
++        memory: [*]const u8,
++        memory_len: usize,
++        rows: usize,
++    ) callconv(.c) void,
++
++    /// The program cleared the history, of which this many rows had not been retired.
++    clear: ?*const fn (?*anyopaque, rows: usize) callconv(.c) void,
++};
++
+ /// The memory pool we get page nodes, pages from.
+ pool: MemoryPool,
+ 
++/// Set while the memory of all pages is in a `Store` instead (see `park`). Nothing but `unpark`,
++/// `reset` and `deinit` may be called then, nor may anything look at a page's contents.
++parked: bool = false,
++
++/// Gets the history that no longer fits, if set.
++history_store: ?*const Store = null,
++
+ /// The list of pages in the screen.
+ pages: List,
+ 
+@@ -953,6 +988,108 @@ fn releasePages(pool: *MemoryPool, list: List) void {
+     }
+ }
+ 
++/// `releasePages` for the pages of this list, whose memory may be gone.
++fn releaseAllPages(self: *PageList) void {
++    if (!self.parked) return releasePages(&self.pool, self.pages);
++    self.parked = false;
++    var it = self.pages.first;
++    while (it) |node| {
++        it = node.next;
++        self.pool.nodes.destroy(node);
++    }
++}
++
++/// Move the memory of all pages to the store and free it. Returns false, having changed nothing, if
++/// it has no room.
++///
++/// A page only refers to its memory with offsets, so it may be elsewhere after `unpark`. Pins stay
++/// valid. Pointers into pages do not, such as those of `Screen.Cursor`.
++pub fn park(self: *PageList, store: *const Store, screen: c_int) bool {
++    assert(!self.parked);
++    var at: usize = 0;
++    var it = self.pages.first;
++    while (it) |node| : (it = node.next) {
++        const memory = node.page().memory;
++        if (!store.write(store.userdata, screen, at, memory.ptr, memory.len)) return false;
++        at += memory.len;
++    }
++    it = self.pages.first;
++    while (it) |node| : (it = node.next) self.releaseMemory(node);
++    self.parked = true;
++    return true;
++}
++
++/// Free the memory of a page, but keep its node.
++fn releaseMemory(self: *PageList, node: *List.Node) void {
++    const page = node.page();
++    switch (node.owned) {
++        .pool => releasePoolPage(&self.pool, page),
++        .heap => self.pool.pages.allocator.free(page.memory),
++    }
++    page.memory.ptr = @ptrFromInt(parked_address);
++}
++
++/// There is nothing at this address of a microcontroller, so using a page that is not there stops
++/// the program instead of damaging something.
++pub const parked_address = 0xC000_0000;
++
++/// Undo `park`. On failure the pages stay in the store.
++pub fn unpark(self: *PageList, store: *const Store, screen: c_int) Allocator.Error!void {
++    if (!self.parked) return;
++    var at: usize = 0;
++    var it = self.pages.first;
++    errdefer {
++        var done = self.pages.first;
++        while (done != it) {
++            self.releaseMemory(done.?);
++            done = done.?.next;
++        }
++    }
++    while (it) |node| : (it = node.next) {
++        const page = node.page();
++        const len = page.memory.len;
++        const memory: []align(std.heap.page_size_min) u8 = switch (node.owned) {
++            .pool => try self.pool.pages.create(),
++            .heap => try self.pool.pages.allocator.alignedAlloc(
++                u8,
++                .fromByteUnits(std.heap.page_size_min),
++                len,
++            ),
++        };
++        page.memory = memory[0..len];
++        // Whoever reuses the item expects zeros after the page.
++        @memset(memory[len..], 0);
++        if (!store.read(store.userdata, screen, at, memory.ptr, len)) {
++            self.releaseMemory(node);
++            return error.OutOfMemory;
++        }
++        at += len;
++    }
++    self.parked = false;
++}
++
++/// Give the first page to `history_store` before it is pruned.
++fn retirePage(self: *PageList, node: *List.Node) void {
++    const store = self.history_store orelse return;
++    const retire = store.retire orelse return;
++    const memory = node.page().memory;
++    retire(
++        store.userdata,
++        @ptrCast(node),
++        @sizeOf(List.Node),
++        memory.ptr,
++        memory.len,
++        node.rows(),
++    );
++}
++
++/// Tell `history_store` that there is no history any more.
++fn clearStoredHistory(self: *PageList) void {
++    const store = self.history_store orelse return;
++    const clear = store.clear orelse return;
++    clear(store.userdata, self.total_rows - self.rows);
++}
++
+ /// Release a pool-owned page during a teardown walk. Unlike
+ /// destroyNodeExt, this does not zero the page: on native, the item goes
+ /// straight back to the page allocator, and zeroing it first would write
+@@ -983,7 +1120,7 @@ pub fn deinit(self: *PageList) void {
+     self.tracked_pins.deinit(self.pool.alloc);
+ 
+     // Release every page and node back to the pools, then free the pools.
+-    releasePages(&self.pool, self.pages);
++    self.releaseAllPages();
+     self.pool.deinit();
+ }
+ 
+@@ -997,6 +1134,8 @@ pub fn deinit(self: *PageList) void {
+ pub fn reset(self: *PageList) void {
+     defer self.assertIntegrity();
+ 
++    self.clearStoredHistory();
++
+     // Reset discards all scrollback, so there is nothing left to compress.
+     self.page_compression.reset();
+ 
+@@ -1022,7 +1161,7 @@ pub fn reset(self: *PageList) void {
+     // Before resetting our pools we need to release our pages: heap-owned
+     // pages go back to the page allocator and pool-owned pages back to
+     // the page pool.
+-    releasePages(&self.pool, self.pages);
++    self.releaseAllPages();
+ 
+     // Reset our pools to free as much memory as possible while retaining
+     // the capacity for at least the minimum number of pages we need.
+@@ -4413,6 +4552,8 @@ pub fn grow(self: *PageList) Allocator.Error!?*List.Node {
+             break :prune;
+         }
+ 
++        self.retirePage(first);
++
+         // If we have a pin viewport cache then we need to update it.
+         if (self.viewport == .pin) viewport: {
+             if (self.viewport_pin_row_offset) |*v| {
+@@ -6501,6 +6642,7 @@ pub fn eraseHistory(
+     self: *PageList,
+     bl_pt: ?point.Point,
+ ) void {
++    self.clearStoredHistory();
+     self.eraseRows(.{ .history = .{} }, bl_pt);
+ }
+ 
+@@ -8086,6 +8228,7 @@ const Limits = struct {
+             if (removed == 0) pagelist.page_compression.markActivity();
+ 
+             const first_rows = first.rows();
++            pagelist.retirePage(first);
+ 
+             // Automatic pruning invalidates the content represented by pins in
+             // the removed page. erasePage remaps them to the next page below but
+diff --git a/src/terminal/Screen.zig b/src/terminal/Screen.zig
+--- a/src/terminal/Screen.zig
++++ b/src/terminal/Screen.zig
+@@ -962,6 +962,27 @@ pub fn cursorAbsolute(self: *Screen, x: size.CellCountInt, y: size.CellCountInt)
+     self.cursor.page_cell = page_rac.cell;
+ }
+ 
++/// Move the pages to the store if it has room for them, until `unpark`. Nothing else may be done
++/// with the screen until then, except for `reset` and `deinit`.
++pub fn park(self: *Screen, store: *const PageList.Store, key: @import("ScreenSet.zig").Key) void {
++    if (!self.pages.park(store, @backingInt(key))) return;
++    self.cursor.page_row = @ptrFromInt(PageList.parked_address);
++    self.cursor.page_cell = @ptrFromInt(PageList.parked_address);
++}
++
++/// Bring back the pages if the store has them.
++pub fn unpark(
++    self: *Screen,
++    store: ?*const PageList.Store,
++    key: @import("ScreenSet.zig").Key,
++) Allocator.Error!void {
++    if (!self.pages.parked) return;
++    try self.pages.unpark(store orelse return error.OutOfMemory, @backingInt(key));
++    const rac = self.cursor.page_pin.rowAndCell();
++    self.cursor.page_row = rac.row;
++    self.cursor.page_cell = rac.cell;
++}
++
+ /// Reloads the cursor pointer information into the screen. This is expensive
+ /// so it should only be done in cases where the pointers are invalidated
+ /// in such a way that its difficult to recover otherwise.
+@@ -1541,7 +1562,10 @@ pub fn cursorCopy(self: *Screen, other: Cursor, opts: struct {
+     // 1. The old style will need to be cleaned up from the page it's from.
+     // 2. The new position navigated to by `cursorAbsolute` needs to be in our
+     //    own screen.
++    // 3. The other screen's page may be in a `PageList.Store`.
+     self.cursor.page_pin = old.page_pin;
++    self.cursor.page_row = old.page_row;
++    self.cursor.page_cell = old.page_cell;
+     self.cursor.x = old.x;
+     self.cursor.y = old.y;
+ 
+diff --git a/src/terminal/Terminal.zig b/src/terminal/Terminal.zig
+--- a/src/terminal/Terminal.zig
++++ b/src/terminal/Terminal.zig
+@@ -49,6 +49,10 @@ const TABSTOP_INTERVAL = 8;
+ /// The set of screens behind this terminal (e.g. primary vs alternate).
+ screens: ScreenSet,
+ 
++/// Where the pages of the screen that is not active go, if set. It has to be set whenever that may
++/// change or the terminal is resized, once a screen went there.
++page_store: ?*const PageList.Store = null,
++
+ /// Whether we're currently writing to the status line (DECSASD and DECSSDT).
+ /// We don't support a status line currently so we just black hole this
+ /// data so that it doesn't mess up our main display.
+@@ -5048,6 +5052,17 @@ pub fn resize(
+     // If our cols/rows didn't change, skip grid work but still apply pixels.
+     if (self.cols == opts.cols and self.rows == opts.rows) return;
+ 
++    // This needs the contents of both screens.
++    const inactive_key: ScreenSet.Key = switch (self.screens.active_key) {
++        .primary => .alternate,
++        .alternate => .primary,
++    };
++    const was_parked = if (self.screens.get(inactive_key)) |screen| screen.pages.parked else false;
++    if (was_parked) try self.screens.get(inactive_key).?.unpark(self.page_store, inactive_key);
++    defer if (was_parked and self.screens.active_key != inactive_key) {
++        if (self.screens.get(inactive_key)) |screen| screen.park(self.page_store.?, inactive_key);
++    };
++
+     // Build replacement tabstops without touching the current table. Keep
+     // ownership here until every fallible resize operation has succeeded.
+     var new_tabstops: ?Tabstops = null;
+@@ -5782,6 +5797,13 @@ pub fn switchScreen(self: *Terminal, key: ScreenSet.Key) !?*Screen {
+     // We need to do this on the original screen.
+     old.endHyperlink();
+ 
++    // Make room for the other screen.
++    const old_key = self.screens.active_key;
++    if (self.page_store) |store| old.park(store, old_key);
++    errdefer old.unpark(self.page_store, old_key) catch
++        @panic("no memory for the screen that was just there");
++    if (self.screens.get(key)) |screen| try screen.unpark(self.page_store, key);
++
+     // Switch the screens/
+     const new = self.screens.get(key) orelse new: {
+         const primary = self.screens.get(.primary).?;
+diff --git a/src/terminal/page.zig b/src/terminal/page.zig
+--- a/src/terminal/page.zig
++++ b/src/terminal/page.zig
+@@ -2202,10 +2202,15 @@ pub const Page = struct {
+ /// pages of standard capacity use a pooled allocator instead of single-use
+ /// mmaps.
+ pub const std_capacity: Capacity = if (builtin.target.os.tag == .freestanding and !builtin.target.cpu.arch.isWasm()) .{
++    // Several of these make up a screen, so that a screen with scrollback does not need twice the
++    // memory. A page gets room for hyperlinks when it has one.
+     .cols = 80,
+-    .rows = 40,
+-    .styles = 48,
+-    .grapheme_bytes = 512,
++    .rows = 14,
++    .styles = 32,
++    .grapheme_bytes = 128,
++    .string_bytes = 0,
++    .hyperlink_bytes = 0,
++    .hyperlink_cells = 0,
+ } else .{
+     .cols = 215,
+     .rows = 215,
+diff --git a/src/terminal/c/grid_ref.zig b/src/terminal/c/grid_ref.zig
+--- a/src/terminal/c/grid_ref.zig
++++ b/src/terminal/c/grid_ref.zig
+@@ -76,6 +76,19 @@ pub fn grid_ref_row_cells(
+     return .success;
+ }
+ 
++/// Make the copy of a node that `PageList.Store.retire` got usable, for a copy of its memory. Then a
++/// grid reference may point to it. Both have to be aligned to 16 bytes.
++pub fn page_attach(
++    node_: ?*PageList.List.Node,
++    memory_: ?[*]u8,
++) callconv(lib.calling_conv) void {
++    const node = node_ orelse return;
++    const memory = memory_ orelse return;
++    node.prev = null;
++    node.next = null;
++    node.page().memory.ptr = @alignCast(memory);
++}
++
+ pub fn grid_ref_row(
+     ref_: ?*const CGridRef,
+     out: ?*row_c.CRow,
+diff --git a/src/terminal/c/main.zig b/src/terminal/c/main.zig
+--- a/src/terminal/c/main.zig
++++ b/src/terminal/c/main.zig
+@@ -199,6 +199,7 @@ pub const terminal_free = terminal.free;
+ pub const terminal_reset = terminal.reset;
+ pub const terminal_resize = terminal.resize;
+ pub const terminal_set = terminal.set;
++pub const terminal_set_page_store = terminal.set_page_store;
+ pub const terminal_vt_write = terminal.vt_write;
+ pub const terminal_vt_write_until = terminal.vt_write_until;
+ pub const terminal_scroll_viewport = terminal.scroll_viewport;
+@@ -249,6 +250,7 @@ pub const snapshot_decoder_new = snapshot.decoder_new;
+ pub const snapshot_decoder_new_buf = snapshot.decoder_new_buf;
+ pub const snapshot_decoder_free = snapshot.decoder_free;
+ pub const snapshot_decoder_set = snapshot.decoder_set;
++pub const snapshot_decoder_set_page_store = snapshot.decoder_set_page_store;
+ pub const snapshot_decoder_get = snapshot.decoder_get;
+ pub const snapshot_decoder_get_multi = snapshot.decoder_get_multi;
+ pub const snapshot_decoder_ready = snapshot.decoder_ready;
+@@ -263,6 +265,7 @@ pub const unicode_grapheme_width = unicode.grapheme_width;
+ 
+ pub const grid_ref_cell = grid_ref.grid_ref_cell;
+ pub const grid_ref_row_cells = grid_ref.grid_ref_row_cells;
++pub const page_attach = grid_ref.page_attach;
+ pub const grid_ref_row = grid_ref.grid_ref_row;
+ pub const grid_ref_graphemes = grid_ref.grid_ref_graphemes;
+ pub const grid_ref_hyperlink_uri = grid_ref.grid_ref_hyperlink_uri;
+diff --git a/src/terminal/c/snapshot.zig b/src/terminal/c/snapshot.zig
+--- a/src/terminal/c/snapshot.zig
++++ b/src/terminal/c/snapshot.zig
+@@ -3,6 +3,7 @@
+ const std = @import("std");
+ const testing = std.testing;
+ const lib = @import("../lib.zig");
++const PageList = @import("../PageList.zig");
+ const CAllocator = lib.alloc.Allocator;
+ const io_c = @import("io.zig");
+ const Result = @import("result.zig").Result;
+@@ -154,6 +155,9 @@ const DecoderWrapper = struct {
+     /// The Kitty graphics image storage limit for restored screens, or null
+     /// for the default limit of a new screen.
+     kitty_image_storage_limit: ?u64,
++
++    /// See `snapshot_core.DecodeOptions.page_store`. Borrowed.
++    page_store: ?*const PageList.Store,
+ };
+ 
+ /// C: GhosttySnapshotDecoder, an opaque nullable decoder handle.
+@@ -227,6 +231,7 @@ fn decoderNewSource(
+     wrapper.retain_continuation = false;
+     wrapper.compress_history = false;
+     wrapper.kitty_image_storage_limit = null;
++    wrapper.page_store = null;
+     wrapper.decoder = .init(wrapper.source.reader());
+     out.* = wrapper;
+     return .success;
+@@ -278,6 +283,16 @@ pub fn decoder_set(
+     return .success;
+ }
+ 
++/// Set `DecodeOptions.page_store`, which is borrowed until the decoder is freed.
++pub fn decoder_set_page_store(
++    decoder_: Decoder,
++    store: ?*const PageList.Store,
++) callconv(lib.calling_conv) void {
++    if (comptime !lib.feature(.snapshot)) return;
++    const decoder = decoder_ orelse return;
++    decoder.page_store = store;
++}
++
+ /// Read one typed decoder value through the type-erased C API.
+ pub fn decoder_get(
+     decoder_: Decoder,
+@@ -642,6 +657,7 @@ fn decoderReadyInto(
+                 std.math.cast(usize, limit) orelse std.math.maxInt(usize)
+             else
+                 null,
++            .page_store = decoder.page_store,
+         },
+     );
+ }
+diff --git a/src/terminal/c/terminal.zig b/src/terminal/c/terminal.zig
+--- a/src/terminal/c/terminal.zig
++++ b/src/terminal/c/terminal.zig
+@@ -1074,6 +1074,18 @@ pub fn vt_write(
+     wrapper.stream.nextSlice(ptr[0..len]);
+ }
+ 
++/// Set where the pages of the inactive screen go, and the history that no longer fits. NULL means
++/// that they stay and that it is lost. The store is borrowed until the next call.
++pub fn set_page_store(
++    terminal_: Terminal,
++    store: ?*const PageList.Store,
++) callconv(lib.calling_conv) void {
++    const wrapper = terminal_ orelse return;
++    const t: *ZigTerminal = wrapper.terminal;
++    t.page_store = store;
++    t.screens.get(.primary).?.pages.history_store = store;
++}
++
+ /// A boundary as a C bit flag. The C API takes and reports boundaries as a
+ /// bitmask, so each value is the bit for the stream boundary of the same
+ /// name.
+diff --git a/src/terminal/snapshot/snapshot.zig b/src/terminal/snapshot/snapshot.zig
+--- a/src/terminal/snapshot/snapshot.zig
++++ b/src/terminal/snapshot/snapshot.zig
+@@ -195,6 +195,10 @@ pub const DecodeOptions = struct {
+     /// exactly as a live transmission would. The newest images are kept.
+     /// Zero disables Kitty graphics on the restored terminal.
+     kitty_image_storage_limit: ?usize = null,
++
++    /// Gets the pages of the screen that is not active, before the next one is decoded. No screen
++    /// keeps scrollback then.
++    page_store: ?*const @import("../PageList.zig").Store = null,
+ };
+ 
+ /// One decoded Terminal and the bytes needed to resume its Stream.
+@@ -526,6 +530,14 @@ pub const Decoder = struct {
+                 break :key decoded.key;
+             };
+ 
++            if (options.page_store) |store| {
++                // Both need the contents.
++                if (key == .primary) result.setScrollbackMaxBytes(0);
++                if (key != result.screens.active_key) {
++                    result.screens.get(key).?.park(store, key);
++                }
++            }
++
+             // A KITTY_IMAGE_STORAGE record right after the screen holds its
+             // images and placements.
+             header = try record.nextHeader(reader);

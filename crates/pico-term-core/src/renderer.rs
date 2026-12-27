@@ -5,7 +5,9 @@
 
 use core::ops::Range;
 
-use pico_term_vt::{CursorShape, Rgb, Terminal, VtError, char_width, grapheme_width};
+use pico_term_vt::{
+    CursorShape, HistoryPage, Rgb, RowCells, Terminal, VtError, char_width, grapheme_width,
+};
 
 use crate::config::ThemeMode;
 use crate::font::{FontSize, Glyph, MAX_LINE_H, glyph, ui_glyph};
@@ -587,48 +589,11 @@ impl StripRenderer {
             self.row_hashes[y as usize] = hash;
             drawn += 1;
 
-            let mut cells = screen.row(y)?;
-            let mut n_cells = 0usize;
-            let mut x: u16 = 0;
-
-            while let Some(mut cell) = cells.next_cell() {
-                if x >= max_cols {
-                    break;
-                }
-                if let Some((start, _, text)) = predicted
-                    && let Some(&ch) = x.checked_sub(start).and_then(|i| text.get(usize::from(i)))
-                {
-                    cell.ch = ch.into();
-                }
-                if cell.width == 0 {
-                    x += 1;
-                    continue;
-                }
-                let wide = cell.width == 2 && x + 1 < max_cols;
-                let is_cursor = cursor.visible
-                    && cursor.y == y
-                    && (cursor.x == x || (wide && cursor.x == x + 1));
-
-                if n_cells < MAX_ROW_CELLS {
-                    row_cells[n_cells] = RowCell {
-                        col: x,
-                        ch: cell.ch,
-                        fg: cell.fg,
-                        bg: cell.bg,
-                        bold: cell.bold,
-                        faint: cell.faint,
-                        underline: cell.underline,
-                        invisible: cell.invisible,
-                        wide,
-                        is_cursor,
-                    };
-                    n_cells += 1;
-                }
-                x += 1;
-            }
-
+            let predicted = predicted.map(|(x, _, text)| (x, text));
+            let cursor_x = (cursor.visible && cursor.y == y).then_some(cursor.x);
+            let cells = read_cells(screen.row(y)?, max_cols, predicted, cursor_x, &mut row_cells);
             self.fill_strip(default_bg_565);
-            self.render_row(&row_cells[..n_cells], default_bg, cursor.shape, cursor_color);
+            self.render_row(cells, default_bg, cursor.shape, cursor_color);
             self.push_row(sink, y.into());
         }
 
@@ -640,6 +605,38 @@ impl StripRenderer {
         }
 
         Ok(drawn)
+    }
+
+    /// Draws some of the terminal's `lines`, all of them in `page` or else in the terminal, from
+    /// this row on. `thumb` is what [`scroll_thumb`] returned.
+    pub(crate) fn draw_lines<D: DisplaySink>(
+        &mut self,
+        sink: &mut D,
+        term: &Terminal,
+        page: Option<&HistoryPage>,
+        lines: Range<u32>,
+        first_row: usize,
+        thumb: &Range<usize>,
+    ) -> Result<(), VtError> {
+        let screen = term.screen();
+        let (_, default_bg) = screen.default_colors();
+        let mut row_cells = [RowCell::BLANK; MAX_ROW_CELLS];
+        for (row, line) in (first_row..).zip(lines) {
+            let cells = screen.line(page, line)?;
+            let cells = read_cells(cells, self.font.cols(), None, None, &mut row_cells);
+            self.fill_strip(default_bg.to_rgb565());
+            self.render_row(cells, default_bg, CursorShape::Block, 0);
+            self.push_history_row(sink, row, thumb);
+        }
+        Ok(())
+    }
+
+    /// Draws a row with the scroll bar at its end.
+    fn push_history_row<D: DisplaySink>(&mut self, sink: &mut D, row: usize, thumb: &Range<usize>) {
+        let p = self.palette();
+        let color = if thumb.contains(&row) { p.scroll_thumb } else { p.scroll_track };
+        self.fill_rect_x(SCREEN_W - 2, SCREEN_W, color);
+        self.push_row(sink, row);
     }
 
     /// Draws the cells of a row over the default background.
@@ -738,6 +735,56 @@ impl RowCell {
         wide: false,
         is_cursor: false,
     };
+}
+
+/// Reads the first `max_cols` columns of a row, with the text that is `predicted` from a column on.
+fn read_cells<'a>(
+    mut row: RowCells<'_>,
+    max_cols: u16,
+    predicted: Option<(u16, &[u8])>,
+    cursor_x: Option<u16>,
+    cells: &'a mut [RowCell; MAX_ROW_CELLS],
+) -> &'a [RowCell] {
+    let mut n_cells = 0;
+    for col in 0..max_cols {
+        let Some(mut cell) = row.next_cell() else {
+            break;
+        };
+        if let Some((start, text)) = predicted
+            && let Some(&ch) = col.checked_sub(start).and_then(|i| text.get(usize::from(i)))
+        {
+            cell.ch = ch.into();
+        }
+        if cell.width == 0 || n_cells == MAX_ROW_CELLS {
+            continue;
+        }
+        let wide = cell.width == 2 && col + 1 < max_cols;
+        cells[n_cells] = RowCell {
+            col,
+            ch: cell.ch,
+            fg: cell.fg,
+            bg: cell.bg,
+            bold: cell.bold,
+            faint: cell.faint,
+            underline: cell.underline,
+            invisible: cell.invisible,
+            wide,
+            is_cursor: cursor_x.is_some_and(|x| x == col || (wide && x == col + 1)),
+        };
+        n_cells += 1;
+    }
+    &cells[..n_cells]
+}
+
+/// The rows of the scroll bar's thumb when line `top` of `total` is the first one on the screen.
+pub(crate) fn scroll_thumb(top: usize, total: usize, rows: usize) -> Range<usize> {
+    if total <= rows {
+        return 0..rows;
+    }
+    let len = (rows * rows / total).clamp(2, rows);
+    let max_top = total - rows;
+    let start = top.min(max_top) * (rows - len) / max_top;
+    start..start + len
 }
 
 /// Adds blank cells from `col` up to `to_col` or the end of the longest row.
@@ -962,10 +1009,7 @@ impl StripRenderer {
         default_bg: Rgb,
         joins_characters: bool,
     ) {
-        let p = self.palette();
         let default_bg_565 = default_bg.to_rgb565();
-        let track_col = p.scroll_track;
-        let thumb_col = p.scroll_thumb;
         let light_theme = is_light_rgb(default_bg);
 
         let rows = usize::from(self.font.rows());
@@ -976,15 +1020,7 @@ impl StripRenderer {
             advance_ansi_style(ctx, &mut style, light_theme);
         }
 
-        // Compute scrollbar thumb span in rows (0..rows)
-        let (thumb_start, thumb_end) = if total_lines <= rows {
-            (0, rows)
-        } else {
-            let thumb_rows = ((rows * rows) / total_lines).clamp(2, rows);
-            let max_top = total_lines - rows;
-            let start = ((top_line.min(max_top)) * (rows - thumb_rows)) / max_top.max(1);
-            (start, start + thumb_rows)
-        };
+        let thumb = scroll_thumb(top_line, total_lines, rows);
 
         for r in 0..rows {
             self.fill_strip(default_bg_565);
@@ -997,13 +1033,7 @@ impl StripRenderer {
                     joins_characters,
                 );
             }
-            let bar_col = if r >= thumb_start && r < thumb_end {
-                thumb_col
-            } else {
-                track_col
-            };
-            self.fill_rect_x(SCREEN_W - 2, SCREEN_W, bar_col);
-            self.push_row(sink, r);
+            self.push_history_row(sink, r, &thumb);
         }
     }
 

@@ -54,21 +54,19 @@ use embassy_rp::i2c::I2c;
 use embassy_rp::peripherals::{DMA_CH0, DMA_CH2, I2C1, PIO0, PIO1, TRNG};
 use embassy_rp::pio::{InterruptHandler as PioInterruptHandler, Pio};
 use embassy_rp::{bind_interrupts, dma};
-use embassy_futures::select::{Either, Either3, select, select3};
+use embassy_futures::select::{Either, select};
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use serde_json::Value;
 use static_cell::StaticCell;
 
-use pico_term_core::app::{
-    AppConfig, DataPoll, HalServerInfo, HistoryPoll, LIVE_DATA_PSRAM_AREA, PicoTermApp, PlatformHal,
-};
+use pico_term_core::app::{AppConfig, DataPoll, HalServerInfo, PicoTermApp, PlatformHal};
 use pico_term_core::config::{PicoConfig, RexServerProfile, WifiAp};
 use pico_term_core::ime::{
     BUILTIN_DICT_BYTES, DictSource, PinyinIme, PrdbDict, PsramCachedDict, SliceDictSource, UserDb,
 };
 use pico_term_core::key::Key;
 use pico_term_core::protocol::{RexNotification, ServerConnState, StatusChange};
-use pico_term_core::psram::{PsramQueue, PsramStore};
+use pico_term_core::psram::{LIVE_DATA_PSRAM_AREA, PsramQueue, PsramStore};
 use pico_term_core::renderer::StripRenderer;
 use pico_term_core::splash;
 use pico_term_core::tailscale::{TailscaleRequest, TailscaleView};
@@ -82,8 +80,7 @@ use crate::net::Dialer;
 use crate::psram::PioPsram;
 use crate::sdcard::{SdCardStorage, SdRimeSource};
 use crate::server_pool::{
-    HistoryItem, MAX_CONCURRENT_SERVERS, RpcReply, ServerPool, ServerSlot, WorkerCmd,
-    server_worker_task,
+    MAX_CONCURRENT_SERVERS, RpcReply, ServerPool, ServerSlot, WorkerCmd, server_worker_task,
 };
 use crate::tailscale::{Tailscale, tailscale_task};
 
@@ -366,16 +363,6 @@ impl HwCtx {
 /// Room kept in the PSRAM queue for the next chunk, which is at most one WebSocket read.
 const LIVE_QUEUE_MIN_FREE: usize = 8 * 1024;
 
-/// History on its way from `ServerPool::history_ch` to PSRAM.
-#[derive(Default)]
-struct HistoryDownload {
-    generation: u8,
-    area: core::ops::Range<usize>,
-    len: usize,
-    /// Whether all of it came, once no more is coming.
-    ended: Option<bool>,
-}
-
 /// Multi-server RP2350 Embassy HAL routing `PicoTermApp` across up to 5 live worker slots. The Wi-Fi
 /// page without a network has it, too, but nothing to connect: a HAL of its own would have the
 /// compiler make all of the app twice.
@@ -393,7 +380,6 @@ struct MultiServerHal<'a> {
     live_queue_closed: bool,
     /// What `dropped_history` returned last.
     dropped_history: usize,
-    history: HistoryDownload,
     link_down_since: Option<Instant>,
 }
 
@@ -414,7 +400,6 @@ impl<'a> MultiServerHal<'a> {
             live_queue: PsramQueue::new(LIVE_DATA_PSRAM_AREA),
             live_queue_closed: false,
             dropped_history: 0,
-            history: HistoryDownload::default(),
             link_down_since: None,
         }
     }
@@ -508,35 +493,14 @@ impl<'a> MultiServerHal<'a> {
                     _ => core::future::pending().await,
                 }
             };
-            let history = self.pool.history_ch.receive();
-            match select3(done.as_mut(), output, history).await {
-                Either3::First(res) => return res,
-                Either3::Second(DataPoll::Chunk(bytes)) => {
+            match select(done.as_mut(), output).await {
+                Either::First(res) => return res,
+                Either::Second(DataPoll::Chunk(bytes)) => {
                     self.live_queue.push(&mut self.hw.psram, &bytes);
                 }
-                Either3::Second(DataPoll::Closed) => self.live_queue_closed = true,
-                Either3::Second(DataPoll::None | DataPoll::Lost) => {}
-                Either3::Third(item) => self.store_history(item),
+                Either::Second(DataPoll::Closed) => self.live_queue_closed = true,
+                Either::Second(DataPoll::None | DataPoll::Lost) => {}
             }
-        }
-    }
-
-    fn store_history(&mut self, item: HistoryItem) {
-        let download = &mut self.history;
-        match item {
-            _ if download.ended.is_some() => {}
-            HistoryItem::Text(generation, text) if generation == download.generation => {
-                let at = download.area.start + download.len;
-                if at + text.len() <= download.area.end && self.hw.psram.write(at, &text) {
-                    download.len += text.len();
-                } else {
-                    download.ended = Some(false);
-                }
-            }
-            HistoryItem::End(generation, complete) if generation == download.generation => {
-                download.ended = Some(complete);
-            }
-            _ => {}
         }
     }
 
@@ -796,41 +760,7 @@ impl PlatformHal for MultiServerHal<'_> {
         with_timeout(Duration::from_secs(2), slot.cmd_ch.send(cmd)).await.map_err(|_| ())
     }
 
-    async fn start_history(
-        &mut self,
-        server_id: &str,
-        request: &str,
-        area: core::ops::Range<usize>,
-    ) -> Result<(), ()> {
-        let generation = self.history.generation.wrapping_add(1);
-        self.history = HistoryDownload {
-            generation,
-            area,
-            len: 0,
-            ended: None,
-        };
-        let cmd = WorkerCmd::OpenHistory {
-            request: request.to_string(),
-            generation,
-        };
-        self.call(server_id, cmd).await.map(|_| ())
-    }
-
-    async fn poll_history(&mut self, wait: bool) -> HistoryPoll {
-        if wait && self.history.ended.is_none() {
-            self.store_output_until(Timer::after(Duration::from_millis(5))).await;
-        }
-        match self.history.ended {
-            None => HistoryPoll::Pending,
-            Some(true) => HistoryPoll::Done(self.history.len),
-            Some(false) => HistoryPoll::Failed,
-        }
-    }
-
     async fn poll_data_chunk(&mut self, wait: bool) -> Result<DataPoll, ()> {
-        while let Ok(item) = self.pool.history_ch.try_receive() {
-            self.store_history(item);
-        }
         let polled = self.next_data_chunk(wait).await;
         if let Ok(DataPoll::Chunk(chunk)) = &polled {
             self.pool.consume_live(chunk.len());

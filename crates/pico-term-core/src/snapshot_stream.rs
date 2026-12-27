@@ -5,13 +5,14 @@
 //! arrives, immediately frees the prefix buffer, and streams/skips all subsequent
 //! scrollback history records until `FINISH` (`tag == 6`) with zero heap allocation—
 //! allowing arbitrarily large server scrollback histories to open cleanly on 520 KiB SRAM.
-//! Large PAGE records before `READY` go through PSRAM (see [`crate::page_trim`]).
+//! Large PAGE records before `READY` go through PSRAM (see [`crate::page_trim`]). The rest follows
+//! them there, so that the terminal can be decoded again ([`SnapshotAssembler::decode_again`]).
 
 use alloc::vec::Vec;
 use pico_term_vt::{Terminal, VtError};
 
 use crate::page_trim::PageSpill;
-use crate::psram::PsramStore;
+use crate::psram::{PARKED_PSRAM_AREA, PsramStore};
 
 pub(crate) const ENVELOPE: &[u8; 10] = b"GHOSTSNP\x01\x00";
 pub(crate) const RECORD_HEADER_LEN: usize = 10;
@@ -90,15 +91,27 @@ struct StoredPage {
     len: usize,
 }
 
-/// Decodes the snapshot that consists of `buf` and `pages`.
-fn decode_viewport<P: PsramStore>(
-    psram: &mut P,
-    buf: &[u8],
-    pages: &[StoredPage],
-) -> Result<Terminal, VtError> {
-    let mut pages = pages.iter().peekable();
+/// The records of a snapshot that are not a [`StoredPage`].
+enum Rest {
+    Sram(Vec<u8>),
+    Psram { addr: usize, len: usize },
+}
+
+/// A snapshot up to `TAG_READY`.
+struct Viewport {
+    rest: Rest,
+    pages: Vec<StoredPage>,
+}
+
+/// Decodes the snapshot.
+fn decode_viewport<P: PsramStore>(psram: &mut P, viewport: &Viewport) -> Result<Terminal, VtError> {
+    let rest_len = match &viewport.rest {
+        Rest::Sram(buf) => buf.len(),
+        Rest::Psram { len, .. } => *len,
+    };
+    let mut pages = viewport.pages.iter().peekable();
     let (mut at, mut page_at) = (0, 0);
-    Terminal::from_snapshot_reader(|dst| {
+    Terminal::from_snapshot_reader(psram, PARKED_PSRAM_AREA, |psram, dst| {
         if pages.next_if(|page| page_at == page.len).is_some() {
             page_at = 0;
         }
@@ -112,9 +125,16 @@ fn decode_viewport<P: PsramStore>(
                 Some(n)
             }
             page => {
-                let end = page.map_or(buf.len(), |page| page.before);
+                let end = page.map_or(rest_len, |page| page.before);
                 let n = dst.len().min(end - at);
-                dst[..n].copy_from_slice(&buf[at..at + n]);
+                match &viewport.rest {
+                    Rest::Sram(buf) => dst[..n].copy_from_slice(&buf[at..at + n]),
+                    Rest::Psram { addr, .. } => {
+                        if !psram.read(addr + at, &mut dst[..n]) {
+                            return None;
+                        }
+                    }
+                }
                 at += n;
                 Some(n)
             }
@@ -144,6 +164,8 @@ enum Phase {
         skip_body: usize,
         finish_seen: bool,
         total_bytes: usize,
+        /// What was decoded, if it is in PSRAM.
+        viewport: Option<Viewport>,
     },
 }
 
@@ -187,6 +209,23 @@ impl SnapshotAssembler {
                     + spill.as_ref().map_or(0, PageSpill::written)
             }
             Phase::SkippingToFinish { total_bytes, .. } => *total_bytes,
+        }
+    }
+
+    /// Whether [`Self::decode_again`] has what it needs.
+    #[must_use]
+    pub fn can_decode_again(&self) -> bool {
+        matches!(self.phase, Phase::SkippingToFinish { viewport: Some(_), .. })
+    }
+
+    /// The terminal as it was in [`SnapshotEvent::Ready`], for a caller that did not keep it. Works
+    /// after [`SnapshotEvent::Finished`] too.
+    pub fn decode_again<P: PsramStore>(&self, psram: &mut P) -> Result<Terminal, SnapshotError> {
+        match &self.phase {
+            Phase::SkippingToFinish { viewport: Some(viewport), .. } => {
+                decode_viewport(psram, viewport).map_err(SnapshotError::Vt)
+            }
+            _ => Err(SnapshotError::InvalidEnvelope),
         }
     }
 
@@ -279,10 +318,19 @@ impl SnapshotAssembler {
             }
 
             if viewport_only && tag == TAG_READY {
-                let terminal = decode_viewport(psram, buf, pages).map_err(SnapshotError::Vt)?;
                 let total_bytes = end + pages.iter().map(|page| page.len).sum::<usize>();
-                // Drops `buf` before skipping history records!
+                let buf = core::mem::take(buf);
+                let fits = spill_start + buf.len() <= self.spill_area.end.min(psram.capacity());
+                let rest = if fits && psram.write(spill_start, &buf) {
+                    // Not in the way of the terminal.
+                    Rest::Psram { addr: spill_start, len: buf.len() }
+                } else {
+                    Rest::Sram(buf)
+                };
+                let viewport = Viewport { rest, pages: core::mem::take(pages) };
+                let terminal = decode_viewport(psram, &viewport).map_err(SnapshotError::Vt)?;
                 self.phase = Phase::SkippingToFinish {
+                    viewport: Some(viewport).filter(|it| matches!(it.rest, Rest::Psram { .. })),
                     hdr: [0u8; RECORD_HEADER_LEN],
                     hdr_len: 0,
                     skip_body: 0,
@@ -323,6 +371,7 @@ impl SnapshotAssembler {
             skip_body,
             finish_seen,
             total_bytes,
+            ..
         } = &mut self.phase
         else {
             return Ok(None);
@@ -409,14 +458,14 @@ pub mod tests {
         }
     }
 
-    /// The rows and columns of the accents of "e\u{301}", which the screen does not show: the
-    /// start of the encoded grapheme entries (row, column, codepoint count, codepoint).
-    fn accents(term: &Terminal) -> Vec<(u16, u16)> {
+    /// The columns of the accents of "e\u{301}", which the screen does not show: in the encoded
+    /// grapheme entries (row in the page, column, codepoint count, codepoint).
+    fn accents(term: &Terminal) -> Vec<u16> {
         term.encode_snapshot(64 * 1024)
             .unwrap()
             .windows(10)
             .filter(|w| w[4..] == [1, 0, 0x01, 0x03, 0, 0])
-            .map(|w| (u16::from_le_bytes([w[0], w[1]]), u16::from_le_bytes([w[2], w[3]])))
+            .map(|w| u16::from_le_bytes([w[2], w[3]]))
             .collect()
     }
 
@@ -460,7 +509,6 @@ pub mod tests {
             let expected = write_lines(rows, unique_styles);
             for chunk_len in [137, 1000, 4096] {
                 let mut psram = board.psram(4 * 1024 * 1024);
-                assert!(psram.write(0, &[0; 2]));
                 let mut asm = SnapshotAssembler::new(160 * 1024, Some(0), 0..4 * 1024 * 1024);
                 let (mut term, mut tail, mut end) = (None, None, 0);
                 let mut chunks = snapshot.chunks(chunk_len).peekable();
@@ -492,15 +540,19 @@ pub mod tests {
                     }
                 }
                 let term = term.unwrap();
-                assert_same_screen(&term, &expected, &format!("{rows} rows in chunks of {chunk_len}"));
+                let case = format!("{rows} rows in chunks of {chunk_len}");
+                assert_same_screen(&term, &expected, &case);
+                assert!(asm.can_decode_again());
+                drop(term);
+                let term = asm.decode_again(&mut psram).unwrap();
+                assert_same_screen(&term, &expected, &case);
                 // Restored pages have room for 64 graphemes, two for each line.
-                let kept = rows.min(32) as u16;
-                assert!(accents(&term).into_iter().eq((0..kept).map(|y| (y, 48))), "{rows} rows");
+                assert_eq!(accents(&term), [48].repeat(rows.min(32)), "{rows} rows");
                 assert!(b"live".starts_with(&tail.unwrap()));
                 assert!(end <= snapshot.len());
-                let mut start = [0u8; 2];
+                let mut start = [0u8; ENVELOPE.len()];
                 psram.read(0, &mut start);
-                assert_eq!(start != [0, 0], spills, "{rows} rows, PSRAM use");
+                assert_eq!(start != *ENVELOPE, spills, "{rows} rows, a page in PSRAM");
             }
         }
     }
@@ -528,6 +580,7 @@ pub mod tests {
                 skip_body: 0,
                 finish_seen: false,
                 total_bytes: 1000,
+                viewport: None,
             },
             max_bytes: 32 * 1024,
             max_history_pages: Some(0),

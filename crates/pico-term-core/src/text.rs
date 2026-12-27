@@ -96,7 +96,7 @@ texts! {
     TEXT_SIZE: "Text size", "文字大小", "文字大小", "文字サイズ";
     // Also for those who cannot read the current one.
     LANGUAGE: "Language", "语言 Language", "語言 Language", "言語 Language";
-    INPUT: "Input method", "输入法", "輸入法", "入力方式";
+    INPUTS: "Input methods", "输入法", "輸入法", "入力方式";
     LANGUAGE_INFO: "You can change it later in the settings", "以后可以在设置中更改", "以後可以在設定中變更", "あとで設定から変更できます";
     SCREEN_LIGHT: "Screen light", "屏幕亮度", "螢幕亮度", "画面の明るさ";
     KEY_LIGHT: "Key light", "键盘背光", "鍵盤背光", "キーの明るさ";
@@ -112,7 +112,7 @@ texts! {
     UPDATE_FROM: "from a server, over Wi-Fi", "通过 Wi-Fi 从服务器获取", "透過 Wi-Fi 從伺服器取得", "Wi-Fi でサーバーから取得";
     THEME_INFO: "Also switches the panes and the Rex apps on your servers", "也会切换服务器上的窗格和 Rex 应用", "也會切換伺服器上的窗格和 Rex 應用程式", "サーバー上のペインと Rex アプリも切り替えます";
     TEXT_SIZE_INFO: "How much fits in a pane", "决定一个窗格能显示多少内容", "決定一個窗格能顯示多少內容", "ペインに表示できる量が変わります";
-    INPUT_INFO: "In a pane, Ctrl+Space turns it on, and Ctrl+. changes it", "在窗格中按 Ctrl+Space 打开，按 Ctrl+. 切换", "在窗格中按 Ctrl+Space 開啟，按 Ctrl+. 切換", "ペインでは Ctrl+Space でオン、Ctrl+. で切り替え";
+    INPUTS_INFO: "In a pane, Ctrl+Space goes through those that are on", "在窗格中按 Ctrl+Space，在开启的输入法之间轮换", "在窗格中按 Ctrl+Space，在開啟的輸入法之間輪換", "ペインでは Ctrl+Space でオンの入力方式を順に切り替え";
     SOUND_INFO: "For bells and notifications", "用于响铃和通知", "用於響鈴和通知", "ベルと通知の音です";
     VERSION: "Version", "版本", "版本", "バージョン";
     ADDRESS: "Address", "地址", "位址", "アドレス";
@@ -312,8 +312,7 @@ texts! {
     KEYS_SWITCH: "Switch to the pane with that tag", "跳转到有该标签的窗格", "跳到有該標籤的窗格", "そのキーを割り当てたペインに切り替える";
     KEYS_NEWS: "To a waiting pane, or between the last two", "前往等待中的窗格，或在最近两个窗格之间切换", "前往等待中的窗格，或在最近兩個窗格之間切換", "待機中のペインへ、または直近の2つを切り替え";
     KEYS_SCROLL: "Scroll back; Esc returns", "回看历史，Esc 返回", "回看歷史，Esc 返回", "履歴を表示、Esc で戻る";
-    KEYS_IME: "Chinese or Japanese input", "中文或日文输入", "中文或日文輸入", "日本語・中国語入力";
-    KEYS_NEXT_IME: "Next input method", "下一种输入法", "下一種輸入法", "次の入力方式";
+    KEYS_IME: "Next input method, and then none", "切换到下一种输入法，最后关闭", "切換到下一種輸入法，最後關閉", "次の入力方式に切り替え、最後はオフ";
     KEYS_FOR_PROGRAM: "For the program in it", "发送给其中的程序", "傳送給其中的程式", "中のプログラム向け";
     KEYS_F1_F10: "F1 to F10", "F1 至 F10", "F1 至 F10", "F1 から F10";
     KEYS_NEW_LINE: "New line, where Enter sends", "换行（当 Enter 用于发送时）", "換行（當 Enter 用於傳送時）", "改行（Enter が送信のとき）";

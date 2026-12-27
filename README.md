@@ -95,8 +95,7 @@ Controls (`?` in the list of panes shows most of them on the device; the last li
   | **`F5`** | To the pane that just reported something or whose agent waits for you, or else back and forth between the last two panes |
   | **`F6–F10`** | Switch to the pane with that tag |
   | `PageUp` (`Shift+↑`) | Scroll back: `↑` `↓` `PgUp` `PgDn` `Home` `End`, `Esc` returns. Programs on the alternate screen, such as `vim` and `less`, get the key instead |
-  | **`Ctrl+Space`** | Turn the input method on and off |
-  | **`Ctrl+.`** | Next input method: `中` Pinyin, `繁` Pinyin for Traditional Chinese, `注` Zhuyin, `あ` Japanese |
+  | **`Ctrl+Space`** | Next input method of those that are on in the settings, and after the last one none: `简` Pinyin, `繁` Pinyin for Traditional Chinese, `注` Zhuyin, `あ` Japanese |
   | `Alt+F1–F10` | `F1` to `F10` for the program |
   | `Ctrl+Tab` | `Shift+Tab` for the program, as the keyboard has `Home` there |
   | `Shift+Enter`, `Alt+Enter` | New line in programs where `Enter` sends |
@@ -104,7 +103,7 @@ Controls (`?` in the list of panes shows most of them on the device; the last li
 
 - **All other pages**: `↑` `↓` move, `Enter` opens, goes to the next field or saves, `←` `→` change a value, `Ctrl+U` clears a field, `Esc` goes back
 - **Standby**: press the `ON/OFF` key briefly to turn the screen and the keys dark, and again to go on. The servers stay connected, and the sounds go on. Nothing is drawn meanwhile, the Wi-Fi saves power, which may delay the news a little, and the other keys do nothing. This needs BIOS 1.4 or later on the keyboard; from 1.6 on, that leaves the screen a faint light. A long press still switches off.
-- **Input methods**: the one to start with is that of the language of the app, or the one chosen last, also in the settings. While something is typed, `←` `→` move to a candidate, `↑` `↓` flip pages, `1–5` choose one, and `Esc` cancels.
+- **Input methods**: the settings have which ones `Ctrl+Space` goes through. At first, it is that of the language of the app. If none is on, programs get the key. While something is typed, `←` `→` move to a candidate, `↑` `↓` flip pages, `1–5` choose one, and `Esc` cancels.
   - **Pinyin**: `a–z` and `'` type, `Space` chooses, `-` `=` or `,` `.` flip pages too, and `Enter` takes the letters.
   - **Zhuyin**: on the usual keyboard (大千), where digits and marks are symbols, too. `Space` is the first tone, and after a whole syllable it chooses, as `Enter` does. `1–5` choose only after an arrow key. The tones may be left out, and do not narrow down the candidates, as the dictionary has none. `<` and `>` are `，` and `。`.
   - **Japanese**: `Space` goes to the candidates and on to the next one, and `Enter` takes the one that is selected, or the Hiragana before that. Typing on takes it, too. If a candidate is only the start of the sentence, the rest comes next.
@@ -142,7 +141,7 @@ Later versions can come over Wi-Fi: see *Update* below. The first one with *Upda
   - `User` and `Password`: for SSH. Leave the password empty to use the key on the SD card
   - `Name`: what the list shows
   - `Runs`: `Rex` or `herdr-core`. The lists show the dinosaur of Rex or the ram of Herdr in front of the server: green while it is connected, blue while it connects, yellow after an error, and gray otherwise
-- **Settings (`S`)**: theme, text size, language, light of the screen and the keys, sound, and the way to all other pages.
+- **Settings (`S`)**: theme, text size, language, light of the screen and the keys, sound, input methods, and the way to all other pages.
 - **Update (`S`, then *Update*)**: gets a new `pico-term.uf2` from a server that is reached over SSH, and installs it.
   - `File` is in your home folder there, or a whole path. The build leaves it in this repository, so `~/Projects/pico-term/pico-term.uf2` for example.
   - It is read completely into the PSRAM and checked first. Then the screen says which version it is and asks; until you press `Enter` nothing is changed.

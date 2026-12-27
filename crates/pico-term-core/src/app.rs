@@ -20,7 +20,7 @@ use crate::config::{PicoConfig, RexServerProfile, ServerKind, ThemeMode, WifiAp}
 use crate::font::FontSize;
 use crate::herdr::FirstPaint;
 use crate::i18n::{self, Language, Text};
-use crate::ime::{DictSource, Ime, ImeAction};
+use crate::ime::{DictSource, Ime, ImeAction, InputMethod};
 use crate::key::Key;
 use crate::agents::{AgentList, pane_tone};
 use crate::pages::{
@@ -683,7 +683,7 @@ impl<D: DictSource> PicoTermApp<D> {
         self.set_theme(cfg.theme);
         self.set_font(cfg.font);
         self.sound = cfg.sound;
-        self.ime.set_method(cfg.input_method());
+        self.ime.set_methods(cfg.input_methods());
     }
 
     /// Initializes the app on the Wi-Fi page, which it leaves only to join a network. On the first
@@ -1241,7 +1241,7 @@ impl<D: DictSource> PicoTermApp<D> {
         let tone = if is_low { Tone::Warn } else { Tone::Dim };
         let (wifi, battery) = ((None, wifi.as_str(), tone), (None, battery.as_str(), tone));
         let caps_lock = (None, if self.caps_lock { "⇪" } else { "" }, Tone::Dim);
-        let input = (None, if self.ime.is_enabled() { self.ime.method().mark() } else { "" }, Tone::Dim);
+        let input = (None, self.ime.method().map_or("", InputMethod::mark), Tone::Dim);
         let own_chip = self.pane_chip(&pane.server_id, &pane.block_id);
         if let Some((notice, _)) = &self.notice {
             let bar = Bar {
@@ -1278,17 +1278,6 @@ impl<D: DictSource> PicoTermApp<D> {
         let _ = hal.save_config(&cfg);
         let text = text::text_size(next.label(), next.cols(), next.rows());
         self.say(hal, text, Tone::Dim);
-    }
-
-    /// Goes on to the next input method, and turns it on.
-    fn next_input_method<H: PlatformHal>(&mut self, hal: &mut H) {
-        let next = if self.ime.is_enabled() { self.ime.method().next() } else { self.ime.method() };
-        self.ime.set_method(next);
-        self.ime.enable();
-        let mut cfg = hal.load_config();
-        cfg.input = Some(next);
-        let _ = hal.save_config(&cfg);
-        self.say(hal, next.label(), Tone::Dim);
     }
 
     /// Toggles Dark/Light mode locally (UI + persisted config) and syncs the new scheme
@@ -1735,7 +1724,7 @@ impl<D: DictSource> PicoTermApp<D> {
                 let action = page.handle_key(key);
                 if action == SettingsAction::Changed {
                     self.sound = page.cfg.sound;
-                    self.ime.set_method(page.cfg.input_method());
+                    self.ime.set_methods(page.cfg.input_methods());
                     hal.set_lights(page.cfg.screen_light, page.cfg.key_light);
                     self.need_full_redraw = true;
                 } else if !matches!(action, SettingsAction::None | SettingsAction::Redraw)
@@ -1821,7 +1810,7 @@ impl<D: DictSource> PicoTermApp<D> {
             SettingsAction::Language => {
                 let cfg = hal.load_config();
                 self.change_language(cfg.language.unwrap_or_default());
-                self.ime.set_method(cfg.input_method());
+                self.ime.set_methods(cfg.input_methods());
                 if let AppMode::Pages(pages) = &mut self.mode
                     && let Some(Page::Settings(page)) = pages.last_mut()
                 {
@@ -2131,7 +2120,7 @@ impl<D: DictSource> PicoTermApp<D> {
             _ => return true,
         };
 
-        // 1. Drain keyboard events (F1: picker; F2: agents; F3..F10: switch pane; Ctrl+Space, Ctrl+.: IME;
+        // 1. Drain keyboard events (F1: picker; F2: agents; F3..F10: switch pane; Ctrl+Space: IME;
         //    PageUp: scrollback)
         let mut typed = String::new();
         while let Some(key) = hal.poll_key().await {
@@ -2219,11 +2208,6 @@ impl<D: DictSource> PicoTermApp<D> {
                         continue;
                     }
                 }
-            }
-
-            if key == Key::Ctrl('.') && !self.ime.is_composing() {
-                self.next_input_method(hal);
-                continue;
             }
 
             let to_send: Option<String> = match self.ime.handle_key(key) {
@@ -2520,7 +2504,6 @@ impl<D: DictSource> PicoTermApp<D> {
 #[cfg(feature = "selftest")]
 pub mod tests {
     use super::*;
-    use crate::ime::InputMethod;
     use crate::agent::Agent;
     use crate::protocol::ProgramStatus;
     use crate::psram::PICOCALC_PSRAM_BYTES;
@@ -3550,20 +3533,26 @@ pub mod tests {
         assert!(matches!(app.mode, AppMode::Picker));
 
         let light = hal.saved.screen_light;
-        hal.keys = [Key::Char('s'), Key::Down, Key::Down, Key::Down, Key::Down, Key::Right, Key::Right].into();
+        hal.keys = [Key::Char('s'), Key::Down, Key::Down, Key::Down, Key::Right, Key::Right].into();
         (0..2).for_each(|_| assert!(block_on(app.step(&mut hal))));
         assert_eq!(hal.saved.screen_light, light);
         hal.keys.push_back(Key::Esc);
         assert!(block_on(app.step(&mut hal)));
         assert_eq!(hal.saved.screen_light, light + 4);
 
-        // The input method is that of the language until another one is chosen.
-        assert_eq!((app.ime.method(), hal.saved.input), (InputMethod::Pinyin, None));
+        // The input method is that of the language until others are chosen.
+        let next = |app: &mut TestApp| {
+            app.ime.handle_key(Key::Ctrl(' '));
+            app.ime.method()
+        };
+        assert_eq!((next(&mut app), next(&mut app)), (Some(InputMethod::Pinyin), None));
         press(&mut app, &mut hal, [Key::Char('s')]);
         press(&mut app, &mut hal, [Key::Down, Key::Down, Key::Right, Key::Right]);
-        assert_eq!((app.ime.method(), hal.saved.input), (InputMethod::PinyinHant, None));
-        press(&mut app, &mut hal, [Key::Down, Key::Left, Key::Left, Key::Esc]);
-        assert_eq!((app.ime.method(), hal.saved.input), (InputMethod::Japanese, Some(InputMethod::Japanese)));
+        assert_eq!((next(&mut app), next(&mut app)), (Some(InputMethod::PinyinHant), None));
+        assert_eq!(hal.saved.inputs, None);
+        press(&mut app, &mut hal, [Key::Down, Key::Down, Key::Down, Key::Down, Key::Enter, Key::Esc]);
+        assert_eq!(hal.saved.inputs, Some(alloc::vec![InputMethod::Pinyin, InputMethod::PinyinHant]));
+        assert_eq!([(); 3].map(|()| next(&mut app)), [Some(InputMethod::Pinyin), Some(InputMethod::PinyinHant), None]);
         i18n::set_language(Language::En);
     }
 
@@ -4241,14 +4230,13 @@ pub mod tests {
         hal.keys = [Key::Char('l'), Key::Char('s'), Key::Enter].into();
         assert!(block_on(app.step(&mut hal)));
         assert_eq!(hal.herdr.input, b"ls\r");
-        // In the pane, a key turns on the input method, and then goes on to the next one.
-        app.ime.set_method(InputMethod::Zhuyin);
+        // In the pane, a key goes through the input methods.
+        app.ime.set_methods(alloc::vec![InputMethod::Zhuyin, InputMethod::Japanese]);
         hal.herdr.input.clear();
-        hal.keys = [Key::Ctrl('.'), Key::Ctrl('.')].into();
-        hal.keys.extend("neko ".chars().map(Key::Char).chain([Key::Enter]));
+        hal.keys = [Key::Ctrl(' '), Key::Ctrl(' ')].into();
+        hal.keys.extend("neko ".chars().map(Key::Char).chain([Key::Enter, Key::Ctrl(' '), Key::Char('a')]));
         assert!(block_on(app.step(&mut hal)));
-        assert_eq!(hal.herdr.input, "猫".as_bytes());
-        assert_eq!(hal.saved.input, Some(InputMethod::Japanese));
+        assert_eq!(hal.herdr.input, "猫a".as_bytes());
         while !hal.output.is_empty() {
             assert!(block_on(app.step(&mut hal)));
         }

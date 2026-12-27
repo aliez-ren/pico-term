@@ -769,17 +769,7 @@ pub enum InputMethod {
 impl InputMethod {
     pub const ALL: [Self; 4] = [Self::Pinyin, Self::PinyinHant, Self::Zhuyin, Self::Japanese];
 
-    #[must_use]
-    pub const fn next(self) -> Self {
-        Self::ALL[(self as usize + 1) % Self::ALL.len()]
-    }
-
-    #[must_use]
-    pub const fn previous(self) -> Self {
-        Self::ALL[(self as usize + Self::ALL.len() - 1) % Self::ALL.len()]
-    }
-
-    /// The one for users of the app in this language, until they choose another one.
+    /// The one for users of the app in this language, until they choose others.
     #[must_use]
     pub const fn of_language(language: Language) -> Self {
         match language {
@@ -804,7 +794,7 @@ impl InputMethod {
     #[must_use]
     pub const fn mark(self) -> &'static str {
         match self {
-            Self::Pinyin => "中",
+            Self::Pinyin => "简",
             Self::PinyinHant => "繁",
             Self::Zhuyin => "注",
             Self::Japanese => "あ",
@@ -824,6 +814,8 @@ pub struct Ime<S: DictSource> {
     /// The full Chinese dictionary, if there is one on the SD card.
     dict: Option<PrdbDict<S>>,
     userdb: UserDb,
+    /// Those that `Ctrl+Space` goes through.
+    methods: Vec<InputMethod>,
     enabled: bool,
     method: InputMethod,
     /// Text already chosen for earlier segments of a multi-segment sentence.
@@ -886,6 +878,7 @@ impl<S: DictSource> Ime<S> {
         Self {
             dict,
             userdb,
+            methods: vec![InputMethod::default()],
             enabled: false,
             method: InputMethod::default(),
             committed_prefix: String::new(),
@@ -907,20 +900,30 @@ impl<S: DictSource> Ime<S> {
         self.font = font;
     }
 
-    /// Drops what is being typed if that is another one.
-    pub fn set_method(&mut self, method: InputMethod) {
-        if self.method != method {
+    /// Those that `Ctrl+Space` goes through. Without any, programs get that key. If the one that is on
+    /// is not there any more, it is turned off, and what is being typed is dropped.
+    pub fn set_methods(&mut self, methods: Vec<InputMethod>) {
+        if !methods.contains(&self.method) {
             self.clear();
-            self.method = method;
+            self.enabled = false;
         }
+        self.methods = methods;
     }
 
-    pub const fn method(&self) -> InputMethod {
-        self.method
+    /// The one that is on.
+    pub fn method(&self) -> Option<InputMethod> {
+        self.enabled.then_some(self.method)
     }
 
-    pub fn enable(&mut self) {
-        self.enabled = true;
+    /// Turns on the first one, then each of the others, and then none.
+    fn next_method(&mut self) {
+        let next = if self.enabled {
+            self.methods.iter().skip_while(|&&method| method != self.method).nth(1)
+        } else {
+            self.methods.first()
+        };
+        self.enabled = next.is_some();
+        self.method = next.copied().unwrap_or(self.method);
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -1408,9 +1411,10 @@ impl<S: DictSource> Ime<S> {
 
     /// Handles a key event in Terminal mode.
     pub fn handle_key(&mut self, key: Key) -> ImeAction {
-        if key == Key::Ctrl(' ') {
-            self.enabled = !self.enabled;
-            return if self.is_composing() { self.commit_typed() } else { ImeAction::Consumed };
+        if key == Key::Ctrl(' ') && !self.methods.is_empty() {
+            let action = if self.is_composing() { self.commit_typed() } else { ImeAction::Consumed };
+            self.next_method();
+            return action;
         }
         if !self.enabled {
             return ImeAction::PassThrough;
@@ -1629,8 +1633,8 @@ pub mod tests {
 
     fn ime(method: InputMethod) -> TestIme {
         let mut ime = Ime::new(None, UserDb::new(64));
-        ime.set_method(method);
-        ime.enable();
+        ime.set_methods(vec![method]);
+        ime.handle_key(Key::Ctrl(' '));
         ime
     }
 
@@ -1702,8 +1706,9 @@ pub mod tests {
         type_keys(&mut ime, "fa");
         assert_eq!(page(&ime)[..2], ["髮", "發"]);
         // Simplified Chinese does not get them.
-        ime.set_method(InputMethod::Pinyin);
-        assert!(!ime.is_composing());
+        ime.set_methods(vec![InputMethod::Pinyin]);
+        assert!(!ime.is_composing() && !ime.is_enabled());
+        ime.handle_key(Key::Ctrl(' '));
         assert_eq!(type_keys(&mut ime, "fa "), "发");
     }
 
@@ -1799,9 +1804,24 @@ pub mod tests {
     }
 
     fn methods_take_turns() {
-        for method in InputMethod::ALL {
-            assert_eq!(method.next().previous(), method);
+        let mut ime = TestIme::new(None, UserDb::new(64));
+        ime.set_methods(vec![InputMethod::Pinyin, InputMethod::Zhuyin, InputMethod::Japanese]);
+        for method in [Some(InputMethod::Pinyin), Some(InputMethod::Zhuyin), Some(InputMethod::Japanese), None] {
+            assert_eq!(ime.handle_key(Key::Ctrl(' ')), ImeAction::Consumed);
+            assert_eq!(ime.method(), method);
         }
+        // What was typed stays as it is, and is not for the next one.
+        type_keys(&mut ime, "x");
+        ime.handle_key(Key::Ctrl(' '));
+        type_keys(&mut ime, "ni");
+        assert_eq!(ime.handle_key(Key::Ctrl(' ')), ImeAction::Commit(String::from("ni")));
+        assert_eq!((ime.method(), ime.is_composing()), (Some(InputMethod::Zhuyin), false));
+        // The one that is on stays on if it is still there.
+        ime.set_methods(vec![InputMethod::Zhuyin]);
+        assert_eq!(ime.method(), Some(InputMethod::Zhuyin));
+        ime.set_methods(Vec::new());
+        assert_eq!(ime.method(), None);
+        assert_eq!(ime.handle_key(Key::Ctrl(' ')), ImeAction::PassThrough);
         assert_eq!(serde_json::to_string(&InputMethod::PinyinHant).unwrap(), "\"pinyin-hant\"");
         assert_eq!(InputMethod::of_language(Language::Ja), InputMethod::Japanese);
     }

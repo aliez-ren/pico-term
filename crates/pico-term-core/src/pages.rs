@@ -9,6 +9,7 @@ use core::net::Ipv4Addr;
 
 use crate::config::{PicoConfig, RexServerProfile, ServerKind, WifiAp, WifiNetwork};
 use crate::i18n::{self, Language, Text};
+use crate::ime::InputMethod;
 use crate::key::Key;
 use crate::protocol::ServerConnState;
 use crate::text;
@@ -57,7 +58,7 @@ pub enum SettingsAction {
     Font,
     /// `cfg` has another language.
     Language,
-    /// `cfg` has a new input method, brightness or sound.
+    /// `cfg` has new brightness, sound or input methods.
     Changed,
     Wifi,
     Servers,
@@ -79,16 +80,17 @@ impl SettingsPage {
     const THEME: usize = 0;
     const FONT: usize = 1;
     const LANGUAGE: usize = 2;
-    const INPUT: usize = 3;
-    const SCREEN_LIGHT: usize = 4;
-    const KEY_LIGHT: usize = 5;
-    const SOUND: usize = 6;
-    const WIFI: usize = 7;
-    const SERVERS: usize = 8;
-    const TAILSCALE: usize = 9;
-    const HELP: usize = 10;
-    const UPDATE: usize = 11;
-    const TOTAL: usize = 12;
+    const SCREEN_LIGHT: usize = 3;
+    const KEY_LIGHT: usize = 4;
+    const SOUND: usize = 5;
+    /// The first one of [`InputMethod::ALL`].
+    const INPUTS: usize = 6;
+    const WIFI: usize = Self::INPUTS + InputMethod::ALL.len();
+    const SERVERS: usize = Self::WIFI + 1;
+    const TAILSCALE: usize = Self::WIFI + 2;
+    const HELP: usize = Self::WIFI + 3;
+    const UPDATE: usize = Self::WIFI + 4;
+    const TOTAL: usize = Self::WIFI + 5;
 
     #[must_use]
     pub fn new(cfg: PicoConfig, about: Vec<(Text, String)>) -> Self {
@@ -121,11 +123,6 @@ impl SettingsPage {
                     Some(if key == Key::Left { language.previous() } else { language.next() });
                 SettingsAction::Language
             }
-            (Key::Enter | Key::Left | Key::Right, Self::INPUT) => {
-                let input = self.cfg.input_method();
-                self.cfg.input = Some(if key == Key::Left { input.previous() } else { input.next() });
-                SettingsAction::Changed
-            }
             (Key::Enter | Key::Left | Key::Right, Self::SCREEN_LIGHT) => {
                 self.cfg.screen_light = step(self.cfg.screen_light, 2);
                 SettingsAction::Changed
@@ -136,6 +133,10 @@ impl SettingsPage {
             }
             (Key::Enter | Key::Left | Key::Right, Self::SOUND) => {
                 self.cfg.sound = !self.cfg.sound;
+                SettingsAction::Changed
+            }
+            (Key::Enter | Key::Left | Key::Right, at @ Self::INPUTS..Self::WIFI) => {
+                self.cfg.toggle_input(InputMethod::ALL[at - Self::INPUTS]);
                 SettingsAction::Changed
             }
             (Key::Enter, Self::WIFI) => SettingsAction::Wifi,
@@ -157,10 +158,14 @@ impl SettingsPage {
             Row::new(text::THEME).value(cfg.theme.label()),
             Row::new(text::TEXT_SIZE).value(format!("{} ({}×{})", font.label(), font.cols(), font.rows())),
             Row::new(text::LANGUAGE).value(cfg.language.unwrap_or_default().label()),
-            Row::new(text::INPUT).value(cfg.input_method().label()),
             Row::new(text::SCREEN_LIGHT).value(format!("{}%", cfg.screen_light)),
             Row::new(text::KEY_LIGHT).value(format!("{}%", cfg.key_light)),
             Row::new(text::SOUND).value(on_off(cfg.sound)),
+            Row::default(),
+            Row::heading(text::INPUTS),
+        ];
+        rows.extend(InputMethod::ALL.map(|method| Row::new(method.label()).value(on_off(cfg.has_input(method)))));
+        rows.extend([
             Row::default(),
             Row::heading(text::CONNECTIONS),
             more(text::WIFI, cfg.wifi_ssid.clone()),
@@ -170,17 +175,18 @@ impl SettingsPage {
             Row::heading(text::ABOUT),
             more(text::HELP, text::WHAT_KEYS_DO.into()),
             more(text::UPDATE, text::UPDATE_FROM.into()),
-        ];
+        ]);
         for (name, value) in &self.about {
             rows.push(Row::new(*name).tone(Tone::Dim).fixed(value.as_str()));
         }
         let at = self.selection.at;
         let selected = match at {
             0..=Self::SOUND => at + 1,
-            Self::HELP | Self::UPDATE => at + 5,
-            _ => at + 3,
+            Self::INPUTS..Self::WIFI => at + 3,
+            Self::WIFI..Self::HELP => at + 5,
+            _ => at + 7,
         };
-        let is_value = at <= Self::SOUND;
+        let is_value = at < Self::WIFI;
         View {
             title: text::SETTINGS.into(),
             status: Cow::Borrowed(""),
@@ -190,7 +196,7 @@ impl SettingsPage {
             info: match at {
                 Self::THEME => text::THEME_INFO.into(),
                 Self::FONT => text::TEXT_SIZE_INFO.into(),
-                Self::INPUT => text::INPUT_INFO.into(),
+                Self::INPUTS..Self::WIFI => text::INPUTS_INFO.into(),
                 Self::SOUND => text::SOUND_INFO.into(),
                 _ => Cow::Borrowed(""),
             },
@@ -922,7 +928,6 @@ const KEYS: &[(&str, Text)] = &[
     ("F6-F10", text::KEYS_SWITCH),
     ("Shift+↑", text::KEYS_SCROLL),
     ("Ctrl+Space", text::KEYS_IME),
-    ("Ctrl+.", text::KEYS_NEXT_IME),
     ("", text::KEYS_FOR_PROGRAM),
     ("Alt+F1-F10", text::KEYS_F1_F10),
     ("Ctrl+Tab", Text::name("Shift+Tab")),
@@ -1136,8 +1141,19 @@ pub mod tests {
         page.selection.at = SettingsPage::KEY_LIGHT;
         page.handle_key(Key::Right);
         assert_eq!(page.cfg.key_light, PicoConfig::default().key_light + 10);
+        // The first one is that of the language, and the order stays the same.
+        assert_eq!(page.cfg.input_methods(), [InputMethod::Pinyin]);
+        for (at, inputs) in [
+            (3, &[InputMethod::Pinyin, InputMethod::Japanese][..]),
+            (2, &[InputMethod::Pinyin, InputMethod::Zhuyin, InputMethod::Japanese]),
+            (0, &[InputMethod::Zhuyin, InputMethod::Japanese]),
+        ] {
+            page.selection.at = SettingsPage::INPUTS + at;
+            assert_eq!(page.handle_key(Key::Enter), SettingsAction::Changed);
+            assert_eq!(page.cfg.input_methods(), inputs);
+        }
         // Each thing to select has its row.
-        for (at, label) in [(0, "Theme"), (2, "Language"), (3, "Input method"), (6, "Sound"), (7, "Wi-Fi"), (9, "Tailscale"), (10, "Help"), (11, "Update")] {
+        for (at, label) in [(0, "Theme"), (2, "Language"), (5, "Sound"), (6, "拼音（简体）"), (9, "日本語（ローマ字）"), (10, "Wi-Fi"), (12, "Tailscale"), (13, "Help"), (14, "Update")] {
             page.selection.at = at;
             let view = page.view();
             assert_eq!(view.rows[view.selected.unwrap()].label, label);

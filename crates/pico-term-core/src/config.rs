@@ -222,8 +222,8 @@ pub struct PicoConfig {
     pub font: FontSize,
     /// `None` until it was chosen.
     pub language: Option<Language>,
-    /// `None` until it was chosen: the one of the language.
-    pub input: Option<InputMethod>,
+    /// Those that `Ctrl+Space` goes through. `None` until they were chosen: the one of the language.
+    pub inputs: Option<Vec<InputMethod>>,
     /// Whether servers at Tailscale's addresses (100.64.0.0/10) are reached through Tailscale.
     pub tailscale: bool,
     /// Networks joined before, the last one first.
@@ -258,7 +258,7 @@ impl Default for PicoConfig {
             theme: ThemeMode::default(),
             font: FontSize::default(),
             language: None,
-            input: None,
+            inputs: None,
             tailscale: false,
             known_wifi: Vec::new(),
             screen_light: 70,
@@ -279,8 +279,22 @@ impl PicoConfig {
     const MAX_KNOWN_WIFI: usize = 8;
 
     #[must_use]
-    pub fn input_method(&self) -> InputMethod {
-        self.input.unwrap_or(InputMethod::of_language(self.language.unwrap_or_default()))
+    pub fn has_input(&self, method: InputMethod) -> bool {
+        match &self.inputs {
+            Some(inputs) => inputs.contains(&method),
+            None => method == InputMethod::of_language(self.language.unwrap_or_default()),
+        }
+    }
+
+    /// In the order of the settings.
+    #[must_use]
+    pub fn input_methods(&self) -> Vec<InputMethod> {
+        InputMethod::ALL.into_iter().filter(|&method| self.has_input(method)).collect()
+    }
+
+    pub fn toggle_input(&mut self, method: InputMethod) {
+        let is_on = |other: &InputMethod| self.has_input(*other) != (*other == method);
+        self.inputs = Some(InputMethod::ALL.into_iter().filter(is_on).collect());
     }
 
     /// Notes that the network could be joined.

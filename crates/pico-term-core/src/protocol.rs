@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::agent::{Agent, program_name};
-use crate::backend::{machine_of, new_session_on};
+use crate::backend::{is_session, machine_of, new_session_on};
 use crate::config::ThemeMode;
 use crate::ui::row_after;
 
@@ -840,7 +840,7 @@ pub enum ServerConnState {
     Error(String),
 }
 
-/// One Rex server node (connected, connecting, disconnected, or failed) rendered at `depth = 0`.
+/// One server (connected, connecting, disconnected, or failed).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerNode {
     pub server_id: String,
@@ -861,6 +861,8 @@ pub struct MachineNode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PickerRowKind {
+    /// Everything there is.
+    Root,
     /// Or a machine that is reached through one.
     Server {
         state: ServerConnState,
@@ -883,7 +885,7 @@ pub struct PickerRow {
     /// The session that the row is or belongs to.
     pub session_id: Option<String>,
     pub parent_idx: Option<usize>,
-    /// For each ancestor below the server: `true` draws `│`, `false` draws blank.
+    /// For each ancestor below the root: `true` draws `│`, `false` draws blank.
     pub ancestor_cont: Vec<bool>,
     pub depth: usize,
     pub is_last: bool,
@@ -1057,8 +1059,10 @@ fn scoped_row_id(server_id: &str, local_id: &str) -> String {
     format!("{server_id}/{local_id}")
 }
 
+const ROOT_ROW_ID: &str = "root";
+
 /// The row of a server, or of a machine that is reached through it.
-fn root_row_id(server_id: &str, machine: &str) -> String {
+fn server_row_id(server_id: &str, machine: &str) -> String {
     if machine.is_empty() {
         return server_id.to_string();
     }
@@ -1140,6 +1144,22 @@ fn count_label(count: usize, one: &str) -> String {
     format!("{count} {one}{}", if count == 1 { "" } else { "s" })
 }
 
+/// How many there are on each level, including what is folded.
+fn level_counts(servers: &[ServerNode], pane_total: usize) -> String {
+    let server_total = servers.iter().map(|srv| 1 + srv.machines.len()).sum();
+    let sessions = || servers.iter().flat_map(|srv| srv.sessions.iter().map(move |session| (srv, session)));
+    let session_total = sessions().filter(|(srv, session)| is_session(&srv.server_id, &session.session_id));
+    let is_tab = |win: &&WindowNode| !win.window_id.is_empty() && !ordered_blocks(win).is_empty();
+    let tab_total = sessions().flat_map(|(_, session)| &session.windows).filter(is_tab).count();
+    [
+        count_label(server_total, "server"),
+        count_label(session_total.count(), "session"),
+        count_label(tab_total, "tab"),
+        count_label(pane_total, "pane"),
+    ]
+    .join(" · ")
+}
+
 /// `F2` to `F10`, for the first nine panes.
 fn hotkey_label(pane_index: Option<usize>) -> String {
     match pane_index {
@@ -1192,45 +1212,65 @@ fn block_row(
     }
 }
 
-/// Builds the visible rows of the picker: `Server -> Session -> Tab -> Pane`. How a tab is split
+/// Builds the visible rows of the picker: `Root -> Server -> Session -> Tab -> Pane`. How a tab is split
 /// makes no difference here, as only one pane fits on the screen.
 #[must_use]
 pub fn build_picker_rows(servers: &[ServerNode], collapsed_ids: &[String]) -> Vec<PickerRow> {
     let ordered_panes = collect_ordered_panes_multi(servers);
     let is_collapsed = |id: &String| collapsed_ids.contains(id);
-    let mut out = Vec::new();
+    let root_collapsed = !servers.is_empty() && is_collapsed(&String::from(ROOT_ROW_ID));
+    let mut out = alloc::vec![PickerRow {
+        id: String::from(ROOT_ROW_ID),
+        server_id: String::new(),
+        session_id: None,
+        parent_idx: None,
+        ancestor_cont: Vec::new(),
+        depth: 0,
+        is_last: true,
+        has_children: !servers.is_empty(),
+        collapsed: root_collapsed,
+        label: String::from("All"),
+        detail: level_counts(servers, ordered_panes.len()),
+        badge: String::new(),
+        kind: PickerRowKind::Root,
+    }];
+    if root_collapsed {
+        return out;
+    }
 
     // The server itself, and then the machines that it is connected to.
-    let roots = servers.iter().flat_map(|srv| {
+    let all = servers.iter().flat_map(|srv| {
         core::iter::once((srv, None)).chain(srv.machines.iter().map(move |machine| (srv, Some(machine))))
     });
-    for (srv, machine) in roots {
+    let mut all = all.peekable();
+    while let Some((srv, machine)) = all.next() {
+        let last_server = all.peek().is_none();
         let server_id = srv.server_id.as_str();
         let name = machine.map_or("", |machine| machine.name.as_str());
         let state = machine.map_or(&srv.state, |machine| &machine.state);
         let is_here = |session: &&SessionNode| machine_of(server_id, &session.session_id) == name;
         let sessions: Vec<&SessionNode> = srv.sessions.iter().filter(is_here).collect();
         let is_connected = *state == ServerConnState::Connected;
-        let id = root_row_id(server_id, name);
-        let root_collapsed = is_connected && is_collapsed(&id);
-        let root_idx = out.len();
+        let id = server_row_id(server_id, name);
+        let server_collapsed = is_connected && is_collapsed(&id);
+        let server_idx = out.len();
         // An alias comes before the address.
         let (label, detail) = srv.label.split_once(" · ").unwrap_or((&srv.label, ""));
         out.push(PickerRow {
             id,
             server_id: srv.server_id.clone(),
             session_id: machine.map(|machine| new_session_on(&machine.name)),
-            parent_idx: None,
+            parent_idx: Some(0),
             ancestor_cont: Vec::new(),
-            depth: 0,
-            is_last: false,
+            depth: 1,
+            is_last: last_server,
             has_children: is_connected && !sessions.is_empty(),
-            collapsed: root_collapsed,
+            collapsed: server_collapsed,
             label: String::from(if machine.is_some() { name } else { label }),
             detail: if machine.is_some() { format!("via {label}") } else { detail.to_string() },
             badge: match state {
                 ServerConnState::Connected if sessions.is_empty() => String::from("No sessions"),
-                ServerConnState::Connected if root_collapsed => {
+                ServerConnState::Connected if server_collapsed => {
                     count_label(sessions.iter().map(|session| session.pane_count()).sum(), "pane")
                 }
                 ServerConnState::Connected => String::new(),
@@ -1243,7 +1283,7 @@ pub fn build_picker_rows(servers: &[ServerNode], collapsed_ids: &[String]) -> Ve
                 config_idx: srv.config_idx.filter(|_| machine.is_none()),
             },
         });
-        if !is_connected || root_collapsed {
+        if !is_connected || server_collapsed {
             continue;
         }
 
@@ -1263,9 +1303,9 @@ pub fn build_picker_rows(servers: &[ServerNode], collapsed_ids: &[String]) -> Ve
                 id,
                 server_id: srv.server_id.clone(),
                 session_id: Some(session.session_id.clone()),
-                parent_idx: Some(root_idx),
-                ancestor_cont: Vec::new(),
-                depth: 1,
+                parent_idx: Some(server_idx),
+                ancestor_cont: alloc::vec![!last_server],
+                depth: 2,
                 is_last: last_session,
                 has_children: !tabs.is_empty(),
                 collapsed,
@@ -1282,18 +1322,18 @@ pub fn build_picker_rows(servers: &[ServerNode], collapsed_ids: &[String]) -> Ve
             for (at, (win, blocks)) in tabs.into_iter().enumerate() {
                 let last_tab = at + 1 == tab_total;
                 let has_row = blocks.len() > 1 && !win.window_id.is_empty();
-                let mut child = (session_idx, 2, alloc::vec![!last_session]);
+                let mut child = (session_idx, 3, alloc::vec![!last_server, !last_session]);
                 if has_row {
                     let id = scoped_row_id(server_id, &win.window_id);
                     let collapsed = is_collapsed(&id);
-                    child = (out.len(), 3, alloc::vec![!last_session, !last_tab]);
+                    child = (out.len(), 4, alloc::vec![!last_server, !last_session, !last_tab]);
                     out.push(PickerRow {
                         id,
                         server_id: srv.server_id.clone(),
                         session_id: Some(session.session_id.clone()),
                         parent_idx: Some(session_idx),
-                        ancestor_cont: alloc::vec![!last_session],
-                        depth: 2,
+                        ancestor_cont: alloc::vec![!last_server, !last_session],
+                        depth: 3,
                         is_last: last_tab,
                         has_children: true,
                         collapsed,
@@ -1360,7 +1400,7 @@ fn build_filtered_rows(servers: &[ServerNode], query: &str) -> Vec<PickerRow> {
 }
 
 /// Finds the best initial row to select in the tree picker:
-/// first focused terminal pane -> first terminal pane -> row 0.
+/// first focused terminal pane -> first terminal pane -> first server -> row 0.
 #[must_use]
 pub fn default_picker_selection(rows: &[PickerRow]) -> usize {
     if let Some(i) = rows
@@ -1375,11 +1415,11 @@ pub fn default_picker_selection(rows: &[PickerRow]) -> usize {
     {
         return i;
     }
-    0
+    rows.iter().position(|r| matches!(r.kind, PickerRowKind::Server { .. })).unwrap_or(0)
 }
 
 /// Shared `#![no_std]` interactive state for the multi-server hierarchical
-/// `Server -> Session -> Tab -> Pane` picker.
+/// `Root -> Server -> Session -> Tab -> Pane` picker.
 pub struct TreePickerState {
     pub servers: Vec<ServerNode>,
     pub collapsed_ids: Vec<String>,
@@ -1404,7 +1444,7 @@ impl TreePickerState {
         Self {
             servers: Vec::new(),
             collapsed_ids: Vec::new(),
-            rows: Vec::new(),
+            rows: build_picker_rows(&[], &[]),
             ordered_panes: Vec::new(),
             selected: 0,
             top: 0,
@@ -1481,25 +1521,19 @@ impl TreePickerState {
             PickerRowKind::Tab => {
                 panes.find(|pane| scoped_row_id(&pane.server_id, &pane.window_id) == row.id)
             }
-            PickerRowKind::Server { .. } => None,
+            PickerRowKind::Root | PickerRowKind::Server { .. } => None,
         }
     }
 
-    /// Returns the server of the selected row (or the first connected one), and the session.
+    /// Returns the server of the selected row, if it is connected, and the session.
     #[must_use]
     pub fn selected_place(&self) -> Option<(&str, Option<&str>)> {
-        let is_connected = |id: &str| {
-            self.servers
-                .iter()
-                .any(|s| s.server_id == id && s.state == ServerConnState::Connected)
-        };
-        if let Some(row) = self.selected_row().filter(|row| is_connected(&row.server_id)) {
-            return Some((&row.server_id, row.session_id.as_deref()));
+        let row = self.selected_row()?;
+        match &row.kind {
+            PickerRowKind::Root => None,
+            PickerRowKind::Server { state, .. } if *state != ServerConnState::Connected => None,
+            _ => Some((&row.server_id, row.session_id.as_deref())),
         }
-        self.servers
-            .iter()
-            .find(|s| s.state == ServerConnState::Connected)
-            .map(|s| (s.server_id.as_str(), None))
     }
 
     /// Resolves dynamic hotkey `F2..=F10` (`f_num` in `2..=10`) across ALL connected servers.
@@ -1552,9 +1586,15 @@ impl TreePickerState {
             let id = scoped_row_id(&pane.server_id, id);
             self.collapsed_ids.retain(|c| *c != id);
         }
-        let root = root_row_id(&pane.server_id, machine_of(&pane.server_id, &pane.session_id));
-        self.collapsed_ids.retain(|c| *c != root);
+        let server = server_row_id(&pane.server_id, machine_of(&pane.server_id, &pane.session_id));
+        self.collapsed_ids.retain(|c| *c != server && c != ROOT_ROW_ID);
         self.rebuild_rows(Some(&scoped_row_id(&pane.server_id, &pane.block_id)));
+    }
+
+    /// Selects the server, unfolding what hides it.
+    pub fn select_server(&mut self, server_id: &str) {
+        self.collapsed_ids.retain(|c| c != ROOT_ROW_ID);
+        self.rebuild_rows(Some(server_id));
     }
 
     /// Adds a pane that was just made, before the server sends a new list.
@@ -1635,7 +1675,8 @@ impl TreePickerState {
         // The one that took its place, or else the one above, or else the server.
         if let Some(at) = selected {
             let is_session = |row: &PickerRow| matches!(row.kind, PickerRowKind::Session);
-            let is_near = |row: &PickerRow| is_session(row) || row.depth == 0;
+            let is_near =
+                |row: &PickerRow| is_session(row) || matches!(row.kind, PickerRowKind::Server { .. });
             self.selected = if self.rows.get(at).is_some_and(is_session) {
                 at
             } else {
@@ -1645,9 +1686,11 @@ impl TreePickerState {
     }
 
     pub fn rebuild_rows(&mut self, prefer_id: Option<&str>) {
+        // Without servers, nobody chose the root: there was nothing else.
+        let is_chosen = |r: &&PickerRow| r.kind != PickerRowKind::Root || r.has_children;
         let prev_id = prefer_id
             .map(ToString::to_string)
-            .or_else(|| self.rows.get(self.selected).map(|r| r.id.clone()));
+            .or_else(|| self.rows.get(self.selected).filter(is_chosen).map(|r| r.id.clone()));
         self.build_rows();
         if let Some(id) = prev_id
             && let Some(idx) = self.rows.iter().position(|r| r.id == id)
@@ -1707,7 +1750,7 @@ impl TreePickerState {
         }
     }
 
-    /// Toggles collapse/expand on a container row (server, session or tab).
+    /// Toggles collapse/expand on a container row (root, server, session or tab).
     pub fn toggle_selected_fold(&mut self) -> bool {
         let Some(row) = self.rows.get(self.selected) else {
             return false;
@@ -2034,41 +2077,50 @@ pub mod tests {
         };
         let row = |depth, label: &str, badge: &str| (depth, String::from(label), String::from(badge));
         let server = |name, first, second| {
-            alloc::vec![
-                row(0, name, ""),
-                row(1, "work", ""),
-                row(2, "Tab 1", ""),
-                row(3, "shell", first),
-                row(3, "vim", second),
+            [
+                row(1, name, ""),
+                row(2, "work", ""),
+                row(3, "Tab 1", ""),
+                row(4, "shell", first),
+                row(4, "vim", second),
             ]
         };
         // Hotkeys go on in the second server.
-        let mut expected = server("MacBook", "F2", "F3");
+        let mut expected = alloc::vec![row(0, "All", "")];
+        expected.extend(server("MacBook", "F2", "F3"));
         expected.extend(server("Home Lab", "F4", "F5"));
-        expected.push(row(0, "Offline", "Offline"));
+        expected.push(row(1, "Offline", "Offline"));
         assert_eq!(shown(&rows), expected);
-        assert_eq!(rows[0].detail, "user@192.168.1.50");
-        assert_eq!(rows[4].ancestor_cont, [false, false]);
-        assert!(rows[1].is_last);
-        assert_eq!(default_picker_selection(&rows), 3);
+        assert_eq!(rows[0].detail, "3 servers · 2 sessions · 2 tabs · 4 panes");
+        assert_eq!(rows[1].detail, "user@192.168.1.50");
+        assert_eq!(rows[5].ancestor_cont, [true, false, false]);
+        assert!(rows[2].is_last && !rows[1].is_last && rows[11].is_last);
+        assert_eq!(default_picker_selection(&rows), 4);
+        // What is folded still counts. Without a pane, a server is next.
+        let folded = build_picker_rows(&servers, &[String::from(ROOT_ROW_ID)]);
+        assert_eq!((folded.len(), &folded[0].detail), (1, &rows[0].detail));
+        assert_eq!(default_picker_selection(&build_picker_rows(&servers[2..], &[])), 1);
+        assert_eq!(build_picker_rows(&[], &[])[0].detail, "0 servers · 0 sessions · 0 tabs · 0 panes");
 
         // A tab with one pane is one row, with the tab's name if it has its own.
         let mut single = servers[..1].to_vec();
         let window = &mut single[0].sessions[0].windows[0];
         window.layers[0].blocks.remove(0);
         let rows = build_picker_rows(&single, &[]);
-        assert_eq!(rows.len(), 3);
-        assert_eq!((rows[2].label.as_str(), rows[2].detail.as_str()), ("Tab 1", "vim"));
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].detail, "1 server · 1 session · 1 tab · 1 pane");
+        assert_eq!((rows[3].label.as_str(), rows[3].detail.as_str()), ("Tab 1", "vim"));
         single[0].sessions[0].windows[0].label = String::from("vim");
         let rows = build_picker_rows(&single, &[]);
-        assert_eq!((rows[2].label.as_str(), rows[2].detail.as_str()), ("vim", ""));
+        assert_eq!((rows[3].label.as_str(), rows[3].detail.as_str()), ("vim", ""));
 
         let collapsed = build_picker_rows(&servers[..2], &[String::from("srv:0/window:w1")]);
-        assert_eq!(collapsed.len(), 8);
-        assert_eq!(collapsed[2].badge, "2 panes");
-        assert_eq!(build_picker_rows(&servers[..2], &[String::from("srv:0")]).len(), 6);
+        assert_eq!(collapsed.len(), 9);
+        assert_eq!(collapsed[3].badge, "2 panes");
+        assert_eq!(build_picker_rows(&servers[..2], &[String::from("srv:0")]).len(), 7);
 
         let mut st = TreePickerState::new();
+        assert_eq!((st.rows.len(), st.selected), (1, 0));
         st.sync_servers(
             alloc::vec![
                 (
@@ -2086,6 +2138,7 @@ pub mod tests {
             ],
             None,
         );
+        assert_eq!(st.selected, 1);
         st.set_server_sessions("srv:0", alloc::vec![node.clone()], None);
         st.set_server_sessions("srv:1", alloc::vec![node.clone()], None);
         assert_eq!(st.pane_for_hotkey(2).unwrap().server_id, "srv:0");
@@ -2100,26 +2153,35 @@ pub mod tests {
         st.set_filter(Some(String::from("nothing")));
         assert!(st.rows.is_empty() && st.selected_row().is_none());
         st.set_filter(None);
-        assert_eq!(st.rows.len(), 10);
+        assert_eq!(st.rows.len(), 11);
 
         // The first row comes after the last, but only one by one.
         st.selected = 0;
         assert!(!st.move_by(-5));
         assert!(st.move_around(false));
-        assert_eq!(st.selected, 9);
+        assert_eq!(st.selected, 10);
         assert!(!st.move_by(5));
         assert!(st.move_around(true));
         assert_eq!(st.selected, 0);
 
         // Selecting a pane unfolds what hides it.
         let pane = st.pane_for_hotkey(5).unwrap();
-        st.collapsed_ids = [&st.rows[0].id, &st.rows[5].id, &st.rows[6].id].map(Clone::clone).into();
+        st.collapsed_ids = [0, 1, 6, 7].map(|at: usize| st.rows[at].id.clone()).into();
         st.select_pane(&pane);
-        assert_eq!((st.selected, st.rows.len()), (5, 6));
+        assert_eq!((st.selected, st.rows.len()), (6, 7));
         assert_eq!(st.selected_place(), Some(("srv:1", Some("session:s1"))));
         st.remove_pane("srv:1", "block:bbbb2222");
         assert!(st.find_pane("srv:1", "block:bbbb2222").is_none());
-        assert_eq!((st.selected, st.rows.len()), (3, 4));
+        assert_eq!((st.selected, st.rows.len()), (4, 5));
+        // Only where something can be made there is a place for it.
+        st.selected = 0;
+        assert_eq!(st.selected_place(), None);
+        assert!(st.toggle_selected_fold());
+        assert_eq!(st.rows.len(), 1);
+        st.select_server("srv:1");
+        assert_eq!(st.selected_place(), Some(("srv:1", None)));
+        assert!(st.handle_left() && st.handle_left());
+        assert_eq!(st.selected, 0);
     }
 
     fn theme_payload_and_app_client_filter() {

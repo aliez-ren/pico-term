@@ -170,7 +170,7 @@ impl SettingsPage {
             selected: Some(selected),
             info: Cow::Borrowed(match at {
                 Self::THEME => "Also switches the panes and the Rex apps on your servers",
-                Self::FONT => "How much fits in a terminal",
+                Self::FONT => "How much fits in a pane",
                 Self::SOUND => "For bells and notifications",
                 _ => "",
             }),
@@ -482,7 +482,7 @@ impl ServersPage {
                     .badge(badge, tone),
             );
         }
-        rows.push(Row::new("Add a server").icon('＋', Tone::Good).tone(Tone::Good));
+        rows.push(Row::new("New server").icon('＋', Tone::Good).tone(Tone::Good));
         if self.deleting {
             let name = self.cfg.servers.get(at).map_or("", RexServerProfile::display_name);
             info = (Cow::Owned(format!("Delete {name}? What runs there goes on")), Tone::Warn);
@@ -502,11 +502,11 @@ impl ServersPage {
                     ("Enter", "Connect"),
                     ("E", "Edit"),
                     ("D", "Delete"),
-                    ("N", "Add"),
+                    ("N", "New server"),
                     ("Esc", "Back"),
                 ]
             } else {
-                &[("Enter", "Add"), ("Esc", "Back")]
+                &[("Enter", "New server"), ("Esc", "Back")]
             },
         }
     }
@@ -678,7 +678,7 @@ impl ServerForm {
             Self::USER => "Your name on the server, for SSH",
             Self::PASS => "Leave it empty to use /PICOTERM/SSH.KEY on the card",
             Self::NAME => "What to call it in the list",
-            Self::KIND => "Which program has the terminals",
+            Self::KIND => "Which program has the sessions",
             _ => "",
         };
         let (info, info_tone) = if self.discarding {
@@ -839,17 +839,16 @@ const KEYS: &[(&str, &str)] = &[
     ("F1", "Back to the last pane"),
     ("← →", "Fold and unfold"),
     ("PgUp PgDn", "Page up and down (Shift+↑ Shift+↓)"),
-    ("/", "Find a pane by its name, session or server"),
-    ("N", "New shell here, or new session on a server"),
+    ("/", "Find a pane by name, tab, session or server"),
+    ("N", "New server, session or tab, where you are"),
     ("X", "Close the pane or the session"),
     ("R", "Read the list again"),
     ("", "Settings"),
-    ("S", "All settings"),
-    ("C", "Servers"),
+    ("S", "All settings, and the servers"),
     ("W", "Wi-Fi"),
     ("T", "Dark or light theme"),
     ("F", "Text size"),
-    ("", "In a terminal"),
+    ("", "In a pane"),
     ("F1", "List of panes"),
     ("F2-F10", "Switch to that pane"),
     ("Shift+Esc", "To the pane with news, or the one before"),

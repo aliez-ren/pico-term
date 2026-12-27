@@ -86,7 +86,7 @@ const HERDR_CORE_ID_PREFIX: &str = "herdr-core|";
 /// One saved Rex server connection profile with a user-defined alias.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RexServerProfile {
-    /// Human-friendly alias shown as the server root node in the homepage tree
+    /// Human-friendly alias shown in the row of the server in the homepage tree
     /// (e.g. `"MacBook"`, `"Home Lab"`, `"Local"`).
     #[serde(default)]
     pub alias: String,

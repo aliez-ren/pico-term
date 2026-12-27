@@ -233,7 +233,7 @@ impl TailscalePage {
                 TS_ACTION_TOGGLE if self.on => &[("Enter", "Turn off"), ("↑↓", "Move"), BACK],
                 TS_ACTION_TOGGLE => &[("Enter", "Turn on"), BACK],
                 TS_ACTION_REFRESH | TS_ACTION_NEW_LOGIN => &[("Enter", "Do it"), ("↑↓", "Move"), BACK],
-                _ => &[("Enter", "Add server"), ("R", "Refresh"), ("↑↓", "Move"), BACK],
+                _ => &[("Enter", "New server"), ("R", "Refresh"), ("↑↓", "Move"), BACK],
             },
         }
     }

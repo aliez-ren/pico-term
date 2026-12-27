@@ -1143,7 +1143,9 @@ impl StripRenderer {
 
         let p = self.palette();
         let cell_w = self.font.cell_w();
-        let folds = view.rows.iter().any(|row| row.tree.is_none() && row.collapsed.is_some());
+        // On the first two levels, those that do not fold are in line with those that do.
+        let level = |row: &Row<'_>| row.tree.map_or(0, |(above, _)| 1 + above.len());
+        let folds = [0, 1].map(|at| view.rows.iter().any(|row| level(row) == at && row.collapsed.is_some()));
         let labels = view.rows.iter().filter(|row| row.field.is_some());
         let label_w = labels.map(|row| self.font.text_w(&row.label)).max().unwrap_or(0);
         // Between it and the label is room for an arrow.
@@ -1155,7 +1157,7 @@ impl StripRenderer {
         for at in 0..visible {
             let idx = *top + at;
             if let Some(row) = view.rows.get(idx) {
-                let folds = folds && row.tree.is_none() && row.field.is_none();
+                let folds = folds.get(level(row)) == Some(&true) && row.field.is_none();
                 self.draw_view_row(row, view.selected == Some(idx), folds, field_x);
             } else {
                 self.fill_strip(p.bg);

@@ -382,6 +382,7 @@ impl<'a> Picker<'a> {
         out.tree = (row.depth > 0).then_some((row.ancestor_cont.as_slice(), row.is_last));
         out.collapsed = row.has_children.then_some(row.collapsed);
         match &row.kind {
+            PickerRowKind::Root => out.tone(Tone::Title),
             PickerRowKind::Server { state, .. } => {
                 let (icon, _, tone) = server_look(state);
                 let is_connected = *state == ServerConnState::Connected;
@@ -413,53 +414,48 @@ impl<'a> Picker<'a> {
         }
     }
 
-    fn hints(&self) -> &'static [Hint<'static>] {
+    fn hints(&self) -> Vec<Hint<'static>> {
         const MORE: [Hint<'_>; 3] = [("/", "Find"), ("S", "Settings"), ("?", "Keys")];
         if self.closing.is_some() {
-            return &[("Enter", "Close it"), ("Esc", "Keep")];
+            return alloc::vec![("Enter", "Close it"), ("Esc", "Keep")];
         }
         if self.tree.filter.is_some() {
-            return &[("Enter", "Open"), ("↑↓", "Move"), ("Esc", "Show all")];
+            return alloc::vec![("Enter", "Open"), ("↑↓", "Move"), ("Esc", "Show all")];
         }
         let Some(row) = self.tree.selected_row() else {
-            return &[("C", "Servers"), ("S", "Settings"), ("?", "Keys")];
+            return MORE.to_vec();
         };
-        match &row.kind {
-            PickerRowKind::Pane(_) => {
-                &[("Enter", "Open"), ("N", "New"), ("X", "Close"), MORE[0], MORE[1], MORE[2]]
-            }
-            PickerRowKind::Session
-                if backend::can_close_session(&row.server_id, row.session_id.as_deref().unwrap_or("")) =>
-            {
-                if !row.has_children {
-                    &[("N", "New"), ("X", "Close"), MORE[0], MORE[1], MORE[2]]
-                } else if row.collapsed {
-                    &[("Enter", "Unfold"), ("N", "New"), ("X", "Close"), MORE[0], MORE[1], MORE[2]]
-                } else {
-                    &[("Enter", "Fold"), ("N", "New"), ("X", "Close"), MORE[0], MORE[1], MORE[2]]
-                }
-            }
-            PickerRowKind::Server { state: ServerConnState::Connecting, .. } => {
-                &[("C", "Servers"), MORE[0], MORE[1], MORE[2]]
-            }
-            PickerRowKind::Server { state: ServerConnState::Connected, .. } => {
-                if !row.has_children {
-                    &[("N", "New session"), ("C", "Servers"), MORE[1], MORE[2]]
-                } else if row.collapsed {
-                    &[("Enter", "Unfold"), ("N", "New session"), MORE[0], MORE[1], MORE[2]]
-                } else {
-                    &[("Enter", "Fold"), ("N", "New session"), MORE[0], MORE[1], MORE[2]]
-                }
-            }
+        let in_session =
+            row.session_id.as_ref().is_some_and(|id| backend::is_session(&row.server_id, id));
+        let enter = match &row.kind {
+            PickerRowKind::Pane(_) => Some("Open"),
             // The server connects to its machines by itself.
-            PickerRowKind::Server { config_idx: None, .. } => &[("C", "Servers"), MORE[0], MORE[1], MORE[2]],
-            PickerRowKind::Server { .. } => {
-                &[("Enter", "Connect"), ("C", "Servers"), MORE[1], MORE[2]]
-            }
-            _ if row.collapsed => &[("Enter", "Unfold"), ("N", "New"), MORE[0], MORE[1], MORE[2]],
-            PickerRowKind::Block => &[("N", "New"), MORE[0], MORE[1], MORE[2]],
-            _ => &[("Enter", "Fold"), ("N", "New"), MORE[0], MORE[1], MORE[2]],
-        }
+            PickerRowKind::Server {
+                state: ServerConnState::Disconnected | ServerConnState::Error(_),
+                config_idx: Some(_),
+            } => Some("Connect"),
+            _ if !row.has_children => None,
+            _ => Some(if row.collapsed { "Unfold" } else { "Fold" }),
+        };
+        // Always one of the level below, but a tab comes with its pane.
+        let new = match &row.kind {
+            PickerRowKind::Root => Some("New server"),
+            PickerRowKind::Server { state: ServerConnState::Connected, .. } => Some("New session"),
+            PickerRowKind::Server { .. } => None,
+            _ if in_session => Some("New tab"),
+            _ => Some("New session"),
+        };
+        let can_close = match &row.kind {
+            PickerRowKind::Pane(_) => true,
+            PickerRowKind::Session => in_session,
+            _ => false,
+        };
+        let mut hints = Vec::with_capacity(6);
+        hints.extend(enter.map(|does| ("Enter", does)));
+        hints.extend(new.map(|does| ("N", does)));
+        hints.extend(can_close.then_some(("X", "Close")));
+        hints.extend(MORE);
+        hints
     }
 
     fn info(&self) -> (Cow<'a, str>, Tone) {
@@ -489,16 +485,12 @@ impl<'a> Picker<'a> {
         (Cow::Borrowed(""), Tone::Dim)
     }
 
-    fn view(&self, status: String, status_tone: Tone) -> View<'a> {
+    fn view(&self, status: String, status_tone: Tone, hints: &'a [Hint<'a>]) -> View<'a> {
         let tree = self.tree;
         let mut rows: Vec<Row<'a>> = tree.rows.iter().map(|row| self.row(row)).collect();
         let selected = (!rows.is_empty()).then_some(tree.selected);
         if rows.is_empty() {
-            let text = match &tree.filter {
-                Some(_) => "No pane has that in its name",
-                None => "There are no servers yet: press C",
-            };
-            rows.push(Row::new(text).tone(Tone::Dim));
+            rows.push(Row::new("No pane has that in its name").tone(Tone::Dim));
         }
         let (info, info_tone) = self.info();
         View {
@@ -509,7 +501,7 @@ impl<'a> Picker<'a> {
             selected,
             info,
             info_tone,
-            hints: self.hints(),
+            hints,
         }
     }
 }
@@ -946,11 +938,13 @@ impl<D: DictSource> PicoTermApp<D> {
         }
     }
 
-    /// Starts a shell in the session, or in a new one, and opens it. It starts in the folder of
-    /// the selected pane.
-    async fn new_shell<H: PlatformHal>(&mut self, hal: &mut H, server_id: &str, session_id: Option<&str>) {
+    /// Makes a tab in the session, or a new session, and opens its pane. That starts in the folder
+    /// of the selected one.
+    async fn new_tab<H: PlatformHal>(&mut self, hal: &mut H, server_id: &str, session_id: Option<&str>) {
         let near = self.tree.selected_pane().map(|pane| pane.block_id.clone());
-        self.say_now(hal, "Starting a shell…");
+        let in_session = session_id.is_some_and(|id| backend::is_session(server_id, id));
+        let what = if in_session { "tab" } else { "session" };
+        self.say_now(hal, format!("Starting a new {what}…"));
         let font = self.renderer.font();
         let made = backend::create_shell_pane(
             hal,
@@ -963,7 +957,7 @@ impl<D: DictSource> PicoTermApp<D> {
         .await;
         self.mark_stale(server_id);
         let Ok(pane) = made else {
-            self.say(hal, "Could not start a shell", Tone::Warn);
+            self.say(hal, format!("Could not start a new {what}"), Tone::Warn);
             return;
         };
         self.tree.insert_pane(&pane);
@@ -1098,7 +1092,8 @@ impl<D: DictSource> PicoTermApp<D> {
             closing: self.closing.as_deref(),
             toast: self.toast.as_ref(),
         };
-        let view = picker.view(status, status_tone);
+        let hints = picker.hints();
+        let view = picker.view(status, status_tone, &hints);
         let mut top = self.tree.top;
         self.renderer.draw_view(hal.display_mut(), &view, &mut top);
         drop(view);
@@ -1365,11 +1360,15 @@ impl<D: DictSource> PicoTermApp<D> {
                 self.need_full_redraw = true;
             }
             'n' => {
+                if self.tree.selected_row().is_none_or(|row| row.kind == PickerRowKind::Root) {
+                    self.new_server();
+                    return;
+                }
                 let place = self.tree.selected_place();
                 let place = place.map(|(server, session)| (server.to_string(), session.map(String::from)));
                 match place {
-                    Some((server, session)) => self.new_shell(hal, &server, session.as_deref()).await,
-                    None => self.say(hal, "No server is connected", Tone::Warn),
+                    Some((server, session)) => self.new_tab(hal, &server, session.as_deref()).await,
+                    None => self.say(hal, "This server is not connected", Tone::Warn),
                 }
             }
             'x' => self.ask_to_close(hal),
@@ -1384,7 +1383,6 @@ impl<D: DictSource> PicoTermApp<D> {
                 let page = SettingsPage::new(hal.load_config(), hal.about());
                 self.open_page(Page::Settings(page));
             }
-            'c' => self.open_page(Page::Servers(ServersPage::new(hal.load_config()))),
             'w' => self.open_page(Page::Wifi(WifiPage::new(hal.load_config(), "", false))),
             '?' | 'h' => self.open_page(Page::Help(HelpPage { top: 0 })),
             't' => self.toggle_theme_and_sync(hal).await,
@@ -1399,7 +1397,7 @@ impl<D: DictSource> PicoTermApp<D> {
         let closing = match row.map(|row| (row, &row.kind, &row.session_id)) {
             Some((_, PickerRowKind::Pane(pane), _)) => Closing::Pane(pane.clone()),
             Some((row, PickerRowKind::Session, Some(session_id))) => {
-                if !backend::can_close_session(&row.server_id, session_id) {
+                if !backend::is_session(&row.server_id, session_id) {
                     self.say(hal, "These are in no session: close them one by one", Tone::Dim);
                     return;
                 }
@@ -1476,11 +1474,16 @@ impl<D: DictSource> PicoTermApp<D> {
         self.need_full_redraw = true;
     }
 
+    fn new_server(&mut self) {
+        let form = ServerForm::new(None, RexServerProfile::default());
+        self.open_page(Page::Server(form));
+    }
+
     /// Leaves all pages for the list, with this server selected.
     fn show_server<H: PlatformHal>(&mut self, hal: &mut H, server_id: &str) {
         self.mode = AppMode::Picker;
         self.sync_servers(hal);
-        self.tree.rebuild_rows(Some(server_id));
+        self.tree.select_server(server_id);
         self.need_full_redraw = true;
     }
 
@@ -1646,10 +1649,7 @@ impl<D: DictSource> PicoTermApp<D> {
             ServersAction::None => {}
             ServersAction::Redraw => self.need_full_redraw = true,
             ServersAction::Back => self.close_page(hal),
-            ServersAction::New => {
-                let form = ServerForm::new(None, RexServerProfile::default());
-                self.open_page(Page::Server(form));
-            }
+            ServersAction::New => self.new_server(),
             ServersAction::Edit(idx) => self.edit_server(hal, idx),
             ServersAction::Open(idx) => {
                 let mut cfg = hal.load_config();
@@ -3151,7 +3151,7 @@ pub mod tests {
     fn config_pages_let_other_tasks_run(board: &Board) {
         let mut app = test_app();
         let mut hal = test_hal(blob(board, [""]));
-        for command in ['w', 'c', 's', '?'] {
+        for command in ['w', 'n', 's', '?'] {
             app.mode = AppMode::Picker;
             for key in [Some(Key::Char(command)), None, Some(Key::Down)] {
                 hal.keys.extend(key);
@@ -3233,7 +3233,9 @@ pub mod tests {
         }];
         app.init(&mut hal);
         settle(&mut app, &mut hal);
-        assert_eq!(app.tree.rows.len(), 1);
+        assert_eq!((app.tree.rows.len(), app.tree.selected), (2, 1));
+        press(&mut app, &mut hal, [Key::Char('n')]);
+        assert_eq!(app.toast.as_ref().unwrap().0, "This server is not connected");
         hal.servers[0].state = ServerConnState::Connected;
         settle(&mut app, &mut hal);
         assert_eq!(app.tree.ordered_panes.len(), 3);
@@ -3298,7 +3300,16 @@ pub mod tests {
         hal.servers[0].state = ServerConnState::Error(String::from("refused"));
         press(&mut app, &mut hal, [Key::F(1)]);
         assert_eq!(app.toast.as_ref().unwrap().0, "Mac: refused");
-        assert_eq!(app.tree.rows.len(), 1);
+        assert_eq!(app.tree.rows.len(), 2);
+
+        // A new server comes from the root, and `C` does nothing.
+        press(&mut app, &mut hal, [Key::Home, Key::Char('c')]);
+        assert!(matches!(app.mode, AppMode::Picker));
+        press(&mut app, &mut hal, [Key::Char('n')]);
+        assert!(matches!(&app.mode, AppMode::Pages(pages) if matches!(pages[..], [Page::Server(_)])));
+        press(&mut app, &mut hal, [Key::Esc]);
+        assert!(matches!(app.mode, AppMode::Picker));
+        assert_eq!(app.tree.selected, 0);
     }
 
     fn sessions_are_closed_after_a_question(board: &Board) {
@@ -3317,8 +3328,10 @@ pub mod tests {
         settle(&mut app, &mut hal);
         let selected = |app: &TestApp| app.tree.selected_row().unwrap().label.clone();
 
-        // A server is nothing to close.
+        // The root and a server are nothing to close.
         press(&mut app, &mut hal, [Key::Home, Key::Char('x')]);
+        assert!(app.closing.is_none());
+        press(&mut app, &mut hal, [Key::Down, Key::Char('x')]);
         assert!(app.closing.is_none());
 
         press(&mut app, &mut hal, [Key::Down, Key::Char('x'), Key::Esc]);
@@ -3334,7 +3347,7 @@ pub mod tests {
         press(&mut app, &mut hal, [Key::Char('x'), Key::Enter]);
         assert_eq!(selected(&app), "Mac");
         settle(&mut app, &mut hal);
-        assert_eq!((app.tree.rows.len(), app.tree.rows[0].badge.as_str()), (1, "No sessions"));
+        assert_eq!((app.tree.rows.len(), app.tree.rows[1].badge.as_str()), (2, "No sessions"));
     }
 
     /// Two machines with spaces, and one that is off: `t3` ended, `t4` got its label elsewhere, and `t5` has none.
@@ -3374,9 +3387,9 @@ pub mod tests {
         hal
     }
 
-    /// Depth, label, detail and badge of each row but the first, which is the server.
+    /// Depth, label, detail and badge of each row but the first two, the root and the server.
     fn rows_below_server(app: &TestApp) -> Vec<(usize, &str, &str, &str)> {
-        let rows = app.tree.rows[1..].iter();
+        let rows = app.tree.rows[2..].iter();
         rows.map(|row| (row.depth, row.label.as_str(), row.detail.as_str(), row.badge.as_str())).collect()
     }
 
@@ -3388,22 +3401,24 @@ pub mod tests {
         assert_eq!(
             rows_below_server(&app),
             [
-                (1, "api", "", ""),
-                (2, "zsh · ~/src", "", ""),
-                (3, "zsh · ~/src", "", "F2"),
-                (3, "make", "", "F3"),
-                (3, "files", "", "files"),
-                (2, "log", "", "F4"),
-                (1, "No session", "", ""),
-                (2, "test", "", "F5"),
-                (0, "away", "via T", "Offline"),
-                (0, "rohan", "via T", ""),
-                (1, "web", "", ""),
-                (2, "fix", "claude · Fix it", "F6"),
-                (1, "docs", "", ""),
-                (2, "site", "serve", "F7"),
+                (2, "api", "", ""),
+                (3, "zsh · ~/src", "", ""),
+                (4, "zsh · ~/src", "", "F2"),
+                (4, "make", "", "F3"),
+                (4, "files", "", "files"),
+                (3, "log", "", "F4"),
+                (2, "No session", "", ""),
+                (3, "test", "", "F5"),
+                (1, "away", "via T", "Offline"),
+                (1, "rohan", "via T", ""),
+                (2, "web", "", ""),
+                (3, "fix", "claude · Fix it", "F6"),
+                (2, "docs", "", ""),
+                (3, "site", "serve", "F7"),
             ]
         );
+        // What is in no session is in no tab either.
+        assert_eq!(app.tree.rows[0].detail, "3 servers · 3 sessions · 4 tabs · 6 panes");
         assert_eq!(app.tree.pane_for_hotkey(6).unwrap().block_id, "rohan/t1");
         let agents = app.tree.ordered_panes.iter().map(|pane| pane.agent);
         assert!(agents.eq([None, None, None, None, Some(Agent::Claude), None]));
@@ -3449,7 +3464,7 @@ pub mod tests {
 
         // A new session: on the server, on the other machine, and in the folder of a terminal
         // without one.
-        press(&mut app, &mut hal, [Key::Home, Key::Char('n')]);
+        press(&mut app, &mut hal, [Key::Home, Key::Down, Key::Char('n')]);
         assert_eq!(open_block(&app), Some("t91"));
         assert_eq!(hal.herdr.started[1]["labels"]["herdr.space"], "sp:t91");
         assert_eq!(hal.herdr.started[1]["cwd"], Value::Null);
@@ -3495,8 +3510,8 @@ pub mod tests {
             app.tree.selected = app.tree.rows.iter().position(is_it).unwrap();
             app.tree.remove_session(HERDR, session);
         }
-        assert_eq!(app.tree.selected, 0);
-        assert_eq!(app.tree.rows[1].label, "away");
+        assert_eq!(app.tree.selected, 1);
+        assert_eq!(app.tree.rows[2].label, "away");
 
         // The folder of a pane may be gone.
         let session = Some("/sp1");

@@ -53,13 +53,13 @@ nix develop   # the first time, this also builds libghostty-vt for the RP2350
 ```
 
 - **TF card**: `poc/sd.img`, created on the first run with Wi-Fi configured and, if you built it, the full Rime dictionary. It keeps your settings between runs; `--new-card` starts over.
-- **Network**: the emulated PicoCalc reaches this computer's `127.0.0.1` at **`10.0.2.2`**, and other machines at their usual addresses. To use Rex on this Mac, turn on *System Settings → General → Sharing → Remote Login*, then add a server (`C`, then `N`) with the address `10.0.2.2`.
+- **Network**: the emulated PicoCalc reaches this computer's `127.0.0.1` at **`10.0.2.2`**, and other machines at their usual addresses. To use Rex on this Mac, turn on *System Settings → General → Sharing → Remote Login*, then add a server (`N` on the first row of the list) with the address `10.0.2.2`.
 - **Changing the emulator**: see [Changing the patches](#7-changing-the-patches).
 - **What it does not show**: radio range and interference, real SD card and Wi-Fi timing, and power problems still need the device.
 
 Controls (`?` in the list of panes shows them on the device; the last line of each screen has the most important ones):
 
-- **List of panes** (server or machine, session, tab, pane; levels with only one entry are left out):
+- **List of panes**: a tree of servers, sessions, tabs and panes. Its first row, `All`, counts them. A tab with only one pane is one row with it.
 
   | Key | |
   | --- | --- |
@@ -69,10 +69,11 @@ Controls (`?` in the list of panes shows them on the device; the last line of ea
   | **`F2–F10`** | Open the pane with that key |
   | **`F1`** | Back to the last pane |
   | `Shift+Esc` | To the pane with a notification, or the one before |
-  | `/` | Find a pane by its name, session or server |
-  | `N` / `X` | New shell in this session, or a new session if a server is selected / close the pane or the whole session, after a question |
+  | `/` | Find a pane by its name, tab, session or server |
+  | `N` | New server on `All`, new session on a server, new tab on all below |
+  | `X` | Close the pane or the whole session, after a question |
   | `R` | Read the list again |
-  | `S` / `C` / `W` | Settings / servers / Wi-Fi |
+  | `S` / `W` | Settings, and the servers / Wi-Fi |
   | `T` / `F` | Dark or light theme / 8 px or 10 px font |
 
 - **Terminal**: type normally.
@@ -119,7 +120,7 @@ Later versions can come over Wi-Fi: see *Update* below. The first one with *Upda
 ### 4. Settings on the Device
 
 - **Wi-Fi (`W`)**: On the first start, and when the network cannot be joined, the PicoCalc shows the networks nearby. `Enter` on one asks for its password; those of networks that worked are remembered. `R` scans again. If the network was only out of reach, it tries again every 20 seconds.
-- **Servers (`C`)**: `Enter` connects, `N` adds, `E` edits, and `D` deletes after a question. Without any server, the form for the first one opens by itself:
+- **Servers (`S`, then *Servers*)**: `Enter` connects, `N` adds, `E` edits, and `D` deletes after a question. Without any server, the form for the first one opens by itself:
   - `Address`: `192.168.1.50` or `192.168.1.50:2222` for SSH, or `ws://192.168.1.50:7297` for Rex on the local network without it
   - `User` and `Password`: for SSH. Leave the password empty to use the key on the TF card
   - `Name`: what the list shows (`◆` connected, `◇` not)
@@ -132,7 +133,7 @@ Later versions can come over Wi-Fi: see *Update* below. The first one with *Upda
   - If the power fails while it writes, nothing starts any more, but nothing is broken either: the Pico shows up as the `RP2350` drive over USB, and takes `pico-term.uf2` as in step 3. The settings are on the TF card.
 - **Panes with a long history**: Rex sends all of it when a pane is opened, and new output only after that. Until then the bottom right counts the KB that came, and the screen is read again every second and after each key.
 - **herdr-core**: Set `Runs` to `herdr-core` to use the terminals of [herdr-core](https://github.com/herdrdev/herdr-core) instead of Rex. It needs SSH (`ws://` is for Rex only) and `hc` on the server, in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin` or the `PATH` of SSH commands. A program that reports it is blocked, done or failed shows up as a notification.
-  - It works like Rex: the sessions are the spaces of the [Herdr app](https://github.com/herdrdev/herdr-app), with its tabs and panes. The other machines that the server is connected to (`hc machine add`) are in the list like servers. `N` starts a shell in a new tab, in the folder of the selected pane, or in a new session if a server or machine is selected, and `X` closes a pane or a session. The app shows and drops them as if it had done that itself.
+  - It works like Rex: the sessions are the spaces of the [Herdr app](https://github.com/herdrdev/herdr-app), with its tabs and panes. The other machines that the server is connected to (`hc machine add`) are servers in the list as well. `N` makes a new tab in the folder of the selected pane, or a new session on a server, and `X` closes a pane or a session. The app shows and drops them as if it had done that itself.
   - This only reads the app's own document, and labels the terminals that it starts with `herdr.space`. Without the app, sessions are made of these labels alone.
   - `No session` has the terminals that the app does not show, such as those that agents started for themselves.
   - When another client gives the open terminal its own size, the screen here is garbled until you press a key, which takes the size back.

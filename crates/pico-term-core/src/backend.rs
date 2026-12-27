@@ -65,7 +65,7 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
 }
 
 /// Whether it is a session, and not what herdr-core has outside of them.
-pub(crate) fn can_close_session(server_id: &str, session_id: &str) -> bool {
+pub(crate) fn is_session(server_id: &str, session_id: &str) -> bool {
     match ServerKind::of_server_id(server_id) {
         ServerKind::Rex => true,
         ServerKind::HerdrCore => herdr::is_space(session_id),

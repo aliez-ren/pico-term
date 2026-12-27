@@ -928,6 +928,15 @@ impl<D: DictSource> PicoTermApp<D> {
         }
     }
 
+    /// Opens the pane that is open again, without giving it back meanwhile: it would get the size of
+    /// another client and then ours again, and what shells redraw after that damages the screen a
+    /// bit more each time.
+    async fn refresh_pane<H: PlatformHal>(&mut self, hal: &mut H, pane: PaneEntry) {
+        if self.open_pane(hal, pane.clone()).await.is_err() {
+            self.leave_pane(hal, pane, Some(text::CLOSED.get())).await;
+        }
+    }
+
     /// Opens the pane that has the key `F6` to `F10`.
     async fn open_hotkey<H: PlatformHal>(&mut self, hal: &mut H, key: u8) {
         let Some(pane) = self.tree.pane_for_hotkey(key).cloned() else {
@@ -1937,7 +1946,7 @@ impl<D: DictSource> PicoTermApp<D> {
                     return true;
                 }
                 Key::F(5) => {
-                    Box::pin(self.enter_pane(hal, pane_clone)).await;
+                    Box::pin(self.refresh_pane(hal, pane_clone)).await;
                     return true;
                 }
                 Key::F(key @ 6..=10) => {
@@ -2479,8 +2488,9 @@ pub mod tests {
         others: Vec<&'static str>,
         /// Sessions that were closed.
         closed: Vec<String>,
-        /// How often a pane was opened.
+        /// How often a pane was opened, and given back.
         opened: usize,
+        given_back: usize,
     }
 
     impl FakeRex {
@@ -2728,6 +2738,10 @@ pub mod tests {
                 "block.close" => {
                     self.rex.tabs.retain(|tab| payload["block_id"] != tab.as_str());
                     self.rex.splits.retain(|(_, block)| payload["block_id"] != *block);
+                    Ok(Value::Null)
+                }
+                "session.disown_block" => {
+                    self.rex.given_back += 1;
                     Ok(Value::Null)
                 }
                 "data.connect" => {
@@ -3395,9 +3409,12 @@ pub mod tests {
             assert_eq!(open_block(&app), Some(block));
         }
         // `F5` opens the same one again, `F2` does nothing, and the program gets none of them.
-        let opened = hal.rex.opened;
+        // `F5` keeps the pane, as its size would change twice otherwise.
+        let (opened, given_back) = (hal.rex.opened, hal.rex.given_back);
+        assert!(given_back > 0);
         press(&mut app, &mut hal, [Key::F(5)]);
         assert_eq!((open_block(&app), hal.rex.opened), (Some("one"), opened + 1));
+        assert_eq!(hal.rex.given_back, given_back);
         press(&mut app, &mut hal, [Key::F(2)]);
         assert_eq!((open_block(&app), hal.rex.opened, hal.typed.as_str()), (Some("one"), opened + 1, ""));
         // That does not count as another pane to go back to.

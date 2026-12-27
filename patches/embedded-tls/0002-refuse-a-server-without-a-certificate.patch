@@ -1,0 +1,224 @@
+Refuse a server without a certificate.
+
+A server that left out `Certificate` and `CertificateVerify` and went straight to `Finished` was
+accepted, although there was a verifier: anyone in between could pass for the server. Now `Finished` is
+an error until the verifier accepted a signature. A pre-shared key does without one, as only who has it
+can finish the handshake.
+
+diff --git a/src/connection.rs b/src/connection.rs
+index a91909c..16cdb69 100644
+--- a/src/connection.rs
++++ b/src/connection.rs
+@@ -148,6 +148,8 @@ where
+     traffic_hash: Option<CipherSuite::Hash>,
+     secret: Option<EphemeralSecret>,
+     certificate_request: Option<CertificateRequest>,
++    /// The server still has to prove who it is, with a certificate and a signature.
++    unverified: bool,
+ }
+ 
+ impl<CipherSuite> Handshake<CipherSuite>
+@@ -159,6 +161,7 @@ where
+             traffic_hash: None,
+             secret: None,
+             certificate_request: None,
++            unverified: true,
+         }
+     }
+ }
+@@ -408,6 +411,8 @@ fn client_hello<'r, Provider>(
+ where
+     Provider: CryptoProvider,
+ {
++    // Only who has the pre-shared key can finish the handshake.
++    handshake.unverified = config.psk.is_none() && crypto_provider.verifier().is_ok();
+     key_schedule.initialize_early_secret(config.psk.as_ref().map(|p| p.0))?;
+     let (write_key_schedule, read_key_schedule) = key_schedule.as_split();
+     let client_hello = ClientRecord::client_hello(config, crypto_provider);
+@@ -475,6 +480,7 @@ where
+                     ServerHandshake::CertificateVerify(verify) => {
+                         if let Ok(verifier) = crypto_provider.verifier() {
+                             verifier.verify_signature(verify)?;
++                            handshake.unverified = false;
+                             debug!("Signature verified!");
+                         } else {
+                             debug!("Signature verification skipped due to no verifier!");
+@@ -541,6 +547,7 @@ where
+             ServerHandshake::CertificateVerify(verify) => {
+                 if let Ok(verifier) = crypto_provider.verifier() {
+                     verifier.verify_signature_async(verify).await?;
++                    handshake.unverified = false;
+                 }
+             }
+             other => {
+@@ -569,6 +576,10 @@ where
+             handshake.certificate_request.replace(request.try_into()?);
+         }
+         ServerHandshake::Finished(finished) => {
++            if handshake.unverified {
++                warn!("The server did not prove who it is");
++                return Err(TlsError::InvalidCertificate);
++            }
+             if !key_schedule.verify_server_finished(&finished)? {
+                 warn!("Server signature verification failed");
+                 return Err(TlsError::InvalidSignature);
+@@ -725,3 +736,132 @@ where
+ 
+     Ok(State::ApplicationData)
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::config::{Aes128GcmSha256, UnsecureProvider};
++    use crate::handshake::certificate_verify::CertificateVerifyRef;
++    use crate::record::RecordHeader;
++    use rand_core::{CryptoRngCore, OsRng};
++    use sha2::Sha256;
++
++    type Suite = Aes128GcmSha256;
++
++    const CERTIFICATE: &[u8] = &[11, 0, 0, 4, 0, 0, 0, 0];
++    const CERTIFICATE_VERIFY: &[u8] = &[15, 0, 0, 4, 4, 3, 0, 0];
++    const PSK: &[u8] = &[7; 32];
++
++    /// Trusts everyone who sends a certificate and a signature.
++    struct Trusting;
++    impl TlsVerifier<Suite> for Trusting {
++        fn set_hostname_verification(&mut self, _: &str) -> Result<(), TlsError> {
++            Ok(())
++        }
++        fn verify_certificate(&mut self, _: &Sha256, _: CertificateRef) -> Result<(), TlsError> {
++            Ok(())
++        }
++        fn verify_signature(&mut self, _: CertificateVerifyRef) -> Result<(), TlsError> {
++            Ok(())
++        }
++    }
++    struct Verifying(Trusting);
++    impl CryptoProvider for Verifying {
++        type CipherSuite = Suite;
++        type Signature = &'static [u8];
++        fn rng(&mut self) -> impl CryptoRngCore {
++            OsRng
++        }
++        fn verifier(&mut self) -> Result<&mut impl TlsVerifier<Suite>, TlsError> {
++            Ok(&mut self.0)
++        }
++    }
++
++    /// What the client makes of a server that sends these messages and then a right `Finished`, as
++    /// anyone can who answered its hello.
++    fn finish(
++        config: &TlsConfig,
++        mut provider: impl CryptoProvider<CipherSuite = Suite>,
++        messages: &[&[u8]],
++        blocking: bool,
++    ) -> Result<State, TlsError> {
++        let mut handshake = Handshake::new();
++        let mut keys = KeySchedule::<Suite>::new();
++        let mut sent = [0; 1024];
++        let mut sent = WriteBuffer::new(&mut sent);
++        client_hello(&mut keys, config, &mut provider, &mut sent, &mut handshake)?;
++        keys.initialize_handshake_secret(&[42; 32])?;
++
++        let read = keys.read_state();
++        let mut transcript = read.transcript_hash().clone();
++        let mut plain = std::vec::Vec::new();
++        for message in messages {
++            Digest::update(&mut transcript, message);
++            plain.extend_from_slice(message);
++        }
++        plain.extend_from_slice(&[20, 0, 0, 32]);
++        plain.extend_from_slice(&read.server_finished(&transcript.finalize()));
++        plain.push(ContentType::Handshake as u8);
++
++        let len = plain.len();
++        let header = [23, 3, 3, 0, len as u8 + 16];
++        let mut bytes = [0; 512];
++        bytes[..len].copy_from_slice(&plain);
++        let mut data = CryptoBuffer::wrap_with_pos(&mut bytes, len);
++        <<Suite as TlsCipherSuite>::Cipher as KeyInit>::new(read.get_key()?)
++            .encrypt_in_place(&read.get_nonce()?, &header, &mut data)
++            .unwrap();
++        let record = ServerRecord::ApplicationData(ApplicationData {
++            header: RecordHeader::decode(header)?,
++            data,
++        });
++        if blocking {
++            process_server_verify(&mut handshake, &mut keys, &mut provider, record)
++        } else {
++            tokio::runtime::Builder::new_current_thread()
++                .build()
++                .unwrap()
++                .block_on(process_server_verify_async(
++                    &mut handshake,
++                    &mut keys,
++                    &mut provider,
++                    record,
++                ))
++        }
++    }
++
++    #[test]
++    fn a_server_has_to_show_who_it_is() {
++        let config = TlsConfig::new();
++        for blocking in [false, true] {
++            let finish =
++                |messages: &[&[u8]]| finish(&config, Verifying(Trusting), messages, blocking);
++            assert!(matches!(
++                finish(&[CERTIFICATE, CERTIFICATE_VERIFY]),
++                Ok(State::ClientFinished)
++            ));
++            assert!(matches!(finish(&[]), Err(TlsError::InvalidCertificate)));
++            assert!(matches!(
++                finish(&[CERTIFICATE]),
++                Err(TlsError::InvalidCertificate)
++            ));
++        }
++    }
++
++    #[test]
++    fn a_shared_key_or_no_verifier_needs_no_certificate() {
++        let with_psk = TlsConfig::new().with_psk(PSK, &[b"id"]);
++        let config = TlsConfig::new();
++        for blocking in [false, true] {
++            assert!(matches!(
++                finish(&with_psk, Verifying(Trusting), &[], blocking),
++                Ok(State::ClientFinished)
++            ));
++            let unsecure = UnsecureProvider::new::<Suite>(OsRng);
++            assert!(matches!(
++                finish(&config, unsecure, &[], blocking),
++                Ok(State::ClientFinished)
++            ));
++        }
++    }
++}
+diff --git a/src/key_schedule.rs b/src/key_schedule.rs
+index 6e3d036..c0fb4e4 100644
+--- a/src/key_schedule.rs
++++ b/src/key_schedule.rs
+@@ -467,6 +467,22 @@ where
+         self.state.get_nonce()
+     }
+ 
++    /// What the server sends in `Finished`, after a transcript with this hash.
++    #[cfg(test)]
++    pub(crate) fn server_finished(&self, hash: &[u8]) -> HashArray<CipherSuite> {
++        let key = self
++            .state
++            .traffic_secret
++            .make_expanded_hkdf_label::<HashOutputSize<CipherSuite>>(
++                b"finished",
++                ContextType::None,
++            )
++            .unwrap();
++        let mut hmac = SimpleHmac::<CipherSuite::Hash>::new_from_slice(&key).unwrap();
++        Mac::update(&mut hmac, hash);
++        hmac.finalize().into_bytes()
++    }
++
+     pub fn verify_server_finished(
+         &self,
+         finished: &Finished<HashOutputSize<CipherSuite>>,

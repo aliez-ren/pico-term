@@ -1,0 +1,119 @@
+Start handshakes again once our relay is connected.
+
+The first one goes straight to the peer, but the peer answers by our relay. While that still connects,
+the answer is lost, and the next attempt was 5 seconds later: connecting to a server right after the
+start or the login took 7 seconds.
+
+diff --git a/crates/tailfeather/src/node.rs b/crates/tailfeather/src/node.rs
+index 959e037..a550b25 100644
+--- a/crates/tailfeather/src/node.rs
++++ b/crates/tailfeather/src/node.rs
+@@ -1627,6 +1627,10 @@ impl<const PEERS: usize> Node<PEERS> {
+                     self.connected_derp
+                         .push(region)
+                         .map_err(|_| NodeError::Capacity)?;
++                    // Peers answer by our relay, so what they said until now is lost.
++                    if region == self.netmap.home_derp {
++                        self.tunnel.retry_handshakes();
++                    }
+                 }
+                 if self
+                     .pending_derp
+@@ -2578,6 +2582,78 @@ mod tests {
+         ));
+     }
+ 
++    #[test]
++    fn a_handshake_starts_again_when_our_relay_connects() {
++        on_node_test_stack(a_handshake_starts_again_when_our_relay_connects_fixture);
++    }
++
++    fn a_handshake_starts_again_when_our_relay_connects_fixture() {
++        let mut node = Node::<2>::factory_reset(Identity::generate(&mut Counter(1)), 1);
++        let generation = match node.poll(0).unwrap().unwrap() {
++            NodeAction::PersistState(state) => state.generation(),
++            _ => unreachable!(),
++        };
++        node.persistence_result(generation, true).unwrap();
++        let mut lease = Netmap::<2>::new();
++        let mut peer = Peer::new(7, NodePrivate::from_bytes([77; 32]).public());
++        peer.home_derp = 9;
++        peer.endpoints
++            .push("192.0.2.10:41641".parse().unwrap())
++            .unwrap();
++        lease.peers.upsert(peer).unwrap();
++        let mut nodes = crate::BoundedVec::new();
++        nodes
++            .push(crate::netmap::DerpNode {
++                host_name: heapless::String::try_from("derp.example").unwrap(),
++                cert_name: None,
++                port: 443,
++                stun_port: 3478,
++            })
++            .unwrap();
++        lease
++            .derp
++            .insert(crate::netmap::DerpRegion {
++                id: 9,
++                code: heapless::String::try_from("test").unwrap(),
++                no_measure_no_home: false,
++                nodes,
++            })
++            .unwrap();
++        lease.home_derp = 9;
++        node.handle_control_event(ControlEvent::MapFinished {
++            lease: &mut lease,
++            result: Ok(()),
++        })
++        .unwrap();
++
++        // Straight to the peer, which answers by our relay.
++        assert!(matches!(
++            node.poll_tunnel(0, &[0; 12], &mut Counter(1)).unwrap(),
++            Some(NodeAction::DirectTransmit { .. })
++        ));
++        assert!(matches!(
++            node.poll_derp().unwrap(),
++            Some(NodeAction::Derp(DerpCommand::Connect { region: 9, .. }))
++        ));
++        assert!(
++            node.poll_tunnel(100, &[1; 12], &mut Counter(2))
++                .unwrap()
++                .is_none()
++        );
++        node.handle_derp_event(DerpEvent::Connected { region: 9 }, 200, &mut Counter(3))
++            .unwrap();
++        assert!(matches!(
++            node.poll_tunnel(200, &[2; 12], &mut Counter(4)).unwrap(),
++            Some(NodeAction::Derp(DerpCommand::Send { region: 9, .. }))
++        ));
++        // Once is enough.
++        assert!(
++            node.poll_tunnel(300, &[3; 12], &mut Counter(5))
++                .unwrap()
++                .is_none()
++        );
++    }
++
+     #[test]
+     fn active_peer_discovery_is_not_blocked_by_an_unreachable_earlier_peer() {
+         on_node_test_stack(
+diff --git a/crates/wirefeather/src/lib.rs b/crates/wirefeather/src/lib.rs
+index fcd6d04..911e6d8 100644
+--- a/crates/wirefeather/src/lib.rs
++++ b/crates/wirefeather/src/lib.rs
+@@ -396,6 +396,14 @@ impl<const PEERS: usize> Device<PEERS> {
+         Ok(())
+     }
+ 
++    /// Have the handshakes that nobody answered yet start again at the next
++    /// [`Self::poll_handshakes`], because answers can arrive only now.
++    pub fn retry_handshakes(&mut self) {
++        for peer in self.peers.iter_mut() {
++            peer.pending_last_sent = None;
++        }
++    }
++
+     /// Whether a handshake with `peer` has been retrying long enough to treat
+     /// the peer as unreachable.
+     ///

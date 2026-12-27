@@ -131,10 +131,25 @@ fn take_line<'a>(text: &mut &'a str, width: usize, font: FontSize) -> &'a str {
     line
 }
 
+/// From 0 to 2550.
+#[inline]
+fn luma(c: Rgb) -> u16 {
+    u16::from(c.r) * 3 + u16::from(c.g) * 6 + u16::from(c.b)
+}
+
 #[inline]
 fn is_light_rgb(c: Rgb) -> bool {
-    let luma = u16::from(c.r) * 3 + u16::from(c.g) * 6 + u16::from(c.b);
-    luma >= 1280
+    luma(c) >= 1280
+}
+
+/// The color of a logo in a list. The lightest ones would hardly show on the light theme.
+fn logo_color(agent: Agent, theme: ThemeMode) -> Rgb {
+    let color = agent.color();
+    if theme == ThemeMode::Dark || luma(color) < 1500 {
+        return color;
+    }
+    let darker = |part: u8| part / 3 * 2;
+    Rgb { r: darker(color.r), g: darker(color.g), b: darker(color.b) }
 }
 
 pub struct StripRenderer {
@@ -1267,9 +1282,12 @@ impl StripRenderer {
             x += cell_w;
         }
         if let Some(logo) = row.logo {
-            let own = logo.0.and_then(Agent::color).filter(|_| !selected).map(Rgb::to_rgb565);
-            let tone = if logo.0.is_some() { Tone::Text } else { Tone::Dim };
-            self.draw_logo(logo, x, own.unwrap_or_else(|| color(tone)), bg);
+            let fg = match logo.0 {
+                Some(_) if selected => p.sel_fg,
+                Some(agent) => logo_color(agent, self.theme).to_rgb565(),
+                None => color(Tone::Dim),
+            };
+            self.draw_logo(logo, x, fg, bg);
             x += 3 * cell_w;
         }
         let label_x = x;

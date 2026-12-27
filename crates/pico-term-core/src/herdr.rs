@@ -378,7 +378,8 @@ impl Info {
         };
         let argv = |at: usize| foreground.argv.get(at).map(String::as_str);
         // What an interpreter runs is its first argument.
-        let is_interpreter = matches!(program_name(&foreground.name), "node" | "bun");
+        let name = program_name(&foreground.name);
+        let is_interpreter = matches!(name, "node" | "bun") || name.starts_with("python");
         let script = argv(1).filter(|arg| is_interpreter && !arg.starts_with('-'));
         meta.set_program([script, argv(0), Some(&foreground.name)]);
         let (title, folder_len) = format_pane_display_title(self.name.as_deref().unwrap_or(""), &meta);

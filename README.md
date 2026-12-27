@@ -17,7 +17,7 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
   - Full-Pinyin (全拼) Chinese IME (`ime.rs`) powered by Rime `rime-ice` (`PRDB` v1): built-in ~967 KiB Flash dictionary (7,706 chars + 24,000 top words) + optional SD-card full `rime.bin` (888,253 words) cached in upper 4 MB PSRAM + persistent user frequency DB (`userdb.bin`), reusing the single bottom status bar
   - English, Simplified Chinese, Traditional Chinese and Japanese (`i18n.rs`). All that the app says is in `text.rs`: a text without one of them does not compile, and a test checks that the fonts have its characters and that it fits on a line
   - 8 MB PIO PSRAM block store abstraction (0–2 MB oversized snapshot pages, 2–3 MB live output held back during requests, 3–4 MB scrollback history, 4–8 MB IME dictionary page cache)
-- **`crates/picocalc-chassis`**: The PicoCalc's case and clickable 67-key keyboard (sticky modifiers, highlighting of keys that are down), traced from the official product render. A static library with a C API, drawn around the emulator's LCD.
+- **`crates/picocalc-chassis`**: The PicoCalc's case and clickable 67-key keyboard and on/off key (sticky modifiers, highlighting of keys that are down), traced from the official product render. A static library with a C API, drawn around the emulator's LCD.
 - **Emulator**: [picocalc-sim](https://github.com/sg/picocalc-sim) (MIT), pinned by `flake.nix` and patched with `patches/picocalc-sim/`. It runs the real `pico-term.uf2` instruction by instruction on an emulated RP2350: both cores, 520 KB SRAM, PIO, DMA, PSRAM, SD card, keyboard controller, LCD, and CYW43439.
 - **`firmware/`**: Standalone RP2350 Embassy firmware (`embassy-rp`, `cyw43`, `embassy-net`, `sunset`, `embedded-sdmmc`):
   - Core 1 draws the terminal and the history and verifies TLS certificates (`core1.rs`), while Core 0 goes on with Wi-Fi, TCP, SSH, the keyboard and the rest. It has a stack of 10 KiB, too little to feed libghostty-vt
@@ -55,6 +55,7 @@ nix develop   # the first time, this also builds libghostty-vt for the RP2350
 
 - **SD card**: `poc/sd.img`, created on the first run with Wi-Fi configured and, if you built it, the full Rime dictionary. It keeps your settings between runs; `--new-card` starts over.
 - **Network**: the emulated PicoCalc reaches this computer's `127.0.0.1` at **`10.0.2.2`**, and other machines at their usual addresses. To use Rex on this Mac, turn on *System Settings → General → Sharing → Remote Login*, then add a server (`N`) with the address `10.0.2.2`.
+- **`ON/OFF`**: a click on it on the case is a short press of that key, and holding it switches off, after which any key switches on again. In a script it is `key power`.
 - **Changing the emulator**: see [Changing the patches](#7-changing-the-patches).
 - **What it does not show**: radio range and interference, real SD card and Wi-Fi timing, and power problems still need the device.
 

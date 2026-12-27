@@ -10,6 +10,7 @@
 //! - True device proportions: gunmetal shell with chamfered rim, `clockwork` badge,
 //!   `ON/OFF` legend, recessed glass with power LED + vertical `PicoCalc` logo
 //! - All 67 keys with the real legends (white / green Shift layer / yellow Alt layer)
+//! - The `ON/OFF` legend stands in for the on/off key, which is on the edge above it
 //! - Mouse hover, clicks that hold the key down as long as the button is, sticky modifiers
 //!   (`Shift`/`Ctrl`/`Alt`), and mirroring of every key the emulated keyboard has down
 //!
@@ -27,6 +28,7 @@ mod code {
     pub const TAB: u8 = 0x09;
     pub const ENTER: u8 = 0x0A;
     pub const F1: u8 = 0x81;
+    pub const POWER: u8 = 0x91;
     pub const ALT: u8 = 0xA1;
     pub const LSHIFT: u8 = 0xA2;
     pub const RSHIFT: u8 = 0xA3;
@@ -58,6 +60,8 @@ const CANVAS: Bounds = (-2.0, 1.0, 367.4, 610.0);
 const GLASS: Bounds = (30.6, 42.6, 334.4, 315.6);
 const LCD_ORIGIN: (f32, f32) = (60.0, 58.8);
 const LCD_SIDE: f32 = 242.2;
+/// Where a click presses the on/off key, around its legend.
+const POWER: Bounds = (263.3, 15.0, 311.3, 32.0);
 const DPAD_CENTER: (f32, f32) = (71.6, 363.9);
 const DPAD_WELL: Bounds = (33.6, 325.8, 110.0, 401.4);
 const DECK: Bounds = (26.6, 329.0, 339.0, 573.4);
@@ -207,6 +211,8 @@ enum Legend {
     Back,
     Enter,
     Space,
+    /// `ON/OFF`, printed on the shell instead of a keycap.
+    Power,
 }
 
 #[derive(Clone, Copy)]
@@ -271,7 +277,12 @@ impl PicoCalcChassis {
     #[must_use]
     pub fn new(lcd_scale: usize) -> Self {
         let fonts = Fonts::load();
-        let keys = build_picocalc_keys();
+        let mut keys = build_picocalc_keys();
+        keys.push(KeyDef {
+            shape: KeyShape::Rect(POWER),
+            legend: Legend::Power,
+            code: code::POWER,
+        });
         let n = keys.len();
         let mut chassis = Self {
             painter: Painter::new(1),
@@ -999,9 +1010,6 @@ fn render_static_shell(p: &mut Painter, fonts: &Fonts) {
     });
 
     render_badge(p);
-    let on_off = "ON/OFF";
-    let size = 35.0 / fonts.brand.measure(on_off);
-    p.text(&fonts.brand, on_off, 269.8, 26.4, size, 0xBDBCC0);
 
     // Glass recess: lit lower lip, dark seam, then the glass itself.
     let grow = |b: Bounds, d: f32| (b.0 - d, b.1 - d, b.2 + d, b.3 + d);
@@ -1092,6 +1100,15 @@ fn render_badge(p: &mut Painter) {
 fn draw_key(p: &mut Painter, fonts: &Fonts, k: &KeyDef, v: KeyVisual) {
     let u = p.u;
     let b = k.shape.bounds();
+    if matches!(k.legend, Legend::Power) {
+        // It has no cap to light up.
+        if v.pressed || v.hovered {
+            let back = if v.pressed { COL_KEY_PRESSED } else { COL_KEY_HOVER };
+            p.round_rect(b, KEY_R, back);
+        }
+        draw_legend(p, fonts, k, b, 0.0, v.pressed);
+        return;
+    }
     let (mut top, mut bot, glow) = if v.pressed {
         (
             mix(COL_KEY_PRESSED, 0, 0.25),
@@ -1254,6 +1271,12 @@ fn draw_legend(p: &mut Painter, fonts: &Fonts, k: &KeyDef, b: Bounds, dy: f32, p
                 white,
             );
         }
+        Legend::Power => {
+            const TEXT: &str = "ON/OFF";
+            let size = 35.0 / fonts.brand.measure(TEXT);
+            let col = if pressed { white } else { 0xBDBCC0 };
+            p.text(&fonts.brand, TEXT, 269.8, 26.4, size, col);
+        }
         Legend::Space => {
             let y = y0 + 20.0;
             p.round_rect((cx - 7.6, y - 0.8, cx + 7.6, y + 0.8), 0.1, white);
@@ -1359,6 +1382,17 @@ mod tests {
         assert_eq!(click(&mut ch, code::ALT, true), [(code::ALT, false)]);
         click(&mut ch, code::ALT, false);
         assert_eq!(ch.release_all(), []);
+    }
+
+    #[test]
+    fn on_off_legend_is_a_key() {
+        let mut ch = PicoCalcChassis::new(2);
+        let idle = ch.draw().expect("first picture").to_vec();
+        assert_eq!(click(&mut ch, code::POWER, true), [(code::POWER, true)]);
+        assert_ne!(ch.draw().expect("hovered"), idle);
+        assert_eq!(click(&mut ch, code::POWER, false), [(code::POWER, false)]);
+        ch.mouse(-1e6, -1e6, false);
+        assert_eq!(ch.draw().expect("idle again"), idle);
     }
 
     #[test]

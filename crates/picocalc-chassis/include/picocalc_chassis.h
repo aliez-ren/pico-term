@@ -1,7 +1,7 @@
 #pragma once
 
-// C interface of crates/picocalc-chassis: the PicoCalc's shell and its 67 keys, drawn around the
-// LCD. Keys are the unshifted codes the STM32 keyboard controller uses (picocalc-sim/keys.h).
+// C interface of crates/picocalc-chassis: the PicoCalc's shell, its 67 keys and the on/off key,
+// drawn around the LCD. Keys are the unshifted codes the STM32 keyboard controller uses (picocalc-sim/keys.h).
 
 #include <stdbool.h>
 #include <stddef.h>

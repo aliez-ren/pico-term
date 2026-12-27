@@ -1,0 +1,92 @@
+Press the on/off key: a click on ON/OFF on the shell, or `key power` in a script.
+
+A short press reaches the firmware as BIOS 1.4 sends it, and a long one switches off.
+
+diff --git a/frontend/keys.c b/frontend/keys.c
+index abdb7b6..c0f4d6f 100644
+--- a/frontend/keys.c
++++ b/frontend/keys.c
+@@ -149,6 +149,7 @@ static const named_key_t named_keys[] = {
+     {"end", PC_KEY_DEL, true},          {"pgup", PC_KEY_UP, true},        {"pageup", PC_KEY_UP, true},
+     {"pgdn", PC_KEY_DOWN, true},        {"pagedown", PC_KEY_DOWN, true},  {"ins", PC_KEY_ENTER, true},
+     {"insert", PC_KEY_ENTER, true},     {"brk", PC_KEY_ESC, true},        {"break", PC_KEY_ESC, true},
++    {"power", PC_KEY_POWER, false},
+ };
+ 
+ bool picocalc_sim_keys_chord(const char *spec, unsigned hold_ms)
+diff --git a/frontend/script.c b/frontend/script.c
+index 9de7d01..a78f796 100644
+--- a/frontend/script.c
++++ b/frontend/script.c
+@@ -27,7 +27,7 @@
+ //                        backtrace, stops, and events, symbols, profile or history with no file,
+ //                        write to the log)
+ // type, usb send and uart0/uart1 send take the rest of the line with C escapes (\n \r \t \e \b \\);
+-// key takes chords such as ctrl+c, shift+up, brk or f6.
++// key takes chords such as ctrl+c, shift+up, brk or f6, and power for a short press of the on/off key.
+ 
+ #define KEY_HOLD_MS 30
+ #define KEY_GAP_MS 40
+diff --git a/sim/devices/southbridge.c b/sim/devices/southbridge.c
+index 11adf51..46fc29f 100644
+--- a/sim/devices/southbridge.c
++++ b/sim/devices/southbridge.c
+@@ -31,6 +31,8 @@ enum {
+ #define REG_WRITE 0x80
+ #define FIFO_SIZE 31
+ #define HOLD_MS 300
++// How long the on/off key has to be down to switch off.
++#define POWER_LONG_MS 1500
+ 
+ typedef struct {
+     uint8_t state;
+@@ -61,6 +63,8 @@ struct southbridge {
+     uint64_t battery_at_us;
+     double battery_per_us;
+     bool charging;
++    // Since when the on/off key is down, or 0.
++    uint64_t power_key_at_us;
+     uint64_t power_off_at_us;
+     uint64_t reset_at_us;
+     uint32_t generation;
+@@ -144,6 +148,19 @@ static uint8_t translate(const southbridge_t *sb, uint8_t key)
+ void southbridge_key(southbridge_t *sb, uint8_t key, bool pressed)
+ {
+     pthread_mutex_lock(&sb->lock);
++    if (key == PC_KEY_POWER) {
++        // This key is the power controller's, which tells of a short press once it is over. BIOS 1.4
++        // passes that on as a press that nothing follows.
++        if (pressed) {
++            sb->power_key_at_us = picocalc_sim_uptime_us();
++        } else if (sb->power_key_at_us) {
++            sb->power_key_at_us = 0;
++            push(sb, PC_KEY_STATE_PRESSED, key);
++        }
++        sb->generation++;
++        pthread_mutex_unlock(&sb->lock);
++        return;
++    }
+     if (key == PC_KEY_LSHIFT)
+         sb->lshift = pressed;
+     else if (key == PC_KEY_RSHIFT)
+@@ -187,8 +204,11 @@ void southbridge_tick(southbridge_t *sb)
+     }
+     bool power_off = sb->power_off_at_us && now >= sb->power_off_at_us;
+     bool reset = sb->reset_at_us && now >= sb->reset_at_us;
++    bool held_off = sb->power_key_at_us && now - sb->power_key_at_us >= POWER_LONG_MS * 1000ull;
+     if (power_off)
+         sb->power_off_at_us = 0;
++    if (held_off)
++        sb->power_key_at_us = 0;
+     if (reset)
+         sb->reset_at_us = 0;
+     pthread_mutex_unlock(&sb->lock);
+@@ -197,6 +217,8 @@ void southbridge_tick(southbridge_t *sb)
+         picocalc_sim_reboot("southbridge reset");
+     if (power_off)
+         southbridge_power_off(sb, "powered off by the southbridge");
++    else if (held_off)
++        southbridge_power_off(sb, "powered off with the on/off key");
+ }
+ 
+ void southbridge_power_off(southbridge_t *sb, const char *reason)

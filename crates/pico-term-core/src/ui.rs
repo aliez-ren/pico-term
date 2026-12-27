@@ -220,17 +220,16 @@ pub fn scroll_to(top: &mut usize, selected: usize, visible: usize, total: usize)
 /// As much of `text` as fits in `cells`, with `…` if that is not all.
 #[must_use]
 pub fn fit(text: &str, cells: usize, font: FontSize) -> Cow<'_, str> {
-    let cell_w = font.cell_w();
-    if font.text_w(text) <= cells * cell_w {
+    if font.text_cells(text) <= cells {
         return Cow::Borrowed(text);
     }
-    let Some(room) = (cells * cell_w).checked_sub(font.char_w('…')) else {
+    let Some(room) = cells.checked_sub(font.char_cells('…')) else {
         return Cow::Borrowed("");
     };
-    let mut width = 0;
+    let mut taken = 0;
     let end = text.char_indices().find(|&(_, ch)| {
-        width += font.char_w(ch);
-        width > room
+        taken += font.char_cells(ch);
+        taken > room
     });
     let mut short = String::from(text[..end.map_or(text.len(), |(at, _)| at)].trim_end());
     short.push('…');
@@ -379,8 +378,8 @@ pub mod tests {
         for font in FontSize::ALL {
             assert_eq!(fit("0123456789", 10, font), "0123456789");
             let short = fit("0123456789", 9, font);
-            assert!(short.ends_with('…') && font.text_w(&short) <= 9 * font.cell_w());
-            assert!(font.text_w(&fit("测试测试测试", 9, font)) <= 9 * font.cell_w());
+            assert!(short.ends_with('…') && font.text_cells(&short) <= 9);
+            assert!(font.text_cells(&fit("测试测试测试", 9, font)) <= 9);
             assert_eq!(fit("0123", 0, font), "");
         }
     }

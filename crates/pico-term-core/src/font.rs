@@ -66,20 +66,22 @@ impl FontSize {
         self.line_h() / 2
     }
 
-    /// Pixels that the character takes outside of a terminal: as many as the font says.
+    /// Cells that the character takes outside of a terminal: as many as the font says.
     #[must_use]
-    pub fn char_w(self, ch: char) -> usize {
-        if is_too_wide(ch, self) {
-            self.line_h()
-        } else {
-            char_width(ch) * self.cell_w()
-        }
+    pub fn char_cells(self, ch: char) -> usize {
+        if is_too_wide(ch, self) { 2 } else { char_width(ch) }
+    }
+
+    /// Cells that the text takes outside of a terminal.
+    #[must_use]
+    pub fn text_cells(self, text: &str) -> usize {
+        text.chars().map(|ch| self.char_cells(ch)).sum()
     }
 
     /// Pixels that the text takes outside of a terminal.
     #[must_use]
     pub fn text_w(self, text: &str) -> usize {
-        text.chars().map(|ch| self.char_w(ch)).sum()
+        self.text_cells(text) * self.cell_w()
     }
 
     /// Lines on the screen, with the status bar.
@@ -184,7 +186,7 @@ pub fn glyph(ch: char, is_wide: bool, size: FontSize) -> CharGlyph {
     CharGlyph { rows, spread }
 }
 
-/// The character for text outside of a terminal, `FontSize::char_w` pixels wide.
+/// The character for text outside of a terminal, `FontSize::char_cells` wide.
 #[must_use]
 pub fn ui_glyph(ch: char, size: FontSize) -> CharGlyph {
     match font_glyph(ch, size) {
@@ -1465,8 +1467,8 @@ pub mod tests {
             }
             assert_eq!(glyph('\u{378}', false, size).rows, missing_glyph(false, size));
         }
-        assert_eq!(FontSize::Px8.text_w("a中\u{200B}e\u{301}"), 16);
-        assert_eq!(FontSize::Px10.text_w("↑↓:"), 25);
+        assert_eq!(FontSize::Px8.text_cells("a中\u{200B}e\u{301}"), 4);
+        assert_eq!(FontSize::Px10.text_cells("↑↓:"), 5);
     }
 
     fn only_draws_what_the_font_lacks() {
@@ -1530,7 +1532,7 @@ pub mod tests {
                 assert!(g.rows.iter().any(|row| row & cell != 0) || font == [0; MAX_LINE_H], "{ch:?}");
                 assert_eq!(g.spread, (!is_block_element(ch)).then_some(font), "{ch:?}");
                 assert_eq!(ui_glyph(ch, size), CharGlyph { rows: font, spread: None }, "{ch:?}");
-                assert_eq!(size.char_w(ch), size.line_h(), "{ch:?}");
+                assert_eq!(size.char_cells(ch), 2, "{ch:?}");
                 count += 1;
             }
             assert!(count > 400, "{count}");

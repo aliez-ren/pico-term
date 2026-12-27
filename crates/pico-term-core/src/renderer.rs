@@ -1,7 +1,9 @@
 //! Zero-framebuffer 320x320 RGB565 strip renderer for ClockworkPi PicoCalc.
 //!
 //! Every screen is made of lines of [`FontSize::line_h`] pixels on a strict grid of
-//! [`FontSize::cell_w`]: the terminal, and the status bar in the last line.
+//! [`FontSize::cell_w`]: the terminal, and the status bar in the last line. What is drawn outside of
+//! the terminal has its place in cells, too. Only glyphs, QR codes and what is thinner than a cell
+//! are drawn in pixels.
 
 use core::ops::Range;
 
@@ -118,13 +120,12 @@ impl UiPalette {
     }
 }
 
-/// Takes the text up to the next newline off the front, or as much of it as fits in `width`
-/// pixels.
-fn take_line<'a>(text: &mut &'a str, width: usize, font: FontSize) -> &'a str {
-    let mut px = 0;
+/// Takes the text up to the next newline off the front, or as much of it as fits in `cells`.
+fn take_line<'a>(text: &mut &'a str, cells: usize, font: FontSize) -> &'a str {
+    let mut taken = 0;
     let end = text.char_indices().find(|&(_, ch)| {
-        px += font.char_w(ch);
-        ch == '\n' || px > width
+        taken += font.char_cells(ch);
+        ch == '\n' || taken > cells
     });
     let (line, rest) = text.split_at(end.map_or(text.len(), |(at, _)| at));
     *text = rest.strip_prefix('\n').unwrap_or(rest);
@@ -208,6 +209,12 @@ impl StripRenderer {
         UiPalette::for_theme(self.theme)
     }
 
+    /// Cells in a line.
+    #[inline]
+    fn cols(&self) -> usize {
+        usize::from(self.font.cols())
+    }
+
     #[inline]
     fn fill_strip(&mut self, color: u16) {
         self.buf.fill(color);
@@ -224,6 +231,17 @@ impl StripRenderer {
             let base = row * SCREEN_W;
             self.buf[base + start..base + end].fill(color);
         }
+    }
+
+    fn fill_cells(&mut self, start: usize, end: usize, color: u16) {
+        let cell_w = self.font.cell_w();
+        self.fill_rect_x(start * cell_w, end * cell_w, color);
+    }
+
+    /// Draws a line's part of a scroll bar.
+    fn fill_scroll_bar(&mut self, is_thumb: bool) {
+        let p = self.palette();
+        self.fill_rect_x(SCREEN_W - 2, SCREEN_W, if is_thumb { p.scroll_thumb } else { p.scroll_track });
     }
 
     #[inline]
@@ -338,28 +356,33 @@ impl StripRenderer {
         }
     }
 
-    /// Draws as much of the text as fits before `max_x`, and returns where it ends.
-    fn draw_ui_str(&mut self, text: &str, mut px: usize, max_x: usize, fg: u16, bg: u16) -> usize {
+    /// Draws a glyph that is `cells` wide.
+    fn draw_glyph(&mut self, glyph: &Glyph, col: usize, cells: usize, fg: u16, bg: u16) {
+        let cell_w = self.font.cell_w();
+        self.draw_bitmap(glyph, col * cell_w, cells * cell_w, fg, bg, false);
+    }
+
+    /// Draws as much of the text as fits before the cell `end`, and returns the one after it.
+    fn draw_text(&mut self, text: &str, mut col: usize, end: usize, fg: u16, bg: u16) -> usize {
         let mut chars = text.chars().peekable();
         while let Some(ch) = chars.next() {
-            let mut width = self.font.char_w(ch);
-            if px + width > max_x {
+            let mut cells = self.font.char_cells(ch);
+            if col + cells > end {
                 break;
             }
             let mut g = ui_glyph(ch, self.font);
             // Our own icons can be two cells wide.
-            let full_w = self.font.line_h();
             if let Some(spread) = g.spread
-                && px + full_w <= max_x
+                && col + 2 <= end
                 && chars.next_if_eq(&' ').is_some()
             {
                 g.rows = spread;
-                width = full_w;
+                cells = 2;
             }
-            self.draw_bitmap(&g.rows, px, width, fg, bg, false);
-            px += width;
+            self.draw_glyph(&g.rows, col, cells, fg, bg);
+            col += cells;
         }
-        px
+        col
     }
 
     /// Renders the bottom status bar in the last line.
@@ -371,15 +394,14 @@ impl StripRenderer {
 
         self.fill_strip(bg);
 
-        let cell_w = self.font.cell_w();
-        let right_x = self.draw_right(right, SCREEN_W - cell_w, accent, bg);
-        self.draw_ui_str(left, cell_w, right_x.saturating_sub(cell_w), fg, bg);
+        let start = self.draw_right(right, self.cols() - 1, accent, bg);
+        self.draw_text(left, 1, start.saturating_sub(1), fg, bg);
 
         self.push_row(sink, self.font.screen_rows() - 1);
     }
 
     /// Reuses the exact same bottom status bar (the last line) to display
-    /// active Chinese Pinyin preedit + pixel-fitted candidates (`1词 2词 ...`).
+    /// active Chinese Pinyin preedit + fitted candidates (`1词 2词 ...`).
     pub fn draw_ime_status_bar<D: DisplaySink>(&mut self, sink: &mut D, view: &ImeBarView<'_>) {
         let p = self.palette();
         let bg = p.bar_bg;
@@ -393,38 +415,38 @@ impl StripRenderer {
 
         self.fill_strip(bg);
 
-        let cell_w = self.font.cell_w();
-        let end = SCREEN_W - cell_w;
+        let end = self.cols() - 1;
         // The arrows to the other pages are at the end, after a blank.
         let has_arrows = view.has_prev_page || view.has_next_page;
-        let max_cand_x = if has_arrows { end - 3 * cell_w } else { end };
+        let limit = if has_arrows { end - 3 } else { end };
 
         // Preedit pinyin on the left
-        let mut x = self.draw_ui_str(&view.preedit_display, cell_w, max_cand_x, pre_fg, bg);
-        x = self.draw_ui_str("|", x + cell_w, max_cand_x, sep_fg, bg) + cell_w;
+        let mut col = self.draw_text(&view.preedit_display, 1, limit, pre_fg, bg);
+        col = self.draw_text("|", col + 1, limit, sep_fg, bg) + 1;
 
-        // Pixel-fitted candidates (1..=5)
+        // Fitted candidates (1..=5)
         for (i, cand) in view.candidates.iter().enumerate() {
             let num_ch = (b'1' + (i as u8)) as char;
             let mut num_buf = [0u8; 4];
             let num_s = num_ch.encode_utf8(&mut num_buf);
-            let item_w = self.font.text_w(num_s) + self.font.text_w(&cand.text);
-            if x + item_w > max_cand_x && i > 0 {
+            let item_end = col + self.font.text_cells(num_s) + self.font.text_cells(&cand.text);
+            if item_end > limit && i > 0 {
                 break;
             }
             let (num_fg, cand_fg, bg) =
                 if i == view.highlighted { (hi_fg, hi_fg, hi_bg) } else { (num_fg, cand_fg, bg) };
             // Characters have a blank column at their right, and here one at the left, too.
-            self.fill_rect_x(x - 1, (x + item_w).min(max_cand_x), bg);
-            x = self.draw_ui_str(num_s, x, max_cand_x, num_fg, bg);
-            x = self.draw_ui_str(&cand.text, x, max_cand_x, cand_fg, bg) + cell_w;
+            let cell_w = self.font.cell_w();
+            self.fill_rect_x(col * cell_w - 1, item_end.min(limit) * cell_w, bg);
+            col = self.draw_text(num_s, col, limit, num_fg, bg);
+            col = self.draw_text(&cand.text, col, limit, cand_fg, bg) + 1;
         }
 
         if view.has_prev_page {
-            self.draw_ui_str("<", end - 2 * cell_w, end, nav_fg, bg);
+            self.draw_text("<", end - 2, end, nav_fg, bg);
         }
         if view.has_next_page {
-            self.draw_ui_str(">", end - cell_w, end, nav_fg, bg);
+            self.draw_text(">", end - 1, end, nav_fg, bg);
         }
 
         self.push_row(sink, self.font.screen_rows() - 1);
@@ -466,20 +488,18 @@ impl StripRenderer {
         };
         let colors = splash::colors(self.theme);
         let bg = splash::background(self.theme);
-        let cell_w = self.font.cell_w();
-        let left = (SCREEN_W - splash::COLS * cell_w) / 2;
+        let left = (self.cols() - splash::COLS) / 2;
         for col in (0..splash::COLS).filter(|&col| splash::is_letter(col, row)) {
             let level = splash::level(col, row, ms);
             let rows = glyph(splash::character(level), false, self.font).rows;
-            self.draw_bitmap(&rows, left + col * cell_w, cell_w, colors[level], bg, false);
+            self.draw_glyph(&rows, left + col, 1, colors[level], bg);
         }
     }
 
     fn draw_centered(&mut self, text: &str, fg: u16, bg: u16) {
-        let text = fit(text, SCREEN_W / self.font.cell_w() - 2, self.font);
-        let cell_w = self.font.cell_w();
-        let x = (SCREEN_W - self.font.text_w(&text)) / 2 / cell_w * cell_w;
-        self.draw_ui_str(&text, x, SCREEN_W, fg, bg);
+        let cols = self.cols();
+        let text = fit(text, cols - 2, self.font);
+        self.draw_text(&text, (cols - self.font.text_cells(&text)) / 2, cols, fg, bg);
     }
 
     /// Draws a screen of text with a header, such as the report of a crash.
@@ -490,12 +510,11 @@ impl StripRenderer {
         let hdr_fg = p.hdr_fg;
         let msg_fg = p.pane_fg;
 
-        let cell_w = self.font.cell_w();
-        let end = SCREEN_W - cell_w;
+        let end = self.cols() - 1;
 
         // Row 0: Header strip
         self.fill_strip(hdr_bg);
-        self.draw_ui_str(header, cell_w, end, hdr_fg, hdr_bg);
+        self.draw_text(header, 1, end, hdr_fg, hdr_bg);
         self.push_row(sink, 0);
 
         // Rows 1..(screen_rows - 1): clean background with the message from row 2
@@ -504,8 +523,8 @@ impl StripRenderer {
         for row in 0..visible_rows {
             self.fill_strip(bg);
             if row >= 1 {
-                let line = take_line(&mut message, end - cell_w, self.font);
-                self.draw_ui_str(line, cell_w, end, msg_fg, bg);
+                let line = take_line(&mut message, end - 1, self.font);
+                self.draw_text(line, 1, end, msg_fg, bg);
             }
             self.push_row(sink, 1 + row);
         }
@@ -610,9 +629,7 @@ impl StripRenderer {
 
     /// Draws a row with the scroll bar at its end.
     fn push_history_row<D: DisplaySink>(&mut self, sink: &mut D, row: usize, thumb: &Range<usize>) {
-        let p = self.palette();
-        let color = if thumb.contains(&row) { p.scroll_thumb } else { p.scroll_track };
-        self.fill_rect_x(SCREEN_W - 2, SCREEN_W, color);
+        self.fill_scroll_bar(thumb.contains(&row));
         self.push_row(sink, row);
     }
 
@@ -1145,17 +1162,16 @@ impl StripRenderer {
         }
     }
 
-    /// Draws the text so that it ends at `end`, and returns where it begins.
+    /// Draws the text so that it ends before the cell `end`, and returns where it begins.
     fn draw_right(&mut self, text: &str, end: usize, fg: u16, bg: u16) -> usize {
-        let start = end.saturating_sub(self.font.text_w(text));
-        self.draw_ui_str(text, start, end, fg, bg);
+        let start = end.saturating_sub(self.font.text_cells(text));
+        self.draw_text(text, start, end, fg, bg);
         start
     }
 
-    /// Draws the text, shortened if it does not fit before `max_x`. Returns where it ends.
-    fn draw_fitted(&mut self, text: &str, px: usize, max_x: usize, fg: u16, bg: u16) -> usize {
-        let cells = max_x.saturating_sub(px) / self.font.cell_w();
-        self.draw_ui_str(&fit(text, cells, self.font), px, max_x, fg, bg)
+    /// Draws the text, shortened if it does not fit before the cell `end`. Returns the one after it.
+    fn draw_fitted(&mut self, text: &str, col: usize, end: usize, fg: u16, bg: u16) -> usize {
+        self.draw_text(&fit(text, end.saturating_sub(col), self.font), col, end, fg, bg)
     }
 
     /// Draws a list with its header, explanation and keys. `top` is its first visible row, which
@@ -1170,11 +1186,10 @@ impl StripRenderer {
         self.draw_header(sink, &view.title, &view.status, view.status_tone);
 
         let p = self.palette();
-        let cell_w = self.font.cell_w();
         let labels = view.rows.iter().filter(|row| row.field.is_some());
-        let label_w = labels.map(|row| self.font.text_w(&row.label)).max().unwrap_or(0);
+        let longest = labels.map(|row| self.font.text_cells(&row.label)).max().unwrap_or(0);
         // Between it and the label is room for an arrow.
-        let field_x = label_w + 5 * cell_w;
+        let field_col = longest + 5;
         let thumb = (visible * visible).checked_div(total).unwrap_or(0).max(1);
         let thumb_at = (*top * (visible - thumb.min(visible)))
             .checked_div(total.saturating_sub(visible))
@@ -1184,21 +1199,19 @@ impl StripRenderer {
             if let Some(row) = view.rows.get(idx) {
                 let first = if row.continues { idx.checked_sub(1) } else { Some(idx) };
                 let selected = view.selected.is_some() && view.selected == first;
-                self.draw_view_row(row, selected, field_x);
+                self.draw_view_row(row, selected, field_col);
             } else {
                 self.fill_strip(p.bg);
             }
             if total > visible {
-                let is_thumb = (thumb_at..thumb_at + thumb).contains(&at);
-                let color = if is_thumb { p.scroll_thumb } else { p.scroll_track };
-                self.fill_rect_x(SCREEN_W - 2, SCREEN_W, color);
+                self.fill_scroll_bar((thumb_at..thumb_at + thumb).contains(&at));
             }
             self.push_row(sink, 1 + at);
         }
 
         self.fill_strip(p.bg);
         let info_fg = Self::tone(&p, view.info_tone);
-        self.draw_fitted(&view.info, cell_w, SCREEN_W - cell_w, info_fg, p.bg);
+        self.draw_fitted(&view.info, 1, self.cols() - 1, info_fg, p.bg);
         // Above the text, whose line has a free pixel there.
         self.buf[..SCREEN_W].fill(p.divider);
         self.push_row(sink, self.font.screen_rows() - 2);
@@ -1207,28 +1220,26 @@ impl StripRenderer {
 
     fn draw_header<D: DisplaySink>(&mut self, sink: &mut D, title: &str, status: &str, tone: Tone) {
         let p = self.palette();
-        let cell_w = self.font.cell_w();
+        let end = self.cols() - 1;
         self.fill_strip(p.hdr_bg);
-        let end = self.draw_ui_str(title, cell_w, SCREEN_W - cell_w, p.hdr_fg, p.hdr_bg);
-        let room = (SCREEN_W - cell_w).saturating_sub(end + 2 * cell_w) / cell_w;
-        let status = fit(status, room, self.font);
-        self.draw_right(&status, SCREEN_W - cell_w, Self::tone(&p, tone), p.hdr_bg);
+        let title_end = self.draw_text(title, 1, end, p.hdr_fg, p.hdr_bg);
+        let status = fit(status, end.saturating_sub(title_end + 2), self.font);
+        self.draw_right(&status, end, Self::tone(&p, tone), p.hdr_bg);
         self.push_row(sink, 0);
     }
 
     /// Draws the logo in two cells.
-    fn draw_logo(&mut self, logo: Logo, x: usize, fg: u16, bg: u16) {
+    fn draw_logo(&mut self, logo: Logo, col: usize, fg: u16, bg: u16) {
         let glyph = match logo {
             Logo::Agent(agent) => agent.logo(self.font),
             Logo::Shell => shell_logo(self.font),
             Logo::Server(kind, _) => server_logo(kind, self.font),
         };
-        self.draw_bitmap(&glyph, x, 2 * self.font.cell_w(), fg, bg, false);
+        self.draw_glyph(&glyph, col, 2, fg, bg);
     }
 
-    fn draw_view_row(&mut self, row: &Row<'_>, selected: bool, field_x: usize) {
+    fn draw_view_row(&mut self, row: &Row<'_>, selected: bool, field_col: usize) {
         let p = self.palette();
-        let cell_w = self.font.cell_w();
         let bg = if selected { p.sel_bg } else { p.bg };
         let color = |tone: Tone| match tone {
             Tone::Dim | Tone::Line if selected => p.sel_dim_fg,
@@ -1243,24 +1254,24 @@ impl StripRenderer {
             _ => color(tone),
         };
         self.fill_strip(bg);
-        let mut limit = SCREEN_W - cell_w;
+        let mut limit = self.cols() - 1;
         if !row.badge.is_empty() {
-            limit = self.draw_right(&row.badge, limit, color(row.badge_tone), bg) - cell_w;
+            limit = self.draw_right(&row.badge, limit, color(row.badge_tone), bg) - 1;
         }
         if !row.note.is_empty() {
-            let note = fit(&row.note, SCREEN_W / cell_w / 4, self.font);
-            limit = self.draw_right(&note, limit, color(Tone::Dim), bg) - cell_w;
+            let note = fit(&row.note, self.cols() / 4, self.font);
+            limit = self.draw_right(&note, limit, color(Tone::Dim), bg) - 1;
         }
 
-        let mut x = cell_w;
+        let mut col = 1;
         if let Some((above, is_last)) = row.tree {
             // The lines are full-width, so that they meet those of the rows above and below.
             let lines = above.iter().map(|&goes_on| if goes_on { '│' } else { ' ' });
             let below = row.goes_on.map(|goes_on| if goes_on { '┬' } else { '─' });
             for line in lines.chain([if is_last { '└' } else { '├' }]).chain(below) {
                 let g = ui_glyph(line, self.font).rows;
-                self.draw_bitmap(&g, x, 2 * cell_w, color(Tone::Line), bg, false);
-                x += 2 * cell_w;
+                self.draw_glyph(&g, col, 2, color(Tone::Line), bg);
+                col += 2;
             }
         }
         if let Some((icon, tone)) = row.icon {
@@ -1269,11 +1280,11 @@ impl StripRenderer {
             // Icons that can be two cells wide take the blank.
             text[len] = b' ';
             let text = core::str::from_utf8(&text[..=len]).unwrap_or_default();
-            self.draw_ui_str(text, x, limit, vivid(tone), bg);
-            x += 2 * cell_w;
+            self.draw_text(text, col, limit, vivid(tone), bg);
+            col += 2;
         }
-        if x > cell_w {
-            x += cell_w;
+        if col > 1 {
+            col += 1;
         }
         if let Some(logo) = row.logo {
             let fg = match logo {
@@ -1282,89 +1293,87 @@ impl StripRenderer {
                 Logo::Shell => color(Tone::Dim),
                 Logo::Server(_, tone) => vivid(tone),
             };
-            self.draw_logo(logo, x, fg, bg);
-            x += 3 * cell_w;
+            self.draw_logo(logo, col, fg, bg);
+            col += 3;
         }
-        let label_x = x;
+        let label_col = col;
         // The title of a pane has the color of its status.
         let label_fg = match row.logo {
             Some(Logo::Agent(_) | Logo::Shell) => vivid(row.tone),
             _ => color(row.tone),
         };
-        x = self.draw_fitted(&row.label, x, limit, label_fg, bg);
+        col = self.draw_fitted(&row.label, col, limit, label_fg, bg);
         if let Some(field) = &row.field {
-            self.draw_field(field, selected, field_x, limit);
-        } else if !row.detail.is_empty() && x + 6 * cell_w <= limit {
+            self.draw_field(field, selected, field_col, limit);
+        } else if !row.detail.is_empty() && col + 6 <= limit {
             // The folder of a pane and the server of a machine belong to the label.
             let gap = match row.logo {
-                _ if x == label_x => 0,
-                Some(_) => cell_w,
-                None => 2 * cell_w,
+                _ if col == label_col => 0,
+                Some(_) => 1,
+                None => 2,
             };
-            self.draw_fitted(&row.detail, x + gap, limit, color(Tone::Dim), bg);
+            self.draw_fitted(&row.detail, col + gap, limit, color(Tone::Dim), bg);
         }
     }
 
-    fn draw_field(&mut self, field: &Field<'_>, selected: bool, x: usize, limit: usize) {
+    fn draw_field(&mut self, field: &Field<'_>, selected: bool, col: usize, limit: usize) {
         let p = self.palette();
-        let cell_w = self.font.cell_w();
         let Some(cursor) = field.cursor else {
             let (fg, bg) = if selected { (p.sel_fg, p.sel_bg) } else { (p.pane_fg, p.bg) };
-            let limit = if field.fixed { limit } else { limit - 3 * cell_w };
-            let end = self.draw_fitted(&field.value, x, limit, fg, bg);
+            let limit = if field.fixed { limit } else { limit - 3 };
+            let end = self.draw_fitted(&field.value, col, limit, fg, bg);
             if selected && !field.fixed {
-                self.draw_ui_str("←", x - 3 * cell_w, x, fg, bg);
-                self.draw_ui_str("→", end + cell_w, SCREEN_W, fg, bg);
+                self.draw_text("←", col - 3, col, fg, bg);
+                self.draw_text("→", end + 1, self.cols(), fg, bg);
             }
             return;
         };
 
         // What is typed is on the background of the page. Its end is in view, or the cursor.
-        self.fill_rect_x(x - cell_w, SCREEN_W, p.bg);
+        self.fill_cells(col - 1, self.cols(), p.bg);
         if field.value.is_empty() {
-            self.draw_fitted(field.placeholder, x, limit, p.dim_fg, p.bg);
+            self.draw_fitted(field.placeholder, col, limit, p.dim_fg, p.bg);
         }
-        let char_w = |ch| self.font.char_w(ch);
-        let widths = || field.value.chars().map(char_w);
+        let font = self.font;
+        let widths = || field.value.chars().map(|ch| font.char_cells(ch));
         let mut left: usize = widths().take(cursor + 1).sum();
         let mut hidden = 0;
         for width in widths() {
-            if left + cell_w <= limit - x {
+            if left < limit - col {
                 break;
             }
             left -= width;
             hidden += 1;
         }
-        let mut px = x;
+        let mut col = col;
         for (at, ch) in field.value.chars().chain([' ']).enumerate().skip(hidden) {
-            let width = self.font.char_w(ch);
+            let cells = font.char_cells(ch);
             let is_cursor = at == cursor;
-            if px + width > limit || at > cursor && ch == ' ' && at == field.value.chars().count() {
+            if col + cells > limit || at > cursor && ch == ' ' && at == field.value.chars().count() {
                 break;
             }
             let (fg, bg) = if is_cursor { (p.bg, p.pane_fg) } else { (p.pane_fg, p.bg) };
             // An empty field shows its placeholder behind the cursor.
             let ch = if field.value.is_empty() { field.placeholder.chars().next().unwrap_or(' ') } else { ch };
             let g = ui_glyph(ch, self.font).rows;
-            self.draw_bitmap(&g, px, width, fg, bg, false);
-            px += width;
+            self.draw_glyph(&g, col, cells, fg, bg);
+            col += cells;
         }
     }
 
     /// Draws the keys and what they do in the last line, as many as fit.
     fn draw_hints<D: DisplaySink>(&mut self, sink: &mut D, hints: &[Hint<'_>]) {
         let p = self.palette();
-        let cell_w = self.font.cell_w();
         self.fill_strip(p.bar_bg);
-        let mut x = cell_w;
+        let mut col = 1;
         for (key, does) in hints {
             let does = does.get();
-            let width = self.font.text_w(key) + cell_w + self.font.text_w(does);
-            if x + width > SCREEN_W - cell_w {
+            let cells = self.font.text_cells(key) + 1 + self.font.text_cells(does);
+            if col + cells > self.cols() - 1 {
                 continue;
             }
-            x = self.draw_ui_str(key, x, SCREEN_W, p.bar_accent, p.bar_bg) + cell_w;
-            x = self.draw_ui_str(does, x, SCREEN_W, p.bar_fg, p.bar_bg) + 2 * cell_w;
+            col = self.draw_text(key, col, self.cols(), p.bar_accent, p.bar_bg) + 1;
+            col = self.draw_text(does, col, self.cols(), p.bar_fg, p.bar_bg) + 2;
         }
         self.push_row(sink, self.font.screen_rows() - 1);
     }
@@ -1372,29 +1381,28 @@ impl StripRenderer {
     /// Draws the status bar of a terminal in the last line.
     pub fn draw_bar<D: DisplaySink>(&mut self, sink: &mut D, bar: &Bar<'_>) {
         let p = self.palette();
-        let cell_w = self.font.cell_w();
         self.fill_strip(p.bar_bg);
-        let mut x = cell_w;
+        let mut col = 1;
         if !bar.chip.is_empty() {
             let (fg, bg) = match bar.chip_tone {
                 Tone::Warn => (p.notice_fg, p.notice_bg),
                 _ => (p.sel_fg, p.sel_bg),
             };
-            let end = 2 * cell_w + self.font.text_w(bar.chip);
-            self.fill_rect_x(0, end, bg);
-            self.draw_ui_str(bar.chip, cell_w, end, fg, bg);
-            x = end + cell_w;
+            let end = self.font.text_cells(bar.chip) + 2;
+            self.fill_cells(0, end, bg);
+            self.draw_text(bar.chip, 1, end, fg, bg);
+            col = end + 1;
         }
-        let mut limit = SCREEN_W - cell_w;
+        let mut limit = self.cols() - 1;
         for (logo, text, tone) in bar.right {
-            let logo_w = match logo {
-                Some(_) if text.is_empty() => 2 * cell_w,
-                Some(_) => 3 * cell_w,
+            let logo_cells = match logo {
+                Some(_) if text.is_empty() => 2,
+                Some(_) => 3,
                 None => 0,
             };
-            let start = limit.saturating_sub(logo_w + self.font.text_w(text));
-            // The text keeps a third of the line.
-            if logo.is_none() && text.is_empty() || start < x + SCREEN_W / 3 {
+            let start = limit.saturating_sub(logo_cells + self.font.text_cells(text));
+            // The text keeps more than a third of the line.
+            if logo.is_none() && text.is_empty() || start <= col + self.cols() / 3 {
                 continue;
             }
             let fg = if *tone == Tone::Text { p.bar_fg } else { Self::tone(&p, *tone) };
@@ -1402,9 +1410,9 @@ impl StripRenderer {
                 self.draw_logo(logo, start, fg, p.bar_bg);
             }
             self.draw_right(text, limit, fg, p.bar_bg);
-            limit = start - cell_w;
+            limit = start - 1;
         }
-        self.draw_fitted(bar.text, x, limit, p.bar_fg, p.bar_bg);
+        self.draw_fitted(bar.text, col, limit, p.bar_fg, p.bar_bg);
         self.push_row(sink, self.font.screen_rows() - 1);
     }
 
@@ -1418,7 +1426,6 @@ impl StripRenderer {
     ) {
         let p = self.palette();
         let line_h = self.font.line_h();
-        let cell_w = self.font.cell_w();
         // Below it are two lines for the link, and the keys.
         let lines = self.font.screen_rows() - 4;
         self.draw_header(sink, title, status, Tone::Warn);
@@ -1449,8 +1456,8 @@ impl StripRenderer {
         let mut rest = url;
         for row in 1 + lines..3 + lines {
             self.fill_strip(p.bg);
-            let text = take_line(&mut rest, SCREEN_W - 2 * cell_w, self.font);
-            self.draw_ui_str(text, cell_w, SCREEN_W, p.dim_fg, p.bg);
+            let text = take_line(&mut rest, self.cols() - 2, self.font);
+            self.draw_text(text, 1, self.cols(), p.dim_fg, p.bg);
             self.push_row(sink, row);
         }
         self.draw_hints(sink, hints);
@@ -1485,14 +1492,13 @@ pub mod tests {
 
     fn message_breaks_at_newlines_and_the_edge() {
         for font in FontSize::ALL {
-            let width = 10 * font.cell_w();
             let mut text = "short\n\n0123456789\n01234567890测";
             let mut lines = Vec::new();
             while !text.is_empty() {
-                lines.push(take_line(&mut text, width, font));
+                lines.push(take_line(&mut text, 10, font));
             }
             assert_eq!(lines, ["short", "", "0123456789", "0123456789", "0测"]);
-            assert_eq!(take_line(&mut text, width, font), "");
+            assert_eq!(take_line(&mut text, 10, font), "");
         }
     }
 
@@ -1597,11 +1603,12 @@ pub mod tests {
                 let numbered = view.candidates.iter().enumerate();
                 let candidates: Vec<_> = numbered.map(|(at, it)| alloc::format!("{}{}", at + 1, it.text)).collect();
                 let text = alloc::format!(" {} | {}", view.preedit_display, candidates.join(" "));
-                let blanks = (SCREEN_W - font.text_w(&text)) / font.cell_w() - 3;
+                let cols = usize::from(font.cols());
+                let blanks = cols - font.text_cells(&text) - 3;
                 let text = alloc::format!("{text}{:blanks$}{arrows} ", "");
                 let mut same = renderer(font);
                 same.fill_strip(palette.bar_bg);
-                same.draw_ui_str(&text, 0, SCREEN_W, palette.bar_fg, palette.bar_bg);
+                same.draw_text(&text, 0, cols, palette.bar_fg, palette.bar_bg);
                 let is_drawn = |pixel: &u16| ![palette.bar_bg, palette.sel_bg].contains(pixel);
                 assert!(line.0.iter().map(is_drawn).eq(same.buf[..line.0.len()].iter().map(is_drawn)), "{text}");
                 ime.handle_key(Key::Char('='));
@@ -1802,7 +1809,7 @@ pub mod tests {
 
     fn views_keep_to_the_grid() {
         for font in FontSize::ALL {
-            let last = SCREEN_W / font.cell_w() - 2;
+            let last = usize::from(font.cols()) - 2;
             let long = "x".repeat(200);
             let logo = Some(Logo::Shell);
             let rows = alloc::vec![
@@ -1862,7 +1869,7 @@ pub mod tests {
 
     fn bars_show_who_waits() {
         for font in FontSize::ALL {
-            let last = SCREEN_W / font.cell_w() - 2;
+            let last = usize::from(font.cols()) - 2;
             let palette = renderer(font).palette();
             let logo = Some(Logo::Agent(Agent::Claude));
             let is_drawn = |right: &[BarItem<'_>], cell: usize| {
@@ -1899,7 +1906,7 @@ pub mod tests {
                 let row = Row { field: Some(field), ..Row::new("Host") };
                 let screen = draw(font, &view(alloc::vec![row], Some(0)), &mut 0);
                 // The label takes four cells, and five are around it.
-                let cells = 9..SCREEN_W / font.cell_w() - 1;
+                let cells = 9..usize::from(font.cols()) - 1;
                 cells.map(|cell| screen.cell(font, 1, cell)).collect::<Vec<_>>()
             };
             let background = renderer(font).palette().bg;

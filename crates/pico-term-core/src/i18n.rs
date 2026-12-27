@@ -117,11 +117,11 @@ pub mod tests {
     fn texts_can_be_drawn_and_fit() {
         for font in FontSize::ALL {
             // One cell is free on each side.
-            let room = (usize::from(font.cols()) - 2) * font.cell_w();
+            let room = usize::from(font.cols()) - 2;
             for texts in text::TEXTS.iter().map(|text| &text.0).chain(text::FORMATS) {
                 for text in texts {
                     assert!(!text.is_empty(), "{texts:?}");
-                    assert!(font.text_w(text) <= room, "too long: {text}");
+                    assert!(font.text_cells(text) <= room, "too long: {text}");
                     for ch in text.chars() {
                         assert!(has_glyph(ch, font), "{ch} in {text}");
                     }

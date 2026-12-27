@@ -9,4 +9,6 @@ rustflags = [
     "-C", "link-arg=-Tlink.x",
     "-C", "link-arg=--gc-sections",
     "--cfg", "getrandom_backend=\"custom\"",
+    # See sha2 in Cargo.toml.
+    "--cfg", "sha2_backend_soft=\"compact\"",
 ]

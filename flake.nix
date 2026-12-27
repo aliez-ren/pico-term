@@ -63,15 +63,15 @@
               export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-cache"
               zig build --system "$deps" --prefix "$PWD/zig-out" \
                 -Dsimd=false -Dvt-features=-all,+snapshot,+grid-introspection,+input-encode \
-                -Dtarget=thumb-freestanding-eabihf -Dcpu=cortex_m33+fp_armv8d16sp -Doptimize=ReleaseSmall
+                -Dtarget=thumb-freestanding-eabihf -Dcpu=cortex_m33+fp_armv8d16sp -Doptimize=ReleaseFast
               runHook postBuild
             '';
             installPhase = ''
               runHook preInstall
               mkdir -p "$out/lib"
               cp zig-out/lib/libghostty-vt.a "$out/lib/"
-              # Zig's own memcpy and the like copy byte by byte in a small build. Without them the
-              # whole firmware gets those of Rust, which copy words.
+              # Without Zig's own memcpy and the like, the whole firmware gets those of Rust, which
+              # copy words.
               llvm-objcopy $(printf -- '--localize-symbol=%s ' mem{cpy,move,set,cmp} bcmp \
                 __aeabi_mem{cpy,move,set,clr}{,4,8}) "$out/lib/libghostty-vt.a"
               cp -r zig-out/include "$out/"

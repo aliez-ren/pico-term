@@ -18,6 +18,7 @@ mod audio;
 mod core1;
 mod crash;
 mod display;
+mod flash;
 mod heap;
 mod herdr_client;
 mod keyboard;
@@ -28,6 +29,7 @@ mod server_pool;
 mod ssh;
 mod tailscale;
 mod update;
+mod wifi_firmware;
 mod ws_client;
 
 use alloc::boxed::Box;
@@ -350,96 +352,6 @@ impl HwCtx {
     }
 }
 
-/// HAL for the Wi-Fi page, while there is no network.
-struct OfflineConfigHal<'a> {
-    hw: &'a mut HwCtx,
-}
-
-#[expect(clippy::unused_async_trait_impl, reason = "the trait is async for those that do wait")]
-impl PlatformHal for OfflineConfigHal<'_> {
-    type Display = PicoCalcDisplay;
-    type Psram = SharedPsram;
-
-    fn display_mut(&mut self) -> &mut Self::Display {
-        &mut self.hw.display
-    }
-
-    fn psram_mut(&mut self) -> &mut Self::Psram {
-        &mut self.hw.psram
-    }
-
-    fn servers(&self) -> Vec<HalServerInfo> {
-        Vec::new()
-    }
-
-    fn now_us(&self) -> u64 {
-        Instant::now().as_micros()
-    }
-
-    async fn poll_key(&mut self) -> Option<Key> {
-        self.hw.poll_key().await
-    }
-
-    async fn idle(&mut self) {
-        Timer::after(Duration::from_millis(10)).await;
-    }
-
-    async fn battery_pct(&mut self) -> Option<u8> {
-        keyboard::cached_battery_pct()
-    }
-
-    fn beep(&mut self) {
-        audio::trigger_beep();
-    }
-
-    fn notify_sound(&mut self) {
-        audio::trigger_notify();
-    }
-
-    async fn control_rpc_raw(
-        &mut self,
-        _server_id: &str,
-        _method: &str,
-        _payload: &Value,
-    ) -> Result<Value, ()> {
-        Err(())
-    }
-
-    async fn poll_control_events(&mut self) -> Vec<String> {
-        Vec::new()
-    }
-
-    async fn open_data_stream(&mut self, _server_id: &str, _ticket: &str) -> Result<(), ()> {
-        Err(())
-    }
-
-    async fn close_data_stream(&mut self) {}
-
-    async fn poll_data_chunk(&mut self, _wait: bool) -> Result<DataPoll, ()> {
-        Ok(DataPoll::None)
-    }
-
-    fn save_userdb(&mut self, bytes: &[u8]) -> bool {
-        self.hw.save_userdb(bytes)
-    }
-
-    fn load_config(&mut self) -> PicoConfig {
-        self.hw.cfg.clone()
-    }
-
-    fn save_config(&mut self, cfg: &PicoConfig) -> bool {
-        self.hw.save_config(cfg)
-    }
-
-    async fn scan_wifi(&mut self) -> Vec<WifiAp> {
-        self.hw.scan_wifi().await
-    }
-
-    fn join_wifi(&mut self, cfg: &PicoConfig) {
-        self.hw.cfg = cfg.clone();
-    }
-}
-
 /// Room kept in the PSRAM queue for the next chunk, which is at most one WebSocket read.
 const LIVE_QUEUE_MIN_FREE: usize = 8 * 1024;
 
@@ -453,7 +365,9 @@ struct HistoryDownload {
     ended: Option<bool>,
 }
 
-/// Multi-server RP2350 Embassy HAL routing `PicoTermApp` across up to 5 live worker slots.
+/// Multi-server RP2350 Embassy HAL routing `PicoTermApp` across up to 5 live worker slots. The Wi-Fi
+/// page without a network has it, too, but nothing to connect: a HAL of its own would have the
+/// compiler make all of the app twice.
 struct MultiServerHal<'a> {
     hw: &'a mut HwCtx,
     /// Ids of the servers to connect once those before them are done.
@@ -472,7 +386,28 @@ struct MultiServerHal<'a> {
     link_down_since: Option<Instant>,
 }
 
-impl MultiServerHal<'_> {
+impl<'a> MultiServerHal<'a> {
+    fn new(
+        hw: &'a mut HwCtx,
+        stack: Stack<'static>,
+        pool: &'static ServerPool,
+        to_connect: VecDeque<String>,
+    ) -> Self {
+        Self {
+            hw,
+            to_connect,
+            last_connect: Instant::now(),
+            stack,
+            pool,
+            active_data_slot: None,
+            live_queue: PsramQueue::new(LIVE_DATA_PSRAM_AREA),
+            live_queue_closed: false,
+            dropped_history: 0,
+            history: HistoryDownload::default(),
+            link_down_since: None,
+        }
+    }
+
     fn connect_next(&mut self) {
         if self.to_connect.is_empty() {
             return;
@@ -973,11 +908,12 @@ impl PlatformHal for MultiServerHal<'_> {
 async fn run_wifi_page(
     app: &mut PicoTermApp<FirmwareDictSource>,
     hw: &mut HwCtx,
+    (stack, pool): (Stack<'static>, &'static ServerPool),
     message: &str,
     retry: bool,
 ) {
     let opened = Instant::now();
-    let mut hal = OfflineConfigHal { hw };
+    let mut hal = MultiServerHal::new(hw, stack, pool, VecDeque::new());
     let wrong_password = !retry && hal.hw.cfg.has_wifi();
     app.init_wifi_config(&mut hal, message, wrong_password);
     while app.step(&mut hal).await {
@@ -1180,6 +1116,7 @@ fn init_ime_and_app(
 #[embassy_executor::main(executor = "embassy_rp::executor::Executor", entry = "cortex_m_rt::entry")]
 async fn main(spawner: Spawner) {
     crash::guard_stack();
+    flash::speed_up();
     heap::init();
     let p = embassy_rp::init(embassy_rp::config::Config::default());
 
@@ -1224,7 +1161,7 @@ async fn main(spawner: Spawner) {
     app.draw_status_bar(&mut display, "", "");
 
     // 4. Initialize CYW43439 Wi-Fi on PIO0
-    let fw = aligned_bytes!("../../poc/cyw43-firmware/43439A0.bin");
+    let fw = wifi_firmware::unpack();
     let clm = aligned_bytes!("../../poc/cyw43-firmware/43439A0_clm.bin");
     let nvram = aligned_bytes!(concat!(env!("OUT_DIR"), "/nvram_rp2040.bin"));
 
@@ -1243,7 +1180,10 @@ async fn main(spawner: Spawner) {
     );
 
     let (net_device, mut control, runner) =
-        cyw43::new(init_cyw43_state(), pwr, spi, fw, nvram).await;
+        cyw43::new(init_cyw43_state(), pwr, spi, fw.as_aligned(), nvram).await;
+    drop(fw);
+    // That was the most for a while, but says nothing about what comes now.
+    heap::reset_peak();
     spawner.spawn(cyw43_task(runner).unwrap());
 
     control.init(clm).await;
@@ -1290,13 +1230,13 @@ async fn main(spawner: Spawner) {
     // Each round is one network: joining it, then the app with all its servers.
     loop {
         if !hw.cfg.has_wifi() {
-            run_wifi_page(app, &mut hw, "Choose the network to join", false).await;
+            run_wifi_page(app, &mut hw, (stack, pool), "Choose the network to join", false).await;
             continue;
         }
         if hw.joined_ssid != hw.cfg.wifi_ssid || !stack.is_config_up() {
             pool.disconnect_all();
             if let Err((problem, retry)) = hw.join_wifi(stack, app).await {
-                run_wifi_page(app, &mut hw, &problem, retry).await;
+                run_wifi_page(app, &mut hw, (stack, pool), &problem, retry).await;
                 continue;
             }
         }
@@ -1310,19 +1250,7 @@ async fn main(spawner: Spawner) {
         }
         to_connect.truncate(MAX_CONCURRENT_SERVERS);
 
-        let mut hal = MultiServerHal {
-            hw: &mut hw,
-            to_connect,
-            last_connect: Instant::now(),
-            stack,
-            pool,
-            active_data_slot: None,
-            live_queue: PsramQueue::new(LIVE_DATA_PSRAM_AREA),
-            live_queue_closed: false,
-            dropped_history: 0,
-            history: HistoryDownload::default(),
-            link_down_since: None,
-        };
+        let mut hal = MultiServerHal::new(&mut hw, stack, pool, to_connect);
         app.init(&mut hal);
         while app.step(&mut hal).await {}
         if hal.link_down_since.is_some() {

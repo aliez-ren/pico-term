@@ -778,6 +778,7 @@ pub mod tests {
         screen_resolves_colors_and_cursor,
         cells_know_their_width,
         row_hash_changes_with_what_the_row_shows,
+        repeats_and_many_styles_show,
     ];
 
     fn terminal_write_and_render() {
@@ -902,6 +903,39 @@ pub mod tests {
         // Other rows, and writing the same again.
         term.vt_write("\x1b[2;1Hother\x1b[H中".as_bytes());
         assert_eq!(seen.last(), Some(&hash(&term)));
+    }
+
+    fn repeats_and_many_styles_show() {
+        const COLS: u16 = 53;
+        const ROWS: u16 = 40;
+        let mut term = Terminal::new(COLS, ROWS).expect("create terminal");
+        // More than one of the pieces in patches/libghostty-vt/0007-less-stack.patch.
+        term.vt_write(b"x\x1b[599b");
+        let cursor = term.screen().cursor();
+        assert_eq!((cursor.x, cursor.y), (600 % COLS, 600 / COLS));
+        for y in 0..12 {
+            let screen = term.screen();
+            let mut row = screen.row(y).expect("read row");
+            let count = core::iter::from_fn(|| row.next_cell()).filter(|cell| cell.ch == 'x').count();
+            assert_eq!(count, if y == 11 { 600 % 53 } else { 53 }, "row {y}");
+        }
+
+        // Each cell has a style of its own.
+        let color = |x: u16, y: u16| Rgb { r: x as u8, g: y as u8, b: 7 };
+        for y in 0..ROWS {
+            for x in 0..COLS {
+                let (row, col) = (y + 1, x + 1);
+                term.vt_write(alloc::format!("\x1b[{row};{col}H\x1b[38;2;{x};{y};7m#").as_bytes());
+            }
+        }
+        let screen = term.screen();
+        for y in 0..ROWS {
+            let mut row = screen.row(y).expect("read row");
+            for x in 0..COLS {
+                let cell = row.next_cell().expect("read cell");
+                assert_eq!((cell.ch, cell.fg), ('#', color(x, y)), "{x}, {y}");
+            }
+        }
     }
 
     fn cells_know_their_width() {

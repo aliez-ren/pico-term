@@ -2,8 +2,7 @@
 //! goes on with everything else meanwhile, as the app only awaits the result: Wi-Fi, TCP, SSH,
 //! Tailscale and the keyboard.
 //!
-//! Feeding the terminal stays on Core 0. That can take more than 20 KiB of stack, 16 of them in one
-//! piece, which even skips over whatever is meant to notice.
+//! Feeding the terminal stays on Core 0, as that can take 23 KiB of stack.
 
 use core::cell::UnsafeCell;
 use core::future::poll_fn;

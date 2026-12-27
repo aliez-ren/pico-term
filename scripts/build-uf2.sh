@@ -24,7 +24,7 @@ done
 # Memory budgets in bytes. The linker only fails once nothing is left, not even for the stack.
 FLASH_MAX=$((3840 * 1024)) # of 4 MB
 STATIC_MAX=$((54 * 1024)) # SRAM besides the heap and the Core 0 stack
-STACK_MIN=$((48 * 1024)) # Core 0; see scripts/test-tailscale/run.sh for the deepest use
+STACK_MIN=$((45 * 1024)) # Core 0; the deepest calls can take 38 KiB, see also scripts/test-tailscale/run.sh
 
 # The stack has the SRAM below .data (see flip-link), and overflowing it is a fault.
 check_memory() {
@@ -40,15 +40,16 @@ check_memory() {
   return $failed
 }
 
-# While firmware/src/update.rs overwrites the flash, it may only call what is in RAM (0x2...), or what
-# it has a pointer to, in ROM. Neither may it have an address in the flash, nor get there by a thunk.
+# While firmware/src/update.rs overwrites the flash, or flash.rs changes how it is read, they may only
+# call what is in RAM (0x2...), or what they have a pointer to, in ROM. Neither may they have an address
+# in the flash, nor get there by a thunk.
 check_update() {
   local name code
-  for name in write_flash ram_give_up ram_load ram_bar ram_lcd; do
+  for name in write_flash ram_give_up ram_load ram_bar ram_lcd set_read_mode; do
     code="$(llvm-objdump -d --no-show-raw-insn --disassemble-symbols="$name" "$1")"
     if ! grep -qE '^2[0-9a-f]{7} <' <<<"$code" ||
       grep -iE 'thunk|panic|0x10[0-3][0-9a-f]{5}\b|movt.*#0x10[0-3][0-9a-f]\b|\.word.*0x10[0-3]' <<<"$code"; then
-      echo "$name needs the flash that it overwrites" >&2
+      echo "$name needs the flash, which it cannot read" >&2
       return 1
     fi
   done

@@ -29,8 +29,18 @@ pub fn main() {
         println!("cargo:rustc-cfg=test_ca");
     }
 
-    // Convert Broadcom text NVRAM (`nvram_rp2040.txt`) to 4-byte-aligned NUL-delimited binary blob.
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+
+    // firmware/src/wifi_firmware.rs unpacks it.
+    let firmware_path = manifest_dir.join("../poc/cyw43-firmware/43439A0.bin");
+    println!("cargo:rerun-if-changed={}", firmware_path.display());
+    let firmware = std::fs::read(&firmware_path)
+        .expect("Missing poc/cyw43-firmware/43439A0.bin. Run ./scripts/fetch-cyw43-firmware.sh first.");
+    let packed = miniz_oxide::deflate::compress_to_vec(&firmware, 10);
+    std::fs::write(out.join("43439A0.deflate"), packed).unwrap();
+    println!("cargo:rustc-env=WIFI_FIRMWARE_LEN={}", firmware.len());
+
+    // Convert Broadcom text NVRAM (`nvram_rp2040.txt`) to 4-byte-aligned NUL-delimited binary blob.
     let nvram_txt_path = manifest_dir.join("../poc/cyw43-firmware/nvram_rp2040.txt");
     println!("cargo:rerun-if-changed={}", nvram_txt_path.display());
 

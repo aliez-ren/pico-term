@@ -53,6 +53,10 @@ cyw43-pio = "0.10"
 sunset = { path = "vendor/sunset", default-features = false, features = ["embedded-io", "openssh-key"] }
 sunset-async = { path = "vendor/sunset/async", default-features = false }
 ssh-key = { version = "0.7", default-features = false, features = ["sha2"] }
+# The one of Tailscale, only to choose the small code. For that of SSH, .cargo/config.toml does it.
+sha2 = { version = "0.10", default-features = false, features = ["force-soft-compact"] }
+# The firmware of the Wi-Fi chip is compressed.
+miniz_oxide = { version = "0.9", default-features = false }
 
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
@@ -69,6 +73,9 @@ pico-term-core = { path = "../crates/pico-term-core" }
 
 [patch.crates-io]
 wirefeather = { path = "vendor/tailfeather/crates/wirefeather" }
+
+[build-dependencies]
+miniz_oxide = "0.9"
 
 # Not in the workspace of ../Cargo.toml.
 [lints.clippy]
@@ -94,7 +101,8 @@ cipher = { opt-level = 3 }
 aes = { opt-level = 3 }
 ctr = { opt-level = 3 }
 inout = { opt-level = 3 }
-sha2 = { opt-level = 3 }
+# Unrolled, SHA-512 is larger than the cache of the flash, and takes 18 times as long.
+sha2 = { opt-level = "s" }
 curve25519-dalek = { opt-level = 3 }
 sunset = { opt-level = 3 }
 miniz_oxide = { opt-level = 3 }
@@ -105,7 +113,8 @@ cyw43 = { opt-level = 3 }
 cyw43-pio = { opt-level = 3 }
 # Tailscale: its handshakes, certificates and tunnel.
 p256 = { opt-level = 3 }
-p384 = { opt-level = 3 }
+# With 3 it is larger and slower, again for the cache. With less than 2 it is several times slower.
+p384 = { opt-level = 2 }
 primeorder = { opt-level = 3 }
 elliptic-curve = { opt-level = 3 }
 crypto-bigint = { opt-level = 3 }

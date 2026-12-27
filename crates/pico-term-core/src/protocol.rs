@@ -1229,8 +1229,8 @@ pub fn build_picker_rows(servers: &[ServerNode], collapsed_ids: &[String]) -> Ve
         is_last: true,
         has_children: !servers.is_empty(),
         collapsed: root_collapsed,
-        label: String::from("All"),
-        detail: level_counts(servers, ordered_panes.len()),
+        label: level_counts(servers, ordered_panes.len()),
+        detail: String::new(),
         badge: String::new(),
         kind: PickerRowKind::Root,
     }];
@@ -2086,21 +2086,20 @@ pub mod tests {
             ]
         };
         // Hotkeys go on in the second server.
-        let mut expected = alloc::vec![row(0, "All", "")];
+        let mut expected = alloc::vec![row(0, "3 servers · 2 sessions · 2 tabs · 4 panes", "")];
         expected.extend(server("MacBook", "F2", "F3"));
         expected.extend(server("Home Lab", "F4", "F5"));
         expected.push(row(1, "Offline", "Offline"));
         assert_eq!(shown(&rows), expected);
-        assert_eq!(rows[0].detail, "3 servers · 2 sessions · 2 tabs · 4 panes");
         assert_eq!(rows[1].detail, "user@192.168.1.50");
         assert_eq!(rows[5].ancestor_cont, [true, false, false]);
         assert!(rows[2].is_last && !rows[1].is_last && rows[11].is_last);
         assert_eq!(default_picker_selection(&rows), 4);
         // What is folded still counts. Without a pane, a server is next.
         let folded = build_picker_rows(&servers, &[String::from(ROOT_ROW_ID)]);
-        assert_eq!((folded.len(), &folded[0].detail), (1, &rows[0].detail));
+        assert_eq!((folded.len(), &folded[0].label), (1, &rows[0].label));
         assert_eq!(default_picker_selection(&build_picker_rows(&servers[2..], &[])), 1);
-        assert_eq!(build_picker_rows(&[], &[])[0].detail, "0 servers · 0 sessions · 0 tabs · 0 panes");
+        assert_eq!(build_picker_rows(&[], &[])[0].label, "0 servers · 0 sessions · 0 tabs · 0 panes");
 
         // A tab with one pane is one row, with the tab's name if it has its own.
         let mut single = servers[..1].to_vec();
@@ -2108,7 +2107,7 @@ pub mod tests {
         window.layers[0].blocks.remove(0);
         let rows = build_picker_rows(&single, &[]);
         assert_eq!(rows.len(), 4);
-        assert_eq!(rows[0].detail, "1 server · 1 session · 1 tab · 1 pane");
+        assert_eq!(rows[0].label, "1 server · 1 session · 1 tab · 1 pane");
         assert_eq!((rows[3].label.as_str(), rows[3].detail.as_str()), ("Tab 1", "vim"));
         single[0].sessions[0].windows[0].label = String::from("vim");
         let rows = build_picker_rows(&single, &[]);

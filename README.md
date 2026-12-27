@@ -59,7 +59,7 @@ nix develop   # the first time, this also builds libghostty-vt for the RP2350
 
 Controls (`?` in the list of panes shows them on the device; the last line of each screen has the most important ones):
 
-- **List of panes**: a tree of servers, sessions, tabs and panes. Its first row, `All`, counts them. A tab with only one pane is one row with it.
+- **List of panes**: a tree of servers, sessions, tabs and panes. Its first row counts them. A tab with only one pane is one row with it.
 
   | Key | |
   | --- | --- |
@@ -70,7 +70,7 @@ Controls (`?` in the list of panes shows them on the device; the last line of ea
   | **`F1`** | Back to the last pane |
   | `Shift+Esc` | To the pane with a notification, or the one before |
   | `/` | Find a pane by its name, tab, session or server |
-  | `N` | New server on `All`, new session on a server, new tab on all below |
+  | `N` | New server on the first row, new session on a server, new tab on all below |
   | `X` | Close the pane or the whole session, after a question |
   | `R` | Read the list again |
   | `S` / `W` | Settings, and the servers / Wi-Fi |

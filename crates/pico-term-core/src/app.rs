@@ -382,7 +382,7 @@ impl<'a> Picker<'a> {
         out.tree = (row.depth > 0).then_some((row.ancestor_cont.as_slice(), row.is_last));
         out.collapsed = row.has_children.then_some(row.collapsed);
         match &row.kind {
-            PickerRowKind::Root => out.tone(Tone::Title),
+            PickerRowKind::Root => out.tone(Tone::Dim),
             PickerRowKind::Server { state, .. } => {
                 let (icon, _, tone) = server_look(state);
                 let is_connected = *state == ServerConnState::Connected;
@@ -3418,7 +3418,7 @@ pub mod tests {
             ]
         );
         // What is in no session is in no tab either.
-        assert_eq!(app.tree.rows[0].detail, "3 servers · 3 sessions · 4 tabs · 6 panes");
+        assert_eq!(app.tree.rows[0].label, "3 servers · 3 sessions · 4 tabs · 6 panes");
         assert_eq!(app.tree.pane_for_hotkey(6).unwrap().block_id, "rohan/t1");
         let agents = app.tree.ordered_panes.iter().map(|pane| pane.agent);
         assert!(agents.eq([None, None, None, None, Some(Agent::Claude), None]));

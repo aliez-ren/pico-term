@@ -302,7 +302,8 @@ impl TextInput {
     #[must_use]
     pub fn field<'a>(&'a self, placeholder: &'a str, selected: bool, secret: bool) -> Field<'a> {
         let value = if secret && !selected {
-            Cow::Owned("•".repeat(self.text.chars().count().min(16)))
+            // Half-width, so that each dot takes one cell.
+            Cow::Owned("･".repeat(self.text.chars().count().min(16)))
         } else {
             Cow::Borrowed(self.text.as_str())
         };
@@ -344,7 +345,7 @@ pub mod tests {
         assert_eq!(input.text(), "0.00.5");
         assert!(!input.handle_key(Key::Up));
 
-        assert_eq!(input.field("", false, true).value, "••••••");
+        assert_eq!(input.field("", false, true).value, "･･････");
         assert_eq!(input.field("", true, true).value, "0.00.5");
         for _ in 0..99 {
             input.handle_key(Key::Char('x'));

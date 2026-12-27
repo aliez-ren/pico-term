@@ -222,7 +222,8 @@ start() { # CARD
   sim_pid=$!
   exec 3>"$TMP/keys"
   # What is in SRAM when nothing has run yet.
-  say "debug dump stack0.txt 0x20000000 $((16#$(llvm-nm fw.elf | awk '$3 == "_stack_start" { print $1 }') - 0x20000000))"
+  say "debug dump stack0.txt 0x20000000 $((16#$(llvm-nm fw.elf | awk '$3 == "_stack_start" { print $1 }') - 0x20000000))" \
+    "debug on stack-overflow 0x20082000 core 1 log"
 }
 say() { printf '%s\n' "$@" >&3; }
 stop() { say quit; exec 3>&-; wait "$sim_pid" 2>/dev/null || true; }
@@ -282,17 +283,21 @@ login_link() { # reads the QR code from the screen
   bad "no QR code"; link=none
 }
 approve() { hs auth register --auth-id "${link##*/}" --user test >>approve.log 2>&1 || bad "cannot approve"; }
-memory() { # WHAT: prints how much of the stack and heap was in use at most so far
-  local size peak heap memory
+memory() { # WHAT: prints how much of the stacks and the heap was in use at most so far
+  local size peak heap memory core1
   [[ -z "${FIRMWARE:-}" ]] || return 0
   size=$((16#$(llvm-nm fw.elf | awk '$3 == "_stack_start" { print $1 }') - 0x20000000))
   peak="0x$(llvm-nm fw.elf | awk '$3 ~ /4heap9HEAP_PEAK/ { print $1 }')"
   heap="0x$(llvm-nm fw.elf | awk '$3 ~ /4heap4HEAP$/ { print $1 }')"
   memory="$(llvm-nm -S fw.elf | awk '$4 ~ /4heap6MEMORY$/ { print "0x" $1, "0x" $2 }')"
   say "debug halt" "debug dump peak.txt $peak 16" "debug dump heap.txt $heap 32" "debug dump memory.txt $memory" \
-    "debug dump stack.txt 0x20000000 $size" "debug run" "debug dump done.txt $peak 16"
+    "debug dump stack.txt 0x20000000 $size" "debug stops" "debug run" "debug dump done.txt $peak 16"
   for _ in $(seq 60); do [[ -s done.txt ]] && break; sleep 0.1; done
   python3 -I "$HERE/memory.py" "$1" peak.txt heap.txt memory.txt stack0.txt stack.txt
+  # From 0x20082000 down. The board faults below its end, but the emulator does not know that.
+  core1="$(grep -oE 'core 1 has been [0-9]+' sim.log | tail -1)" core1="${core1##* }"
+  if ((${core1:-0} > 8192)); then bad "$1: Core 1 used $core1 bytes of stack, but has 8192"
+  else echo "     $1: stack of Core 1 at most ${core1:-0} of 8192 bytes"; fi
   rm -f done.txt
 }
 card() { # SERVERS TAILSCALE

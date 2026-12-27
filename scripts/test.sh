@@ -31,18 +31,34 @@ trap '[[ -z "$sim_pid" ]] || kill "$sim_pid" 2>/dev/null || true; rm -rf "$out"'
     --family rp2350-arm-s
 )
 echo "Running the tests ..."
+# The most that Core 1 uses of its stack, from 0x20082000 down. The board faults if that is too much,
+# but the emulator does not know the limit.
+mkfifo "$out/script"
 "$SIM" --board pico2_w --flash none --no-card --no-wifi --headless --unthrottled --fast --console \
-  -t 300 "$out/selftest.uf2" >"$out/log" 2>&1 &
+  --script "$out/script" -t 300 "$out/selftest.uf2" >"$out/log" 2>&1 &
 sim_pid=$!
+exec 3>"$out/script"
+echo "debug on stack-overflow 0x20082000 core 1 log" >&3
 # The firmware cannot quit picocalc-sim, which gives up by itself after 300 seconds.
 while kill -0 "$sim_pid" 2>/dev/null && ! grep -qE '^(All [0-9]+ tests passed|Tests stopped)' "$out/log"; do
   sleep 0.2
 done
+if kill -0 "$sim_pid" 2>/dev/null; then
+  printf '%s\n' "debug stops" quit >&3
+  for _ in $(seq 50); do kill -0 "$sim_pid" 2>/dev/null || break; sleep 0.1; done
+fi
+exec 3>&-
 kill "$sim_pid" 2>/dev/null || true
 wait "$sim_pid" 2>/dev/null || true
 sim_pid=""
 cat "$out/log"
 if ! grep -qE '^All [0-9]+ tests passed' "$out/log"; then
   echo "The tests failed" >&2
+  exit 1
+fi
+core1="$(grep -oE 'core 1 has been [0-9]+' "$out/log" | tail -1)" core1="${core1##* }"
+echo "Core 1 used ${core1:-no} of its 8192 bytes of stack"
+if ((${core1:-9999} > 8192)); then
+  echo "The stack of Core 1 is too small" >&2
   exit 1
 fi

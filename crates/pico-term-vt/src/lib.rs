@@ -139,6 +139,10 @@ pub struct Terminal {
     changed: bool,
 }
 
+// Safety: `raw` belongs to this alone, and libghostty-vt has no state besides it. The allocator works
+// on both cores.
+unsafe impl Send for Terminal {}
+
 impl Terminal {
     pub fn new(cols: u16, rows: u16) -> Result<Self, VtError> {
         let mut raw: ffi::GhosttyTerminal = ptr::null_mut();

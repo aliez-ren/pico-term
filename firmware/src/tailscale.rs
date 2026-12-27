@@ -99,9 +99,7 @@ pub struct Tailscale {
     tcp: &'static TcpStack,
 }
 
-/// Connections, whose buffers are on the heap. It is here also while Tailscale is off, in a bank of
-/// SRAM that has no other use.
-#[unsafe(link_section = ".sram9")]
+/// Connections, whose buffers are on the heap. It is here also while Tailscale is off.
 static mut TCP: MaybeUninit<TcpStack> = MaybeUninit::uninit();
 
 impl Tailscale {

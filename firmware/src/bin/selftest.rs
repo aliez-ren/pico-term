@@ -6,22 +6,32 @@
 
 extern crate alloc;
 
+#[allow(dead_code)] // `stop` is for updates.
+#[path = "../core1.rs"]
+mod core1;
 #[path = "../heap.rs"]
 mod heap;
 #[path = "../psram.rs"]
 mod psram;
 
 use alloc::rc::Rc;
+use alloc::string::String;
 use core::cell::RefCell;
 use core::fmt::Write;
+use core::pin::pin;
 
 use cortex_m_rt::{ExceptionFrame, entry, exception};
 use embassy_rp::block::ImageDef;
+use embassy_rp::multicore::{CoreId, current_core};
 use embassy_rp::peripherals::{PIN_0, PIO1, UART0};
 use embassy_rp::pio::{InterruptHandler, Pio};
 use embassy_rp::uart::UartTx;
 use embassy_time::Instant;
+use pico_term_core::font::FontSize;
+use pico_term_core::prediction::Prediction;
+use pico_term_core::renderer::{DisplaySink, StripRenderer};
 use pico_term_core::selftest::{BOARD_TESTS, Board, TESTS};
+use pico_term_vt::{Rgb, Terminal};
 
 #[unsafe(link_section = ".start_block")]
 #[used]
@@ -84,9 +94,94 @@ fn main() -> ! {
     for (name, test) in BOARD_TESTS.iter().copied().flatten() {
         run(name, &|| test(&board));
     }
+    core1::start(p.CORE1);
+    run("core_1_does_the_work", &core_1_does_the_work);
+    run("core_1_draws_like_core_0", &core_1_draws_like_core_0);
     let _ = writeln!(console, "All {passed} tests passed\r");
     loop {
         cortex_m::asm::wfi();
+    }
+}
+
+/// As the app has Core 1 work, but nothing else runs on this core meanwhile.
+fn on_core_1<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+    embassy_futures::block_on(unsafe { core1::run(work) })
+}
+
+fn core_1_does_the_work() {
+    assert_eq!(current_core(), CoreId::Core0);
+    assert_eq!(on_core_1(current_core), CoreId::Core1);
+    // It uses what is ours, and gives us what it allocated.
+    let mut sum = 0;
+    for n in 0..1000_u32 {
+        let text = on_core_1(|| {
+            sum += n;
+            alloc::format!("{n}")
+        });
+        assert_eq!(text.parse(), Ok(n));
+    }
+    assert_eq!(sum, 499_500);
+    // Dropped halfway, it is done with what it borrowed.
+    let mut done = false;
+    {
+        let mut work = pin!(unsafe {
+            core1::run(|| {
+                embassy_time::block_for(embassy_time::Duration::from_millis(20));
+                done = true;
+            })
+        });
+        assert!(embassy_futures::poll_once(work.as_mut()).is_pending());
+    }
+    assert!(done);
+}
+
+/// Also shows `scripts/test.sh` how much stack that takes.
+fn core_1_draws_like_core_0() {
+    const OUTPUT: &str = "\x1b[1;4;38;2;1;2;3;48;5;77mbold\x1b[0;2;7;9mfaint\x1b[8mhidden\x1b[m \
+        \x1b]8;;https://example.com/\x1b\\link\x1b]8;;\x1b\\ \u{4E2D}\u{6587} e\u{301} \u{2764}\u{FE0F} \
+        \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} \u{2502}\u{E0B0} \u{3C0}\x1b(0lqk\x1b(B\r\n";
+
+    for font in [FontSize::Px8, FontSize::Px10] {
+        let mut term = Terminal::new(font.cols(), font.rows()).unwrap();
+        let mut renderer = StripRenderer::new();
+        renderer.set_font(font);
+        let prediction = Prediction::default();
+        for shape in 1..=6 {
+            term.vt_write(alloc::format!("\x1b[{shape} q").as_bytes());
+            for color in 0..50 {
+                term.vt_write(alloc::format!("\x1b[48;5;{}m{shape}", color * shape).as_bytes());
+                term.vt_write(OUTPUT.as_bytes());
+            }
+            term.vt_write(b"\x1b[5;5H");
+            let mut draw = |term: &mut Terminal| {
+                let mut pixels = Pixels(0);
+                renderer.draw_terminal(&mut pixels, term, &prediction, true).unwrap();
+                pixels.0
+            };
+            let expected = draw(&mut term);
+            let term = &mut term;
+            assert_eq!(on_core_1(move || draw(term)), expected);
+        }
+        let lines = alloc::vec![String::from(OUTPUT.trim_end()); font.rows().into()];
+        let mut draw = || {
+            let mut pixels = Pixels(0);
+            let (fg, bg) = (Rgb::WHITE, Rgb::BLACK);
+            renderer.draw_scrollback(&mut pixels, &lines, &lines, 9, 99, fg, bg, true);
+            pixels.0
+        };
+        let expected = draw();
+        assert_eq!(on_core_1(draw), expected);
+    }
+}
+
+/// A hash of all that was drawn.
+struct Pixels(u64);
+
+impl DisplaySink for Pixels {
+    fn push_strip(&mut self, y: u16, _height: u16, rgb565: &[u16]) {
+        self.0 = rgb565.iter().fold(self.0 ^ u64::from(y), |hash, &pixel| {
+            (hash ^ u64::from(pixel)).wrapping_mul(0x100_0000_01B3)
+        });
     }
 }
 

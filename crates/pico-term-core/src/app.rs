@@ -70,6 +70,13 @@ pub trait PlatformHal {
     fn display_mut(&mut self) -> &mut Self::Display;
     fn psram_mut(&mut self) -> &mut Self::Psram;
 
+    /// Draws something that takes long, on another core if there is one. The network and the keyboard
+    /// go on meanwhile, but nothing else of the app. That core has a small stack: `Terminal::vt_write`
+    /// needs far more.
+    async fn draw<R: Send>(&mut self, work: impl FnOnce(&mut Self::Display) -> R + Send) -> R {
+        work(self.display_mut())
+    }
+
     /// Ordered list of all managed / saved Rex servers and their live connection states.
     fn servers(&self) -> Vec<HalServerInfo>;
 
@@ -1703,7 +1710,7 @@ impl<D: DictSource> PicoTermApp<D> {
         }
     }
 
-    fn draw_scrollback_screen<H: PlatformHal>(&mut self, hal: &mut H) {
+    async fn draw_scrollback_screen<H: PlatformHal>(&mut self, hal: &mut H) {
         let AppMode::Terminal {
             scrollback: Some(sb),
             ..
@@ -1717,16 +1724,21 @@ impl<D: DictSource> PicoTermApp<D> {
         let total = sb.estimated_line_count();
         let top = sb.top_line + (total - sb.line_count());
         let (default_fg, default_bg) = sb.default_colors;
-        self.renderer.draw_scrollback(
-            hal.display_mut(),
-            &ctx_lines,
-            &lines,
-            top,
-            total,
-            default_fg,
-            default_bg,
-            sb.joins_characters,
-        );
+        let joins_characters = sb.joins_characters;
+        let renderer = &mut self.renderer;
+        hal.draw(|display| {
+            renderer.draw_scrollback(
+                display,
+                &ctx_lines,
+                &lines,
+                top,
+                total,
+                default_fg,
+                default_bg,
+                joins_characters,
+            );
+        })
+        .await;
         let label = sb.position_label();
         self.draw_history_bar(hal, &label);
     }
@@ -1754,11 +1766,14 @@ impl<D: DictSource> PicoTermApp<D> {
         }
         if !self.need_full_redraw
             && self.prediction.take_changed()
-            && let AppMode::Terminal { term: Some(term), preview, .. } = &self.mode
+            && let AppMode::Terminal { term: Some(term), preview, .. } = &mut self.mode
         {
-            let term = preview.screen.as_ref().unwrap_or(term);
+            let term = preview.screen.as_mut().unwrap_or(term);
+            let (renderer, prediction) = (&mut self.renderer, &self.prediction);
             // The next frame tells if this fails.
-            let _ = self.renderer.draw_terminal(hal.display_mut(), term, &self.prediction, false);
+            let _ = hal
+                .draw(move |display| renderer.draw_terminal(display, term, prediction, false))
+                .await;
         }
         if backend::write_input(hal, pane, &core::mem::take(typed)).await.is_err() {
             self.leave_pane(hal, pane.clone(), Some("Lost the connection")).await;
@@ -2100,7 +2115,7 @@ impl<D: DictSource> PicoTermApp<D> {
             }
         ) {
             if self.need_full_redraw {
-                self.draw_scrollback_screen(hal);
+                self.draw_scrollback_screen(hal).await;
                 self.need_full_redraw = false;
             } else {
                 self.load_scrollback_ahead(hal, &pane_clone).await;
@@ -2114,8 +2129,8 @@ impl<D: DictSource> PicoTermApp<D> {
             self.prediction.check(term, hal.now_us());
         }
 
-        // Nothing is received while a frame is drawn, so after each one leave as much time to the
-        // network: otherwise a burst of output is drawn a few KiB at a time.
+        // Output waits while a frame is drawn, so after each one leave as much time to it: otherwise
+        // a burst of output is drawn a few KiB at a time.
         let mut redrew_bar = false;
         let draw_start = hal.now_us();
         let mut draw_error = None;
@@ -2126,8 +2141,11 @@ impl<D: DictSource> PicoTermApp<D> {
                 || (draw_start >= self.next_live_draw_us
                     && (term.take_changed() | self.prediction.take_changed()))
             {
-                let display = hal.display_mut();
-                match self.renderer.draw_terminal(display, term, &self.prediction, full) {
+                let (renderer, prediction) = (&mut self.renderer, &self.prediction);
+                let drawn = hal
+                    .draw(move |display| renderer.draw_terminal(display, term, prediction, full))
+                    .await;
+                match drawn {
                     Ok(rows) => redrew_bar = full || rows > 0,
                     Err(e) => draw_error = Some(format!("Draw: {e:?}")),
                 }

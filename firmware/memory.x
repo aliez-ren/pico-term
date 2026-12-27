@@ -5,8 +5,8 @@ MEMORY {
        update over Wi-Fi does not have to write them again. */
     ASSETS : ORIGIN = 0x10280000, LENGTH = 1536K
     RAM   : ORIGIN = 0x20000000, LENGTH = 512K
-    SRAM8 : ORIGIN = 0x20080000, LENGTH = 4K
-    SRAM9 : ORIGIN = 0x20081000, LENGTH = 4K
+    /* SRAM8 and SRAM9, two banks of 4 KiB that nothing else uses, so that Core 1 does not wait there. */
+    SCRATCH : ORIGIN = 0x20080000, LENGTH = 8K
 }
 
 SECTIONS {
@@ -49,15 +49,10 @@ SECTIONS {
 } INSERT AFTER .uninit;
 
 SECTIONS {
-    /* Dedicated 4 KiB Scratch-X SRAM bank for RP2350 Core 1 stack (zero bus contention, +4 KiB Core 0 stack). */
-    .sram8_stack (NOLOAD) : ALIGN(32)
+    .core1_stack (NOLOAD) : ALIGN(32)
     {
-        *(.sram8_stack .sram8_stack.*);
-    } > SRAM8
-    .sram9 (NOLOAD) : ALIGN(32)
-    {
-        *(.sram9 .sram9.*);
-    } > SRAM9
+        *(.core1_stack .core1_stack.*);
+    } > SCRATCH
 }
 
 PROVIDE(start_to_end = __end_block_addr - __start_block_addr);

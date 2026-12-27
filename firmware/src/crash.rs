@@ -5,7 +5,7 @@ use core::fmt::{self, Write};
 use core::mem::MaybeUninit;
 use core::panic::PanicInfo;
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicBool, Ordering::{Relaxed, Release}, compiler_fence};
+use core::sync::atomic::{AtomicU8, Ordering::{Relaxed, Release}, compiler_fence};
 
 use cortex_m_rt::ExceptionFrame;
 
@@ -67,11 +67,20 @@ pub fn mark_read() {
 }
 
 fn crash(what: fmt::Arguments) -> ! {
-    static CRASHED: AtomicBool = AtomicBool::new(false);
+    /// The core that crashed first, or `NOBODY`.
+    static CRASHED: AtomicU8 = AtomicU8::new(NOBODY);
+    const NOBODY: u8 = u8::MAX;
 
     cortex_m::interrupt::disable();
+    let this_core = embassy_rp::multicore::current_core() as u8;
+    let first = CRASHED.compare_exchange(NOBODY, this_core, Relaxed, Relaxed);
+    // The other core is about to restart, once its report is complete. It may be why this one
+    // crashed, as it takes memory of the heap for that.
+    while first.is_err_and(|first| first != this_core) {
+        cortex_m::asm::wfi();
+    }
     // A crash in here keeps what there is of the first one.
-    if !CRASHED.swap(true, Relaxed) {
+    if first.is_ok() {
         if unread().is_some() {
             // Nobody has seen the last report yet, so starting again would only end here again.
             loop {

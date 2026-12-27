@@ -15,8 +15,9 @@
 extern crate alloc;
 
 mod audio;
-mod display;
+mod core1;
 mod crash;
+mod display;
 mod heap;
 mod herdr_client;
 mod keyboard;
@@ -67,7 +68,7 @@ use pico_term_core::renderer::StripRenderer;
 use pico_term_core::tailscale::{TailscaleRequest, TailscaleView};
 use pico_term_core::update::{Firmware, SECTOR, Sector};
 
-use crate::display::{PicoCalcDisplay, PicoCalcDisplayHw};
+use crate::display::PicoCalcDisplay;
 use crate::keyboard::PicoCalcKeyboard;
 use crate::net::Dialer;
 use crate::psram::PioPsram;
@@ -658,6 +659,15 @@ impl PlatformHal for MultiServerHal<'_> {
         &mut self.hw.display
     }
 
+    async fn draw<R: Send>(
+        &mut self,
+        work: impl FnOnce(&mut PicoCalcDisplay) -> R + Send,
+    ) -> R {
+        let display = &mut self.hw.display;
+        // Safety: the app only awaits this, and nobody forgets the app's futures.
+        unsafe { core1::run(move || work(display)) }.await
+    }
+
     fn psram_mut(&mut self) -> &mut Self::Psram {
         &mut self.hw.psram
     }
@@ -993,7 +1003,8 @@ async fn run_update(
             app.draw_splash(&mut hw.display, &format!("Installing {}…", firmware.version));
             app.draw_status_bar(&mut hw.display, "Do not switch it off", "");
             let _ = with_timeout(Duration::from_secs(2), hw.wifi_ctrl.leave()).await;
-            hw.display.stop();
+            hw.display.finish();
+            core1::stop();
             unsafe { update::install(&firmware, sectors) }
         }
         Ok(None) => return,
@@ -1172,12 +1183,12 @@ async fn main(spawner: Spawner) {
     heap::init();
     let p = embassy_rp::init(embassy_rp::config::Config::default());
 
-    // 1. Initialize 320x320 SPI1 LCD and offload 75 MHz SPI1 blitting to RP2350 Core 1
-    let mut display_hw = PicoCalcDisplayHw::new(
-        p.SPI1, p.PIN_10, p.PIN_11, p.PIN_13, p.PIN_14, p.PIN_15,
+    // 1. Initialize 320x320 SPI1 LCD, and start Core 1, which draws the terminal on it
+    let mut display = PicoCalcDisplay::new(
+        p.SPI1, p.DMA_CH1, p.PIN_10, p.PIN_11, p.PIN_13, p.PIN_14, p.PIN_15,
     );
-    display_hw.init().await;
-    let mut display = PicoCalcDisplay::spawn_on_core1(p.CORE1, display_hw);
+    display.init().await;
+    core1::start(p.CORE1);
 
     draw_boot_splash(&mut display);
 

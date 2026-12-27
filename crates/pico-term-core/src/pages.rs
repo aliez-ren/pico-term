@@ -931,9 +931,6 @@ const KEYS: &[(&str, Text)] = &[
     ("", text::KEYS_FOR_PROGRAM),
     ("Alt+F1-F10", text::KEYS_F1_F10),
     ("Ctrl+Tab", Text::name("Shift+Tab")),
-    ("Shift+Enter", text::KEYS_NEW_LINE),
-    ("Ctrl Alt ←→", text::KEYS_WORDS),
-    ("Alt+Bksp", text::KEYS_DELETE_WORD),
     ("", text::KEYS_ANYWHERE),
     ("ON/OFF", text::KEYS_STANDBY),
 ];

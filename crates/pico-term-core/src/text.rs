@@ -315,9 +315,6 @@ texts! {
     KEYS_IME: "Next input method, and then none", "切换到下一种输入法，最后关闭", "切換到下一種輸入法，最後關閉", "次の入力方式に切り替え、最後はオフ";
     KEYS_FOR_PROGRAM: "For the program in it", "发送给其中的程序", "傳送給其中的程式", "中のプログラム向け";
     KEYS_F1_F10: "F1 to F10", "F1 至 F10", "F1 至 F10", "F1 から F10";
-    KEYS_NEW_LINE: "New line, where Enter sends", "换行（当 Enter 用于发送时）", "換行（當 Enter 用於傳送時）", "改行（Enter が送信のとき）";
-    KEYS_WORDS: "Move by words", "按单词移动", "依單字移動", "単語単位で移動";
-    KEYS_DELETE_WORD: "Delete a word", "删除一个单词", "刪除一個單字", "単語を削除";
     KEYS_ANYWHERE: "Everywhere", "任何页面", "任何頁面", "どの画面でも";
     KEYS_STANDBY: "Lights off and on; stays connected", "熄灭或点亮，保持连接", "熄滅或點亮，保持連線", "消灯と点灯、接続は維持";
 }

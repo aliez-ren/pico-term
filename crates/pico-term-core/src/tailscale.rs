@@ -230,11 +230,11 @@ impl TailscalePage {
             info: Cow::Borrowed(info),
             info_tone,
             hints: match at {
-                _ if self.confirming => &[("Enter", text::LOG_IN_AGAIN), ("Esc", text::KEEP)],
-                TS_ACTION_TOGGLE if self.on => &[("Enter", text::TURN_OFF), ("↑↓", text::MOVE), BACK],
-                TS_ACTION_TOGGLE => &[("Enter", text::TURN_ON), BACK],
-                TS_ACTION_REFRESH | TS_ACTION_NEW_LOGIN => &[("Enter", text::DO_IT), ("↑↓", text::MOVE), BACK],
-                _ => &[("Enter", text::NEW_SERVER), ("R", text::REFRESH), ("↑↓", text::MOVE), BACK],
+                _ if self.confirming => &[("↲", text::LOG_IN_AGAIN), ("Esc", text::KEEP)],
+                TS_ACTION_TOGGLE if self.on => &[("↲", text::TURN_OFF), ("↑↓", text::MOVE), BACK],
+                TS_ACTION_TOGGLE => &[("↲", text::TURN_ON), BACK],
+                TS_ACTION_REFRESH | TS_ACTION_NEW_LOGIN => &[("↲", text::DO_IT), ("↑↓", text::MOVE), BACK],
+                _ => &[("↲", text::NEW_SERVER), ("R", text::REFRESH), ("↑↓", text::MOVE), BACK],
             },
         }
     }

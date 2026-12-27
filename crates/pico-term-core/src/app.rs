@@ -453,18 +453,18 @@ impl<'a> Picker<'a> {
     fn hints(&self) -> Vec<Hint<'static>> {
         const MORE: [Hint<'_>; 3] = [("/", text::FIND), ("S", text::SETTINGS), ("?", text::HELP)];
         if self.closing.is_some() {
-            return alloc::vec![("Enter", text::CLOSE_IT), ("Esc", text::KEEP)];
+            return alloc::vec![("↲", text::CLOSE_IT), ("Esc", text::KEEP)];
         }
         if let Some(agents) = self.agents {
             let mut hints = Vec::with_capacity(4);
             if agents.selected(&self.tree.ordered_panes).is_some() {
-                hints.extend([("Enter", text::OPEN), ("X", text::CLOSE)]);
+                hints.extend([("↲", text::OPEN), ("X", text::CLOSE)]);
             }
             hints.extend([("S", text::SETTINGS), ("?", text::HELP)]);
             return hints;
         }
         if self.tree.filter.is_some() {
-            return alloc::vec![("Enter", text::OPEN), ("↑↓", text::MOVE), ("Esc", text::SHOW_ALL)];
+            return alloc::vec![("↲", text::OPEN), ("↑↓", text::MOVE), ("Esc", text::SHOW_ALL)];
         }
         let Some(row) = self.tree.selected_row() else {
             return MORE.to_vec();
@@ -485,7 +485,7 @@ impl<'a> Picker<'a> {
             _ => None,
         };
         let mut hints = Vec::with_capacity(6);
-        hints.extend(enter.map(|does| ("Enter", does)));
+        hints.extend(enter.map(|does| ("↲", does)));
         if row.kind != PickerRowKind::AddServer {
             hints.extend(self.tree.new_here().map(|new| ("N", new.label())));
         }

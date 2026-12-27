@@ -204,7 +204,7 @@ impl SettingsPage {
             hints: if is_value {
                 &[("←→", text::CHANGE), ("↑↓", text::MOVE), ("Esc", text::BACK)]
             } else {
-                &[("Enter", text::OPEN), ("↑↓", text::MOVE), ("Esc", text::BACK)]
+                &[("↲", text::OPEN), ("↑↓", text::MOVE), ("Esc", text::BACK)]
             },
         }
     }
@@ -252,7 +252,7 @@ impl LanguagePage {
             selected: Some(self.selection.at),
             info: text::LANGUAGE_INFO.into(),
             info_tone: Tone::Dim,
-            hints: &[("Enter", text::CHOOSE), ("↑↓", text::MOVE)],
+            hints: &[("↲", text::CHOOSE), ("↑↓", text::MOVE)],
         }
     }
 }
@@ -456,10 +456,10 @@ impl WifiPage {
         rows.push(Row::new(scan).tone(Tone::Dim));
         let selected = if at < Self::NETWORKS { at } else { at + 2 };
         let hints: &'static [Hint<'static>] = match at {
-            Self::SSID => &[("Enter", text::NEXT), ("Ctrl+U", text::CLEAR), ("↑↓", text::MOVE), ("Esc", text::BACK)],
-            Self::PASS => &[("Enter", text::JOIN), ("Ctrl+U", text::CLEAR), ("↑↓", text::MOVE), ("Esc", text::BACK)],
-            Self::JOIN => &[("Enter", text::JOIN), ("R", text::SCAN), ("↑↓", text::MOVE), ("Esc", text::BACK)],
-            _ => &[("Enter", text::CHOOSE), ("R", text::SCAN), ("↑↓", text::MOVE), ("Esc", text::BACK)],
+            Self::SSID => &[("↲", text::NEXT), ("Ctrl+U", text::CLEAR), ("↑↓", text::MOVE), ("Esc", text::BACK)],
+            Self::PASS => &[("↲", text::JOIN), ("Ctrl+U", text::CLEAR), ("↑↓", text::MOVE), ("Esc", text::BACK)],
+            Self::JOIN => &[("↲", text::JOIN), ("R", text::SCAN), ("↑↓", text::MOVE), ("Esc", text::BACK)],
+            _ => &[("↲", text::CHOOSE), ("R", text::SCAN), ("↑↓", text::MOVE), ("Esc", text::BACK)],
         };
         View {
             title: text::WIFI.into(),
@@ -571,17 +571,17 @@ impl ServersPage {
             info: info.0,
             info_tone: info.1,
             hints: if self.deleting {
-                &[("Enter", text::DELETE), ("Esc", text::KEEP)]
+                &[("↲", text::DELETE), ("Esc", text::KEEP)]
             } else if at < count {
                 &[
-                    ("Enter", text::CONNECT),
+                    ("↲", text::CONNECT),
                     ("E", text::EDIT),
                     ("D", text::DELETE),
                     ("N", text::NEW_SERVER),
                     ("Esc", text::BACK),
                 ]
             } else {
-                &[("Enter", text::NEW_SERVER), ("Esc", text::BACK)]
+                &[("↲", text::NEW_SERVER), ("Esc", text::BACK)]
             },
         }
     }
@@ -772,10 +772,10 @@ impl ServerForm {
             info: Cow::Borrowed(info),
             info_tone,
             hints: match at {
-                _ if self.discarding => &[("Enter", text::LEAVE), ("Esc", text::GO_ON_EDITING)],
-                Self::KIND => &[("←→", text::CHANGE), ("Enter", text::NEXT), ("↑↓", text::MOVE), ("Esc", text::BACK)],
-                Self::SAVE => &[("Enter", text::SAVE), ("↑↓", text::MOVE), ("Esc", text::BACK)],
-                _ => &[("Enter", text::NEXT), ("Ctrl+U", text::CLEAR), ("↑↓", text::MOVE), ("Esc", text::BACK)],
+                _ if self.discarding => &[("↲", text::LEAVE), ("Esc", text::GO_ON_EDITING)],
+                Self::KIND => &[("←→", text::CHANGE), ("↲", text::NEXT), ("↑↓", text::MOVE), ("Esc", text::BACK)],
+                Self::SAVE => &[("↲", text::SAVE), ("↑↓", text::MOVE), ("Esc", text::BACK)],
+                _ => &[("↲", text::NEXT), ("Ctrl+U", text::CLEAR), ("↑↓", text::MOVE), ("Esc", text::BACK)],
             },
         }
     }
@@ -880,9 +880,9 @@ impl UpdatePage {
                 _ => text::UPDATE_START_INFO.get(),
             };
             let hints: &[Hint<'_>] = match at {
-                Self::SERVER => &[("←→", text::CHANGE), ("Enter", text::NEXT), ("↑↓", text::MOVE), ("Esc", text::BACK)],
-                Self::FILE => &[("Enter", text::NEXT), ("Ctrl+U", text::CLEAR), ("↑↓", text::MOVE), ("Esc", text::BACK)],
-                _ => &[("Enter", text::GET_IT), ("↑↓", text::MOVE), ("Esc", text::BACK)],
+                Self::SERVER => &[("←→", text::CHANGE), ("↲", text::NEXT), ("↑↓", text::MOVE), ("Esc", text::BACK)],
+                Self::FILE => &[("↲", text::NEXT), ("Ctrl+U", text::CLEAR), ("↑↓", text::MOVE), ("Esc", text::BACK)],
+                _ => &[("↲", text::GET_IT), ("↑↓", text::MOVE), ("Esc", text::BACK)],
             };
             (rows, info, hints)
         } else {

@@ -62,7 +62,7 @@ nix develop   # the first time, this also builds libghostty-vt for the RP2350
 - **Changing the emulator**: see [Changing the patches](#7-changing-the-patches).
 - **What it does not show**: radio range and interference, real SD card and Wi-Fi timing, and power problems still need the device.
 
-Controls (`?` in the list of panes shows most of them on the device; the last line of each screen has the most important ones):
+Controls (`?` in the list of panes shows most of them on the device; the first line of each screen has the most important ones):
 
 - **List of panes**: a tree of servers, sessions and panes. A line joins the panes of the same tab, and the name of the tab is at the right of the first one if somebody gave it one. Without any server, a row adds the first one. In front of a pane is the logo of its agent, or a prompt in a frame for a shell and all other programs. The color of its title tells what the program is doing, if it reports that with [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status): green while it works, yellow when it waits for you, blue when it is done, red after an error, and the color of other text when it is idle. Without a report it is gray. What is folded has a number at the right.
 
@@ -82,7 +82,7 @@ Controls (`?` in the list of panes shows most of them on the device; the last li
   | `S` / `W` | Settings, and the servers / Wi-Fi |
   | `T` / `F` | Dark or light theme / 8 px or 10 px font |
 
-  The top right has the network with the strength of its signal, and the battery. In a terminal, the right of the last line has the two icons alone.
+  The right of the last line has the network with the strength of its signal, and the battery, whose icon is green while it is charged; in a terminal, the two icons alone. Questions, errors and explanations are at the left of it, and take the place of the rest if they need it.
 
 - **List of agents**: the panes with an agent, by what the agents are doing: waiting for you, error, done, working, idle and unknown. The second line of each says which server, session and tab it is in. `Enter`, `F5–F10`, `X`, `R`, `S`, `W`, `T` and `F` do what they do in the list of panes, `F1` or `Esc` goes to that, and `F2` back to the last pane.
 

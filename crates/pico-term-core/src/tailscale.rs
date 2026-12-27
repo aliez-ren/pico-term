@@ -225,6 +225,7 @@ impl TailscalePage {
             title: text::TAILSCALE.into(),
             status: Cow::Borrowed(status),
             status_tone,
+            battery: None,
             rows,
             selected: Some(if at >= TS_LIST_START { at + 2 } else { at }),
             info: Cow::Borrowed(info),

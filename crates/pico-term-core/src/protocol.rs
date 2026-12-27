@@ -1023,9 +1023,8 @@ impl New {
     pub const fn label(&self) -> Text {
         match self {
             Self::Server => text::NEW_SERVER,
-            Self::Session { .. } => text::NEW_SESSION,
-            Self::Tab { .. } => text::NEW_TAB,
-            Self::Pane { .. } => text::NEW_PANE,
+            // What is selected tells which. The first line has little room.
+            Self::Session { .. } | Self::Tab { .. } | Self::Pane { .. } => text::NEW,
         }
     }
 }

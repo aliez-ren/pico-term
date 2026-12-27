@@ -13,6 +13,7 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_time::{Duration, Instant, Timer};
 use pico_term_core::key::Key;
+use pico_term_core::ui::Battery;
 
 static KEY_CH: Channel<CriticalSectionRawMutex, Key, 16> = Channel::new();
 /// Cached battery percentage (`0..=100`), or `0xFF` if not yet read.
@@ -47,16 +48,16 @@ pub fn try_poll_key() -> Option<Key> {
     KEY_CH.try_receive().ok()
 }
 
-/// Instant non-blocking cached battery percentage read (refreshed every 10s by `kbd_task`).
+/// Instant non-blocking cached battery read (refreshed every 10s by `kbd_task`).
 #[inline]
-pub fn cached_battery_pct() -> Option<u8> {
-    let v = BATTERY_PCT.load(Ordering::Relaxed);
-    if v <= 100 { Some(v) } else { None }
+pub fn cached_battery() -> Option<Battery> {
+    let percent = BATTERY_PCT.load(Ordering::Relaxed);
+    (percent <= 100).then(|| Battery { percent, charging: CHARGING.load(Ordering::Relaxed) })
 }
 
 /// Whether the battery has more than `percent`, or is being charged.
 pub fn battery_lasts(percent: u8) -> bool {
-    CHARGING.load(Ordering::Relaxed) || cached_battery_pct().is_none_or(|pct| pct > percent)
+    cached_battery().is_none_or(|battery| battery.charging || battery.percent > percent)
 }
 
 /// Whether the on/off key turned the lights off, and nobody looks at the screen.

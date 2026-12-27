@@ -9,7 +9,6 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write;
 use core::ops::Range;
 
 use pico_term_vt::{Rgb, Terminal, VtError, memory_stats};
@@ -38,7 +37,7 @@ use crate::scrollback::{LineView, Scroll, Scrollback, position_label};
 use crate::snapshot_stream::{SnapshotAssembler, SnapshotError, SnapshotEvent};
 use crate::tailscale::{TailscaleAction, TailscalePage, TailscaleRequest, TailscaleView};
 use crate::text;
-use crate::ui::{Bar, Hint, Logo, Row, Tone, View, battery_icon, view_rows, wifi_icon};
+use crate::ui::{Bar, Battery, Hint, Logo, Row, Tone, View, view_rows, wifi_icon};
 
 /// Result of a non-blocking (or short-timeout) poll on `/api/data`.
 pub enum DataPoll {
@@ -87,8 +86,8 @@ pub trait PlatformHal {
     /// not wait for anything else.
     async fn idle(&mut self) {}
 
-    /// Optional hardware battery percentage (RP2350 I2C returns `Some(pct)`).
-    async fn battery_pct(&mut self) -> Option<u8> {
+    /// The battery, if there is one that can be read.
+    async fn battery(&mut self) -> Option<Battery> {
         None
     }
 
@@ -276,7 +275,6 @@ const PREVIEW_ECHO_US: u64 = 50_000;
 /// not more often than that.
 const REFRESH_IDLE_US: u64 = 400_000;
 const REFRESH_PAUSE_US: u64 = 1_500_000;
-const LOW_BATTERY: u8 = 10;
 
 enum Page {
     Language(LanguagePage),
@@ -520,22 +518,23 @@ impl<'a> Picker<'a> {
         (Cow::Borrowed(""), Tone::Dim)
     }
 
-    fn view(&self, status: String, status_tone: Tone, hints: &'a [Hint<'a>]) -> View<'a> {
+    fn view(&self, status: String, battery: Option<Battery>, hints: &'a [Hint<'a>]) -> View<'a> {
         let tree = self.tree;
         let (title, (rows, selected)) = if let Some(agents) = self.agents {
             (text::AGENTS.into(), agents.rows(tree))
         } else if tree.rows.is_empty() {
             let nothing = Row::new(text::NO_PANE_FOUND).tone(Tone::Dim);
-            (Cow::Borrowed("PICO TERM"), (alloc::vec![nothing], None))
+            (text::PANES.into(), (alloc::vec![nothing], None))
         } else {
             let rows = tree.rows.iter().map(|row| self.row(row)).collect();
-            (Cow::Borrowed("PICO TERM"), (rows, Some(tree.selected)))
+            (text::PANES.into(), (rows, Some(tree.selected)))
         };
         let (info, info_tone) = self.info();
         View {
             title,
             status: Cow::Owned(status),
-            status_tone,
+            status_tone: Tone::Dim,
+            battery,
             rows,
             selected,
             info,
@@ -581,7 +580,7 @@ pub struct PicoTermApp<D: DictSource> {
     /// New output is not drawn before this time ([`PlatformHal::now_us`]).
     next_live_draw_us: u64,
     ime_bar_dirty: bool,
-    last_battery: Option<u8>,
+    last_battery: Option<Battery>,
     /// For the strength of the signal.
     wifi_icon: Option<char>,
     caps_lock: bool,
@@ -1180,17 +1179,10 @@ impl<D: DictSource> PicoTermApp<D> {
     }
 
     fn draw_picker<H: PlatformHal>(&mut self, hal: &mut H, joined: Option<String>) {
-        let mut status = match (joined, self.wifi_icon) {
+        let status = match (joined, self.wifi_icon) {
             (Some(joined), Some(icon)) => format!("{icon}  {joined}"),
             (joined, _) => joined.unwrap_or_default(),
         };
-        let mut status_tone = Tone::Dim;
-        if let Some(battery) = self.last_battery {
-            let _ = write!(status, "  {}  {battery}%", battery_icon(battery));
-            if battery <= LOW_BATTERY {
-                status_tone = Tone::Warn;
-            }
-        }
         self.agents.settle(&self.tree.ordered_panes);
         let picker = Picker {
             tree: &self.tree,
@@ -1201,7 +1193,7 @@ impl<D: DictSource> PicoTermApp<D> {
             toast: self.toast.as_ref(),
         };
         let hints = picker.hints();
-        let view = picker.view(status, status_tone, &hints);
+        let view = picker.view(status, self.last_battery, &hints);
         let mut top = if self.shows_agents { self.agents.top } else { self.tree.top };
         self.renderer.draw_view(hal.display_mut(), &view, &mut top);
         drop(view);
@@ -1236,10 +1228,9 @@ impl<D: DictSource> PicoTermApp<D> {
         }
         // The list of panes has the network and the percentage, too.
         let icon = |icon: Option<char>| icon.map_or_else(String::new, |icon| format!("{icon} "));
-        let (wifi, battery) = (icon(self.wifi_icon), icon(self.last_battery.map(battery_icon)));
-        let is_low = self.last_battery.is_some_and(|b| b <= LOW_BATTERY);
-        let tone = if is_low { Tone::Warn } else { Tone::Dim };
-        let (wifi, battery) = ((None, wifi.as_str(), tone), (None, battery.as_str(), tone));
+        let (wifi, battery) = (icon(self.wifi_icon), icon(self.last_battery.map(Battery::icon)));
+        let battery_tone = self.last_battery.map_or(Tone::Dim, Battery::tone);
+        let (wifi, battery) = ((None, wifi.as_str(), Tone::Dim), (None, battery.as_str(), battery_tone));
         let caps_lock = (None, if self.caps_lock { "⇪" } else { "" }, Tone::Dim);
         let input = (None, self.ime.method().map_or("", InputMethod::mark), Tone::Dim);
         let own_chip = self.pane_chip(&pane.server_id, &pane.block_id);
@@ -1355,14 +1346,14 @@ impl<D: DictSource> PicoTermApp<D> {
             }
         }
         self.standby = standby;
-        let battery = hal.battery_pct().await;
+        let battery = hal.battery().await;
         if battery != self.last_battery {
-            let was_fine = self.last_battery.is_none_or(|b| b > LOW_BATTERY);
+            let was_fine = self.last_battery.is_none_or(|b| !b.is_low());
             self.last_battery = battery;
             self.need_full_redraw |= matches!(self.mode, AppMode::Picker);
             self.ime_bar_dirty = true;
-            if let Some(battery) = battery.filter(|&b| b <= LOW_BATTERY && was_fine) {
-                self.say(hal, text::battery_low(battery), Tone::Warn);
+            if let Some(battery) = battery.filter(|b| b.is_low() && was_fine) {
+                self.say(hal, text::battery_low(battery.percent), Tone::Warn);
                 if self.sound {
                     hal.beep();
                 }
@@ -2514,6 +2505,7 @@ pub mod tests {
     use crate::selftest::{Board, BoardPsram};
     use alloc::string::ToString;
     use alloc::collections::VecDeque;
+    use core::fmt::Write;
     use pico_term_vt::{Test, test_list};
 
     // The tests use this font if they do not say otherwise.

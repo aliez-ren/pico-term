@@ -71,6 +71,7 @@ use pico_term_core::tailscale::{TailscaleRequest, TailscaleView};
 use pico_term_core::update::{Firmware, SECTOR, Sector};
 use pico_term_core::i18n::Text;
 use pico_term_core::text;
+use pico_term_core::ui::Battery;
 
 use crate::display::PicoCalcDisplay;
 use crate::keyboard::PicoCalcKeyboard;
@@ -636,8 +637,8 @@ impl PlatformHal for MultiServerHal<'_> {
         Timer::after(pause(Duration::from_millis(10))).await;
     }
 
-    async fn battery_pct(&mut self) -> Option<u8> {
-        keyboard::cached_battery_pct()
+    async fn battery(&mut self) -> Option<Battery> {
+        keyboard::cached_battery()
     }
 
     async fn wifi_rssi(&mut self) -> Option<i16> {

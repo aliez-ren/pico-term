@@ -18,7 +18,7 @@ use crate::ime::ImeBarView;
 use crate::prediction::Prediction;
 use crate::splash;
 use crate::tailscale::Qr;
-use crate::ui::{Bar, Field, Hint, Logo, Row, Tone, View, fit, scroll_to, view_rows};
+use crate::ui::{Bar, Battery, Field, Hint, Logo, Row, Tone, View, fit, scroll_to, view_rows};
 
 pub const SCREEN_W: usize = 320;
 pub const SCREEN_H: usize = 320;
@@ -46,7 +46,6 @@ struct UiPalette {
     pane_fg: u16,
     good_fg: u16,
     dim_fg: u16,
-    divider: u16,
     ime_pre_fg: u16,
     ime_sep_fg: u16,
     ime_num_fg: u16,
@@ -78,7 +77,6 @@ impl UiPalette {
                 pane_fg: c(232, 238, 248),
                 good_fg: c(95, 230, 155),
                 dim_fg: c(132, 146, 172),
-                divider: c(42, 52, 72),
                 ime_pre_fg: c(120, 225, 255),
                 ime_sep_fg: c(95, 112, 140),
                 ime_num_fg: c(140, 205, 255),
@@ -105,7 +103,6 @@ impl UiPalette {
                 pane_fg: c(24, 32, 46),
                 good_fg: c(15, 126, 72),
                 dim_fg: c(100, 114, 136),
-                divider: c(203, 213, 225),
                 ime_pre_fg: c(18, 86, 178),
                 ime_sep_fg: c(148, 163, 184),
                 ime_num_fg: c(29, 78, 216),
@@ -1174,8 +1171,8 @@ impl StripRenderer {
         self.draw_text(&fit(text, end.saturating_sub(col), self.font), col, end, fg, bg)
     }
 
-    /// Draws a list with its header, explanation and keys. `top` is its first visible row, which
-    /// follows the selected one.
+    /// Draws a list with the lines above and below it. `top` is its first visible row, which follows
+    /// the selected one.
     pub fn draw_view<D: DisplaySink>(&mut self, sink: &mut D, view: &View<'_>, top: &mut usize) {
         let visible = view_rows(self.font);
         let total = view.rows.len();
@@ -1183,7 +1180,7 @@ impl StripRenderer {
             Some(selected) => scroll_to(top, selected, visible, total),
             None => *top = (*top).min(total.saturating_sub(visible)),
         }
-        self.draw_header(sink, &view.title, &view.status, view.status_tone);
+        self.draw_header(sink, &view.title, view.hints);
 
         let p = self.palette();
         let labels = view.rows.iter().filter(|row| row.field.is_some());
@@ -1209,23 +1206,66 @@ impl StripRenderer {
             self.push_row(sink, 1 + at);
         }
 
-        self.fill_strip(p.bg);
-        let info_fg = Self::tone(&p, view.info_tone);
-        self.draw_fitted(&view.info, 1, self.cols() - 1, info_fg, p.bg);
-        // Above the text, whose line has a free pixel there.
-        self.buf[..SCREEN_W].fill(p.divider);
-        self.push_row(sink, self.font.screen_rows() - 2);
-        self.draw_hints(sink, view.hints);
+        let info = (&*view.info, view.info_tone);
+        self.draw_footer(sink, info, (&view.status, view.status_tone), view.battery);
     }
 
-    fn draw_header<D: DisplaySink>(&mut self, sink: &mut D, title: &str, status: &str, tone: Tone) {
+    /// Draws the title and the keys after it in the first line, as many as fit.
+    fn draw_header<D: DisplaySink>(&mut self, sink: &mut D, title: &str, hints: &[Hint<'_>]) {
         let p = self.palette();
         let end = self.cols() - 1;
         self.fill_strip(p.hdr_bg);
-        let title_end = self.draw_text(title, 1, end, p.hdr_fg, p.hdr_bg);
-        let status = fit(status, end.saturating_sub(title_end + 2), self.font);
-        self.draw_right(&status, end, Self::tone(&p, tone), p.hdr_bg);
+        let mut col = self.draw_text(title, 1, end, p.hdr_fg, p.hdr_bg) + 2;
+        for (key, does) in hints {
+            let does = does.get();
+            let cells = self.font.text_cells(key) + 1 + self.font.text_cells(does);
+            if col + cells > end {
+                continue;
+            }
+            col = self.draw_text(key, col, end, p.bar_accent, p.hdr_bg) + 1;
+            col = self.draw_text(does, col, end, p.bar_fg, p.hdr_bg) + 2;
+        }
         self.push_row(sink, 0);
+    }
+
+    /// Draws the information in the last line, then the status and the battery at the right. What
+    /// leaves no room for the whole information is left out: first the status, then the battery.
+    fn draw_footer<D: DisplaySink>(
+        &mut self,
+        sink: &mut D,
+        (info, info_tone): (&str, Tone),
+        (status, status_tone): (&str, Tone),
+        battery: Option<Battery>,
+    ) {
+        let p = self.palette();
+        let font = self.font;
+        let mut end = self.cols() - 1;
+        self.fill_strip(p.bar_bg);
+
+        let mut col = 1;
+        if !info.is_empty() {
+            col = self.draw_fitted(info, col, end, Self::tone(&p, info_tone), p.bar_bg) + 2;
+        }
+        if let Some(battery) = battery {
+            let percent = alloc::format!("{}%", battery.percent);
+            let start = end.saturating_sub(font.text_cells(&percent) + 3);
+            if start >= col {
+                let tone = if battery.is_low() { Tone::Warn } else { Tone::Dim };
+                self.draw_right(&percent, end, Self::tone(&p, tone), p.bar_bg);
+                let mut icon = [0; 5];
+                let len = battery.icon().encode_utf8(&mut icon).len();
+                // The icon takes the blank.
+                icon[len] = b' ';
+                let icon = core::str::from_utf8(&icon[..=len]).unwrap_or_default();
+                self.draw_text(icon, start, end, Self::tone(&p, battery.tone()), p.bar_bg);
+                end = start.saturating_sub(2);
+            }
+        }
+        let room = end.saturating_sub(col);
+        if info.is_empty() || font.text_cells(status) <= room {
+            self.draw_right(&fit(status, room, font), end, Self::tone(&p, status_tone), p.bar_bg);
+        }
+        self.push_row(sink, font.screen_rows() - 1);
     }
 
     /// Draws the logo in two cells.
@@ -1361,23 +1401,6 @@ impl StripRenderer {
         }
     }
 
-    /// Draws the keys and what they do in the last line, as many as fit.
-    fn draw_hints<D: DisplaySink>(&mut self, sink: &mut D, hints: &[Hint<'_>]) {
-        let p = self.palette();
-        self.fill_strip(p.bar_bg);
-        let mut col = 1;
-        for (key, does) in hints {
-            let does = does.get();
-            let cells = self.font.text_cells(key) + 1 + self.font.text_cells(does);
-            if col + cells > self.cols() - 1 {
-                continue;
-            }
-            col = self.draw_text(key, col, self.cols(), p.bar_accent, p.bar_bg) + 1;
-            col = self.draw_text(does, col, self.cols(), p.bar_fg, p.bar_bg) + 2;
-        }
-        self.push_row(sink, self.font.screen_rows() - 1);
-    }
-
     /// Draws the status bar of a terminal in the last line.
     pub fn draw_bar<D: DisplaySink>(&mut self, sink: &mut D, bar: &Bar<'_>) {
         let p = self.palette();
@@ -1420,15 +1443,15 @@ impl StripRenderer {
     pub fn draw_qr<D: DisplaySink>(
         &mut self,
         sink: &mut D,
-        (title, status): (&str, &str),
+        (title, info): (&str, &str),
         (qr, url): (&Qr, &str),
         hints: &[Hint<'_>],
     ) {
         let p = self.palette();
         let line_h = self.font.line_h();
-        // Below it are two lines for the link, and the keys.
+        // Below it are two lines for the link, and what to do.
         let lines = self.font.screen_rows() - 4;
-        self.draw_header(sink, title, status, Tone::Warn);
+        self.draw_header(sink, title, hints);
 
         // Phones want four light modules on each side.
         let modules = qr.size + 8;
@@ -1464,7 +1487,7 @@ impl StripRenderer {
             self.draw_text(text, col, self.cols(), p.dim_fg, p.bg);
             self.push_row(sink, row);
         }
-        self.draw_hints(sink, hints);
+        self.draw_footer(sink, (info, Tone::Warn), ("", Tone::Dim), None);
     }
 }
 
@@ -1472,6 +1495,7 @@ impl StripRenderer {
 #[cfg(feature = "selftest")]
 pub mod tests {
     use super::*;
+    use crate::i18n::Text;
     use crate::ui::BarItem;
     use alloc::vec::Vec;
     use pico_term_vt::Terminal;
@@ -1490,6 +1514,8 @@ pub mod tests {
         theme_mode_switches_picker_and_status_bar_palette,
         message_breaks_at_newlines_and_the_edge,
         views_keep_to_the_grid,
+        headers_have_the_title_and_the_keys,
+        footers_make_room_for_information,
         qr_code_is_on_the_grid,
         bars_show_who_waits,
         fields_scroll_to_the_cursor,
@@ -1804,6 +1830,7 @@ pub mod tests {
             title: "T".into(),
             status: "".into(),
             status_tone: Tone::Dim,
+            battery: None,
             rows,
             selected,
             info: "".into(),
@@ -1905,6 +1932,74 @@ pub mod tests {
             let rows = (0..200).map(|i| Row::new(alloc::format!("{i}"))).collect();
             draw(font, &view(rows, Some(150)), &mut top);
             assert_eq!(top, 152 - view_rows(font));
+        }
+    }
+
+    fn headers_have_the_title_and_the_keys() {
+        for font in FontSize::ALL {
+            let palette = renderer(font).palette();
+            let cols = usize::from(font.cols());
+            let end = cols - 1;
+            let long = "K".repeat(cols);
+            // Those that do not fit are left out.
+            let hints: &[Hint<'_>] = &[("A", Text::name("b")), (&long, Text::name("c")), ("D", Text::name("e"))];
+            let screen = draw(font, &View { hints, ..view(Vec::new(), None) }, &mut 0);
+            let cells = |color: u16| {
+                (0..end).filter(|&cell| screen.cell(font, 0, cell).contains(&color)).collect::<Vec<_>>()
+            };
+            assert_eq!(cells(palette.hdr_fg), [1]);
+            assert_eq!(cells(palette.bar_accent), [4, 9]);
+            assert_eq!(cells(palette.bar_fg), [6, 11]);
+        }
+    }
+
+    fn footers_make_room_for_information() {
+        for font in FontSize::ALL {
+            let palette = renderer(font).palette();
+            let cols = usize::from(font.cols());
+            let footer = |info: &str, charging: bool| {
+                let view = View {
+                    status: "net".into(),
+                    status_tone: Tone::Session,
+                    battery: Some(Battery { percent: 50, charging }),
+                    info: info.into(),
+                    info_tone: Tone::Warn,
+                    ..view(Vec::new(), None)
+                };
+                let mut line = LastLine(Vec::new());
+                renderer(font).draw_view(&mut line, &view, &mut 0);
+                Screen(line.0)
+            };
+            // Which cells of the line have this color.
+            let cells = |screen: &Screen, color: u16| {
+                (0..cols).filter(|&cell| screen.cell(font, 0, cell).contains(&color)).collect::<Vec<_>>()
+            };
+            let end = cols - 1;
+
+            // Only the icon tells that the battery is charged.
+            let icon = [end - 6, end - 5];
+            let percent = [end - 3, end - 2, end - 1];
+            let charging = footer("", true);
+            assert_eq!(cells(&charging, palette.good_fg), icon);
+            assert_eq!(cells(&charging, palette.dim_fg), percent);
+            assert_eq!(cells(&charging, palette.sess_fg), [end - 11, end - 10, end - 9]);
+            let idle = footer("", false);
+            assert_eq!(cells(&idle, palette.good_fg), [] as [usize; 0]);
+            assert_eq!(cells(&idle, palette.dim_fg), [&icon[..], &percent[..]].concat());
+
+            // Information, network and battery, with two cells between them.
+            let room = cols - 2;
+            for (len, network, battery) in [
+                (room - 2 - 3 - 2 - 6, true, true),
+                (room - 2 - 3 - 2 - 6 + 1, false, true),
+                (room - 2 - 6, false, true),
+                (room, false, false),
+            ] {
+                let screen = footer(&"x".repeat(len), true);
+                assert_eq!(cells(&screen, palette.warn_fg), (1..=len).collect::<Vec<_>>());
+                assert_eq!(cells(&screen, palette.sess_fg).is_empty(), !network);
+                assert_eq!(cells(&screen, palette.good_fg).is_empty(), !battery);
+            }
         }
     }
 

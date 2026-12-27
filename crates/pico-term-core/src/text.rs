@@ -50,9 +50,7 @@ texts! {
     TAB: "tab", "标签页", "分頁", "タブ";
     PANE: "pane", "窗格", "窗格", "ペイン";
     NEW_SERVER: "New server", "新建服务器", "新增伺服器", "新しいサーバー";
-    NEW_SESSION: "New session", "新建会话", "新增工作階段", "新しいセッション";
-    NEW_TAB: "New tab", "新建标签页", "新增分頁", "新しいタブ";
-    NEW_PANE: "New pane", "新建窗格", "新增窗格", "新しいペイン";
+    NEW: "New", "新建", "新增", "新規";
 
     // What keys do.
     BACK: "Back", "返回", "返回", "戻る";
@@ -110,10 +108,6 @@ texts! {
     WHAT_KEYS_DO: "what they all do", "所有按键的作用", "所有按鍵的作用", "すべてのキーの説明";
     UPDATE: "Update", "更新", "更新", "アップデート";
     UPDATE_FROM: "from a server, over Wi-Fi", "通过 Wi-Fi 从服务器获取", "透過 Wi-Fi 從伺服器取得", "Wi-Fi でサーバーから取得";
-    THEME_INFO: "Also switches the panes and the Rex apps on your servers", "也会切换服务器上的窗格和 Rex 应用", "也會切換伺服器上的窗格和 Rex 應用程式", "サーバー上のペインと Rex アプリも切り替えます";
-    TEXT_SIZE_INFO: "How much fits in a pane", "决定一个窗格能显示多少内容", "決定一個窗格能顯示多少內容", "ペインに表示できる量が変わります";
-    INPUTS_INFO: "In a pane, Ctrl+Space goes through those that are on", "在窗格中按 Ctrl+Space，在开启的输入法之间轮换", "在窗格中按 Ctrl+Space，在開啟的輸入法之間輪換", "ペインでは Ctrl+Space でオンの入力方式を順に切り替え";
-    SOUND_INFO: "For bells and notifications", "用于响铃和通知", "用於響鈴和通知", "ベルと通知の音です";
     VERSION: "Version", "版本", "版本", "バージョン";
     ADDRESS: "Address", "地址", "位址", "アドレス";
     SD_CARD: "SD card", "SD 卡", "SD 卡", "SD カード";
@@ -163,6 +157,7 @@ texts! {
     SSH_NEEDS_USER: "SSH needs a user", "SSH 需要用户名", "SSH 需要使用者名稱", "SSH にはユーザー名が必要です";
 
     // List of panes.
+    PANES: "Panes", "窗格", "窗格", "ペイン";
     AGENTS: "Agents", "Agent", "Agent", "エージェント";
     AGENTS_WAITING: "Waiting for you", "等您处理", "等您處理", "対応待ち";
     AGENTS_WORKING: "Working", "工作中", "工作中", "作業中";

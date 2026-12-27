@@ -1,5 +1,6 @@
-//! What all screens but the terminal are made of: a header, a list of rows, a line that explains the
-//! selected one, and the keys at the bottom. Everything keeps to the cells of the font.
+//! What all screens but the terminal are made of: the title and the keys in the first line, a list
+//! of rows, and what there is to say in the last line, like the status bar of the terminal.
+//! Everything keeps to the cells of the font.
 
 use alloc::borrow::Cow;
 use alloc::string::String;
@@ -136,14 +137,17 @@ pub type Hint<'a> = (&'a str, Text);
 
 pub struct View<'a> {
     pub title: Cow<'a, str>,
-    /// At the right of the header.
+    /// At the right of the last line.
     pub status: Cow<'a, str>,
     pub status_tone: Tone,
+    /// After the status.
+    pub battery: Option<Battery>,
     pub rows: Vec<Row<'a>>,
     pub selected: Option<usize>,
+    /// At the left of the last line, where it is more important than all else.
     pub info: Cow<'a, str>,
     pub info_tone: Tone,
-    /// The most important ones first: those that do not fit are left out.
+    /// After the title. The most important ones first: those that do not fit are left out.
     pub hints: &'a [Hint<'a>],
 }
 
@@ -178,22 +182,48 @@ pub const fn wifi_icon(rssi: i16) -> char {
     ['\u{F091F}', '\u{F0922}', '\u{F0925}', '\u{F0928}'][signal_level(rssi) - 1]
 }
 
-/// The icon for what is left in the battery. It needs a blank after it, which it takes.
-#[must_use]
-pub const fn battery_icon(percent: u8) -> char {
-    match percent {
-        ..=10 => '\u{F244}',
-        11..=37 => '\u{F243}',
-        38..=62 => '\u{F242}',
-        63..=87 => '\u{F241}',
-        88.. => '\u{F240}',
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Battery {
+    pub percent: u8,
+    pub charging: bool,
+}
+
+impl Battery {
+    /// Whether it has to be plugged in soon.
+    #[must_use]
+    pub const fn is_low(self) -> bool {
+        self.percent <= 10 && !self.charging
+    }
+
+    /// The icon for what is left. It needs a blank after it, which it takes.
+    #[must_use]
+    pub const fn icon(self) -> char {
+        match self.percent {
+            ..=10 => '\u{F244}',
+            11..=37 => '\u{F243}',
+            38..=62 => '\u{F242}',
+            63..=87 => '\u{F241}',
+            88.. => '\u{F240}',
+        }
+    }
+
+    /// Of the icon.
+    #[must_use]
+    pub const fn tone(self) -> Tone {
+        if self.charging {
+            Tone::Good
+        } else if self.is_low() {
+            Tone::Warn
+        } else {
+            Tone::Dim
+        }
     }
 }
 
-/// Rows of a [`View`]: all but the header, the explanation and the keys.
+/// Rows of a [`View`]: all but the first line and the last.
 #[must_use]
 pub const fn view_rows(font: FontSize) -> usize {
-    font.screen_rows() - 3
+    font.screen_rows() - 2
 }
 
 /// The row below `at`, or the one above it. The first one comes after the last.

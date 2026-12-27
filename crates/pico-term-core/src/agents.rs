@@ -11,17 +11,20 @@ use crate::protocol::{PaneEntry, ProgramStatus, TreePickerState};
 use crate::text;
 use crate::ui::{Logo, Row, Tone, row_after};
 
-/// The logo of what runs in a pane, on the color of what that is doing.
-pub(crate) fn pane_logo(pane: &PaneEntry) -> Logo {
-    let status = match status_of(pane) {
-        ProgramStatus::Working => Some(Tone::Good),
-        ProgramStatus::Blocked => Some(Tone::Warn),
-        ProgramStatus::Error => Some(Tone::Bad),
-        ProgramStatus::Done => Some(Tone::Session),
-        ProgramStatus::Idle => Some(Tone::Dim),
-        ProgramStatus::Silent => None,
-    };
-    Logo { agent: pane.agent, status }
+/// The color of a pane's title: what the program in it is doing.
+pub(crate) fn pane_tone(pane: &PaneEntry) -> Tone {
+    status_tone(status_of(pane))
+}
+
+const fn status_tone(status: ProgramStatus) -> Tone {
+    match status {
+        ProgramStatus::Working => Tone::Good,
+        ProgramStatus::Blocked => Tone::Warn,
+        ProgramStatus::Error => Tone::Bad,
+        ProgramStatus::Done => Tone::Session,
+        ProgramStatus::Idle => Tone::Text,
+        ProgramStatus::Silent => Tone::Dim,
+    }
 }
 
 fn status_of(pane: &PaneEntry) -> ProgramStatus {
@@ -136,7 +139,7 @@ impl AgentList {
             if count == 0 {
                 continue;
             }
-            rows.push(Row::heading(name).badge(format!("{count}"), Tone::Dim));
+            rows.push(Row::new(name).tone(status_tone(group)).badge(format!("{count}"), Tone::Dim));
             for pane in in_group(panes, group) {
                 if selected.is_some_and(|selected| core::ptr::eq(selected, pane)) {
                     selected_row = Some(rows.len());
@@ -145,8 +148,8 @@ impl AgentList {
                 let key = key.map_or_else(String::new, |key| format!("F{key}"));
                 let (name, folder) = pane.name_and_folder();
                 rows.push(Row {
-                    logo: Some(pane_logo(pane)),
-                    ..Row::new(name).detail(folder).badge(key, Tone::Good)
+                    logo: Some(Logo(pane.agent)),
+                    ..Row::new(name).tone(pane_tone(pane)).detail(folder).badge(key, Tone::Good)
                 });
                 // In line with the title, which comes after the logo.
                 let place = format!("   {}", place(tree, pane));

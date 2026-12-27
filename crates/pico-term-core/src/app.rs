@@ -22,7 +22,7 @@ use crate::herdr::FirstPaint;
 use crate::i18n::{self, Language, Text};
 use crate::ime::{DictSource, ImeAction, PinyinIme};
 use crate::key::Key;
-use crate::agents::{AgentList, pane_logo};
+use crate::agents::{AgentList, pane_tone};
 use crate::pages::{
     FormAction, HelpPage, LanguageAction, LanguagePage, ServerForm, ServersAction, ServersPage,
     SettingsAction, SettingsPage, UpdateAction, UpdatePage, WifiAction, WifiPage, server_look,
@@ -38,7 +38,7 @@ use crate::scrollback::{LineView, Scroll, Scrollback, position_label};
 use crate::snapshot_stream::{SnapshotAssembler, SnapshotError, SnapshotEvent};
 use crate::tailscale::{TailscaleAction, TailscalePage, TailscaleRequest, TailscaleView};
 use crate::text;
-use crate::ui::{Bar, Hint, Row, Tone, View, battery_icon, view_rows, wifi_icon};
+use crate::ui::{Bar, Hint, Logo, Row, Tone, View, battery_icon, view_rows, wifi_icon};
 
 /// Result of a non-blocking (or short-timeout) poll on `/api/data`.
 pub enum DataPoll {
@@ -433,15 +433,15 @@ impl<'a> Picker<'a> {
                 let is_known = self.known.contains(&row.server_id);
                 let badge = if is_connected && !is_known { text::LOADING.get() } else { &row.badge };
                 out.icon(icon, tone)
-                    .tone(if is_connected { Tone::Title } else { Tone::Dim })
+                    .tone(Tone::Group)
                     .badge(badge, if is_connected { Tone::Dim } else { tone })
             }
             PickerRowKind::Session | PickerRowKind::Tab => {
-                out.tone(Tone::Session).badge(row.badge.as_str(), Tone::Dim)
+                out.tone(Tone::Group).badge(row.badge.as_str(), Tone::Dim)
             }
             PickerRowKind::Pane(pane) => {
-                out.logo = Some(pane_logo(pane));
-                out.badge(row.badge.as_str(), Tone::Good)
+                out.logo = Some(Logo(pane.agent));
+                out.tone(pane_tone(pane)).badge(row.badge.as_str(), Tone::Good)
             }
             PickerRowKind::Add(_) => out.icon('＋', Tone::Good).tone(Tone::Good),
             PickerRowKind::Block => out.tone(Tone::Dim).badge(row.badge.as_str(), Tone::Dim),
@@ -1255,7 +1255,7 @@ impl<D: DictSource> PicoTermApp<D> {
         // Another pane waits for the user.
         let waiting = self.tree.next_waiting(Some(pane));
         let key = waiting.map_or_else(String::new, |pane| self.pane_chip(&pane.server_id, &pane.block_id));
-        let waiting = (waiting.map(pane_logo), key.as_str(), Tone::Warn);
+        let waiting = (waiting.map(|pane| Logo(pane.agent)), key.as_str(), Tone::Warn);
         let bar = Bar {
             chip: &own_chip,
             chip_tone: Tone::Session,
@@ -3831,13 +3831,12 @@ pub mod tests {
         assert_eq!((app.tree.rows.len(), app.tree.rows[0].badge.as_str()), (2, "No sessions"));
     }
 
-    /// Whether there is an agent, and the color behind its logo.
-    type Look = (bool, Option<Tone>);
-    const SHELL: Look = (false, None);
+    /// Whether there is an agent, and the color of the title.
+    type Look = (bool, Tone);
+    const SHELL: Look = (false, Tone::Dim);
 
     fn look(pane: &PaneEntry) -> Look {
-        let logo = pane_logo(pane);
-        (logo.agent.is_some(), logo.status)
+        (pane.agent.is_some(), pane_tone(pane))
     }
 
     fn looks(app: &TestApp) -> Vec<Look> {
@@ -3845,9 +3844,9 @@ pub mod tests {
     }
 
     fn panes_show_what_programs_do(board: &Board) {
-        const WORKING: Look = (true, Some(Tone::Good));
-        const WAITING: Look = (true, Some(Tone::Warn));
-        const RESTING: Look = (true, Some(Tone::Dim));
+        const WORKING: Look = (true, Tone::Good);
+        const WAITING: Look = (true, Tone::Warn);
+        const RESTING: Look = (true, Tone::Text);
         let mut hal = test_hal(blob(board, [""]));
         hal.saved.servers.push(RexServerProfile::default());
         hal.rex.tabs = ["one", "two", "three"].map(String::from).into();
@@ -3879,7 +3878,7 @@ pub mod tests {
             change("gone", ProgramStatus::Working),
         ];
         press(&mut app, &mut hal, []);
-        let want = [(true, Some(Tone::Bad)), (true, Some(Tone::Session)), (false, Some(Tone::Good))];
+        let want = [(true, Tone::Bad), (true, Tone::Session), (false, Tone::Good)];
         assert_eq!(looks(&app), want);
         let in_rows = app.tree.rows.iter().filter_map(|row| match &row.kind {
             PickerRowKind::Pane(pane) => Some(look(pane)),
@@ -3914,7 +3913,7 @@ pub mod tests {
         }
         hal.statuses = alloc::vec![change("one", ProgramStatus::Silent)];
         press(&mut app, &mut hal, [Key::F(1)]);
-        assert_eq!(looks(&app)[0], (true, None));
+        assert_eq!(looks(&app)[0], (true, Tone::Dim));
         open_from_list(&mut app, &mut hal, "two");
         for block in ["four", "two"] {
             press(&mut app, &mut hal, [Key::F(5)]);
@@ -3922,15 +3921,15 @@ pub mod tests {
         }
     }
 
-    /// The color behind the logo if there is one, label and badge.
-    type AgentRow = (Option<Option<Tone>>, String, String);
+    /// The color, label and badge.
+    type AgentRow = (Tone, String, String);
 
     /// The rows without the second lines, and which one is selected.
     fn agent_rows(app: &TestApp) -> (Vec<AgentRow>, Option<usize>) {
         let (rows, selected) = app.agents.rows(&app.tree);
         let selected = selected.map(|at| rows[..at].iter().filter(|row| !row.continues).count());
         let rows = rows.iter().filter(|row| !row.continues);
-        let row = |row: &Row<'_>| (row.logo.map(|logo| logo.status), row.label.to_string(), row.badge.to_string());
+        let row = |row: &Row<'_>| (row.tone, row.label.to_string(), row.badge.to_string());
         (rows.map(row).collect(), selected)
     }
 
@@ -3948,7 +3947,7 @@ pub mod tests {
         app.init(&mut hal);
         settle(&mut app, &mut hal);
         press(&mut app, &mut hal, [Key::F(2), Key::Down, Key::Enter, Key::Char('x'), Key::F(6)]);
-        assert_eq!(agent_rows(&app), (alloc::vec![(None, "No agent is running".into(), String::new())], None));
+        assert_eq!(agent_rows(&app), (alloc::vec![(Tone::Dim, "No agent is running".into(), String::new())], None));
         assert_eq!(app.toast.as_ref().unwrap().0, text::SELECT_TO_TAG.get());
 
         let change = |block: &str, status| StatusChange {
@@ -3964,14 +3963,13 @@ pub mod tests {
         ];
         press(&mut app, &mut hal, [Key::Char('r')]);
         settle(&mut app, &mut hal);
-        let row = |logo, label: &str, badge: &str| (logo, label.into(), badge.into());
-        let (waiting, working) = (Some(Some(Tone::Warn)), Some(Some(Tone::Good)));
+        let row = |tone, label: &str, badge: &str| (tone, label.into(), badge.into());
         let want = alloc::vec![
-            row(None, "Waiting for you", "1"),
-            row(waiting, "two", ""),
-            row(None, "Working", "2"),
-            row(working, "one", ""),
-            row(working, "four", ""),
+            row(Tone::Warn, "Waiting for you", "1"),
+            row(Tone::Warn, "two", ""),
+            row(Tone::Good, "Working", "2"),
+            row(Tone::Good, "one", ""),
+            row(Tone::Good, "four", ""),
         ];
         assert_eq!(agent_rows(&app), (want, Some(1)));
         let (rows, _) = app.agents.rows(&app.tree);
@@ -3982,12 +3980,12 @@ pub mod tests {
         hal.statuses = alloc::vec![change("one", ProgramStatus::Idle), change("two", ProgramStatus::Silent)];
         press(&mut app, &mut hal, []);
         let want = alloc::vec![
-            row(None, "Working", "1"),
-            row(working, "four", ""),
-            row(None, "Idle", "1"),
-            row(Some(Some(Tone::Dim)), "one", "F8"),
-            row(None, "Unknown", "1"),
-            row(Some(None), "two", ""),
+            row(Tone::Good, "Working", "1"),
+            row(Tone::Good, "four", ""),
+            row(Tone::Text, "Idle", "1"),
+            row(Tone::Text, "one", "F8"),
+            row(Tone::Dim, "Unknown", "1"),
+            row(Tone::Dim, "two", ""),
         ];
         assert_eq!(agent_rows(&app), (want, Some(3)));
         assert_eq!(app.tree.pane_for_hotkey(8).unwrap().block_id, "one");
@@ -4083,7 +4081,7 @@ pub mod tests {
         );
         let agents = app.tree.ordered_panes.iter().map(|pane| pane.agent);
         assert!(agents.eq([None, None, None, None, Some(Agent::Claude), None]));
-        assert_eq!(looks(&app)[3..5], [SHELL, (true, Some(Tone::Warn))]);
+        assert_eq!(looks(&app)[3..5], [SHELL, (true, Tone::Warn)]);
         press(&mut app, &mut hal, "/rohan".chars().map(Key::Char));
         assert_eq!(app.tree.rows.len(), 2);
         press(&mut app, &mut hal, [Key::Esc]);

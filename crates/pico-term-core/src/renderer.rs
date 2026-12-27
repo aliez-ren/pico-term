@@ -39,6 +39,7 @@ struct UiPalette {
     sel_fg: u16,
     sel_dim_fg: u16,
     tree_fg: u16,
+    group_fg: u16,
     sess_fg: u16,
     pane_fg: u16,
     good_fg: u16,
@@ -70,6 +71,7 @@ impl UiPalette {
                 sel_fg: c(255, 255, 255),
                 sel_dim_fg: c(195, 215, 245),
                 tree_fg: c(84, 100, 126),
+                group_fg: c(180, 190, 208),
                 sess_fg: c(120, 210, 255),
                 pane_fg: c(232, 238, 248),
                 good_fg: c(95, 230, 155),
@@ -96,6 +98,7 @@ impl UiPalette {
                 sel_fg: c(255, 255, 255),
                 sel_dim_fg: c(214, 228, 250),
                 tree_fg: c(148, 163, 184),
+                group_fg: c(62, 74, 96),
                 sess_fg: c(18, 86, 178),
                 pane_fg: c(24, 32, 46),
                 good_fg: c(15, 126, 72),
@@ -1132,6 +1135,7 @@ impl StripRenderer {
             Tone::Text => p.pane_fg,
             Tone::Dim => p.dim_fg,
             Tone::Title => p.hdr_fg,
+            Tone::Group => p.group_fg,
             Tone::Session => p.sess_fg,
             Tone::Good => p.good_fg,
             Tone::Warn => p.warn_fg,
@@ -1212,16 +1216,9 @@ impl StripRenderer {
     }
 
     /// Draws the logo of an agent, or that of a shell, in two cells.
-    fn draw_logo(&mut self, agent: Option<Agent>, x: usize, fg: u16, bg: u16) {
+    fn draw_logo(&mut self, Logo(agent): Logo, x: usize, fg: u16, bg: u16) {
         let logo = agent.map_or_else(|| shell_logo(self.font), |agent| agent.logo(self.font));
         self.draw_bitmap(&logo, x, 2 * self.font.cell_w(), fg, bg, false);
-    }
-
-    /// Draws a logo on the color of a status. That is a pixel wider on both sides, as some logos are
-    /// as wide as the cells.
-    fn draw_logo_on(&mut self, agent: Option<Agent>, x: usize, fg: u16, status: u16) {
-        self.fill_rect_x(x - 1, x + 2 * self.font.cell_w() + 1, status);
-        self.draw_logo(agent, x, fg, status);
     }
 
     fn draw_view_row(&mut self, row: &Row<'_>, selected: bool, field_x: usize) {
@@ -1270,18 +1267,15 @@ impl StripRenderer {
             x += cell_w;
         }
         if let Some(logo) = row.logo {
-            if let Some(status) = logo.status {
-                let fg = if selected { UiPalette::for_theme(ThemeMode::Dark).bg } else { p.bg };
-                self.draw_logo_on(logo.agent, x, fg, vivid(status));
-            } else {
-                let own = logo.agent.and_then(Agent::color).filter(|_| !selected).map(Rgb::to_rgb565);
-                let tone = if logo.agent.is_some() { Tone::Text } else { Tone::Dim };
-                self.draw_logo(logo.agent, x, own.unwrap_or_else(|| color(tone)), bg);
-            }
+            let own = logo.0.and_then(Agent::color).filter(|_| !selected).map(Rgb::to_rgb565);
+            let tone = if logo.0.is_some() { Tone::Text } else { Tone::Dim };
+            self.draw_logo(logo, x, own.unwrap_or_else(|| color(tone)), bg);
             x += 3 * cell_w;
         }
         let label_x = x;
-        x = self.draw_fitted(&row.label, x, limit, color(row.tone), bg);
+        // The title of a pane has the color of its status.
+        let label_fg = if row.logo.is_some() { vivid(row.tone) } else { color(row.tone) };
+        x = self.draw_fitted(&row.label, x, limit, label_fg, bg);
         if let Some(field) = &row.field {
             self.draw_field(field, selected, field_x, limit);
         } else if !row.detail.is_empty() && x + 6 * cell_w <= limit {
@@ -1387,13 +1381,10 @@ impl StripRenderer {
             if logo.is_none() && text.is_empty() || start < x + SCREEN_W / 3 {
                 continue;
             }
-            if let Some(Logo { agent, status }) = *logo {
-                match status {
-                    Some(status) => self.draw_logo_on(agent, start, p.bg, Self::tone(&p, status)),
-                    None => self.draw_logo(agent, start, p.bar_fg, p.bar_bg),
-                }
-            }
             let fg = if *tone == Tone::Text { p.bar_fg } else { Self::tone(&p, *tone) };
+            if let Some(logo) = *logo {
+                self.draw_logo(logo, start, fg, p.bar_bg);
+            }
             self.draw_right(text, limit, fg, p.bar_bg);
             limit = start - 2 * cell_w;
         }
@@ -1763,12 +1754,12 @@ pub mod tests {
         for font in FontSize::ALL {
             let last = SCREEN_W / font.cell_w() - 2;
             let long = "x".repeat(200);
-            let logo = |status| Some(Logo { agent: None, status });
+            let logo = Some(Logo(None));
             let rows = alloc::vec![
                 Row { tree: Some((&[true, false], true)), ..Row::new("x").icon('●', Tone::Good) },
                 Row::new(long.as_str()).badge("F2", Tone::Good),
-                Row { logo: logo(None), ..Row::new("x").detail("y").badge("z", Tone::Dim) },
-                Row { logo: logo(Some(Tone::Good)), ..Row::new("").detail("y") },
+                Row { logo, ..Row::new("x").tone(Tone::Good).detail("y").badge("z", Tone::Dim) },
+                Row { logo, ..Row::new("").detail("y") },
             ];
             let screen = draw(font, &view(rows, None), &mut 0);
             // A line down, a gap, a corner, a dot, then the label.
@@ -1780,13 +1771,12 @@ pub mod tests {
             assert!(screen.is_blank(font, 2, last + 1));
             // A logo of two cells, then the label and what follows it, or that alone.
             assert!(!screen.is_blank(font, 3, 1) && !screen.is_blank(font, 3, 2) && screen.is_blank(font, 3, 3));
-            assert_eq!(screen.cell(font, 3, 4), screen.cell(font, 2, 4));
             assert!(screen.is_blank(font, 3, 5) && !screen.is_blank(font, 3, 6));
             assert_eq!(screen.cell(font, 4, 4), screen.cell(font, 3, 6));
-            // The color behind it fills the line that logos leave free.
-            let below = |row: usize| screen.cell(font, row, 1)[(font.line_h() - 1) * font.cell_w()];
+            // Only the label has the color of the row.
             let palette = renderer(font).palette();
-            assert_eq!((below(3), below(4)), (palette.bg, palette.good_fg));
+            let has = |cell: usize, color: u16| screen.cell(font, 3, cell).contains(&color);
+            assert!(has(1, palette.dim_fg) && has(4, palette.good_fg) && has(6, palette.dim_fg));
 
             // The line goes on to what is below a row, unless that is hidden.
             let row = |above, collapsed| Row { tree: Some((above, true)), collapsed, ..Row::new("x") };
@@ -1823,19 +1813,18 @@ pub mod tests {
         for font in FontSize::ALL {
             let last = SCREEN_W / font.cell_w() - 2;
             let palette = renderer(font).palette();
-            let logo = Some(Logo { agent: Some(Agent::Claude), status: Some(Tone::Warn) });
-            // The lowest pixels of a cell, which logos and letters leave free.
-            let below = |right: &[BarItem<'_>], cell: usize| {
+            let logo = Some(Logo(Some(Agent::Claude)));
+            let is_drawn = |right: &[BarItem<'_>], cell: usize| {
                 let bar = Bar { chip: "", chip_tone: Tone::Session, text: "x", right };
                 let mut line = LastLine(Vec::new());
                 renderer(font).draw_bar(&mut line, &bar);
-                Screen(line.0).cell(font, 0, cell)[(font.line_h() - 1) * font.cell_w() + 1]
+                Screen(line.0).cell(font, 0, cell).contains(&palette.warn_fg)
             };
             // With a key after it, and without one.
             for (key, at) in [("F7", last - 4), ("", last - 1)] {
                 let right = [(None, "", Tone::Dim), (logo, key, Tone::Warn)];
-                let colors = [at - 1, at, at + 1, at + 2].map(|cell| below(&right, cell));
-                assert_eq!(colors, [palette.bar_bg, palette.warn_fg, palette.warn_fg, palette.bar_bg]);
+                let drawn = [at - 1, at, at + 1, at + 2].map(|cell| is_drawn(&right, cell));
+                assert_eq!(drawn, [false, true, true, false]);
             }
         }
     }

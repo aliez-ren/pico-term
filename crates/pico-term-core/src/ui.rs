@@ -15,9 +15,10 @@ pub enum Tone {
     #[default]
     Text,
     Dim,
-    /// Servers and headings.
+    /// Headings.
     Title,
-    /// Sessions and tabs.
+    /// Servers, sessions and tabs in the list of panes: between `Text` and `Dim`.
+    Group,
     Session,
     Good,
     Warn,
@@ -38,14 +39,9 @@ pub struct Field<'a> {
     pub fixed: bool,
 }
 
-/// What runs in a pane.
+/// What runs in a pane: an agent, or else a shell or any other program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Logo {
-    /// `None` for a shell, or any other program.
-    pub agent: Option<Agent>,
-    /// The color behind it, which says what the program is doing. Without one, it has its own color.
-    pub status: Option<Tone>,
-}
+pub struct Logo(pub Option<Agent>);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Row<'a> {
@@ -134,7 +130,7 @@ pub struct View<'a> {
     pub hints: &'a [Hint<'a>],
 }
 
-/// A logo, if any, and a text after it.
+/// A logo, if any, and a text after it, both in the same color.
 pub type BarItem<'a> = (Option<Logo>, &'a str, Tone);
 
 /// The status bar under a terminal.

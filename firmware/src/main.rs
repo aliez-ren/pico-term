@@ -40,6 +40,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::mem::MaybeUninit;
+use core::pin::{Pin, pin};
 
 use cyw43::aligned_bytes;
 use cyw43_pio::{PioSpi, RM2_CLOCK_DIVIDER};
@@ -51,8 +52,8 @@ use embassy_rp::i2c::I2c;
 use embassy_rp::peripherals::{DMA_CH0, I2C1, PIO0, PIO1, TRNG};
 use embassy_rp::pio::{InterruptHandler as PioInterruptHandler, Pio};
 use embassy_rp::{bind_interrupts, dma};
-use embassy_futures::select::{Either3, select3};
-use embassy_time::{Duration, Instant, Timer, with_timeout};
+use embassy_futures::select::{Either, Either3, select, select3};
+use embassy_time::{Duration, Instant, Ticker, Timer, with_timeout};
 use serde_json::Value;
 use static_cell::StaticCell;
 
@@ -67,6 +68,7 @@ use pico_term_core::key::Key;
 use pico_term_core::protocol::{RexNotification, ServerConnState};
 use pico_term_core::psram::{PsramQueue, PsramStore};
 use pico_term_core::renderer::StripRenderer;
+use pico_term_core::splash;
 use pico_term_core::tailscale::{TailscaleRequest, TailscaleView};
 use pico_term_core::update::{Firmware, SECTOR, Sector};
 
@@ -264,7 +266,7 @@ impl HwCtx {
             self.joined_ssid.clear();
         }
         let ssid = self.cfg.wifi_ssid.clone();
-        app.draw_splash(&mut self.display, &format!("Joining {ssid}…"));
+        app.draw_splash(&mut self.display, &format!("Joining {ssid}…"), now_ms());
         app.draw_status_bar(&mut self.display, "", "");
 
         let mut join_opts = if self.cfg.wifi_pass.is_empty() {
@@ -278,7 +280,10 @@ impl HwCtx {
                 app.draw_status_bar(&mut self.display, "Trying once more…", "");
             }
             let join = self.wifi_ctrl.join(&ssid, join_opts.clone());
-            problem = match with_timeout(Duration::from_secs(12), join).await {
+            let hop = |ms| app.draw_splash_logos(&mut self.display, ms);
+            let joined =
+                while_hopping(pin!(with_timeout(Duration::from_secs(12), join)), hop).await;
+            problem = match joined {
                 Ok(Ok(())) => None,
                 Ok(Err(cyw43::JoinError::NetworkNotFound)) => {
                     Some((format!("{ssid} is not in reach"), true))
@@ -307,7 +312,9 @@ impl HwCtx {
         }
 
         app.draw_status_bar(&mut self.display, "Getting an address…", "");
-        if with_timeout(Duration::from_secs(12), stack.wait_config_up()).await.is_err() {
+        let hop = |ms| app.draw_splash_logos(&mut self.display, ms);
+        let address = with_timeout(Duration::from_secs(12), stack.wait_config_up());
+        if while_hopping(pin!(address), hop).await.is_err() {
             let _ = with_timeout(Duration::from_secs(2), self.wifi_ctrl.leave()).await;
             return Err((format!("{ssid} gave us no address"), true));
         }
@@ -484,7 +491,7 @@ impl<'a> MultiServerHal<'a> {
     /// Waits for `done` and keeps the terminal's output flowing meanwhile: over SSH it shares the
     /// connection with what the app waits for, and the worker has little room for it.
     async fn store_output_until<T>(&mut self, done: impl Future<Output = T>) -> T {
-        let mut done = core::pin::pin!(done);
+        let mut done = pin!(done);
         loop {
             let output = async {
                 match self.active_data_slot {
@@ -937,7 +944,7 @@ async fn run_update(
     hw.mark_active().await;
     let message = match get_update(app, hw, dialer, &server, &file).await {
         Ok(Some((firmware, sectors))) => {
-            app.draw_splash(&mut hw.display, &format!("Installing {}…", firmware.version));
+            app.draw_splash(&mut hw.display, &format!("Installing {}…", firmware.version), splash::STILL);
             app.draw_status_bar(&mut hw.display, "Do not switch it off", "");
             let _ = with_timeout(Duration::from_secs(2), hw.wifi_ctrl.leave()).await;
             hw.display.finish();
@@ -947,7 +954,7 @@ async fn run_update(
         Ok(None) => return,
         Err(message) => message,
     };
-    app.draw_splash(&mut hw.display, &message);
+    app.draw_splash(&mut hw.display, &message, splash::STILL);
     app.draw_status_bar(&mut hw.display, "Any key: go on", "");
     next_key().await;
 }
@@ -973,26 +980,39 @@ async fn get_update(
     file: &str,
 ) -> Result<Option<(Firmware, Vec<Sector>)>, String> {
     let ssh_key = hw.load_ssh_key();
-    app.draw_splash(&mut hw.display, &format!("Getting {file} from {}…", server.display_name()));
+    let message = format!("Getting {file} from {}…", server.display_name());
+    app.draw_splash(&mut hw.display, &message, now_ms());
     app.draw_status_bar(&mut hw.display, "Connecting…", "");
     let mut shown = 0;
-    let (display, psram) = (&mut hw.display, &mut hw.psram);
+    // For the progress and the logos, which take turns.
+    let screen = RefCell::new((&mut *app, &mut hw.display));
+    let psram = &mut hw.psram;
     let progress = |done: usize, total: usize| {
         // Not for each packet.
         if done >= shown + 64 * 1024 || done == total {
             shown = done;
             let text = format!("{} of {} KB", done / 1024, total / 1024);
-            app.draw_status_bar(display, &text, "Esc: stop");
+            let (app, display) = &mut *screen.borrow_mut();
+            app.draw_status_bar(*display, &text, "Esc: stop");
         }
     };
-    let firmware =
-        update::download(dialer, server, &ssh_key, hw.sd.is_some(), file, psram, progress).await?;
+    let sd_mounted = hw.sd.is_some();
+    let hop = |ms| {
+        let (app, display) = &mut *screen.borrow_mut();
+        app.draw_splash_logos(*display, ms);
+    };
+    let firmware = while_hopping(
+        pin!(update::download(dialer, server, &ssh_key, sd_mounted, file, psram, progress)),
+        hop,
+    )
+    .await?;
     let sectors = update::changes(&firmware);
     if sectors.is_empty() {
         return Err(format!("{} is what runs already", firmware.version));
     }
     let kb = sectors.len() * SECTOR / 1024;
-    app.draw_splash(&mut hw.display, &format!("Install {} over {}?", firmware.version, update::VERSION));
+    let message = format!("Install {} over {}?", firmware.version, update::VERSION);
+    app.draw_splash(&mut hw.display, &message, splash::STILL);
     app.draw_status_bar(&mut hw.display, &format!("Enter: install, {kb} KB are new"), "Esc: not now");
     loop {
         match next_key().await {
@@ -1008,13 +1028,33 @@ async fn get_update(
     }
 }
 
+/// The time for the logos of the start screen.
+fn now_ms() -> u64 {
+    Instant::now().as_millis()
+}
+
+/// Does `work` while the logos of the start screen hop, which `draw` draws as they are at a time.
+/// By reference, as each future would be in the static memory twice otherwise.
+async fn while_hopping<T>(
+    mut work: Pin<&mut impl Future<Output = T>>,
+    mut draw: impl FnMut(u64),
+) -> T {
+    let mut frames = Ticker::every(Duration::from_millis(40));
+    loop {
+        match select(work.as_mut(), frames.next()).await {
+            Either::First(done) => return done,
+            Either::Second(()) => draw(now_ms()),
+        }
+    }
+}
+
 /// Draws the initial hardware boot splash using a temporary `StripRenderer` in its own
 /// non-inlined stack frame so those 6.4 KiB are popped immediately and never bloat `main`'s
 /// async `poll()` stack during terminal snapshot decoding.
 #[inline(never)]
 fn draw_boot_splash(display: &mut PicoCalcDisplay) {
     let mut boot_renderer = StripRenderer::new();
-    boot_renderer.draw_splash(display, "Starting…");
+    boot_renderer.draw_splash(display, "Starting…", splash::STILL);
     boot_renderer.draw_status_bar(display, "", "");
 }
 
@@ -1158,7 +1198,7 @@ async fn main(spawner: Spawner) {
     keyboard::set_lights(cfg.screen_light, cfg.key_light);
     let app = init_ime_and_app(sd_storage.as_ref(), &psram, &cfg);
     // In the colors and the font of the user from here on.
-    app.draw_splash(&mut display, "Starting Wi-Fi…");
+    app.draw_splash(&mut display, "Starting Wi-Fi…", now_ms());
     app.draw_status_bar(&mut display, "", "");
 
     // 4. Initialize CYW43439 Wi-Fi on PIO0
@@ -1180,20 +1220,27 @@ async fn main(spawner: Spawner) {
         dma::Channel::new(p.DMA_CH0, Irqs),
     );
 
-    let (net_device, mut control, runner) =
-        cyw43::new(init_cyw43_state(), pwr, spi, fw.as_aligned(), nvram).await;
+    let mut hop = |ms| app.draw_splash_logos(&mut display, ms);
+    let (net_device, mut control, runner) = while_hopping(
+        pin!(cyw43::new(init_cyw43_state(), pwr, spi, fw.as_aligned(), nvram)),
+        &mut hop,
+    )
+    .await;
     drop(fw);
     // That was the most for a while, but says nothing about what comes now.
     heap::reset_peak();
     spawner.spawn(cyw43_task(runner).unwrap());
 
-    control.init(clm).await;
-    control
-        .set_power_management(cyw43::PowerManagementMode::Performance)
-        .await;
-    // Let CYW43439 radio & background runner settle after `up()` + `SetPm` so the
-    // very first cold-boot `control.join()` succeeds on attempt 1/2 instead of failing.
-    Timer::after(Duration::from_millis(500)).await;
+    let set_up = async {
+        control.init(clm).await;
+        control
+            .set_power_management(cyw43::PowerManagementMode::Performance)
+            .await;
+        // Let CYW43439 radio & background runner settle after `up()` + `SetPm` so the
+        // very first cold-boot `control.join()` succeeds on attempt 1/2 instead of failing.
+        Timer::after(Duration::from_millis(500)).await;
+    };
+    while_hopping(pin!(set_up), &mut hop).await;
 
     let seed = Instant::now().as_ticks() ^ 0x51A7_9023_u64;
     let (stack, net_runner) = embassy_net::new(

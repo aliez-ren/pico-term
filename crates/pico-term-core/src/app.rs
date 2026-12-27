@@ -603,8 +603,13 @@ impl<D: DictSource> PicoTermApp<D> {
 
     /// Reuses the app's single `StripRenderer` for the start screen
     /// (avoiding a duplicate 6.25 KiB strip buffer in firmware `main`).
-    pub fn draw_splash<S: DisplaySink>(&mut self, display: &mut S, message: &str) {
-        self.renderer.draw_splash(display, message);
+    pub fn draw_splash<S: DisplaySink>(&mut self, display: &mut S, message: &str, ms: u64) {
+        self.renderer.draw_splash(display, message, ms);
+    }
+
+    /// Draws only the logos of the start screen again, as they are at `ms`.
+    pub fn draw_splash_logos<S: DisplaySink>(&mut self, display: &mut S, ms: u64) {
+        self.renderer.draw_splash_logos(display, ms);
     }
 
     /// Reuses the app's single `StripRenderer` to draw the bottom status bar.

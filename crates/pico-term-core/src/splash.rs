@@ -1,57 +1,229 @@
-//! The picture of the start screen: a dinosaur for Rex, `PicoCalc`'s penguin with its goggles, and a
-//! ram for herdr, with the eyes of its logo.
+//! The pictures of the start screen: the logos of Rex, herdr, Ghostty and `ClockworkPi` in a row,
+//! which hop one after the other while something loads.
 
 use pico_term_vt::Rgb;
 
-pub const WIDTH: usize = 75;
-pub const HEIGHT: usize = 23;
+/// Width and height of a logo.
+pub const SIZE: usize = 32;
 
-/// A letter for each pixel, or `.` for the background. The dark outline keeps the light parts apart
-/// from a light background.
-pub static PIXELS: [&[u8; WIDTH]; HEIGHT] = [
-    b"..........kkkkkkkk...............kkkkkkkk..................kkkkkkkk........",
-    b"........kkppppppppkk...........kknnnnnnnnkk.............kkkwwwwwwwwkkk.....",
-    b"......kkkpppppppppppk.........knnnnnnnnnnnnk...........kwwwwwwwwwwwwwwk....",
-    b".....kvvkppppppppppppk.......knnnnnnnnnnnnnnk........kkkwwwwwwwwwwwwwwkkk..",
-    b"......kvkpppwepppppppk.......knnnnnnnnnnnnnnk.......ktttkkwwwwwwwwwwkktttk.",
-    b"....kkkvkpppeepppppppk.......knoooonnnnoooonk......ktttttkksssssssskktttttk",
-    b"...kvvvvkpppeeppppppek.......kollllonnollllok......ktkkttkswsssssssskttkktk",
-    b"....kvvvkpppppppppppppk.....kkowllloooollllokk.....ktktttksswsssswwsktttktk",
-    b".....kkvkpccppppppppppk.....koolllloooollllook.....kttkkksswssssssssskkkttk",
-    b"...kkkkvkppppkkkkkkkkk.......kolllloyyollllok.......ktttkssssssssssssktttk.",
-    b"..kvvvvvkpppppbbbbbbk........knooooyyyyoooonk........kkkksssssccssssskkkk..",
-    b"...kkvvvkppppppbbbbk.........knwwwyyyyyywwwnk.........kwwksssssssssskwwk...",
-    b"k....kkvkpppppppkkk.........kknwwwwyyyywwwwnkk.......kwwwwksssssssskwwwwk..",
-    b"kk..kkkvkppppkbbbk.........knnwwwwwwwwwwwwwwnnk......kwwwwwkkkkkkkkwwwwwk..",
-    b"kpk.kvvkpppppppkpk........knnnwwwwwwwwwwwwwwnnnk....kwwwwwwwwwwwwwwwwwwwwk.",
-    b"kppkkkkppppppbbkk.........knnnwwwwwwwwwwwwwwnnnk....kwwwwwwwwwwwwwwwwwwwwk.",
-    b"kpppppppppppbbbbk.........knknwwwwwwwwwwwwwwnknk....kwwwwwwwwwwwwwwwwwwwwk.",
-    b".kppppppppppbbbbk..........kknwwwwwwwwwwwwwwnkk......kwwwwwwwwwwwwwwwwwwk..",
-    b"..kkppppppppbbbk............knnwwwwwwwwwwwwnnk.......kkwwwwwwwwwwwwwwwwkk..",
-    b"....kppppkkpppk..............knnwwwwwwwwwwnnk.........kkkkwwwwwwwwwwkkkk...",
-    b"....kpppk.kppk...............kkynnnnnnnnnnykk.........kssskkkkkkkkkksssk...",
-    b"....kppppkkpppk.............kyyyyykkkkkkyyyyyk........ksssk........ksssk...",
-    b"....kkkkkkkkkkk.............kkkkkkk....kkkkkkk........kkkkk........kkkkk...",
+/// A logo in two colors.
+pub struct Logo {
+    /// `#` for the first color, `o` for the second, and `.` for the background.
+    pub pixels: [&'static [u8; SIZE]; SIZE],
+    pub colors: [Rgb; 2],
+}
+
+impl Logo {
+    /// The color of a letter in `pixels`.
+    #[must_use]
+    pub const fn color(&self, letter: u8) -> Option<Rgb> {
+        match letter {
+            b'#' => Some(self.colors[0]),
+            b'o' => Some(self.colors[1]),
+            _ => None,
+        }
+    }
+}
+
+/// How high a logo hops, in pixels of the screen.
+pub const HOP: usize = 14;
+/// How long a logo is in the air.
+const HOP_MS: u64 = 400;
+/// How much later than the one on its left a logo hops.
+const NEXT_MS: u64 = 200;
+/// From one hop of a logo to its next, with a short rest after the last logo.
+const CYCLE_MS: u64 = NEXT_MS * (LOGOS.len() as u64 - 1) + HOP_MS + 200;
+
+/// The time at which every logo is on the ground.
+pub const STILL: u64 = 0;
+
+/// How many pixels of the screen the logo is above the ground at this time.
+#[must_use]
+pub const fn height(logo: usize, ms: u64) -> usize {
+    let Some(t) = (ms % CYCLE_MS).checked_sub(logo as u64 * NEXT_MS) else {
+        return 0;
+    };
+    if t >= HOP_MS {
+        return 0;
+    }
+    (4 * HOP as u64 * t * (HOP_MS - t) / (HOP_MS * HOP_MS)) as usize
+}
+
+/// From left to right.
+pub static LOGOS: [Logo; 4] = [
+    // Rex's dinosaur.
+    Logo {
+        pixels: [
+            b"...........###..................",
+            b"...........####.................",
+            b"..........##############........",
+            b".....###..################......",
+            b".....####.#################.....",
+            b".....########################...",
+            b"......#######################...",
+            b"......########################..",
+            b".......########################.",
+            b".....##########################.",
+            b".##############################.",
+            b"###############################.",
+            b".##############################.",
+            b"...############################.",
+            b"....###########################.",
+            b".....######ooo#################.",
+            b"...#######oooo#################.",
+            b"##########ooooo###############..",
+            b"##########ooooo##############...",
+            b".#########oooo###############...",
+            b"....#######ooo##############....",
+            b".....#####################......",
+            b"...#####################........",
+            b"..##############oooooo..........",
+            b"..############oooooooo..........",
+            b"...################ooo..........",
+            b".....################...........",
+            b".....###############............",
+            b".......#############............",
+            b".......############.............",
+            b"........##########..............",
+            b"..........######................",
+        ],
+        colors: [Rgb { r: 226, g: 132, b: 240 }, Rgb { r: 58, g: 28, b: 96 }],
+    },
+    // herdr's ram.
+    Logo {
+        pixels: [
+            b"................................",
+            b"..........###oo######...........",
+            b".........##ooo#########.........",
+            b".............###########........",
+            b".........###oo###oo#####........",
+            b".......######oooooooo###........",
+            b"......#########o####o####o#..###",
+            b"....##oo############o####o######",
+            b"...####oo#######o###o####o######",
+            b"...#####oo#ooo#oooooo###oo######",
+            b"..#####oo######o#ooo####o#######",
+            b".#####oo#######o#######oo#######",
+            b".##############oo#####oo########",
+            b".###############ooooooo#########",
+            b".#################oo############",
+            b".###############################",
+            b".###############################",
+            b"........########################",
+            b".........#######################",
+            b".........#######################",
+            b".........#######################",
+            b"..........######################",
+            b"............####################",
+            b"..........######################",
+            b".........#######################",
+            b".........#######################",
+            b".........#######################",
+            b"..........######################",
+            b"............####################",
+            b"..........######################",
+            b"..........######################",
+            b"..........######################",
+        ],
+        colors: [Rgb { r: 190, g: 178, b: 158 }, Rgb { r: 48, g: 42, b: 40 }],
+    },
+    // Ghostty's ghost.
+    Logo {
+        pixels: [
+            b"............########............",
+            b"..........############..........",
+            b"........################........",
+            b".......##################.......",
+            b"......####################......",
+            b".....######################.....",
+            b".....######################.....",
+            b"....########################....",
+            b"....##ooo###################....",
+            b"...###oooo###################...",
+            b"...####ooooo#################...",
+            b"...######oooo####oooooooo####...",
+            b"...#######oooo##oooooooooo###...",
+            b"...######oooo####oooooooo####...",
+            b"...#####oooo#################...",
+            b"...###oooo###################...",
+            b"...###ooo####################...",
+            b"...##########################...",
+            b"...##########################...",
+            b"...##########################...",
+            b"...##########################...",
+            b"...##########################...",
+            b"...##########################...",
+            b"...##########################...",
+            b"...##########################...",
+            b"...##########################...",
+            b"...##########################...",
+            b"...##########################...",
+            b"...##########################...",
+            b"...########.########.########...",
+            b"....######...######..#######....",
+            b".....####.....####.....####.....",
+        ],
+        colors: [Rgb { r: 112, g: 168, b: 255 }, Rgb { r: 18, g: 40, b: 120 }],
+    },
+    // ClockworkPi's penguin with its goggles.
+    Logo {
+        pixels: [
+            b".............#######............",
+            b"...........###########..........",
+            b"..........#########o###.........",
+            b".........##########oo###........",
+            b"........############oo###.......",
+            b".......##############oo###......",
+            b".......###################......",
+            b"......#################oo##.....",
+            b"......#################oo##.....",
+            b"...########################.....",
+            b"..##oooo#######oooo#########....",
+            b".#ooo##ooo###ooo##ooo#######....",
+            b"##o######o###o######o###########",
+            b"#oo#o####oo#oo#o####oo##########",
+            b"#o##o#####o#o##o#####o#ooooooo##",
+            b"#o##o#####o#o##o#####o#ooooooo##",
+            b"#oo######oo#oo######oo##########",
+            b"##o######o###o######o###########",
+            b".#ooo##ooo###ooo##ooo#######....",
+            b"..##oooo#######oooo#########....",
+            b"...#########################....",
+            b".....########oooo###########....",
+            b"....#######oooooooo##########...",
+            b"....######oooooooooo#########...",
+            b"....####o#oooooooooo#o#######...",
+            b"...#####oo##########oo#######...",
+            b"...######oooooooooooo#########..",
+            b"...#######oooooooooo##o#######..",
+            b"..######oo##oooooo##oooo######..",
+            b"..######ooo###oo###ooooo#######.",
+            b"..######ooooo####oooooooo######.",
+            b".######oooooooooooooooooo######.",
+        ],
+        colors: [Rgb { r: 92, g: 106, b: 140 }, Rgb { r: 255, g: 255, b: 255 }],
+    },
 ];
 
-/// The color of a letter in [`PIXELS`].
-#[must_use]
-pub const fn color(letter: u8) -> Option<Rgb> {
-    let (r, g, b) = match letter {
-        b'b' => (255, 226, 214),
-        b'c' => (255, 120, 160),
-        b'e' => (58, 28, 96),
-        b'k' => (38, 34, 58),
-        b'l' => (120, 216, 240),
-        b'n' => (58, 70, 110),
-        b'o' => (250, 150, 50),
-        b'p' => (248, 160, 196),
-        b's' => (84, 90, 116),
-        b't' => (214, 168, 110),
-        b'v' => (168, 108, 246),
-        b'w' => (250, 246, 236),
-        b'y' => (252, 196, 64),
-        _ => return None,
-    };
-    Some(Rgb { r, g, b })
+#[cfg(feature = "selftest")]
+pub mod tests {
+    use super::*;
+    use pico_term_vt::{Test, test_list};
+
+    pub const TESTS: &[Test] = &test_list![logos_hop_from_left_to_right];
+
+    fn logos_hop_from_left_to_right() {
+        let mut order = alloc::vec::Vec::new();
+        for ms in 0..CYCLE_MS {
+            for logo in 0..LOGOS.len() {
+                assert!(height(logo, ms) <= HOP);
+                assert_eq!(height(logo, ms), height(logo, ms + CYCLE_MS));
+                if height(logo, ms) == HOP && order.last() != Some(&logo) {
+                    order.push(logo);
+                }
+            }
+        }
+        assert_eq!(order, [0, 1, 2, 3]);
+        assert!((0..LOGOS.len()).all(|logo| height(logo, STILL) == 0));
+    }
 }

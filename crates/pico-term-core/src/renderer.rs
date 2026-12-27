@@ -21,6 +21,13 @@ pub trait DisplaySink {
     fn push_strip(&mut self, y: u16, height: u16, rgb565: &[u16]);
 }
 
+/// Pixels on the screen for one of a logo on the start screen.
+const LOGO_PX: usize = 2;
+const LOGO_SIZE: usize = splash::SIZE * LOGO_PX;
+const LOGO_GAP: usize = 12;
+/// Where the logos are while they do not hop.
+const LOGO_TOP: usize = 96;
+
 /// Theme-aware RGB565 palette shared by all PicoCalc UI screens.
 #[derive(Clone, Copy)]
 struct UiPalette {
@@ -425,35 +432,52 @@ impl StripRenderer {
         self.push_row(sink, self.font.screen_rows() - 1);
     }
 
-    /// Draws the start screen, with what is going on. The last line is left alone.
-    pub fn draw_splash<D: DisplaySink>(&mut self, sink: &mut D, message: &str) {
-        /// Pixels on the screen for one of the picture.
-        const PX: usize = 4;
-        const LEFT: usize = (SCREEN_W - splash::WIDTH * PX) / 2;
-        const TOP: usize = 84;
+    /// Draws the start screen, with what is going on and the logos as they are at `ms` (see
+    /// [`splash::height`]). The last line is left alone.
+    pub fn draw_splash<D: DisplaySink>(&mut self, sink: &mut D, message: &str, ms: u64) {
         let p = self.palette();
-        let line_h = self.font.line_h();
-        let name_row = (TOP + splash::HEIGHT * PX).div_ceil(line_h) + 2;
+        let name_row = (LOGO_TOP + LOGO_SIZE).div_ceil(self.font.line_h()) + 2;
         for row in 0..self.font.screen_rows() - 1 {
-            self.fill_strip(p.bg);
-            for line in 0..line_h {
-                let y = (row * line_h + line).wrapping_sub(TOP) / PX;
-                let Some(pixels) = splash::PIXELS.get(y) else {
-                    continue;
-                };
-                for (x, &letter) in pixels.iter().enumerate() {
-                    if let Some(color) = splash::color(letter) {
-                        let start = line * SCREEN_W + LEFT + x * PX;
-                        self.buf[start..start + PX].fill(color.to_rgb565());
-                    }
-                }
-            }
+            self.fill_logo_row(row, ms);
             if row == name_row {
                 self.draw_centered("PICO TERM", p.pane_fg, p.bg);
             } else if row == name_row + 2 {
                 self.draw_centered(message, p.dim_fg, p.bg);
             }
             self.push_row(sink, row);
+        }
+    }
+
+    /// Draws only the logos of the start screen again, as they are at `ms`.
+    pub fn draw_splash_logos<D: DisplaySink>(&mut self, sink: &mut D, ms: u64) {
+        let line_h = self.font.line_h();
+        for row in (LOGO_TOP - splash::HOP) / line_h..(LOGO_TOP + LOGO_SIZE).div_ceil(line_h) {
+            self.fill_logo_row(row, ms);
+            self.push_row(sink, row);
+        }
+    }
+
+    /// Fills the line with the background and what is on it of the logos.
+    fn fill_logo_row(&mut self, row: usize, ms: u64) {
+        const WIDTH: usize = splash::LOGOS.len() * (LOGO_SIZE + LOGO_GAP) - LOGO_GAP;
+        const LEFT: usize = (SCREEN_W - WIDTH) / 2;
+        self.fill_strip(self.palette().bg);
+        let line_h = self.font.line_h();
+        for (i, logo) in splash::LOGOS.iter().enumerate() {
+            let left = LEFT + i * (LOGO_SIZE + LOGO_GAP);
+            let top = LOGO_TOP - splash::height(i, ms);
+            for line in 0..line_h {
+                let y = (row * line_h + line).wrapping_sub(top) / LOGO_PX;
+                let Some(pixels) = logo.pixels.get(y) else {
+                    continue;
+                };
+                for (x, &letter) in pixels.iter().enumerate() {
+                    if let Some(color) = logo.color(letter) {
+                        let start = line * SCREEN_W + left + x * LOGO_PX;
+                        self.buf[start..start + LOGO_PX].fill(color.to_rgb565());
+                    }
+                }
+            }
         }
     }
 

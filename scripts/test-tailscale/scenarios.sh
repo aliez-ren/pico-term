@@ -62,7 +62,7 @@ case "$KIND" in
     key down down down down enter
     connected "new server" 1 60
     sleep 3; shot tree
-    key f2; sleep 3; shot shell
+    key enter; sleep 3; shot shell
     typing "typing" 10
     memory "with one server"
     stop

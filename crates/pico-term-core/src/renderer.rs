@@ -1416,7 +1416,7 @@ impl StripRenderer {
                 self.draw_logo(logo, start, fg, p.bar_bg);
             }
             self.draw_right(text, limit, fg, p.bar_bg);
-            limit = start - 2 * cell_w;
+            limit = start - cell_w;
         }
         self.draw_fitted(bar.text, x, limit, p.bar_fg, p.bar_bg);
         self.push_row(sink, self.font.screen_rows() - 1);
@@ -1857,6 +1857,12 @@ pub mod tests {
                 let drawn = [at - 1, at, at + 1, at + 2].map(|cell| is_drawn(&right, cell));
                 assert_eq!(drawn, [false, true, true, false]);
             }
+            // Each one takes two cells, with one between them.
+            let icon = |text| (None, text, Tone::Warn);
+            let items = ["\u{F241} ", "\u{F0928} ", "⇪", "", "中"].map(icon);
+            let right = [&items[..], &[(logo, "", Tone::Warn)]].concat();
+            let cells = (last - 14..=last + 1).map(|cell| if is_drawn(&right, cell) { '#' } else { ' ' });
+            assert_eq!(cells.collect::<alloc::string::String>(), " ## ## ## ## ## ");
         }
     }
 

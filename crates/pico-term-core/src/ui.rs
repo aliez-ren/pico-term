@@ -156,7 +156,8 @@ pub struct Bar<'a> {
     pub chip: &'a str,
     pub chip_tone: Tone,
     pub text: &'a str,
-    /// From right to left. Those that leave no room for the text are left out.
+    /// From right to left, with a cell between them. Those that leave no room for the text are left
+    /// out.
     pub right: &'a [BarItem<'a>],
 }
 

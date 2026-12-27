@@ -1234,25 +1234,20 @@ impl<D: DictSource> PicoTermApp<D> {
             loading = format!("{} KB", *sync_skipped_bytes / 1024);
         }
         // The list of panes has the network and the percentage, too.
-        let icons = [self.wifi_icon, self.last_battery.map(battery_icon)];
-        let icons: Vec<_> = icons.into_iter().flatten().map(|icon| format!("{icon} ")).collect();
-        let icons = icons.join(" ");
+        let icon = |icon: Option<char>| icon.map_or_else(String::new, |icon| format!("{icon} "));
+        let (wifi, battery) = (icon(self.wifi_icon), icon(self.last_battery.map(battery_icon)));
         let is_low = self.last_battery.is_some_and(|b| b <= LOW_BATTERY);
-        let icons = (None, icons.as_str(), if is_low { Tone::Warn } else { Tone::Dim });
-        let input = match (self.ime.is_enabled(), self.caps_lock) {
-            (true, true) => "中 A",
-            (true, false) => "中",
-            (false, true) => "A",
-            (false, false) => "",
-        };
-        let input = (None, input, Tone::Good);
+        let tone = if is_low { Tone::Warn } else { Tone::Dim };
+        let (wifi, battery) = ((None, wifi.as_str(), tone), (None, battery.as_str(), tone));
+        let caps_lock = (None, if self.caps_lock { "⇪" } else { "" }, Tone::Dim);
+        let input = (None, if self.ime.is_enabled() { "中" } else { "" }, Tone::Dim);
         let own_chip = self.pane_chip(&pane.server_id, &pane.block_id);
         if let Some((notice, _)) = &self.notice {
             let bar = Bar {
                 chip: &format!("!{}", self.pane_chip(&notice.server_id, &notice.block_id)),
                 chip_tone: Tone::Warn,
                 text: &notice_text(&self.tree, notice),
-                right: &[(None, text::BAR_GO.get(), Tone::Dim), input],
+                right: &[(None, text::BAR_GO.get(), Tone::Dim), caps_lock, input],
             };
             self.renderer.draw_bar(hal.display_mut(), &bar);
             return;
@@ -1265,7 +1260,7 @@ impl<D: DictSource> PicoTermApp<D> {
             chip: &own_chip,
             chip_tone: Tone::Session,
             text: self.toast.as_ref().map_or(&pane.title, |toast| &toast.0),
-            right: &[icons, input, waiting, (None, &loading, Tone::Dim)],
+            right: &[battery, wifi, caps_lock, input, waiting, (None, &loading, Tone::Dim)],
         };
         self.renderer.draw_bar(hal.display_mut(), &bar);
     }

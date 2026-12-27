@@ -75,7 +75,7 @@ Controls (`?` in the list of panes shows most of them on the device; the first l
   | **`F2`** | List of agents |
   | **`F5`** | To the pane that just reported something or whose agent waits for you, or else back and forth between the last two panes |
   | **`F6–F10`** | Tag the selected pane with that key, or untag it if it has that one. Each pane has one key at most, and the tags are kept on the SD card |
-  | `/` | Find a pane by its name, tab, session or server |
+  | `/` | Find a pane by its name, tab, session or server, with the input methods of `Ctrl+Space` too |
   | `N` | Something new in what is selected: a session on a server, a tab in a session, or next to a pane another one in the same tab. New servers are made in the settings |
   | `X` | Close the pane or the whole session, after a question |
   | `R` | Read the list again |

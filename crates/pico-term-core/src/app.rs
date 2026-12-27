@@ -1179,10 +1179,13 @@ impl<D: DictSource> PicoTermApp<D> {
     }
 
     fn draw_picker<H: PlatformHal>(&mut self, hal: &mut H, joined: Option<String>) {
-        let status = match (joined, self.wifi_icon) {
+        let mut status = match (joined, self.wifi_icon) {
             (Some(joined), Some(icon)) => format!("{icon}  {joined}"),
             (joined, _) => joined.unwrap_or_default(),
         };
+        if let Some(method) = self.ime.method().filter(|_| self.is_finding()) {
+            status = format!("{}  {status}", method.mark());
+        }
         self.agents.settle(&self.tree.ordered_panes);
         let picker = Picker {
             tree: &self.tree,
@@ -1198,6 +1201,21 @@ impl<D: DictSource> PicoTermApp<D> {
         self.renderer.draw_view(hal.display_mut(), &view, &mut top);
         drop(view);
         *(if self.shows_agents { &mut self.agents.top } else { &mut self.tree.top }) = top;
+        self.draw_find_bar(hal);
+    }
+
+    /// Whether what is typed says which pane to find.
+    fn is_finding(&self) -> bool {
+        matches!(self.mode, AppMode::Picker) && self.tree.filter.is_some() && !self.shows_agents
+    }
+
+    /// Draws what is being written with an input method, if anything, over the last line.
+    fn draw_find_bar<H: PlatformHal>(&mut self, hal: &mut H) {
+        if self.is_finding()
+            && let Some(view) = self.ime.bar_view()
+        {
+            self.renderer.draw_ime_status_bar(hal.display_mut(), &view);
+        }
     }
 
     /// The key of the pane, if it has one.
@@ -1402,8 +1420,11 @@ impl<D: DictSource> PicoTermApp<D> {
             self.mark_stale(&server_id);
         }
         self.need_full_redraw |= self.sync_servers(hal);
+        let bar_dirty = core::mem::take(&mut self.ime_bar_dirty);
         if self.need_full_redraw && !self.standby {
             self.draw_list(hal);
+        } else if bar_dirty && !self.standby {
+            self.draw_find_bar(hal);
         }
         if hal.now_us() >= self.next_refresh_us.max(self.last_key_us + REFRESH_IDLE_US) {
             Box::pin(self.refresh_one_server(hal)).await;
@@ -1426,6 +1447,23 @@ impl<D: DictSource> PicoTermApp<D> {
             self.agents_key(hal, key).await;
             return;
         }
+        if self.is_finding() && !matches!(key, Key::F(_)) {
+            match self.ime.handle_key(key) {
+                ImeAction::PassThrough => {}
+                ImeAction::Consumed => {
+                    self.ime_bar_dirty = true;
+                    // The last line is as before, but for the input method.
+                    self.need_full_redraw |= !self.ime.is_composing();
+                    return;
+                }
+                ImeAction::Commit(text) => {
+                    self.save_words(hal);
+                    self.find_more(&text);
+                    self.need_full_redraw = true;
+                    return;
+                }
+            }
+        }
         let page = view_rows(self.renderer.font()).cast_signed() - 1;
         let moved = match key {
             Key::Up => self.tree.move_around(false),
@@ -1445,6 +1483,7 @@ impl<D: DictSource> PicoTermApp<D> {
                 false
             }
             Key::F(2) => {
+                self.ime.clear();
                 self.shows_agents = true;
                 true
             }
@@ -1510,14 +1549,30 @@ impl<D: DictSource> PicoTermApp<D> {
                 Some(query)
             }
             Key::Ctrl('u' | 'U') => Some(String::new()),
-            Key::Char(c) if query.len() < 32 => {
-                query.push(c);
-                Some(query)
-            }
+            Key::Char(c) => return self.find_more(c.encode_utf8(&mut [0; 4])),
             _ => return false,
         };
         self.tree.set_filter(next);
         true
+    }
+
+    /// Adds to what to find, if there is room for it. Returns whether there was.
+    fn find_more(&mut self, text: &str) -> bool {
+        const MAX_CELLS: usize = 32;
+        let query = self.tree.filter.as_deref().unwrap_or_default();
+        let query = [query, text].concat();
+        let fits = self.renderer.font().text_cells(&query) <= MAX_CELLS;
+        if fits {
+            self.tree.set_filter(Some(query));
+        }
+        fits
+    }
+
+    /// Saves which words were chosen, as they come first the next time.
+    fn save_words<H: PlatformHal>(&mut self, hal: &mut H) {
+        if self.ime.userdb().is_dirty() && hal.save_userdb(&self.ime.userdb().to_bytes()) {
+            self.ime.userdb_mut().clear_dirty();
+        }
     }
 
     async fn picker_command<H: PlatformHal>(&mut self, hal: &mut H, command: char) {
@@ -2222,12 +2277,7 @@ impl<D: DictSource> PicoTermApp<D> {
                 ImeAction::Commit(text) => {
                     self.ime_bar_dirty = true;
                     self.prediction.reset();
-                    if self.ime.userdb().is_dirty() {
-                        let bytes = self.ime.userdb().to_bytes();
-                        if hal.save_userdb(&bytes) {
-                            self.ime.userdb_mut().clear_dirty();
-                        }
-                    }
+                    self.save_words(hal);
                     Some(text)
                 }
             };
@@ -3746,6 +3796,32 @@ pub mod tests {
         assert_eq!(app.tree.rows.len(), 1);
         press(&mut app, &mut hal, [Key::Enter]);
         assert_eq!((open_block(&app), &app.tree.filter), (Some("three"), &None));
+
+        // The input methods work there, too, and draw only the last line.
+        app.ime.set_methods(alloc::vec![InputMethod::Japanese]);
+        press(&mut app, &mut hal, [Key::F(1), Key::Char('/'), Key::Ctrl(' ')]);
+        // The list is read again after a pane was open.
+        settle(&mut app, &mut hal);
+        for key in "neko ".chars().map(Key::Char) {
+            let before = hal.display.strips;
+            press(&mut app, &mut hal, [key]);
+            assert_eq!(hal.display.strips - before, 1);
+        }
+        assert_eq!((app.tree.filter.as_deref(), app.tree.rows.len()), (Some(""), 3));
+        press(&mut app, &mut hal, [Key::Enter]);
+        assert_eq!((app.tree.filter.as_deref(), app.tree.rows.len()), (Some("猫"), 0));
+        // `Esc` drops what is being written first, then what to find.
+        press(&mut app, &mut hal, [Key::Char('a'), Key::Esc]);
+        assert_eq!((app.tree.filter.as_deref(), app.ime.is_composing()), (Some("猫"), false));
+        press(&mut app, &mut hal, [Key::Esc]);
+        assert_eq!(app.tree.filter, None);
+        // Elsewhere in the list, keys are commands.
+        press(&mut app, &mut hal, "/one".chars().map(Key::Char));
+        assert!(app.ime.is_composing());
+        press(&mut app, &mut hal, [Key::Esc, Key::Esc, Key::Char('/'), Key::Ctrl(' ')]);
+        assert_eq!(app.ime.method(), None);
+        press(&mut app, &mut hal, [Key::Esc]);
+        open_from_list(&mut app, &mut hal, "three");
 
         // Closing needs an answer.
         press(&mut app, &mut hal, [Key::F(1), Key::Char('x'), Key::Esc]);

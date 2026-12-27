@@ -891,8 +891,10 @@ impl<S: DictSource> PinyinIme<S> {
         }
 
         let pre_w = self.font.text_w(&self.format_preedit_display());
-        // Left margin (2) + preedit + space/bar (7) + right nav arrows reserve (14)
-        let avail_px = 320usize.saturating_sub(2 + pre_w + 7 + 14).max(80);
+        let cell_w = self.font.cell_w();
+        // Around the candidates are a margin, the preedit, a bar between two blanks, two arrows and
+        // a margin. `StripRenderer::draw_ime_status_bar` draws it like that.
+        let avail_px = 320usize.saturating_sub(pre_w + 7 * cell_w).max(80);
 
         let mut idx = 0usize;
         while idx < self.candidates.len() {
@@ -900,7 +902,7 @@ impl<S: DictSource> PinyinIme<S> {
             let mut on_page = 0usize;
             while idx + on_page < self.candidates.len() && on_page < 5 {
                 let label = format!("{}{}", on_page + 1, self.candidates[idx + on_page].text);
-                let item_w = self.font.text_w(&label) + 5; // +5px gap/padding
+                let item_w = self.font.text_w(&label) + cell_w; // with the blank after it
                 if on_page > 0 && used + item_w > avail_px {
                     break;
                 }

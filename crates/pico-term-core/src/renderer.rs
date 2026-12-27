@@ -347,7 +347,7 @@ impl StripRenderer {
                 break;
             }
             let mut g = ui_glyph(ch, self.font);
-            // Our own icons can be a bit wider than a cell.
+            // Our own icons can be two cells wide.
             let full_w = self.font.line_h();
             if let Some(spread) = g.spread
                 && px + full_w <= max_x
@@ -371,14 +371,9 @@ impl StripRenderer {
 
         self.fill_strip(bg);
 
-        let right_w = self.font.text_w(right);
-        let right_x = SCREEN_W.saturating_sub(right_w + 3);
-        let left_limit = right_x.saturating_sub(4);
-
-        self.draw_ui_str(left, 3, left_limit, fg, bg);
-        if right_w + 6 < SCREEN_W {
-            self.draw_ui_str(right, right_x, SCREEN_W - 2, accent, bg);
-        }
+        let cell_w = self.font.cell_w();
+        let right_x = self.draw_right(right, SCREEN_W - cell_w, accent, bg);
+        self.draw_ui_str(left, cell_w, right_x.saturating_sub(cell_w), fg, bg);
 
         self.push_row(sink, self.font.screen_rows() - 1);
     }
@@ -398,18 +393,15 @@ impl StripRenderer {
 
         self.fill_strip(bg);
 
-        // Right page arrows (`<` / `>`) reserve
-        let arrow_w = self.font.text_w("<").max(self.font.text_w(">")).max(5);
-        let nav_reserve = if view.has_prev_page || view.has_next_page {
-            arrow_w * 2 + 3
-        } else {
-            2
-        };
-        let max_cand_x = SCREEN_W.saturating_sub(nav_reserve);
+        let cell_w = self.font.cell_w();
+        let end = SCREEN_W - cell_w;
+        // The arrows to the other pages are at the end, after a blank.
+        let has_arrows = view.has_prev_page || view.has_next_page;
+        let max_cand_x = if has_arrows { end - 3 * cell_w } else { end };
 
         // Preedit pinyin on the left
-        let mut x = self.draw_ui_str(&view.preedit_display, 2, max_cand_x, pre_fg, bg);
-        x = self.draw_ui_str("|", x + 2, max_cand_x, sep_fg, bg) + 2;
+        let mut x = self.draw_ui_str(&view.preedit_display, cell_w, max_cand_x, pre_fg, bg);
+        x = self.draw_ui_str("|", x + cell_w, max_cand_x, sep_fg, bg) + cell_w;
 
         // Pixel-fitted candidates (1..=5)
         for (i, cand) in view.candidates.iter().enumerate() {
@@ -417,32 +409,22 @@ impl StripRenderer {
             let mut num_buf = [0u8; 4];
             let num_s = num_ch.encode_utf8(&mut num_buf);
             let item_w = self.font.text_w(num_s) + self.font.text_w(&cand.text);
-            if x + item_w + 2 > max_cand_x && i > 0 {
+            if x + item_w > max_cand_x && i > 0 {
                 break;
             }
-            if i == view.highlighted {
-                self.fill_rect_x(x.saturating_sub(1), (x + item_w + 1).min(max_cand_x), hi_bg);
-                x = self.draw_ui_str(num_s, x, max_cand_x, hi_fg, hi_bg);
-                x = self.draw_ui_str(&cand.text, x, max_cand_x, hi_fg, hi_bg);
-                x += 4;
-            } else {
-                x = self.draw_ui_str(num_s, x, max_cand_x, num_fg, bg);
-                x = self.draw_ui_str(&cand.text, x, max_cand_x, cand_fg, bg);
-                x += 4;
-            }
+            let (num_fg, cand_fg, bg) =
+                if i == view.highlighted { (hi_fg, hi_fg, hi_bg) } else { (num_fg, cand_fg, bg) };
+            // Characters have a blank column at their right, and here one at the left, too.
+            self.fill_rect_x(x - 1, (x + item_w).min(max_cand_x), bg);
+            x = self.draw_ui_str(num_s, x, max_cand_x, num_fg, bg);
+            x = self.draw_ui_str(&cand.text, x, max_cand_x, cand_fg, bg) + cell_w;
         }
 
         if view.has_prev_page {
-            self.draw_ui_str(
-                "<",
-                SCREEN_W.saturating_sub(arrow_w * 2 + 2),
-                SCREEN_W,
-                nav_fg,
-                bg,
-            );
+            self.draw_ui_str("<", end - 2 * cell_w, end, nav_fg, bg);
         }
         if view.has_next_page {
-            self.draw_ui_str(">", SCREEN_W.saturating_sub(arrow_w + 1), SCREEN_W, nav_fg, bg);
+            self.draw_ui_str(">", end - cell_w, end, nav_fg, bg);
         }
 
         self.push_row(sink, self.font.screen_rows() - 1);
@@ -495,7 +477,8 @@ impl StripRenderer {
 
     fn draw_centered(&mut self, text: &str, fg: u16, bg: u16) {
         let text = fit(text, SCREEN_W / self.font.cell_w() - 2, self.font);
-        let x = (SCREEN_W - self.font.text_w(&text)) / 2;
+        let cell_w = self.font.cell_w();
+        let x = (SCREEN_W - self.font.text_w(&text)) / 2 / cell_w * cell_w;
         self.draw_ui_str(&text, x, SCREEN_W, fg, bg);
     }
 
@@ -507,9 +490,12 @@ impl StripRenderer {
         let hdr_fg = p.hdr_fg;
         let msg_fg = p.pane_fg;
 
+        let cell_w = self.font.cell_w();
+        let end = SCREEN_W - cell_w;
+
         // Row 0: Header strip
         self.fill_strip(hdr_bg);
-        self.draw_ui_str(header, 3, SCREEN_W - 2, hdr_fg, hdr_bg);
+        self.draw_ui_str(header, cell_w, end, hdr_fg, hdr_bg);
         self.push_row(sink, 0);
 
         // Rows 1..(screen_rows - 1): clean background with the message from row 2
@@ -518,8 +504,8 @@ impl StripRenderer {
         for row in 0..visible_rows {
             self.fill_strip(bg);
             if row >= 1 {
-                let line = take_line(&mut message, SCREEN_W - 4 - 6, self.font);
-                self.draw_ui_str(line, 6, SCREEN_W - 4, msg_fg, bg);
+                let line = take_line(&mut message, end - cell_w, self.font);
+                self.draw_ui_str(line, cell_w, end, msg_fg, bg);
             }
             self.push_row(sink, 1 + row);
         }
@@ -1483,6 +1469,7 @@ pub mod tests {
     pub const TESTS: &[Test] = &test_list![
         no_black_gap_after_narrow_text_in_colored_bar,
         ime_status_bar_reuses_bottom_strip_only,
+        input_method_bar_is_on_the_grid,
         scrollback_renders_ansi_truecolor_and_256_colors,
         scrollback_shows_cursor_moves_as_blank_cells,
         text_and_backgrounds_keep_to_the_grid,
@@ -1590,6 +1577,38 @@ pub mod tests {
         }
     }
 
+    fn input_method_bar_is_on_the_grid() {
+        use crate::ime::{PinyinIme, UserDb};
+        use crate::key::Key;
+
+        for font in FontSize::ALL {
+            let palette = renderer(font).palette();
+            let mut ime = PinyinIme::new_builtin(UserDb::new(32));
+            ime.set_font(font);
+            for key in [Key::Ctrl(' '), Key::Char('s'), Key::Char('h'), Key::Char('i')] {
+                ime.handle_key(key);
+            }
+            // The first page has no arrow to the left.
+            for arrows in [" >", "<>", "<>"] {
+                let view = ime.bar_view().unwrap();
+                let mut line = LastLine(Vec::new());
+                renderer(font).draw_ime_status_bar(&mut line, &view);
+
+                let numbered = view.candidates.iter().enumerate();
+                let candidates: Vec<_> = numbered.map(|(at, it)| alloc::format!("{}{}", at + 1, it.text)).collect();
+                let text = alloc::format!(" {} | {}", view.preedit_display, candidates.join(" "));
+                let blanks = (SCREEN_W - font.text_w(&text)) / font.cell_w() - 3;
+                let text = alloc::format!("{text}{:blanks$}{arrows} ", "");
+                let mut same = renderer(font);
+                same.fill_strip(palette.bar_bg);
+                same.draw_ui_str(&text, 0, SCREEN_W, palette.bar_fg, palette.bar_bg);
+                let is_drawn = |pixel: &u16| ![palette.bar_bg, palette.sel_bg].contains(pixel);
+                assert!(line.0.iter().map(is_drawn).eq(same.buf[..line.0.len()].iter().map(is_drawn)), "{text}");
+                ime.handle_key(Key::Char('='));
+            }
+        }
+    }
+
     fn scrollback_renders_ansi_truecolor_and_256_colors() {
         let mut renderer = StripRenderer::new();
         let mut sink = CaptureSink::new();
@@ -1667,10 +1686,11 @@ pub mod tests {
                     assert_eq!(second_cell(&output(next)), second_cell(&blank), "{symbol:?}");
                 }
             }
-            // And this icon is 5 px wide.
-            let folder_spreads = second_cell("\u{F07B} ") != second_cell("  ");
-            assert_eq!(folder_spreads, font == FontSize::Px8);
-            assert_eq!(second_cell("\u{F07B}a"), second_cell(" a"));
+            // Our own symbols keep to their cell, too.
+            for next in [" ", "a"] {
+                let output = |symbol| alloc::format!("{symbol}{next}");
+                assert_eq!(second_cell(&output("\u{F07B}")), second_cell(&output(" ")));
+            }
         }
     }
 

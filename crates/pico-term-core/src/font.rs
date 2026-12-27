@@ -177,6 +177,8 @@ pub fn glyph(ch: char, is_wide: bool, size: FontSize) -> CharGlyph {
         .or_else(|| drawn_glyph(ch, size))
         .unwrap_or_else(|| missing_glyph(is_wide, size));
     let spread = match font {
+        // The blanks between blocks are part of what they draw, such as a logo or a progress bar.
+        _ if is_block_element(ch) => None,
         Some((full, _)) => Some(full),
         None => (!is_wide && rows.iter().any(|row| row << size.cell_w() != 0)).then_some(rows),
     };
@@ -195,6 +197,10 @@ pub fn ui_glyph(ch: char, size: FontSize) -> CharGlyph {
 /// Whether the font has the character in two cells only, while it takes one in a terminal.
 fn is_too_wide(ch: char, size: FontSize) -> bool {
     char_width(ch) == 1 && font_glyph(ch, size).is_some_and(|(_, is_full_width)| is_full_width)
+}
+
+const fn is_block_element(ch: char) -> bool {
+    matches!(ch, '\u{2580}'..='\u{259F}')
 }
 
 /// Box drawing and shades for one cell: the left half of the font's glyph, so that they meet those
@@ -1474,7 +1480,7 @@ pub mod tests {
                 let g = glyph(ch, false, size);
                 let (font, _) = font_glyph(ch, size).unwrap();
                 assert!(g.rows.iter().any(|row| row & cell != 0) || font == [0; MAX_LINE_H], "{ch:?}");
-                assert_eq!(g.spread, Some(font), "{ch:?}");
+                assert_eq!(g.spread, (!is_block_element(ch)).then_some(font), "{ch:?}");
                 assert_eq!(ui_glyph(ch, size), CharGlyph { rows: font, spread: None }, "{ch:?}");
                 assert_eq!(size.char_w(ch), size.line_h(), "{ch:?}");
                 count += 1;

@@ -1407,6 +1407,7 @@ pub mod tests {
         scrollback_shows_cursor_moves_as_blank_cells,
         text_and_backgrounds_keep_to_the_grid,
         symbols_are_full_width_before_a_blank,
+        blocks_keep_to_their_cells,
         widths_are_those_of_the_terminal,
         theme_mode_switches_picker_and_status_bar_palette,
         message_breaks_at_newlines_and_the_edge,
@@ -1576,7 +1577,7 @@ pub mod tests {
     fn symbols_are_full_width_before_a_blank() {
         for font in FontSize::ALL {
             let second_cell = |output: &str| cell_pixels(&draw_line(font, output).0, font, 1);
-            for symbol in "●→█─░—½".chars() {
+            for symbol in "●→─—½".chars() {
                 let output = |next| alloc::format!("{symbol}{next}");
                 // The font's glyph takes the blank. Without one, it keeps to its cell.
                 assert_ne!(second_cell(&output(" ")), second_cell("  "), "{symbol:?}");
@@ -1589,6 +1590,19 @@ pub mod tests {
             let folder_spreads = second_cell("\u{F07B} ") != second_cell("  ");
             assert_eq!(folder_spreads, font == FontSize::Px8);
             assert_eq!(second_cell("\u{F07B}a"), second_cell(" a"));
+        }
+    }
+
+    fn blocks_keep_to_their_cells() {
+        for font in FontSize::ALL {
+            let second_cell = |output: &str| cell_pixels(&draw_line(font, output).0, font, 1);
+            for block in '\u{2580}'..='\u{259F}' {
+                for next in ["", " ", "a"] {
+                    let output = alloc::format!("{block}{next}");
+                    let blank = alloc::format!(" {next}");
+                    assert_eq!(second_cell(&output), second_cell(&blank), "{block:?}");
+                }
+            }
         }
     }
 

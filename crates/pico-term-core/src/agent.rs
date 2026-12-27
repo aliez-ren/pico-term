@@ -13,10 +13,11 @@ pub enum Agent {
     OpenCode,
     Cursor,
     Pi,
+    Antigravity,
 }
 
 impl Agent {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Claude,
         Self::Codex,
         Self::Gemini,
@@ -24,6 +25,7 @@ impl Agent {
         Self::OpenCode,
         Self::Cursor,
         Self::Pi,
+        Self::Antigravity,
     ];
 
     /// The agent that a program is, by its name as [`program_name`] returns it.
@@ -38,6 +40,7 @@ impl Agent {
             "opencode" => Self::OpenCode,
             "cursor-agent" => Self::Cursor,
             "pi" => Self::Pi,
+            "agy" => Self::Antigravity,
             _ => return None,
         })
     }
@@ -52,6 +55,8 @@ impl Agent {
             Self::Copilot => (163, 113, 247),
             // One of its three. The coral is too close to Claude, the yellow too light on white.
             Self::Pi => (77, 154, 191),
+            // Also one of several. Gemini has the blue.
+            Self::Antigravity => (52, 168, 83),
             Self::OpenCode | Self::Cursor => return None,
         };
         Some(Rgb { r, g, b })
@@ -146,6 +151,16 @@ impl Agent {
                 0b1100_0011,
                 0b1100_0011,
             ],
+            // An arch.
+            Self::Antigravity => [
+                0b0001_1000,
+                0b0011_1100,
+                0b0011_1100,
+                0b0111_1110,
+                0b0110_0110,
+                0b1100_0011,
+                0b1100_0011,
+            ],
         }
     }
 
@@ -228,6 +243,17 @@ impl Agent {
                 0b01_1000_0110,
                 0b01_1000_0110,
             ],
+            Self::Antigravity => [
+                0b00_0011_0000,
+                0b00_0111_1000,
+                0b00_0111_1000,
+                0b00_1111_1100,
+                0b00_1111_1100,
+                0b01_1100_1110,
+                0b01_1000_0110,
+                0b11_0000_0011,
+                0b11_0000_0011,
+            ],
         }
     }
 }
@@ -256,6 +282,7 @@ pub mod tests {
         for (path, name) in [
             ("-zsh", "zsh"),
             (".claude-wrapped", "claude"),
+            (".agy-wrapped", "agy"),
             ("/opt/homebrew/bin/codex", "codex"),
             ("/home/me/my app/run --fast", "run"),
             (".hidden", ".hidden"),
@@ -269,6 +296,7 @@ pub mod tests {
         assert_eq!(Agent::of("claude"), Some(Agent::Claude));
         assert_eq!(Agent::of("codex.js"), Some(Agent::Codex));
         assert_eq!(Agent::of("pi"), Some(Agent::Pi));
+        assert_eq!(Agent::of("agy"), Some(Agent::Antigravity));
         for other in ["zsh", "node", "claude-monitor", "pip", ""] {
             assert_eq!(Agent::of(other), None);
         }

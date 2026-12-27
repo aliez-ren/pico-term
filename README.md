@@ -19,7 +19,7 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
 - **`crates/picocalc-chassis`**: The PicoCalc's case and clickable 67-key keyboard (sticky modifiers, highlighting of keys that are down), traced from the official product render. A static library with a C API, drawn around the emulator's LCD.
 - **Emulator**: [picocalc-sim](https://github.com/sg/picocalc-sim) (MIT), pinned by `flake.nix` and patched with `patches/picocalc-sim/`. It runs the real `pico-term.uf2` instruction by instruction on an emulated RP2350: both cores, 520 KB SRAM, PIO, DMA, PSRAM, TF card, keyboard controller, LCD, and CYW43439.
 - **`firmware/`**: Standalone RP2350 Embassy firmware (`embassy-rp`, `cyw43`, `embassy-net`, `sunset`, `embedded-sdmmc`):
-  - Core 1 draws the terminal and the history (`core1.rs`), while Core 0 goes on with Wi-Fi, TCP, SSH, the keyboard and the rest. It has a stack of 8 KiB, too little to feed libghostty-vt
+  - Core 1 draws the terminal and the history and verifies TLS certificates (`core1.rs`), while Core 0 goes on with Wi-Fi, TCP, SSH, the keyboard and the rest. It has a stack of 10 KiB, too little to feed libghostty-vt
   - SPI1 320×320 ILI9488/ST7365P LCD driver (`GP10–GP15`), sending by DMA
   - STM32F103 I2C1 keyboard & backlight driver (`GP6/GP7`, `0x1F`)
   - PIO1 8 MB APS6404L external PSRAM driver (`GP2/GP3/GP20/GP21`)

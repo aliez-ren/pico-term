@@ -42,14 +42,14 @@ check_memory() {
 
 # While firmware/src/update.rs overwrites the flash, or flash.rs changes how it is read, they may only
 # call what is in RAM (0x2...), or what they have a pointer to, in ROM. Neither may they have an address
-# in the flash, nor get there by a thunk.
+# in the flash, nor get there by a thunk. Those in psram.rs may not wait for it.
 check_update() {
   local name code
-  for name in write_flash ram_give_up ram_load ram_bar ram_lcd set_read_mode; do
+  for name in write_flash ram_give_up ram_load ram_bar ram_lcd ram_psram_read ram_psram_write set_read_mode; do
     code="$(llvm-objdump -d --no-show-raw-insn --disassemble-symbols="$name" "$1")"
     if ! grep -qE '^2[0-9a-f]{7} <' <<<"$code" ||
       grep -iE 'thunk|panic|0x10[0-3][0-9a-f]{5}\b|movt.*#0x10[0-3][0-9a-f]\b|\.word.*0x10[0-3]' <<<"$code"; then
-      echo "$name needs the flash, which it cannot read" >&2
+      echo "$name needs the flash" >&2
       return 1
     fi
   done

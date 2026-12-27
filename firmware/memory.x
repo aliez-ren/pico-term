@@ -4,9 +4,10 @@ MEMORY {
     /* The fonts and the dictionary. They stay where they are when the code changes, so that an
        update over Wi-Fi does not have to write them again. */
     ASSETS : ORIGIN = 0x10280000, LENGTH = 1536K
-    RAM   : ORIGIN = 0x20000000, LENGTH = 512K
-    /* SRAM8 and SRAM9, two banks of 4 KiB that nothing else uses, so that Core 1 does not wait there. */
-    SCRATCH : ORIGIN = 0x20080000, LENGTH = 8K
+    RAM   : ORIGIN = 0x20000000, LENGTH = 510K
+    /* The end of that, then SRAM8 and SRAM9, two banks of 4 KiB that nothing else uses, so that Core 1
+       seldom waits there. */
+    SCRATCH : ORIGIN = 0x2007F800, LENGTH = 10K
 }
 
 SECTIONS {

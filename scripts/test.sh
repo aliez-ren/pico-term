@@ -57,8 +57,8 @@ if ! grep -qE '^All [0-9]+ tests passed' "$out/log"; then
   exit 1
 fi
 core1="$(grep -oE 'core 1 has been [0-9]+' "$out/log" | tail -1)" core1="${core1##* }"
-echo "Core 1 used ${core1:-no} of its 8192 bytes of stack"
-if ((${core1:-9999} > 8192)); then
+echo "Core 1 used ${core1:-no} of its 10240 bytes of stack"
+if ((${core1:-9999} > 10240)); then
   echo "The stack of Core 1 is too small" >&2
   exit 1
 fi

@@ -38,6 +38,18 @@
             else if pkgs.zigpkgs ? "0.17.0" then pkgs.zigpkgs."0.17.0"
             else pkgs.zig;
 
+          # TLS for Tailscale, with patches/embedded-tls/*.patch. The sources again.
+          embedded-tls = pkgs.applyPatches {
+            name = "embedded-tls";
+            src = pkgs.fetchFromGitHub {
+              owner = "pawelchcki";
+              repo = "embedded-tls";
+              rev = "48fef49e6e7cbdaa44e9003a45078656f8955d3d";
+              hash = "sha256-biIoUaqw8lHV3droG86ayrxwMlHBKfmkHFYymdwWCGY=";
+            };
+            patches = patchesIn ./patches/embedded-tls;
+          };
+
           # libghostty-vt for the RP2350, with patches/libghostty-vt/*.patch. On macOS its build
           # runs /usr/bin/xcrun, so it needs Nix's sandbox off, which is the default there.
           libghostty-vt = stdenv.mkDerivation (finalAttrs: {
@@ -106,6 +118,8 @@
               hash = "sha256-3GaGq4NqKgU0Wbu0GAAdpfI+ARb+n04nDag90wYBt7Q=";
             };
             patches = patchesIn ./patches/tailfeather;
+            # In place of the one that it depends on, see firmware/Cargo.toml.
+            postPatch = "cp -r ${embedded-tls} embedded-tls";
           };
 
           # An instruction-level RP2350 and PicoCalc emulator, with patches/picocalc-sim/*.patch.

@@ -297,8 +297,8 @@ memory() { # WHAT: prints how much of the stacks and the heap was in use at most
   python3 -I "$HERE/memory.py" "$1" peak.txt heap.txt memory.txt stack0.txt stack.txt
   # From 0x20082000 down. The board faults below its end, but the emulator does not know that.
   core1="$(grep -oE 'core 1 has been [0-9]+' sim.log | tail -1)" core1="${core1##* }"
-  if ((${core1:-0} > 8192)); then bad "$1: Core 1 used $core1 bytes of stack, but has 8192"
-  else echo "     $1: stack of Core 1 at most ${core1:-0} of 8192 bytes"; fi
+  if ((${core1:-0} > 10240)); then bad "$1: Core 1 used $core1 bytes of stack, but has 10240"
+  else echo "     $1: stack of Core 1 at most ${core1:-0} of 10240 bytes"; fi
   rm -f done.txt
 }
 card() { # SERVERS TAILSCALE

@@ -79,6 +79,7 @@ pub mod tests {
     pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
         queue_returns_bytes_in_order_across_the_end_of_its_area,
         queue_without_psram_accepts_nothing,
+        bytes_of_any_length_come_back,
     ];
 
     fn queue_returns_bytes_in_order_across_the_end_of_its_area(board: &Board) {
@@ -109,6 +110,27 @@ pub mod tests {
         psram.read(0, &mut outside[..100]);
         psram.read(200, &mut outside[100..]);
         assert_eq!(outside, [0xEE; 200]);
+    }
+
+    /// The driver splits them into transfers in more than one way.
+    fn bytes_of_any_length_come_back(board: &Board) {
+        const ROOM: usize = 90;
+        let mut psram = board.psram(ROOM);
+        let bytes: Vec<u8> = (0..70u8).map(|i| i.wrapping_mul(167) ^ 0x5A).collect();
+        for len in 0..=bytes.len() {
+            for at in 4..9 {
+                assert!(psram.write(0, &[0xEE; ROOM]));
+                assert!(psram.write(at, &bytes[..len]));
+                let mut expected = [0xEE; ROOM];
+                expected[at..at + len].copy_from_slice(&bytes[..len]);
+                let mut all = [0; ROOM];
+                assert!(psram.read(0, &mut all));
+                assert_eq!(all, expected, "{len} bytes at {at}");
+                let mut part = vec![0; len];
+                assert!(psram.read(at, &mut part));
+                assert_eq!(part, &bytes[..len], "{len} bytes at {at}");
+            }
+        }
     }
 
     fn queue_without_psram_accepts_nothing(board: &Board) {

@@ -599,8 +599,9 @@ impl PlatformHal for MultiServerHal<'_> {
         work: impl FnOnce(&mut PicoCalcDisplay) -> R + Send,
     ) -> R {
         let display = &mut self.hw.display;
+        // Certificates take Core 1 longer than this takes here.
         // Safety: the app only awaits this, and nobody forgets the app's futures.
-        unsafe { core1::run(move || work(display)) }.await
+        unsafe { core1::run_or_do(move || work(display)) }.await
     }
 
     fn psram_mut(&mut self) -> &mut Self::Psram {

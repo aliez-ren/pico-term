@@ -46,6 +46,7 @@ use pico_term_core::tailscale::{
     TailscaleDevice, TailscaleRequest, TailscaleState, TailscaleView, is_tailscale_address,
 };
 
+use crate::core1;
 use crate::net::{KEEP_ALIVE, TIMEOUT, try_boxed};
 use crate::sdcard::SdCardStorage;
 
@@ -540,6 +541,12 @@ impl embedded_tls::TlsClock for WallClock {
             0 => None,
             boot => Some(u64::from(boot) + Instant::now().as_secs()),
         }
+    }
+
+    /// A chain of certificates can take three quarters of a second.
+    async fn compute(work: &mut (dyn FnMut() + Send)) {
+        // Safety: the connection only awaits this, and nobody forgets the future of a task.
+        unsafe { core1::run(work) }.await;
     }
 }
 

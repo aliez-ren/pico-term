@@ -96,6 +96,7 @@ fn main() -> ! {
     }
     core1::start(p.CORE1);
     run("core_1_does_the_work", &core_1_does_the_work);
+    run("core_1_takes_turns", &core_1_takes_turns);
     run("core_1_draws_like_core_0", &core_1_draws_like_core_0);
     let _ = writeln!(console, "All {passed} tests passed\r");
     loop {
@@ -133,6 +134,29 @@ fn core_1_does_the_work() {
         assert!(embassy_futures::poll_once(work.as_mut()).is_pending());
     }
     assert!(done);
+}
+
+fn core_1_takes_turns() {
+    let mut done = false;
+    let mut first = pin!(unsafe {
+        core1::run(|| {
+            embassy_time::block_for(embassy_time::Duration::from_millis(20));
+            current_core()
+        })
+    });
+    assert!(embassy_futures::poll_once(first.as_mut()).is_pending());
+    // Who can do it here does not wait, the others do.
+    let here = embassy_futures::block_on(unsafe { core1::run_or_do(current_core) });
+    assert_eq!(here, CoreId::Core0);
+    {
+        let mut second = pin!(unsafe { core1::run(|| done = true) });
+        assert!(embassy_futures::poll_once(second.as_mut()).is_pending());
+        assert_eq!(embassy_futures::block_on(first), CoreId::Core1);
+        embassy_futures::block_on(second);
+    }
+    assert!(done);
+    let there = embassy_futures::block_on(unsafe { core1::run_or_do(current_core) });
+    assert_eq!(there, CoreId::Core1);
 }
 
 /// Also shows `scripts/test.sh` how much stack that takes.

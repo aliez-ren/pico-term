@@ -26,6 +26,7 @@ use pico_term_core::update::{
 
 use crate::keyboard;
 use crate::net::{Dialer, alloc_zeroed_box};
+use crate::psram::{READ_CHUNK, ram_psram_read};
 use crate::ssh::{SshConfig, SshFailReason, run_ssh_tunnel};
 use crate::ws_client::parse_ipv4_endpoint_with_default_port;
 
@@ -243,43 +244,21 @@ unsafe extern "C" fn ram_give_up(plan: &Plan) -> ! {
     }
 }
 
-/// Reads a sector from the PSRAM as `PioPsram::read` does, and returns its checksum.
+/// Reads a sector from the PSRAM, and returns its checksum.
 #[unsafe(link_section = ".data.ram_func")]
 #[unsafe(no_mangle)]
 #[inline(never)]
 unsafe extern "C" fn ram_load(from: usize, to: *mut u8) -> u32 {
-    const PIO1: usize = 0x5030_0000;
-    const FSTAT: *const u32 = (PIO1 + 0x04) as *const u32;
-    const TXF0: *mut u32 = (PIO1 + 0x10) as *mut u32;
-    const RXF0: *const u32 = (PIO1 + 0x20) as *const u32;
-    const RX_EMPTY: u32 = 1 << 8;
-    const TX_FULL: u32 = 1 << 16;
-    const FAST_READ: u32 = 0x0B;
-
     let mut crc = CRC_START;
     let mut at = 0;
     while at < SECTOR {
-        let address = (from + at) as u32;
-        // The bits to send and to receive, then the command, the address and a byte to wait.
-        let words = [0x2820_0000 | FAST_READ << 8 | (address >> 16) & 0xFF, address << 16];
-        let mut sent = 0;
-        while sent < 7 {
-            let word = if sent < 4 { words[0] << (8 * sent) } else { words[1] << (8 * (sent - 4)) };
-            unsafe {
-                while read_volatile(FSTAT) & TX_FULL != 0 {}
-                write_volatile(TXF0, word & 0xFF00_0000);
+        unsafe {
+            ram_psram_read(from + at, to.add(at), READ_CHUNK);
+            let end = at + READ_CHUNK;
+            while at < end {
+                crc = crc_step(crc, read_volatile(to.add(at)));
+                at += 1;
             }
-            sent += 1;
-        }
-        let end = at + 4;
-        while at < end {
-            unsafe {
-                while read_volatile(FSTAT) & RX_EMPTY != 0 {}
-                let byte = read_volatile(RXF0) as u8;
-                write_volatile(to.add(at), byte);
-                crc = crc_step(crc, byte);
-            }
-            at += 1;
         }
     }
     crc

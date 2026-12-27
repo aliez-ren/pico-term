@@ -1,6 +1,6 @@
-//! Core 1 runs one piece of work at a time for the app: it draws the terminal and the history. Core 0
-//! goes on with everything else meanwhile, as the app only awaits the result: Wi-Fi, TCP, SSH,
-//! Tailscale and the keyboard.
+//! Core 1 runs one piece of work at a time: it draws the terminal and the history for the app, and
+//! verifies the certificates of Tailscale's servers. Core 0 goes on with everything else meanwhile, as
+//! those only await the result: Wi-Fi, TCP, SSH, Tailscale and the keyboard.
 //!
 //! Feeding the terminal stays on Core 0, as that can take 23 KiB of stack.
 
@@ -13,12 +13,14 @@ use core::task::Poll;
 use embassy_rp::Peri;
 use embassy_rp::multicore::{Stack, spawn_core1};
 use embassy_rp::peripherals::CORE1;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::mutex::Mutex;
 use embassy_sync::waitqueue::AtomicWaker;
 
-/// All of SRAM8 and SRAM9. Drawing takes at most 6 KiB, by the frames of all functions that it calls.
-/// The board faults if it is too little, and the emulator tells `scripts/test.sh` and
-/// `scripts/test-tailscale/run.sh`.
-const STACK_SIZE: usize = 8 * 1024;
+/// The upper 8 KiB are SRAM8 and SRAM9. By the frames of all functions that they call, drawing takes at
+/// most 6 KiB, and certificates 8.6 KiB. The board faults if it is too little, and the emulator tells
+/// `scripts/test.sh` and `scripts/test-tailscale/run.sh`.
+const STACK_SIZE: usize = 10 * 1024;
 #[unsafe(link_section = ".core1_stack")]
 pub static mut CORE1_STACK: Stack<STACK_SIZE> = Stack::new();
 
@@ -86,14 +88,31 @@ impl Drop for Posted {
     }
 }
 
-/// Has Core 1 do the work, and lets the other tasks of this core run until it is done.
+/// Belongs to whoever has work for Core 1.
+static TURN: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
+
+/// Has Core 1 do the work, once it is done with that of others, and lets the other tasks of this core
+/// run meanwhile.
 ///
 /// # Safety
 /// The future may be dropped at any time, but not forgotten: Core 1 uses what is in it.
-///
-/// # Panics
-/// If Core 1 is still at work for someone else.
 pub async unsafe fn run<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+    let _turn = TURN.lock().await;
+    unsafe { hand_over(work) }.await
+}
+
+/// Like [`run`], but does the work here if Core 1 is busy.
+///
+/// # Safety
+/// As for [`run`].
+pub async unsafe fn run_or_do<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+    match TURN.try_lock() {
+        Ok(_turn) => unsafe { hand_over(work) }.await,
+        Err(_) => work(),
+    }
+}
+
+async unsafe fn hand_over<R: Send>(work: impl FnOnce() -> R + Send) -> R {
     unsafe fn call<F: FnOnce() -> R, R>(slot: *mut ()) {
         let (work, result) = unsafe { &mut *slot.cast::<(Option<F>, Option<R>)>() };
         *result = work.take().map(|work| work());

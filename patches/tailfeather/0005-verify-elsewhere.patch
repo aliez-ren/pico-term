@@ -1,0 +1,54 @@
+Have the platform's `TlsClock` do the work of verifying certificates, see
+patches/embedded-tls/0001-await-the-verifier.patch.
+
+diff --git a/crates/tailfeather/src/control/tls.rs b/crates/tailfeather/src/control/tls.rs
+index 9f60711..9c2d2d0 100644
+--- a/crates/tailfeather/src/control/tls.rs
++++ b/crates/tailfeather/src/control/tls.rs
+@@ -169,7 +169,8 @@ pub struct TrustVerifier<'a, Clock: TlsClock> {
+     certificate_verified: bool,
+     transcript: [u8; 32],
+     leaf_key: LeafPublicKey,
+-    _clock: PhantomData<Clock>,
++    /// `Send`, whatever the clock is.
++    _clock: PhantomData<fn() -> Clock>,
+ }
+ 
+ impl<'a, Clock: TlsClock> TrustVerifier<'a, Clock> {
+@@ -305,6 +306,36 @@ impl<Clock: TlsClock> TlsVerifier<Suite> for TrustVerifier<'_, Clock> {
+             Err(TlsError::InvalidSignature)
+         }
+     }
++
++    async fn verify_certificate_async(
++        &mut self,
++        transcript: &sha2::Sha256,
++        cert: CertificateRef<'_>,
++    ) -> Result<(), TlsError> {
++        self.clear_certificate_state();
++        let (mut cert, mut result) = (Some(cert), Err(TlsError::InvalidCertificate));
++        Clock::compute(&mut || {
++            if let Some(cert) = cert.take() {
++                result = self.verify_certificate(transcript, cert);
++            }
++        })
++        .await;
++        result
++    }
++
++    async fn verify_signature_async(
++        &mut self,
++        verify: CertificateVerifyRef<'_>,
++    ) -> Result<(), TlsError> {
++        let (mut verify, mut result) = (Some(verify), Err(TlsError::InvalidSignature));
++        Clock::compute(&mut || {
++            if let Some(verify) = verify.take() {
++                result = self.verify_signature(verify);
++            }
++        })
++        .await;
++        result
++    }
+ }
+ 
+ /// Crypto provider used by both host and Embassy transports.

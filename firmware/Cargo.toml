@@ -74,6 +74,9 @@ pico-term-core = { path = "../crates/pico-term-core" }
 [patch.crates-io]
 wirefeather = { path = "vendor/tailfeather/crates/wirefeather" }
 
+[patch."https://github.com/pawelchcki/embedded-tls"]
+embedded-tls = { path = "vendor/tailfeather/embedded-tls" }
+
 [build-dependencies]
 miniz_oxide = "0.9"
 

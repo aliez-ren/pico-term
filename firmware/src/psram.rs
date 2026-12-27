@@ -10,8 +10,10 @@
 //! PSRAM is accessed via explicit `PsramStore::read/write` block operations
 //! (caching `GHOSTSNP` snapshots and scrollback outside SRAM).
 
+use core::ptr::{read_volatile, write_volatile};
+
 use embassy_rp::gpio::Drive;
-use embassy_rp::peripherals::{PIN_2, PIN_3, PIN_20, PIN_21, PIO1};
+use embassy_rp::peripherals::{self, PIN_2, PIN_3, PIN_20, PIN_21};
 use embassy_rp::pio::program::pio_asm;
 use embassy_rp::pio::{Config, Direction, Pio, ShiftDirection, StateMachine};
 use fixed::FixedU32;
@@ -26,29 +28,36 @@ const CMD_FAST_READ: u8 = 0x0B;
 const KGD_PASS: u8 = 0x5D;
 
 pub struct PioPsram<'a> {
-    sm: StateMachine<'a, PIO1, 0>,
+    _sm: StateMachine<'a, peripherals::PIO1, 0>,
     detected_bytes: usize,
 }
 
 impl<'a> PioPsram<'a> {
     pub fn init(
-        mut pio: Pio<'a, PIO1>,
+        mut pio: Pio<'a, peripherals::PIO1>,
         sclk: embassy_rp::Peri<'a, PIN_21>,
         mosi: embassy_rp::Peri<'a, PIN_2>,
         miso: embassy_rp::Peri<'a, PIN_3>,
         cs: embassy_rp::Peri<'a, PIN_20>,
     ) -> Self {
+        // Side-set: CS, then SCLK above it. A transfer is in whole words: the bits to send and those
+        // to receive, 8 bits each, then what to send. `pull` skips the rest of the last word, so
+        // there has to be one: without, the state machine may already have the next word. A bit
+        // arrives 4 cycles after the falling edge that asks for it, so the reading starts a clock
+        // late. The delays are for CS, which stays low for 20 ns after the last clock and high for
+        // 50 ns between transfers.
         let p = pio_asm!(
             r#"
 .side_set 2
 begin:
+    pull                side 0b01
     out x, 8            side 0b01
     out y, 8            side 0b01
     jmp x--, writeloop  side 0b01
 writeloop:
     out pins, 1         side 0b00
     jmp x--, writeloop  side 0b10
-    jmp !y, done        side 0b00
+    jmp !y, done        side 0b00 [1]
     nop                 side 0b10
     jmp readloop_mid    side 0b00
 readloop:
@@ -56,7 +65,7 @@ readloop:
 readloop_mid:
     jmp y--, readloop   side 0b10
 done:
-    nop                 side 0b11
+    nop                 side 0b11 [3]
             "#
         );
 
@@ -72,19 +81,22 @@ done:
         sclk_pin.set_drive_strength(Drive::_4mA);
         mosi_pin.set_drive_strength(Drive::_4mA);
         miso_pin.set_drive_strength(Drive::_4mA);
+        // Its two cycles would be a clock, see above.
+        miso_pin.set_input_sync_bypass(true);
 
         cfg.use_program(&prog, &[&cs_pin, &sclk_pin]);
         cfg.set_out_pins(&[&mosi_pin]);
         cfg.set_in_pins(&[&miso_pin]);
         cfg.shift_out.direction = ShiftDirection::Left;
         cfg.shift_out.auto_fill = true;
-        cfg.shift_out.threshold = 8;
+        cfg.shift_out.threshold = 32;
         cfg.shift_in.direction = ShiftDirection::Left;
         cfg.shift_in.auto_fill = true;
-        cfg.shift_in.threshold = 8;
+        cfg.shift_in.threshold = 32;
 
-        // Safe ~37.5 MHz PIO clock at 150 MHz sysclk (divider = 2.0)
-        cfg.clock_divider = FixedU32::<U8>::from_num(2);
+        // SCLK is half of that, 75 MHz. The chip can do 84, and `tools/psramprobe` of picocalc-sim
+        // found that a PicoCalc reads and writes right like this.
+        cfg.clock_divider = FixedU32::<U8>::from_num(1);
 
         let mut sm = pio.sm0;
         sm.set_config(&cfg);
@@ -93,34 +105,116 @@ done:
         sm.set_enable(true);
 
         let mut dev = Self {
-            sm,
+            _sm: sm,
             detected_bytes: 0,
         };
 
         // Reset sequence: 0x66 then 0x99
-        dev.transfer(&[8, 0, CMD_RSTEN], &mut []);
-        dev.transfer(&[8, 0, CMD_RST], &mut []);
+        send(command(8, 0, CMD_RSTEN, 0));
+        send(command(8, 0, CMD_RST, 0));
 
-        let mut id = [0u8; 3];
-        dev.transfer(&[32, 24, CMD_READ_ID, 0, 0, 0], &mut id);
-        if id[1] == KGD_PASS {
+        send(command(32, 32, CMD_READ_ID, 0));
+        send(0);
+        let [_, kgd, ..] = receive().to_be_bytes();
+        if kgd == KGD_PASS {
             dev.detected_bytes = PICOCALC_PSRAM_BYTES;
         }
         dev
     }
+}
 
-    fn transfer(&mut self, tx_bytes: &[u8], rx_bytes: &mut [u8]) {
-        let (rx, tx) = self.sm.rx_tx();
-        for &b in tx_bytes {
-            while tx.full() {}
-            // Left-shifted 8-bit threshold expects byte in top 8 bits of 32-bit FIFO word
-            tx.push(u32::from(b) << 24);
-        }
-        for slot in rx_bytes.iter_mut() {
-            while rx.empty() {}
-            *slot = (rx.pull() & 0xFF) as u8;
-        }
+/// The first word of a transfer: how many bits to send after the first 16, and to receive, then the
+/// command and the upper byte of the address.
+const fn command(send_bits: usize, receive_bits: usize, command: u8, addr: usize) -> u32 {
+    (send_bits << 24 | receive_bits << 16 | (command as usize) << 8 | addr >> 16) as u32
+}
+
+/// The registers of the state machine, for functions that may not call `embassy-rp`, see below.
+const PIO1: usize = 0x5030_0000;
+const FSTAT: *const u32 = (PIO1 + 0x04) as *const u32;
+const TXF0: *mut u32 = (PIO1 + 0x10) as *mut u32;
+const RXF0: *const u32 = (PIO1 + 0x20) as *const u32;
+const RX_EMPTY: u32 = 1 << 8;
+const TX_FULL: u32 = 1 << 16;
+
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn send(word: u32) {
+    // Safety: as everything here, with the PIO that `PioPsram` has.
+    unsafe {
+        while read_volatile(FSTAT) & TX_FULL != 0 {}
+        write_volatile(TXF0, word);
     }
+}
+
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn receive() -> u32 {
+    unsafe {
+        while read_volatile(FSTAT) & RX_EMPTY != 0 {}
+        read_volatile(RXF0)
+    }
+}
+
+/// The most that [`ram_psram_read`] reads: what the FIFO has room for.
+pub const READ_CHUNK: usize = 16;
+/// The most that [`ram_psram_write`] writes: eight words with the command.
+const WRITE_CHUNK: usize = 24;
+
+// The chip waits with CS low while the FIFO is empty in the middle of a transfer, which may only take
+// 8 us. So nothing interrupts these two until they sent everything, and they do not wait for the flash
+// either: `scripts/build-uf2.sh` checks that they need nothing from there.
+
+/// Reads 1 to [`READ_CHUNK`] bytes.
+#[unsafe(link_section = ".data.ram_func")]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn ram_psram_read(addr: usize, to: *mut u8, len: usize) {
+    cortex_m::interrupt::free(|_| {
+        send(command(40, ((len + 3) & !3) * 8, CMD_FAST_READ, addr));
+        // The byte after the address is for the chip to wait.
+        send((addr << 16) as u32);
+    });
+    let mut at = 0;
+    while at < len {
+        let mut word = receive().swap_bytes();
+        unsafe {
+            if len - at >= 4 {
+                to.add(at).cast::<u32>().write_unaligned(word);
+            } else {
+                let mut i = at;
+                while i < len {
+                    write_volatile(to.add(i), word as u8);
+                    word >>= 8;
+                    i += 1;
+                }
+            }
+        }
+        at += 4;
+    }
+}
+
+/// Writes 1 to [`WRITE_CHUNK`] bytes, but not two more than a multiple of four: that would fill the
+/// last word, see the program.
+#[unsafe(link_section = ".data.ram_func")]
+#[unsafe(no_mangle)]
+#[inline(never)]
+unsafe extern "C" fn ram_psram_write(addr: usize, from: *const u8, len: usize) {
+    let byte = |i: usize| if i < len { u32::from(unsafe { from.add(i).read() }) } else { 0 };
+    cortex_m::interrupt::free(|_| {
+        send(command(32 + len * 8, 0, CMD_WRITE, addr));
+        // With the lower half of the address there is room for two bytes.
+        send((addr << 16) as u32 | byte(0) << 8 | byte(1));
+        let mut at = 2;
+        while at < len {
+            send(if len - at >= 4 {
+                unsafe { from.add(at).cast::<u32>().read_unaligned() }.swap_bytes()
+            } else {
+                byte(at) << 24 | byte(at + 1) << 16 | byte(at + 2) << 8
+            });
+            at += 4;
+        }
+    });
 }
 
 impl PsramStore for PioPsram<'_> {
@@ -128,48 +222,28 @@ impl PsramStore for PioPsram<'_> {
         self.detected_bytes
     }
 
-    fn read(&mut self, mut addr: usize, mut dst: &mut [u8]) -> bool {
-        // 4-byte chunked fast-read matches verified PicoCalc PIO timing reliability
-        const MAX_CHUNK: usize = 4;
+    fn read(&mut self, mut addr: usize, dst: &mut [u8]) -> bool {
         if addr.saturating_add(dst.len()) > self.detected_bytes {
             return false;
         }
-        while !dst.is_empty() {
-            let n = dst.len().min(MAX_CHUNK);
-            let cmd = [
-                40,
-                (n as u8) * 8,
-                CMD_FAST_READ,
-                ((addr >> 16) & 0xFF) as u8,
-                ((addr >> 8) & 0xFF) as u8,
-                (addr & 0xFF) as u8,
-                0, // 8 dummy clock cycles
-            ];
-            self.transfer(&cmd, &mut dst[..n]);
-            addr += n;
-            dst = &mut dst[n..];
+        for chunk in dst.chunks_mut(READ_CHUNK) {
+            unsafe { ram_psram_read(addr, chunk.as_mut_ptr(), chunk.len()) };
+            addr += chunk.len();
         }
         true
     }
 
-    fn write(&mut self, mut addr: usize, mut src: &[u8]) -> bool {
-        const MAX_CHUNK: usize = 24;
+    fn write(&mut self, mut addr: usize, src: &[u8]) -> bool {
         if addr.saturating_add(src.len()) > self.detected_bytes {
             return false;
         }
-        while !src.is_empty() {
-            let n = src.len().min(MAX_CHUNK);
-            let mut cmd = [0u8; 6 + MAX_CHUNK];
-            cmd[0] = 32 + (n as u8) * 8;
-            cmd[1] = 0;
-            cmd[2] = CMD_WRITE;
-            cmd[3] = ((addr >> 16) & 0xFF) as u8;
-            cmd[4] = ((addr >> 8) & 0xFF) as u8;
-            cmd[5] = (addr & 0xFF) as u8;
-            cmd[6..6 + n].copy_from_slice(&src[..n]);
-            self.transfer(&cmd[..6 + n], &mut []);
-            addr += n;
-            src = &src[n..];
+        let mut left = src;
+        while !left.is_empty() {
+            let len = left.len().min(WRITE_CHUNK);
+            let (chunk, after) = left.split_at(if len % 4 == 2 { len - 1 } else { len });
+            unsafe { ram_psram_write(addr, chunk.as_ptr(), chunk.len()) };
+            addr += chunk.len();
+            left = after;
         }
         true
     }

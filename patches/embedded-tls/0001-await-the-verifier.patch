@@ -1,0 +1,278 @@
+Await the verifier.
+
+Verifying a chain of certificates takes this chip three quarters of a second, in which nothing else ran.
+Now the async connection awaits methods of `TlsVerifier` that do the same as the others unless a
+verifier has its own, and `TlsClock` can have the platform do the work on another core.
+
+diff --git a/src/config.rs b/src/config.rs
+index 353d192..9ca2d31 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -89,6 +89,26 @@ where
+     ///
+     /// The signature verification uses the transcript and certificate provided earlier to decode the provided signature.
+     fn verify_signature(&mut self, verify: CertificateVerifyRef) -> Result<(), crate::TlsError>;
++
++    /// What the async connection calls instead of [`Self::verify_certificate`]. An implementation
++    /// may do the work elsewhere and let other tasks run meanwhile. The handshake waits for it.
++    #[allow(async_fn_in_trait)]
++    async fn verify_certificate_async(
++        &mut self,
++        transcript: &CipherSuite::Hash,
++        cert: CertificateRef<'_>,
++    ) -> Result<(), TlsError> {
++        self.verify_certificate(transcript, cert)
++    }
++
++    /// The same for [`Self::verify_signature`].
++    #[allow(async_fn_in_trait)]
++    async fn verify_signature_async(
++        &mut self,
++        verify: CertificateVerifyRef<'_>,
++    ) -> Result<(), crate::TlsError> {
++        self.verify_signature(verify)
++    }
+ }
+ 
+ pub struct NoVerify;
+@@ -128,6 +148,13 @@ pub struct TlsConfig<'a> {
+ 
+ pub trait TlsClock {
+     fn now() -> Option<u64>;
++
++    /// Does work for the verifier that takes long, by calling `work` once. The platform may do so
++    /// on another core.
++    #[allow(async_fn_in_trait)]
++    async fn compute(work: &mut (dyn FnMut() + Send)) {
++        work();
++    }
+ }
+ 
+ pub struct NoClock;
+diff --git a/src/connection.rs b/src/connection.rs
+index e9b7fd7..a91909c 100644
+--- a/src/connection.rs
++++ b/src/connection.rs
+@@ -41,30 +41,7 @@ where
+         data: mut app_data,
+     }) = record
+     {
+-        let server_key = key_schedule.get_key()?;
+-        let nonce = key_schedule.get_nonce()?;
+-
+-        let crypto = <CipherSuite::Cipher as KeyInit>::new(server_key);
+-        crypto
+-            .decrypt_in_place(&nonce, header.data(), &mut app_data)
+-            .map_err(|_| TlsError::CryptoError)?;
+-
+-        let padding = app_data
+-            .as_slice()
+-            .iter()
+-            .enumerate()
+-            .rfind(|(_, b)| **b != 0);
+-        if let Some((index, _)) = padding {
+-            app_data.truncate(index + 1);
+-        };
+-
+-        let content_type =
+-            ContentType::of(*app_data.as_slice().last().unwrap()).ok_or(TlsError::InvalidRecord)?;
+-
+-        trace!("Decrypting: content type = {:?}", content_type);
+-
+-        // Remove the content type
+-        app_data.truncate(app_data.len() - 1);
++        let content_type = decrypt_in_place(key_schedule, header.data(), &mut app_data)?;
+ 
+         let mut buf = ParseBuffer::new(app_data.as_slice());
+         match content_type {
+@@ -93,6 +70,42 @@ where
+     Ok(())
+ }
+ 
++/// Returns the content type, which is no longer in `app_data`.
++fn decrypt_in_place<CipherSuite>(
++    key_schedule: &ReadKeySchedule<CipherSuite>,
++    header: &[u8],
++    app_data: &mut CryptoBuffer<'_>,
++) -> Result<ContentType, TlsError>
++where
++    CipherSuite: TlsCipherSuite,
++{
++    let server_key = key_schedule.get_key()?;
++    let nonce = key_schedule.get_nonce()?;
++
++    let crypto = <CipherSuite::Cipher as KeyInit>::new(server_key);
++    crypto
++        .decrypt_in_place(&nonce, header, app_data)
++        .map_err(|_| TlsError::CryptoError)?;
++
++    let padding = app_data
++        .as_slice()
++        .iter()
++        .enumerate()
++        .rfind(|(_, b)| **b != 0);
++    if let Some((index, _)) = padding {
++        app_data.truncate(index + 1);
++    };
++
++    let content_type =
++        ContentType::of(*app_data.as_slice().last().unwrap()).ok_or(TlsError::InvalidRecord)?;
++
++    trace!("Decrypting: content type = {:?}", content_type);
++
++    // Remove the content type
++    app_data.truncate(app_data.len() - 1);
++    Ok(content_type)
++}
++
+ pub(crate) fn encrypt<CipherSuite>(
+     key_schedule: &WriteKeySchedule<CipherSuite>,
+     buf: &mut CryptoBuffer<'_>,
+@@ -202,7 +215,8 @@ impl<'a> State {
+                     .await?;
+ 
+                 let result =
+-                    process_server_verify(handshake, key_schedule, crypto_provider, record);
++                    process_server_verify_async(handshake, key_schedule, crypto_provider, record)
++                        .await;
+ 
+                 handle_processing_error(result, transport, key_schedule, tx_buf).await
+             }
+@@ -449,7 +463,6 @@ where
+         match record {
+             ServerRecord::Handshake(server_handshake) => {
+                 match server_handshake {
+-                    ServerHandshake::EncryptedExtensions(_) => {}
+                     ServerHandshake::Certificate(certificate) => {
+                         let transcript = key_schedule.transcript_hash();
+                         if let Ok(verifier) = crypto_provider.verifier() {
+@@ -467,26 +480,11 @@ where
+                             debug!("Signature verification skipped due to no verifier!");
+                         }
+                     }
+-                    ServerHandshake::CertificateRequest(request) => {
+-                        handshake.certificate_request.replace(request.try_into()?);
+-                    }
+-                    ServerHandshake::Finished(finished) => {
+-                        if !key_schedule.verify_server_finished(&finished)? {
+-                            warn!("Server signature verification failed");
+-                            return Err(TlsError::InvalidSignature);
++                    other => {
++                        if let Some(next) = server_verify_message(handshake, key_schedule, other)? {
++                            state = next;
+                         }
+-
+-                        // trace!("server verified {}", verified);
+-                        state = if handshake.certificate_request.is_some() {
+-                            State::ClientCert
+-                        } else {
+-                            handshake
+-                                .traffic_hash
+-                                .replace(key_schedule.transcript_hash().clone());
+-                            State::ClientFinished
+-                        };
+                     }
+-                    _ => return Err(TlsError::InvalidHandshake),
+                 }
+             }
+             ServerRecord::ChangeCipherSpec(_) => {}
+@@ -498,6 +496,99 @@ where
+     Ok(state)
+ }
+ 
++/// Like [`process_server_verify`], but awaits the verifier.
++async fn process_server_verify_async<Provider>(
++    handshake: &mut Handshake<Provider::CipherSuite>,
++    key_schedule: &mut KeySchedule<Provider::CipherSuite>,
++    crypto_provider: &mut Provider,
++    record: ServerRecord<'_, Provider::CipherSuite>,
++) -> Result<State, TlsError>
++where
++    Provider: CryptoProvider,
++{
++    let ServerRecord::ApplicationData(ApplicationData {
++        header,
++        data: mut app_data,
++    }) = record
++    else {
++        return process_server_verify(handshake, key_schedule, crypto_provider, record);
++    };
++    let mut state = State::ServerVerify;
++    let key_schedule = key_schedule.read_state();
++    let content_type = decrypt_in_place(key_schedule, header.data(), &mut app_data)?;
++    let mut buf = ParseBuffer::new(app_data.as_slice());
++    match content_type {
++        ContentType::Handshake => {}
++        // Neither is what the server may send now.
++        ContentType::Alert => {
++            Alert::parse(&mut buf)?;
++            return Err(TlsError::InvalidRecord);
++        }
++        ContentType::ApplicationData => return Err(TlsError::InvalidRecord),
++        _ => return Err(TlsError::Unimplemented),
++    }
++    // Decode potentially coalesced handshake messages
++    while buf.remaining() > 0 {
++        match ServerHandshake::read(&mut buf, key_schedule.transcript_hash())? {
++            ServerHandshake::Certificate(certificate) => {
++                if let Ok(verifier) = crypto_provider.verifier() {
++                    let transcript = key_schedule.transcript_hash();
++                    verifier
++                        .verify_certificate_async(transcript, certificate)
++                        .await?;
++                }
++            }
++            ServerHandshake::CertificateVerify(verify) => {
++                if let Ok(verifier) = crypto_provider.verifier() {
++                    verifier.verify_signature_async(verify).await?;
++                }
++            }
++            other => {
++                if let Some(next) = server_verify_message(handshake, key_schedule, other)? {
++                    state = next;
++                }
++            }
++        }
++    }
++    key_schedule.increment_counter();
++    Ok(state)
++}
++
++/// Handles the messages besides those for the verifier. Returns the next state after the last one.
++fn server_verify_message<CipherSuite>(
++    handshake: &mut Handshake<CipherSuite>,
++    key_schedule: &mut ReadKeySchedule<CipherSuite>,
++    message: ServerHandshake<'_, CipherSuite>,
++) -> Result<Option<State>, TlsError>
++where
++    CipherSuite: TlsCipherSuite,
++{
++    match message {
++        ServerHandshake::EncryptedExtensions(_) => {}
++        ServerHandshake::CertificateRequest(request) => {
++            handshake.certificate_request.replace(request.try_into()?);
++        }
++        ServerHandshake::Finished(finished) => {
++            if !key_schedule.verify_server_finished(&finished)? {
++                warn!("Server signature verification failed");
++                return Err(TlsError::InvalidSignature);
++            }
++
++            // trace!("server verified {}", verified);
++            return Ok(Some(if handshake.certificate_request.is_some() {
++                State::ClientCert
++            } else {
++                handshake
++                    .traffic_hash
++                    .replace(key_schedule.transcript_hash().clone());
++                State::ClientFinished
++            }));
++        }
++        _ => return Err(TlsError::InvalidHandshake),
++    }
++    Ok(None)
++}
++
+ fn client_cert<'r, Provider>(
+     handshake: &mut Handshake<Provider::CipherSuite>,
+     key_schedule: &mut KeySchedule<Provider::CipherSuite>,

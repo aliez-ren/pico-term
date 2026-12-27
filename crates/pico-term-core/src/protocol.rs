@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::agent::{Agent, program_name};
 use crate::backend::{is_session, machine_of, new_session_on};
-use crate::config::ThemeMode;
+use crate::config::{PaneTag, ThemeMode};
 use crate::i18n::Text;
 use crate::text;
 use crate::ui::row_after;
@@ -1156,8 +1156,7 @@ pub fn collect_ordered_panes(server_id: &str, sessions: &[SessionNode]) -> Vec<P
     out
 }
 
-/// Collects all terminal panes across ALL connected servers in deterministic tree order
-/// (matching the dynamic cross-server `F2..=F10` hotkey assignment: slot `i` -> `F(i + 2)`).
+/// Collects all terminal panes across ALL connected servers in deterministic tree order.
 #[must_use]
 pub fn collect_ordered_panes_multi(servers: &[ServerNode]) -> Vec<PaneEntry> {
     let mut out = Vec::new();
@@ -1173,28 +1172,15 @@ fn count_label(count: usize, label: fn(usize, &str) -> String) -> String {
     label(count, if count == 1 { "" } else { "s" })
 }
 
-/// `F2` to `F10`, for the first nine panes.
-fn hotkey_label(pane_index: Option<usize>) -> String {
-    match pane_index {
-        Some(idx) if idx < 9 => format!("F{}", idx + 2),
-        _ => String::new(),
-    }
+/// The key that the pane has, as a number.
+fn tag_of(tags: &[PaneTag], server_id: &str, block_id: &str) -> Option<u8> {
+    tags.iter().find(|tag| tag.server == server_id && tag.block == block_id).map(|tag| tag.key)
 }
 
-/// The row of a block, without its place.
-fn block_row(
-    server_id: &str,
-    session: &SessionNode,
-    win: &WindowNode,
-    block: &BlockNode,
-    ordered_panes: &[PaneEntry],
-) -> PickerRow {
+/// The row of a block, without its place and its key.
+fn block_row(server_id: &str, session: &SessionNode, win: &WindowNode, block: &BlockNode) -> PickerRow {
     let (badge, kind) = if block.is_terminal {
-        let position = ordered_panes
-            .iter()
-            .position(|p| p.server_id == server_id && p.block_id == block.block_id);
-        let pane = pane_entry(server_id, session, win, block);
-        (hotkey_label(position), PickerRowKind::Pane(pane))
+        (String::new(), PickerRowKind::Pane(pane_entry(server_id, session, win, block)))
     } else {
         (short_creator_name(&block.creator_name), PickerRowKind::Block)
     };
@@ -1240,7 +1226,6 @@ fn add_row(parent: Option<(usize, &PickerRow)>, ancestor_cont: Vec<bool>, new: N
 /// makes no difference here, as only one pane fits on the screen.
 #[must_use]
 pub fn build_picker_rows(servers: &[ServerNode], collapsed_ids: &[String]) -> Vec<PickerRow> {
-    let ordered_panes = collect_ordered_panes_multi(servers);
     let is_collapsed = |id: &String| collapsed_ids.contains(id);
     let mut out = Vec::new();
     if servers.is_empty() {
@@ -1383,7 +1368,7 @@ pub fn build_picker_rows(servers: &[ServerNode], collapsed_ids: &[String]) -> Ve
                         depth: child.1,
                         ancestor_cont: child.2.clone(),
                         is_last: at + 1 == block_total && (has_row || last_tab),
-                        ..block_row(server_id, session, win, block, &ordered_panes)
+                        ..block_row(server_id, session, win, block)
                     });
                 }
             }
@@ -1398,9 +1383,8 @@ pub fn build_picker_rows(servers: &[ServerNode], collapsed_ids: &[String]) -> Ve
 /// session and tab.
 fn build_filtered_rows(servers: &[ServerNode], query: &str) -> Vec<PickerRow> {
     let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-    let ordered_panes = collect_ordered_panes_multi(servers);
     let mut out = Vec::new();
-    for (idx, pane) in ordered_panes.iter().enumerate() {
+    for pane in collect_ordered_panes_multi(servers) {
         let server = servers.iter().find(|s| s.server_id == pane.server_id);
         let machine = machine_of(&pane.server_id, &pane.session_id);
         let server = server.map_or("", |s| s.label.as_str());
@@ -1421,8 +1405,8 @@ fn build_filtered_rows(servers: &[ServerNode], query: &str) -> Vec<PickerRow> {
             collapsed: false,
             label: pane.title.clone(),
             detail: pane.session_label.clone(),
-            badge: hotkey_label(Some(idx)),
-            kind: PickerRowKind::Pane(pane.clone()),
+            badge: String::new(),
+            kind: PickerRowKind::Pane(pane),
         });
     }
     out
@@ -1459,6 +1443,8 @@ pub struct TreePickerState {
     pub top: usize,
     /// Only panes that match this are listed.
     pub filter: Option<String>,
+    /// The panes that have a key, which are not all in the list.
+    tags: Vec<PaneTag>,
 }
 
 impl Default for TreePickerState {
@@ -1478,6 +1464,7 @@ impl TreePickerState {
             selected: 0,
             top: 0,
             filter: None,
+            tags: Vec::new(),
         }
     }
 
@@ -1580,13 +1567,30 @@ impl TreePickerState {
         }
     }
 
-    /// Resolves dynamic hotkey `F2..=F10` (`f_num` in `2..=10`) across ALL connected servers.
+    pub fn set_tags(&mut self, tags: Vec<PaneTag>) {
+        self.tags = tags;
+        self.rebuild_rows(None);
+    }
+
+    /// The pane that has this key, if it is in the list.
     #[must_use]
-    pub fn pane_for_hotkey(&self, f_num: u8) -> Option<PaneEntry> {
-        if !(2..=10).contains(&f_num) {
-            return None;
-        }
-        self.ordered_panes.get((f_num - 2) as usize).cloned()
+    pub fn pane_for_hotkey(&self, key: u8) -> Option<&PaneEntry> {
+        let tag = self.tags.iter().find(|tag| tag.key == key)?;
+        self.find_pane(&tag.server, &tag.block)
+    }
+
+    /// The pane before or after this one, if there is another. The first one comes after the last.
+    #[must_use]
+    pub fn pane_beside(&self, server_id: &str, block_id: &str, after: bool) -> Option<&PaneEntry> {
+        let is_it = |p: &PaneEntry| p.server_id == server_id && p.block_id == block_id;
+        let panes = &self.ordered_panes;
+        let beside = match panes.iter().position(is_it) {
+            Some(at) => panes.get(row_after(at, panes.len(), after)),
+            // The list does not have it yet, or not any more.
+            None if after => panes.first(),
+            None => panes.last(),
+        };
+        beside.filter(|pane| !is_it(pane))
     }
 
     #[must_use]
@@ -1596,18 +1600,10 @@ impl TreePickerState {
             .find(|p| p.server_id == server_id && p.block_id == block_id)
     }
 
-    /// Returns the dynamic hotkey number (`2..=10`) for a given `(server_id, block_id)`.
+    /// The key that the pane has, 6 to 10 for `F6` to `F10`.
     #[must_use]
     pub fn hotkey_for_pane(&self, server_id: &str, block_id: &str) -> Option<u8> {
-        let idx = self
-            .ordered_panes
-            .iter()
-            .position(|p| p.server_id == server_id && p.block_id == block_id)?;
-        if idx < 9 {
-            Some((idx + 2) as u8)
-        } else {
-            None
-        }
+        tag_of(&self.tags, server_id, block_id)
     }
 
     fn build_rows(&mut self) {
@@ -1616,6 +1612,13 @@ impl TreePickerState {
             Some(query) => build_filtered_rows(&self.servers, query),
             None => build_picker_rows(&self.servers, &self.collapsed_ids),
         };
+        for row in &mut self.rows {
+            if let PickerRowKind::Pane(pane) = &row.kind
+                && let Some(key) = tag_of(&self.tags, &pane.server_id, &pane.block_id)
+            {
+                row.badge = format!("F{key}");
+            }
+        }
     }
 
     /// Lists only panes that match, or everything again. The selection stays if it can.
@@ -2124,18 +2127,17 @@ pub mod tests {
             rows.iter().map(|r| (r.depth, r.label.clone(), r.badge.clone())).collect()
         };
         let row = |depth, label: &str, badge: &str| (depth, String::from(label), String::from(badge));
-        let server = |name, first, second| {
+        let server = |name| {
             [
                 row(0, name, ""),
                 row(1, "work", ""),
                 row(2, "Tab 1", ""),
-                row(3, "shell", first),
-                row(3, "vim", second),
+                row(3, "shell", ""),
+                row(3, "vim", ""),
             ]
         };
-        // Hotkeys go on in the second server.
-        let mut expected = server("MacBook", "F2", "F3").to_vec();
-        expected.extend(server("Home Lab", "F4", "F5"));
+        let mut expected = server("MacBook").to_vec();
+        expected.extend(server("Home Lab"));
         expected.push(row(0, "Offline", "Offline"));
         assert_eq!(shown(&rows), expected);
         assert_eq!(rows[4].ancestor_cont, [false, false]);
@@ -2182,15 +2184,36 @@ pub mod tests {
         assert_eq!(st.rows.len(), 2);
         st.set_server_sessions("srv:0", alloc::vec![node.clone()], None);
         st.set_server_sessions("srv:1", alloc::vec![node.clone()], None);
-        assert_eq!(st.pane_for_hotkey(2).unwrap().server_id, "srv:0");
-        assert_eq!(st.pane_for_hotkey(4).unwrap().server_id, "srv:1");
-        assert_eq!(st.hotkey_for_pane("srv:0", "block:aaaa1111"), Some(2));
-        assert_eq!(st.hotkey_for_pane("srv:1", "block:aaaa1111"), Some(4));
+
+        // Panes have the keys that they were given, whatever their place is.
+        let tag = |key, server: &str, block: &str| PaneTag {
+            key,
+            server: String::from(server),
+            block: String::from(block),
+        };
+        st.set_tags(alloc::vec![tag(6, "srv:1", "block:bbbb2222"), tag(9, "srv:0", "gone")]);
+        assert_eq!(st.pane_for_hotkey(6).unwrap().server_id, "srv:1");
+        assert!([7, 9].iter().all(|&key| st.pane_for_hotkey(key).is_none()));
+        assert_eq!(st.hotkey_for_pane("srv:1", "block:bbbb2222"), Some(6));
+        assert_eq!(st.hotkey_for_pane("srv:0", "block:bbbb2222"), None);
+        assert_eq!((st.rows[4].badge.as_str(), st.rows[9].badge.as_str()), ("", "F6"));
+
+        // Next to a pane are those of other servers too, all around.
+        let beside = |server: &str, block: &str, after| {
+            let pane = st.pane_beside(server, block, after).unwrap();
+            (pane.server_id.clone(), pane.title.clone())
+        };
+        let pane = |server: &str, title: &str| (String::from(server), String::from(title));
+        assert_eq!(beside("srv:0", "block:bbbb2222", true), pane("srv:1", "shell"));
+        assert_eq!(beside("srv:1", "block:bbbb2222", true), pane("srv:0", "shell"));
+        assert_eq!(beside("srv:0", "block:aaaa1111", false), pane("srv:1", "vim"));
+        assert_eq!(beside("srv:0", "gone", true), pane("srv:0", "shell"));
+        assert_eq!(beside("srv:0", "gone", false), pane("srv:1", "vim"));
 
         // Finding looks at all the names.
         st.set_filter(Some(String::from("LAB vi")));
         assert_eq!(st.rows.len(), 1);
-        assert_eq!((st.rows[0].server_id.as_str(), st.rows[0].badge.as_str()), ("srv:1", "F5"));
+        assert_eq!((st.rows[0].server_id.as_str(), st.rows[0].badge.as_str()), ("srv:1", "F6"));
         st.set_filter(Some(String::from("nothing")));
         assert!(st.rows.is_empty() && st.selected_row().is_none());
         st.set_filter(None);
@@ -2206,13 +2229,14 @@ pub mod tests {
         assert_eq!(st.selected, 0);
 
         // Selecting a pane unfolds what hides it.
-        let pane = st.pane_for_hotkey(5).unwrap();
+        let pane = st.pane_for_hotkey(6).unwrap().clone();
         st.collapsed_ids = [0, 5, 6].map(|at: usize| st.rows[at].id.clone()).into();
         st.select_pane(&pane);
         assert_eq!((st.selected, st.rows.len()), (5, 6));
         st.remove_pane("srv:1", "block:bbbb2222");
         assert!(st.find_pane("srv:1", "block:bbbb2222").is_none());
         assert_eq!((st.selected, st.rows.len()), (4, 5));
+        assert!(st.pane_for_hotkey(6).is_none());
 
         // Another one of what is selected.
         let server_id = || String::from("srv:1");

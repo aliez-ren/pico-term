@@ -625,8 +625,8 @@ impl<D: DictSource> PicoTermApp<D> {
 
     pub fn apply_config(&mut self, cfg: &PicoConfig) {
         i18n::set_language(cfg.language.unwrap_or_default());
-        // Some rows say what can be added.
-        self.tree.rebuild_rows(None);
+        // This makes the rows again, some of which say what can be added.
+        self.tree.set_tags(cfg.tags.clone());
         self.set_theme(cfg.theme);
         self.set_font(cfg.font);
         self.sound = cfg.sound;
@@ -905,10 +905,33 @@ impl<D: DictSource> PicoTermApp<D> {
         self.tree.find_pane(server_id, block_id).cloned()
     }
 
-    /// Opens the pane of `F2` to `F10`, as the list had them when it was last on the screen.
-    async fn open_hotkey<H: PlatformHal>(&mut self, hal: &mut H, f_num: u8) {
-        let Some(pane) = self.tree.pane_for_hotkey(f_num) else {
-            self.say(hal, text::no_pane_for(f_num), Tone::Dim);
+    /// Gives the selected pane the key `F6` to `F10`, or takes it away if the pane has it.
+    fn tag_selected<H: PlatformHal>(&mut self, hal: &mut H, key: u8) {
+        let Some(PickerRowKind::Pane(pane)) = self.tree.selected_row().map(|row| &row.kind) else {
+            self.say(hal, text::SELECT_TO_TAG, Tone::Dim);
+            return;
+        };
+        let mut cfg = hal.load_config();
+        let is_tagged = cfg.toggle_tag(key, &pane.server_id, &pane.block_id);
+        let text = if is_tagged { text::tagged(key, &pane.title) } else { text::untagged(key) };
+        let _ = hal.save_config(&cfg);
+        self.tree.set_tags(cfg.tags);
+        self.say(hal, text, Tone::Dim);
+    }
+
+    /// Opens the pane before or after this one in the list, as that was when it was last on the
+    /// screen.
+    async fn open_beside<H: PlatformHal>(&mut self, hal: &mut H, pane: &PaneEntry, after: bool) {
+        match self.tree.pane_beside(&pane.server_id, &pane.block_id, after).cloned() {
+            Some(pane) => self.enter_pane(hal, pane).await,
+            None => self.say(hal, text::NO_OTHER_PANE, Tone::Dim),
+        }
+    }
+
+    /// Opens the pane that has the key `F6` to `F10`.
+    async fn open_hotkey<H: PlatformHal>(&mut self, hal: &mut H, key: u8) {
+        let Some(pane) = self.tree.pane_for_hotkey(key).cloned() else {
+            self.say(hal, text::no_pane_for(key), Tone::Dim);
             return;
         };
         if let AppMode::Terminal { pane: current, scrollback, .. } = &mut self.mode
@@ -1334,8 +1357,8 @@ impl<D: DictSource> PicoTermApp<D> {
                 }
                 false
             }
-            Key::F(f @ 2..=10) => {
-                self.open_hotkey(hal, f).await;
+            Key::F(key @ 6..=10) => {
+                self.tag_selected(hal, key);
                 false
             }
             Key::Break => {
@@ -1599,6 +1622,7 @@ impl<D: DictSource> PicoTermApp<D> {
                     let mut cfg = hal.load_config();
                     let idx = cfg.upsert_server(index, profile);
                     let saved = hal.save_config(&cfg);
+                    self.tree.set_tags(cfg.tags.clone());
                     self.connect_and_show(hal, &cfg, idx).await;
                     if !saved {
                         self.say(hal, text::LOST_WITHOUT_CARD, Tone::Warn);
@@ -1690,6 +1714,7 @@ impl<D: DictSource> PicoTermApp<D> {
                 let text = text::deleted(server.display_name());
                 cfg.remove_server(idx);
                 hal.save_config(&cfg);
+                self.tree.set_tags(cfg.tags.clone());
                 self.sync_servers(hal);
                 if let AppMode::Pages(pages) = &mut self.mode
                     && let Some(Page::Servers(page)) = pages.last_mut()
@@ -1892,8 +1917,8 @@ impl<D: DictSource> PicoTermApp<D> {
             _ => return true,
         };
 
-        // 1. Drain keyboard events (F1: picker; F2..F10, Break: switch pane; Ctrl+Space: IME;
-        //    PageUp: scrollback)
+        // 1. Drain keyboard events (F1: picker; F3, F4, F6..F10, Break: switch pane; F5: open it
+        //    again; Ctrl+Space: IME; PageUp: scrollback)
         let mut typed = String::new();
         while let Some(key) = hal.poll_key().await {
             self.last_key_us = hal.now_us();
@@ -1907,10 +1932,20 @@ impl<D: DictSource> PicoTermApp<D> {
                     self.leave_pane(hal, pane_clone, None).await;
                     return true;
                 }
-                Key::F(f @ 2..=10) => {
-                    Box::pin(self.open_hotkey(hal, f)).await;
+                Key::F(key @ (3 | 4)) => {
+                    Box::pin(self.open_beside(hal, &pane_clone, key == 4)).await;
                     return true;
                 }
+                Key::F(5) => {
+                    Box::pin(self.enter_pane(hal, pane_clone)).await;
+                    return true;
+                }
+                Key::F(key @ 6..=10) => {
+                    Box::pin(self.open_hotkey(hal, key)).await;
+                    return true;
+                }
+                // Programs get it with Alt, as all of them.
+                Key::F(_) => continue,
                 Key::Break => {
                     Box::pin(self.open_next(hal)).await;
                     return true;
@@ -2299,6 +2334,7 @@ pub mod tests {
         first_start_asks_for_the_language,
         rows_change_with_the_language,
         panes_are_opened_closed_and_found,
+        function_keys_tag_and_switch_panes,
         sessions_are_closed_after_a_question,
         herdr_core_terminals_are_listed_as_in_the_herdr_app,
         herdr_core_sessions_are_made_and_closed_as_in_the_herdr_app,
@@ -2443,6 +2479,8 @@ pub mod tests {
         others: Vec<&'static str>,
         /// Sessions that were closed.
         closed: Vec<String>,
+        /// How often a pane was opened.
+        opened: usize,
     }
 
     impl FakeRex {
@@ -2692,7 +2730,10 @@ pub mod tests {
                     self.rex.splits.retain(|(_, block)| payload["block_id"] != *block);
                     Ok(Value::Null)
                 }
-                "data.connect" => Ok(serde_json::json!({"ticket": "t", "expires_in_ms": 1000})),
+                "data.connect" => {
+                    self.rex.opened += 1;
+                    Ok(serde_json::json!({"ticket": "t", "expires_in_ms": 1000}))
+                }
                 _ => Err(()),
             }
         }
@@ -3305,6 +3346,85 @@ pub mod tests {
         }
     }
 
+    fn open_from_list(app: &mut TestApp, hal: &mut BlobHal, block: &str) {
+        let pane = app.tree.find_pane(REX, block).unwrap().clone();
+        app.tree.select_pane(&pane);
+        press(app, hal, [Key::Enter]);
+        assert_eq!(open_block(app), Some(block));
+    }
+
+    fn function_keys_tag_and_switch_panes(board: &Board) {
+        let mut app = test_app();
+        let mut hal = test_hal(blob(board, [""]));
+        hal.saved.servers.push(RexServerProfile::default());
+        hal.rex.tabs = alloc::vec![String::from("one"), String::from("two"), String::from("three")];
+        hal.servers = alloc::vec![HalServerInfo {
+            server_id: String::from(REX),
+            label: String::from("Mac"),
+            config_idx: Some(0),
+            state: ServerConnState::Connected,
+        }];
+        app.init(&mut hal);
+        settle(&mut app, &mut hal);
+        let toast = |app: &TestApp| app.toast.as_ref().unwrap().0.clone();
+        let badge = |app: &TestApp| app.tree.selected_row().unwrap().badge.clone();
+
+        // In the list, they only tag, and only panes.
+        press(&mut app, &mut hal, [Key::Home, Key::F(6)]);
+        assert_eq!((toast(&app), hal.saved.tags.len()), (text::SELECT_TO_TAG.into(), 0));
+        for (block, key) in [("three", 6), ("one", 10)] {
+            let pane = app.tree.find_pane(REX, block).unwrap().clone();
+            app.tree.select_pane(&pane);
+            press(&mut app, &mut hal, [Key::F(key)]);
+            assert_eq!((toast(&app), badge(&app)), (format!("F{key} is now {block}"), format!("F{key}")));
+        }
+        press(&mut app, &mut hal, [2, 3, 4, 5].map(Key::F));
+        assert_eq!((open_block(&app), badge(&app).as_str()), (None, "F10"));
+
+        // In a pane, they switch to what has the tag.
+        open_from_list(&mut app, &mut hal, "two");
+        for (key, block) in [(6, "three"), (10, "one"), (7, "one")] {
+            press(&mut app, &mut hal, [Key::F(key)]);
+            assert_eq!(open_block(&app), Some(block));
+        }
+        assert_eq!(toast(&app), "There is no pane for F7");
+
+        // The ones before and after, all around.
+        for (key, block) in [(3, "three"), (3, "two"), (4, "three"), (4, "one")] {
+            press(&mut app, &mut hal, [Key::F(key)]);
+            assert_eq!(open_block(&app), Some(block));
+        }
+        // `F5` opens the same one again, `F2` does nothing, and the program gets none of them.
+        let opened = hal.rex.opened;
+        press(&mut app, &mut hal, [Key::F(5)]);
+        assert_eq!((open_block(&app), hal.rex.opened), (Some("one"), opened + 1));
+        press(&mut app, &mut hal, [Key::F(2)]);
+        assert_eq!((open_block(&app), hal.rex.opened, hal.typed.as_str()), (Some("one"), opened + 1, ""));
+        // That does not count as another pane to go back to.
+        press(&mut app, &mut hal, [Key::Break]);
+        assert_eq!(open_block(&app), Some("three"));
+
+        // Tags are still there after a start. The same key again takes one away.
+        press(&mut app, &mut hal, [Key::F(1)]);
+        app = test_app();
+        app.init(&mut hal);
+        settle(&mut app, &mut hal);
+        assert_eq!(app.tree.pane_for_hotkey(6).unwrap().block_id, "three");
+        let pane = app.tree.find_pane(REX, "one").unwrap().clone();
+        app.tree.select_pane(&pane);
+        press(&mut app, &mut hal, [Key::F(10)]);
+        assert_eq!((toast(&app).as_str(), badge(&app).as_str()), ("F10 is free again", ""));
+        assert_eq!(hal.saved.tags.len(), 1);
+
+        // Alone, there is none before or after.
+        hal.rex.tabs = alloc::vec![String::from("one")];
+        press(&mut app, &mut hal, [Key::Char('r')]);
+        settle(&mut app, &mut hal);
+        open_from_list(&mut app, &mut hal, "one");
+        press(&mut app, &mut hal, [Key::F(4)]);
+        assert_eq!((open_block(&app), toast(&app)), (Some("one"), text::NO_OTHER_PANE.into()));
+    }
+
     fn panes_are_opened_closed_and_found(board: &Board) {
         let mut app = test_app();
         let mut hal = test_hal(blob(board, [""]));
@@ -3324,8 +3444,7 @@ pub mod tests {
         assert_eq!(app.tree.ordered_panes.len(), 3);
 
         // `F1` goes back and forth between the list and the last pane.
-        press(&mut app, &mut hal, [Key::F(3)]);
-        assert_eq!(open_block(&app), Some("two"));
+        open_from_list(&mut app, &mut hal, "two");
         press(&mut app, &mut hal, [Key::F(1)]);
         assert_eq!(app.tree.selected_row().unwrap().label, "two");
         press(&mut app, &mut hal, [Key::F(1)]);
@@ -3379,13 +3498,12 @@ pub mod tests {
         assert_eq!(app.tree.selected_row().unwrap().kind, PickerRowKind::Tab);
         press(&mut app, &mut hal, [Key::Char('n')]);
         assert_eq!(open_block(&app), Some("new"));
-        assert_eq!(app.tree.hotkey_for_pane(REX, "new"), Some(4));
         press(&mut app, &mut hal, [Key::F(1)]);
         settle(&mut app, &mut hal);
         assert_eq!(app.tree.ordered_panes.len(), 3);
 
         // A pane comes back by itself after the network does.
-        press(&mut app, &mut hal, [Key::F(2)]);
+        open_from_list(&mut app, &mut hal, "one");
         hal.network_lost = true;
         assert!(!block_on(app.step(&mut hal)));
         block_on(app.shutdown(&mut hal));
@@ -3504,25 +3622,24 @@ pub mod tests {
             [
                 (1, "api", "", ""),
                 (2, "Tab 1", "", ""),
-                (3, "zsh · ~/src", "", "F2"),
-                (3, "make", "", "F3"),
+                (3, "zsh · ~/src", "", ""),
+                (3, "make", "", ""),
                 (3, "files", "", "files"),
                 (2, "Tab 2", "", ""),
-                (3, "log", "", "F4"),
+                (3, "log", "", ""),
                 // What is in no session is in no tab either.
                 (1, "No session", "", ""),
-                (2, "test", "", "F5"),
+                (2, "test", "", ""),
                 (0, "away", "via T", "Offline"),
                 (0, "rohan", "via T", ""),
                 (1, "web", "", ""),
                 (2, "fix", "", ""),
-                (3, "claude · Fix it", "", "F6"),
+                (3, "claude · Fix it", "", ""),
                 (1, "docs", "", ""),
                 (2, "site", "", ""),
-                (3, "serve", "", "F7"),
+                (3, "serve", "", ""),
             ]
         );
-        assert_eq!(app.tree.pane_for_hotkey(6).unwrap().block_id, "rohan/t1");
         let agents = app.tree.ordered_panes.iter().map(|pane| pane.agent);
         assert!(agents.eq([None, None, None, None, Some(Agent::Claude), None]));
         press(&mut app, &mut hal, "/rohan".chars().map(Key::Char));

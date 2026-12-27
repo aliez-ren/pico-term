@@ -199,6 +199,16 @@ pub struct WifiNetwork {
     pub pass: String,
 }
 
+/// A pane that has one of the keys `F6` to `F10`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneTag {
+    /// 6 to 10.
+    pub key: u8,
+    /// [`RexServerProfile::server_id`].
+    pub server: String,
+    pub block: String,
+}
+
 /// Everything that is kept, in the JSON file on the TF card.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -222,6 +232,8 @@ pub struct PicoConfig {
     pub sound: bool,
     /// The new firmware on the server that it was read from last.
     pub update_file: String,
+    /// At most one for each key and each pane.
+    pub tags: Vec<PaneTag>,
     // Legacy single-server fields (auto-migrated into `servers` on load).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub ssh_host: String,
@@ -249,6 +261,7 @@ impl Default for PicoConfig {
             key_light: 20,
             sound: true,
             update_file: String::from("pico-term.uf2"),
+            tags: Vec::new(),
             ssh_host: String::new(),
             ssh_user: String::new(),
             ssh_pass: String::new(),
@@ -337,18 +350,14 @@ impl PicoConfig {
         profile.host = profile.host.trim().to_string();
         profile.user = profile.user.trim().to_string();
 
-        if let Some(idx) = edit_idx
-            && let Some(slot) = self.servers.get_mut(idx)
-        {
-            *slot = profile;
-            self.active_server = idx;
+        if let Some(idx) = edit_idx.filter(|&idx| idx < self.servers.len()) {
+            self.replace_server(idx, profile);
             return idx;
         }
         if let Some(existing) = self.servers.iter().position(|s| {
             s.host == profile.host && s.user == profile.user && s.kind == profile.kind
         }) {
-            self.servers[existing] = profile;
-            self.active_server = existing;
+            self.replace_server(existing, profile);
             return existing;
         }
         self.servers.push(profile);
@@ -357,11 +366,34 @@ impl PicoConfig {
         idx
     }
 
+    /// Its panes keep their tags, also if the address or the password is another one now.
+    fn replace_server(&mut self, idx: usize, profile: RexServerProfile) {
+        let new_id = profile.server_id();
+        let old_id = core::mem::replace(&mut self.servers[idx], profile).server_id();
+        for tag in self.tags.iter_mut().filter(|tag| tag.server == old_id) {
+            tag.server.clone_from(&new_id);
+        }
+        self.active_server = idx;
+    }
+
+    /// Gives the pane this key, instead of the one that it had and of the pane that had the key. If
+    /// that is what it has already, takes it away. Returns whether the pane has the key now.
+    pub fn toggle_tag(&mut self, key: u8, server_id: &str, block_id: &str) -> bool {
+        let tag = PaneTag { key, server: server_id.to_string(), block: block_id.to_string() };
+        let is_new = !self.tags.contains(&tag);
+        self.tags.retain(|t| t.key != key && (t.server != tag.server || t.block != tag.block));
+        if is_new {
+            self.tags.push(tag);
+        }
+        is_new
+    }
+
     pub fn remove_server(&mut self, idx: usize) {
         if idx >= self.servers.len() {
             return;
         }
-        self.servers.remove(idx);
+        let gone = self.servers.remove(idx).server_id();
+        self.tags.retain(|tag| tag.server != gone);
         if self.servers.is_empty() {
             self.active_server = 0;
         } else if self.active_server >= self.servers.len() {
@@ -385,7 +417,11 @@ pub mod tests {
     use super::*;
     use pico_term_vt::{Test, test_list};
 
-    pub const TESTS: &[Test] = &test_list![config_survives_the_card, old_configs_still_work];
+    pub const TESTS: &[Test] = &test_list![
+        config_survives_the_card,
+        old_configs_still_work,
+        tags_belong_to_one_pane_and_follow_its_server,
+    ];
 
     fn config_survives_the_card() {
         let mut cfg = PicoConfig {
@@ -421,6 +457,37 @@ pub mod tests {
         let known: Vec<_> = cfg.known_wifi.iter().map(|known| known.ssid.as_str()).collect();
         assert_eq!(known, ["Home", "Phone"]);
         assert_eq!(PicoConfig::from_json_bytes(&cfg.to_json_bytes()), cfg);
+    }
+
+    fn tags_belong_to_one_pane_and_follow_its_server() {
+        let mut cfg = PicoConfig::default();
+        let server = |host: &str| RexServerProfile { host: String::from(host), ..RexServerProfile::default() };
+        cfg.upsert_server(None, server("10.0.0.5"));
+        cfg.upsert_server(None, server("10.0.0.6"));
+        let ids: Vec<String> = cfg.servers.iter().map(RexServerProfile::server_id).collect();
+        let tags = |cfg: &PicoConfig| -> Vec<(u8, String)> {
+            cfg.tags.iter().map(|tag| (tag.key, tag.block.clone())).collect()
+        };
+        let tag = |key, block: &str| (key, String::from(block));
+
+        assert!(cfg.toggle_tag(6, &ids[0], "a"));
+        assert!(cfg.toggle_tag(7, &ids[1], "a"));
+        // The key goes to another pane, and the pane gets another key.
+        assert!(cfg.toggle_tag(6, &ids[0], "b"));
+        assert!(cfg.toggle_tag(8, &ids[0], "b"));
+        assert_eq!(tags(&cfg), [tag(7, "a"), tag(8, "b")]);
+        assert_eq!(PicoConfig::from_json_bytes(&cfg.to_json_bytes()), cfg);
+        // Once more takes it away.
+        assert!(!cfg.toggle_tag(7, &ids[1], "a"));
+        assert_eq!(tags(&cfg), [tag(8, "b")]);
+
+        let changed = RexServerProfile { pass: String::from("new"), ..server("10.0.0.5") };
+        cfg.upsert_server(Some(0), changed);
+        assert_eq!(cfg.tags[0].server, cfg.servers[0].server_id());
+        cfg.remove_server(1);
+        assert_eq!(cfg.tags.len(), 1);
+        cfg.remove_server(0);
+        assert_eq!(cfg.tags.len(), 0);
     }
 
     fn old_configs_still_work() {

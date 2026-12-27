@@ -165,11 +165,12 @@ texts! {
     NO_SESSIONS: "No sessions", "没有会话", "沒有工作階段", "セッションなし";
     NO_SESSION: "No session", "无会话", "無工作階段", "セッション外";
     NO_PANE_FOUND: "No pane has that in its name", "没有名称匹配的窗格", "沒有名稱相符的窗格", "名前が一致するペインはありません";
-    NO_OTHER_PANE: "There is no other pane to go back to", "没有其他窗格可以返回", "沒有其他窗格可以返回", "戻れるペインはほかにありません";
+    NO_OTHER_PANE: "There is no other pane", "没有其他窗格", "沒有其他窗格", "ほかにペインはありません";
     NO_PANE_YET: "No pane was open yet", "还没有打开过窗格", "還沒有開啟過窗格", "まだペインを開いていません";
     READING_AGAIN: "Reading the list again…", "正在重新读取列表…", "正在重新讀取清單…", "一覧を読み直しています…";
     CLOSE_ONE_BY_ONE: "These are in no session: close them one by one", "这些不属于任何会话：请逐个关闭", "這些不屬於任何工作階段：請逐一關閉", "セッションに属していないため、一つずつ閉じてください";
     SELECT_TO_CLOSE: "Select a pane or a session to close", "请选择要关闭的窗格或会话", "請選擇要關閉的窗格或工作階段", "閉じるペインかセッションを選んでください";
+    SELECT_TO_TAG: "Select a pane to give it this key", "请选择要打标签的窗格", "請選擇要加上標籤的窗格", "このキーを割り当てるペインを選んでください";
     STILL_CONNECTING: "Still connecting…", "仍在连接…", "仍在連線…", "まだ接続中です…";
     LOST_WITHOUT_CARD: "Without a TF card, this is lost when turned off", "没有 TF 卡，关机后此设置会丢失", "沒有 TF 卡，關機後此設定會遺失", "TF カードがないため、電源を切ると失われます";
 
@@ -290,7 +291,7 @@ texts! {
     // The page with the keys, which has room for 43 cells.
     KEYS_LIST: "List of panes", "窗格列表", "窗格清單", "ペイン一覧";
     KEYS_OPEN: "Open the pane, connect, fold or unfold", "打开窗格、连接、折叠或展开", "開啟窗格、連線、收合或展開", "ペインを開く、接続、折りたたみと展開";
-    KEYS_HOTKEY: "Open the pane with that key", "打开对应该键的窗格", "開啟對應該鍵的窗格", "そのキーのペインを開く";
+    KEYS_TAG: "Tag the pane with that key, or untag it", "用该键给窗格打标签，再按取消", "用該鍵為窗格加上標籤，再按取消", "ペインにそのキーを割り当て、または解除";
     KEYS_LAST: "Back to the last pane", "回到上一个窗格", "回到上一個窗格", "直前のペインに戻る";
     KEYS_FOLD: "Fold and unfold", "折叠和展开", "收合和展開", "折りたたみと展開";
     KEYS_PAGE: "Page up and down (Shift+↑ Shift+↓)", "上下翻页（Shift+↑ Shift+↓）", "上下翻頁（Shift+↑ Shift+↓）", "ページ移動（Shift+↑ Shift+↓）";
@@ -301,7 +302,9 @@ texts! {
     KEYS_SETTINGS: "All settings, and the servers", "所有设置和服务器", "所有設定和伺服器", "すべての設定とサーバー";
     KEYS_THEME: "Dark or light theme", "深色或浅色主题", "深色或淺色主題", "ダークテーマとライトテーマ";
     KEYS_IN_PANE: "In a pane", "在窗格中", "在窗格中", "ペイン内";
-    KEYS_SWITCH: "Switch to that pane", "切换到对应的窗格", "切換到對應的窗格", "そのペインに切り替える";
+    KEYS_BESIDE: "Previous and next pane", "上一个和下一个窗格", "上一個和下一個窗格", "前のペインと次のペイン";
+    KEYS_REFRESH: "Refresh the pane", "刷新窗格", "重新整理窗格", "ペインを更新";
+    KEYS_SWITCH: "Switch to the pane with that tag", "跳转到有该标签的窗格", "跳到有該標籤的窗格", "そのキーを割り当てたペインに切り替える";
     KEYS_NEWS: "To the pane with news, or the one before", "前往有新消息的窗格，或上一个窗格", "前往有新訊息的窗格，或上一個窗格", "通知のあるペインか、直前のペインへ";
     KEYS_SCROLL: "Scroll back; Esc returns", "回看历史，Esc 返回", "回看歷史，Esc 返回", "履歴を表示、Esc で戻る";
     KEYS_IME: "Chinese input", "中文输入", "中文輸入", "中国語入力";
@@ -334,6 +337,8 @@ formats! {
     deleted(name: &str): "Deleted {name}", "已删除 {name}", "已刪除 {name}", "{name} を削除しました";
     find(query: &str): "Find: {query}_", "查找：{query}_", "尋找：{query}_", "検索：{query}_";
     no_pane_for(key: u8): "There is no pane for F{key}", "F{key} 没有对应的窗格", "F{key} 沒有對應的窗格", "F{key} のペインはありません";
+    tagged(key: u8, name: &str): "F{key} is now {name}", "F{key} 现在是 {name}", "F{key} 現在是 {name}", "F{key} を {name} に割り当てました";
+    untagged(key: u8): "F{key} is free again", "已取消 F{key} 标签", "已取消 F{key} 標籤", "F{key} の割り当てを解除しました";
     battery_low(percent: u8): "The battery is low: {percent}%", "电量不足：{percent}%", "電量不足：{percent}%", "電池残量が少なくなっています：{percent}%";
     history_loading(percent: usize): "Loading {percent}%", "正在加载 {percent}%", "正在載入 {percent}%", "読み込み中 {percent}%";
     out_of_memory(live: usize, peak: usize): "Out of memory ({live}K/{peak}K)", "内存不足（{live}K/{peak}K）", "記憶體不足（{live}K/{peak}K）", "メモリが足りません（{live}K/{peak}K）";

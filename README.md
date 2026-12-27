@@ -67,7 +67,7 @@ Controls (`?` in the list of panes shows them on the device; the last line of ea
   | `↑` `↓`, `PgUp` `PgDn` (`Shift+↑` `Shift+↓`), `Home` `End` | Move; the first one comes after the last |
   | `Enter` | Open the pane, connect the server, fold or unfold |
   | `←` `→` | Fold and unfold |
-  | **`F2–F10`** | Open the pane with that key |
+  | **`F6–F10`** | Tag the selected pane with that key, or untag it if it has that one. Each pane has one key at most, and the tags are kept on the TF card |
   | **`F1`** | Back to the last pane |
   | `Shift+Esc` | To the pane with a notification, or the one before |
   | `/` | Find a pane by its name, tab, session or server |
@@ -82,7 +82,9 @@ Controls (`?` in the list of panes shows them on the device; the last line of ea
   | Key | |
   | --- | --- |
   | **`F1`** | List of panes |
-  | **`F2–F10`** | Switch to that pane |
+  | **`F3`** / **`F4`** | Previous / next pane in the list, all servers included |
+  | **`F5`** | Refresh the pane: open it again, at the size of this screen |
+  | **`F6–F10`** | Switch to the pane with that tag |
   | **`Shift+Esc`** | To the pane with a notification, or the one before |
   | `PageUp` (`Shift+↑`) | Scroll back: `↑` `↓` `PgUp` `PgDn` `Home` `End`, `Esc` returns. Programs on the alternate screen, such as `vim` and `less`, get the key instead |
   | **`Ctrl+Space`** | Chinese Pinyin IME (全拼) |

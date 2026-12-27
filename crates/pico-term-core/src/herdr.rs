@@ -18,8 +18,8 @@ use crate::font::FontSize;
 use crate::app::{HistoryPoll, PlatformHal};
 use crate::config::ThemeMode;
 use crate::protocol::{
-    BlockNode, PaneEntry, RexNotification, SessionNode, TerminalBlockMeta, TerminalSetThemeArgs,
-    collect_ordered_panes, format_pane_display_title, status_summary,
+    BlockNode, MachineNode, PaneEntry, RexNotification, ServerConnState, SessionNode,
+    TerminalBlockMeta, TerminalSetThemeArgs, collect_ordered_panes, format_pane_display_title, status_summary,
 };
 use crate::psram::PsramStore;
 use crate::scrollback::{
@@ -423,24 +423,36 @@ impl Info {
     }
 }
 
-/// Lists the spaces of the Herdr app on all machines, and the terminals that are in none. Also
-/// returns the names of the other machines that are connected.
+impl Machine {
+    fn into_node(self) -> MachineNode {
+        let state = match self.state.as_str() {
+            "connected" => ServerConnState::Connected,
+            "connecting" => ServerConnState::Connecting,
+            "needs_login" => ServerConnState::Error(format!("Run on the server: hc machine login {}", self.name)),
+            _ => ServerConnState::Disconnected,
+        };
+        MachineNode { name: self.name, state }
+    }
+}
+
+/// Lists the spaces of the Herdr app on each machine, and the terminals there that are in none.
+/// Also returns the machines but the server itself.
 pub(crate) async fn fetch_sessions<H: PlatformHal>(
     hal: &mut H,
     server_id: &str,
-) -> Result<(Vec<SessionNode>, Vec<String>), ()> {
+) -> Result<(Vec<SessionNode>, Vec<MachineNode>), ()> {
     #[derive(Deserialize)]
     struct Stored {
         value: Option<Document>,
     }
 
     let list: List = call(hal, server_id, "terminal.list", &json!({})).await?;
-    let connected = list.machines.into_iter().filter(|machine| machine.state == "connected");
-    let mut machines: Vec<String> = connected.map(|machine| machine.name).collect();
-    machines.sort_unstable();
+    let mut machines: Vec<_> = list.machines.into_iter().map(Machine::into_node).collect();
+    machines.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     let mut terminals: Vec<_> = list.terminals.into_iter().map(Info::into_terminal).collect();
-    let (mut sessions, mut others) = (Vec::new(), Vec::new());
-    for machine in core::iter::once("").chain(machines.iter().map(String::as_str)) {
+    let mut sessions = Vec::new();
+    // Only machines that are connected have terminals in the list.
+    for machine in core::iter::once("").chain(machines.iter().map(|machine| machine.name.as_str())) {
         let is_here = |t: &mut spaces::Terminal| spaces::machine(&t.block.block_id) == machine;
         let here: Vec<_> = terminals.extract_if(.., is_here).collect();
         if here.is_empty() {
@@ -451,11 +463,10 @@ pub(crate) async fn fetch_sessions<H: PlatformHal>(
         // Without it, the labels still tell most.
         let stored: Result<Stored, ()> = call(hal, server_id, "doc.get", &params).await;
         let document = stored.ok().and_then(|stored| stored.value).unwrap_or_default();
-        let (spaces, other) = spaces::arrange(machine, document, here);
+        let (spaces, others) = spaces::arrange(machine, document, here);
         sessions.extend(spaces);
-        others.extend(other);
+        sessions.extend(others);
     }
-    sessions.append(&mut others);
     Ok((sessions, machines))
 }
 

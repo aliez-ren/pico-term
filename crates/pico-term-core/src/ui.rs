@@ -134,6 +134,18 @@ pub const fn view_rows(font: FontSize) -> usize {
     font.screen_rows() - 3
 }
 
+/// The row below `at`, or the one above it. The first one comes after the last.
+#[must_use]
+pub const fn row_after(at: usize, total: usize, down: bool) -> usize {
+    let last = total.saturating_sub(1);
+    match (down, at) {
+        (true, at) if at < last => at + 1,
+        (true, _) => 0,
+        (false, 0) => last,
+        (false, at) => at - 1,
+    }
+}
+
 /// Moves the first visible row so that the selected one is visible, with one next to it.
 pub fn scroll_to(top: &mut usize, selected: usize, visible: usize, total: usize) {
     let margin = usize::from(visible > 2);
@@ -295,6 +307,10 @@ pub mod tests {
         assert_eq!(select(29, 30), 20);
         assert_eq!(select(4, 5), 0);
         assert_eq!(select(0, 0), 0);
+
+        let around = |at, total| (row_after(at, total, false), row_after(at, total, true));
+        assert_eq!([around(0, 3), around(1, 3), around(2, 3)], [(2, 1), (0, 2), (1, 0)]);
+        assert_eq!([around(0, 1), around(0, 0)], [(0, 0), (0, 0)]);
     }
 
     fn long_text_ends_with_an_ellipsis() {

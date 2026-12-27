@@ -8,7 +8,7 @@ use pico_term_vt::{Rgb, Terminal};
 use crate::app::PlatformHal;
 use crate::config::{ServerKind, ThemeMode};
 use crate::font::FontSize;
-use crate::protocol::{PaneEntry, SessionNode, TerminalSetThemeArgs};
+use crate::protocol::{MachineNode, PaneEntry, SessionNode, TerminalSetThemeArgs};
 use crate::scrollback::PsramScrollback;
 use crate::{herdr, rex, spaces};
 
@@ -21,15 +21,23 @@ pub(crate) async fn bootstrap<H: PlatformHal>(hal: &mut H, server_id: &str) -> R
     }
 }
 
-/// Lists the server's sessions, down to their panes, and the other machines that it can start
-/// sessions on.
+/// Lists the server's sessions, down to their panes, and the other machines that some of them
+/// are on.
 pub(crate) async fn fetch_sessions<H: PlatformHal>(
     hal: &mut H,
     server_id: &str,
-) -> Result<(Vec<SessionNode>, Vec<String>), ()> {
+) -> Result<(Vec<SessionNode>, Vec<MachineNode>), ()> {
     match ServerKind::of_server_id(server_id) {
         ServerKind::Rex => rex::fetch_sessions(hal, server_id).await.map(|all| (all, Vec::new())),
         ServerKind::HerdrCore => herdr::fetch_sessions(hal, server_id).await,
+    }
+}
+
+/// The other machine that the session is on, or nothing if that is the server itself.
+pub(crate) fn machine_of<'a>(server_id: &str, session_id: &'a str) -> &'a str {
+    match ServerKind::of_server_id(server_id) {
+        ServerKind::Rex => "",
+        ServerKind::HerdrCore => spaces::parse_session_id(session_id).0,
     }
 }
 

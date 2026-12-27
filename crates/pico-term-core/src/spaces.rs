@@ -126,7 +126,6 @@ fn new_session(machine: &str, space: &str, label: String) -> SessionNode {
     SessionNode {
         session_id: session_id(machine, space),
         label,
-        detail: machine.to_string(),
         active_window_id: None,
         windows: Vec::new(),
     }

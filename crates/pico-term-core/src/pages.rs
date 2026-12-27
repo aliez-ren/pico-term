@@ -10,7 +10,7 @@ use core::net::Ipv4Addr;
 use crate::config::{PicoConfig, RexServerProfile, ServerKind, WifiAp, WifiNetwork};
 use crate::key::Key;
 use crate::protocol::ServerConnState;
-use crate::ui::{Hint, Row, TextInput, Tone, View};
+use crate::ui::{Hint, Row, TextInput, Tone, View, row_after};
 
 /// A page's list of things to select.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -21,14 +21,12 @@ pub struct Selection {
 }
 
 impl Selection {
-    /// Moves up or down. Returns `None` if the key is for something else, or whether it moved.
+    /// Moves up or down, and around at the ends. Returns `None` if the key is for something else, or whether it moved.
     pub fn handle_key(&mut self, key: Key, total: usize) -> Option<bool> {
         let last = total.saturating_sub(1);
         let to = match key {
-            Key::Up => self.at.saturating_sub(1),
-            // `Tab` alone goes around, as there is no key for the other way.
-            Key::Tab if self.at >= last => 0,
-            Key::Down | Key::Tab => self.at + 1,
+            Key::Up => row_after(self.at, total, false),
+            Key::Down | Key::Tab => row_after(self.at, total, true),
             Key::PageUp => self.at.saturating_sub(10),
             Key::PageDown => self.at + 10,
             Key::Home => 0,
@@ -842,7 +840,7 @@ const KEYS: &[(&str, &str)] = &[
     ("← →", "Fold and unfold"),
     ("PgUp PgDn", "Page up and down (Shift+↑ Shift+↓)"),
     ("/", "Find a pane by its name, session or server"),
-    ("N", "New shell in this session, or a new session"),
+    ("N", "New shell here, or new session on a server"),
     ("X", "Close the pane or the session"),
     ("R", "Read the list again"),
     ("", "Settings"),

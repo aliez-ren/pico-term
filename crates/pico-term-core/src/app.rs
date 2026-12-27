@@ -410,7 +410,6 @@ impl<'a> Picker<'a> {
             PickerRowKind::Block => {
                 out.icon('·', Tone::Dim).tone(Tone::Dim).badge(row.badge.as_str(), Tone::Dim)
             }
-            PickerRowKind::NewSession => out.icon('＋', Tone::Good).tone(Tone::Good),
         }
     }
 
@@ -429,7 +428,6 @@ impl<'a> Picker<'a> {
             PickerRowKind::Pane(_) => {
                 &[("Enter", "Open"), ("N", "New"), ("X", "Close"), MORE[0], MORE[1], MORE[2]]
             }
-            PickerRowKind::NewSession => &[("Enter", "Create"), MORE[0], MORE[1], MORE[2]],
             PickerRowKind::Session
                 if backend::can_close_session(&row.server_id, row.session_id.as_deref().unwrap_or("")) =>
             {
@@ -444,7 +442,18 @@ impl<'a> Picker<'a> {
             PickerRowKind::Server { state: ServerConnState::Connecting, .. } => {
                 &[("C", "Servers"), MORE[0], MORE[1], MORE[2]]
             }
-            PickerRowKind::Server { .. } if !row.has_children => {
+            PickerRowKind::Server { state: ServerConnState::Connected, .. } => {
+                if !row.has_children {
+                    &[("N", "New session"), ("C", "Servers"), MORE[1], MORE[2]]
+                } else if row.collapsed {
+                    &[("Enter", "Unfold"), ("N", "New session"), MORE[0], MORE[1], MORE[2]]
+                } else {
+                    &[("Enter", "Fold"), ("N", "New session"), MORE[0], MORE[1], MORE[2]]
+                }
+            }
+            // The server connects to its machines by itself.
+            PickerRowKind::Server { config_idx: None, .. } => &[("C", "Servers"), MORE[0], MORE[1], MORE[2]],
+            PickerRowKind::Server { .. } => {
                 &[("Enter", "Connect"), ("C", "Servers"), MORE[1], MORE[2]]
             }
             _ if row.collapsed => &[("Enter", "Unfold"), ("N", "New"), MORE[0], MORE[1], MORE[2]],
@@ -1291,8 +1300,8 @@ impl<D: DictSource> PicoTermApp<D> {
         }
         let page = view_rows(self.renderer.font()).cast_signed() - 1;
         let moved = match key {
-            Key::Up => self.tree.move_by(-1),
-            Key::Down | Key::Tab => self.tree.move_by(1),
+            Key::Up => self.tree.move_around(false),
+            Key::Down | Key::Tab => self.tree.move_around(true),
             Key::PageUp => self.tree.move_by(-page),
             Key::PageDown => self.tree.move_by(page),
             Key::Home => self.tree.move_by(isize::MIN),
@@ -1413,15 +1422,10 @@ impl<D: DictSource> PicoTermApp<D> {
         let Some(row) = self.tree.selected_row() else {
             return;
         };
-        let server_id = row.server_id.clone();
         match &row.kind {
             PickerRowKind::Pane(pane) => {
                 let pane = pane.clone();
                 self.enter_pane(hal, pane).await;
-            }
-            PickerRowKind::NewSession => {
-                let session_id = row.session_id.clone();
-                self.new_shell(hal, &server_id, session_id.as_deref()).await;
             }
             PickerRowKind::Server { state: ServerConnState::Connecting, .. } => {
                 self.say(hal, "Still connecting…", Tone::Dim);
@@ -3322,18 +3326,18 @@ pub mod tests {
         press(&mut app, &mut hal, [Key::Char('x'), Key::Enter]);
         assert_eq!(hal.rex.closed, ["s"]);
         assert_eq!(app.tree.ordered_panes.len(), 0);
-        // The next one takes its place, then the one above, then the row for a new one.
+        // The next one takes its place, then the one above, then the server.
         assert_eq!(selected(&app), "empty");
         press(&mut app, &mut hal, [Key::Down, Key::Char('x'), Key::Enter]);
         assert_eq!(hal.rex.closed, ["s", "last"]);
         assert_eq!(selected(&app), "empty");
         press(&mut app, &mut hal, [Key::Char('x'), Key::Enter]);
-        assert_eq!(selected(&app), "New session");
+        assert_eq!(selected(&app), "Mac");
         settle(&mut app, &mut hal);
-        assert_eq!(app.tree.rows.len(), 2);
+        assert_eq!((app.tree.rows.len(), app.tree.rows[0].badge.as_str()), (1, "No sessions"));
     }
 
-    /// Two machines with spaces: `t3` ended, `t4` got its label elsewhere, and `t5` has none.
+    /// Two machines with spaces, and one that is off: `t3` ended, `t4` got its label elsewhere, and `t5` has none.
     fn herdr_hal(board: &Board) -> BlobHal {
         let mut hal = test_hal(blob(board, [""]));
         hal.saved.servers.push(RexServerProfile::default());
@@ -3390,19 +3394,19 @@ pub mod tests {
                 (3, "make", "", "F3"),
                 (3, "files", "", "files"),
                 (2, "log", "", "F4"),
-                (1, "web", "rohan", ""),
-                (2, "fix", "claude · Fix it", "F5"),
-                (1, "docs", "rohan", ""),
-                (2, "site", "serve", "F6"),
                 (1, "No session", "", ""),
-                (2, "test", "", "F7"),
-                (1, "New session", "", ""),
-                (1, "New session", "rohan", ""),
+                (2, "test", "", "F5"),
+                (0, "away", "via T", "Offline"),
+                (0, "rohan", "via T", ""),
+                (1, "web", "", ""),
+                (2, "fix", "claude · Fix it", "F6"),
+                (1, "docs", "", ""),
+                (2, "site", "serve", "F7"),
             ]
         );
-        assert_eq!(app.tree.pane_for_hotkey(5).unwrap().block_id, "rohan/t1");
+        assert_eq!(app.tree.pane_for_hotkey(6).unwrap().block_id, "rohan/t1");
         let agents = app.tree.ordered_panes.iter().map(|pane| pane.agent);
-        assert!(agents.eq([None, None, None, Some(Agent::Claude), None, None]));
+        assert!(agents.eq([None, None, None, None, Some(Agent::Claude), None]));
         press(&mut app, &mut hal, "/rohan".chars().map(Key::Char));
         assert_eq!(app.tree.rows.len(), 2);
 
@@ -3412,8 +3416,8 @@ pub mod tests {
         settle(&mut app, &mut hal);
         let sessions = app.tree.servers[0].sessions.iter();
         let sessions: Vec<_> =
-            sessions.map(|s| (s.label.as_str(), s.detail.as_str(), s.pane_count())).collect();
-        let want = [("api", "", 3), ("web", "rohan", 1), ("docs", "rohan", 1), ("No session", "", 1)];
+            sessions.map(|s| (s.session_id.as_str(), s.label.as_str(), s.pane_count())).collect();
+        let want = [("/sp1", "api", 3), ("/", "No session", 1), ("rohan/sp1", "web", 1), ("rohan/sp2", "docs", 1)];
         assert_eq!(sessions, want);
     }
 
@@ -3443,25 +3447,40 @@ pub mod tests {
         settle(&mut app, &mut hal);
         assert_eq!(place(&app, "rohan/t90"), before);
 
-        // A new session, here and there.
-        select(&mut app, "New session", "rohan");
-        press(&mut app, &mut hal, [Key::Enter]);
-        assert_eq!(open_block(&app), Some("rohan/t91"));
+        // A new session: on the server, on the other machine, and in the folder of a terminal
+        // without one.
+        press(&mut app, &mut hal, [Key::Home, Key::Char('n')]);
+        assert_eq!(open_block(&app), Some("t91"));
         assert_eq!(hal.herdr.started[1]["labels"]["herdr.space"], "sp:t91");
         assert_eq!(hal.herdr.started[1]["cwd"], Value::Null);
         press(&mut app, &mut hal, [Key::F(1)]);
-        select(&mut app, "New session", "");
-        press(&mut app, &mut hal, [Key::Enter, Key::F(1)]);
-        assert_eq!(hal.herdr.started[2]["address"], "t92");
+        select(&mut app, "rohan", "via T");
+        press(&mut app, &mut hal, [Key::Char('n')]);
+        assert_eq!(open_block(&app), Some("rohan/t92"));
+        assert_eq!(hal.herdr.started[2]["labels"]["herdr.space"], "sp:t92");
+        press(&mut app, &mut hal, [Key::F(1)]);
+        select(&mut app, "test", "");
+        press(&mut app, &mut hal, [Key::Char('n'), Key::F(1)]);
+        assert_eq!(hal.herdr.started[3]["cwd"], "/of/t5");
         settle(&mut app, &mut hal);
-        assert_eq!(place(&app, "rohan/t91").0, "rohan/sp:t91");
-        assert_eq!(place(&app, "t92").0, "/sp:t92");
+        assert_eq!(place(&app, "t91").0, "/sp:t91");
+        assert_eq!(place(&app, "rohan/t92").0, "rohan/sp:t92");
+        assert_eq!(place(&app, "t93").0, "/sp:t93");
+
+        // Folding a machine hides what is on it, until one of its panes is selected.
+        select(&mut app, "rohan", "via T");
+        press(&mut app, &mut hal, [Key::Enter]);
+        assert_eq!(app.tree.selected_row().unwrap().badge, "4 panes");
+        assert_eq!(app.tree.selected + 1, app.tree.rows.len());
+        let pane = app.tree.find_pane(HERDR, "rohan/t1").unwrap().clone();
+        app.tree.select_pane(&pane);
+        assert_eq!(app.tree.selected_row().unwrap().label, "fix");
 
         // Closing a pane, and all of a session but nothing else.
         select(&mut app, "make", "");
         press(&mut app, &mut hal, [Key::Char('x'), Key::Enter]);
         assert_eq!(hal.herdr.killed, ["t1"]);
-        select(&mut app, "docs", "rohan");
+        select(&mut app, "docs", "");
         press(&mut app, &mut hal, [Key::Char('x'), Key::Enter]);
         assert_eq!(hal.herdr.killed, ["t1", "rohan/t2", "rohan/t90"]);
         settle(&mut app, &mut hal);
@@ -3470,11 +3489,20 @@ pub mod tests {
         press(&mut app, &mut hal, [Key::Char('x'), Key::Enter]);
         assert_eq!(hal.herdr.killed.len(), 3);
 
+        // Without sessions, the machine itself is next, not the one below.
+        for session in ["/sp1", "/", "/sp:t91", "/sp:t93"] {
+            let is_it = |row: &crate::protocol::PickerRow| row.session_id.as_deref() == Some(session);
+            app.tree.selected = app.tree.rows.iter().position(is_it).unwrap();
+            app.tree.remove_session(HERDR, session);
+        }
+        assert_eq!(app.tree.selected, 0);
+        assert_eq!(app.tree.rows[1].label, "away");
+
         // The folder of a pane may be gone.
         let session = Some("/sp1");
         let made = backend::create_shell_pane(&mut hal, HERDR, session, Some("gone"), app.theme, FontSize::Px8);
-        assert_eq!(block_on(made).unwrap().block_id, "t93");
-        assert_eq!(hal.herdr.started[3]["cwd"], Value::Null);
+        assert_eq!(block_on(made).unwrap().block_id, "t94");
+        assert_eq!(hal.herdr.started[4]["cwd"], Value::Null);
     }
 
     fn herdr_core_pane_shows_output_and_takes_input(board: &Board) {

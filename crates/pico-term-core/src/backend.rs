@@ -46,15 +46,28 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
     }
 }
 
-/// Whether [`close_pane`] can work.
-pub(crate) fn can_close(pane: &PaneEntry) -> bool {
-    ServerKind::of_server_id(&pane.server_id) == ServerKind::Rex
+/// Whether [`close_pane`] and [`close_session`] can work.
+pub(crate) fn can_close(server_id: &str) -> bool {
+    ServerKind::of_server_id(server_id) == ServerKind::Rex
 }
 
 /// Ends what runs in the pane, and the pane.
 pub(crate) async fn close_pane<H: PlatformHal>(hal: &mut H, pane: &PaneEntry) -> Result<(), ()> {
     match ServerKind::of_server_id(&pane.server_id) {
         ServerKind::Rex => rex::close_pane(hal, pane).await,
+        ServerKind::HerdrCore => Err(()),
+    }
+}
+
+/// Ends what runs in all panes of the session, and the session.
+pub(crate) async fn close_session<H: PlatformHal>(
+    hal: &mut H,
+    server_id: &str,
+    session_id: &str,
+) -> Result<(), ()> {
+    match ServerKind::of_server_id(server_id) {
+        ServerKind::Rex => rex::close_session(hal, server_id, session_id).await,
+        // Its sessions are machines.
         ServerKind::HerdrCore => Err(()),
     }
 }

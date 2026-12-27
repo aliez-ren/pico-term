@@ -843,7 +843,7 @@ const KEYS: &[(&str, &str)] = &[
     ("PgUp PgDn", "Page up and down (Shift+↑ Shift+↓)"),
     ("/", "Find a pane by its name, session or server"),
     ("N", "New shell in this session, or a new session"),
-    ("X", "Close the pane"),
+    ("X", "Close the pane or the session"),
     ("R", "Read the list again"),
     ("", "Settings"),
     ("S", "All settings"),

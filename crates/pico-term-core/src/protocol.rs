@@ -230,6 +230,11 @@ pub struct SessionNewWindowPayload<'a> {
 }
 
 #[derive(Serialize)]
+pub struct SessionDestroyPayload<'a> {
+    pub session_id: &'a str,
+}
+
+#[derive(Serialize)]
 pub struct BlockClosePayload<'a> {
     pub session_id: &'a str,
     pub block_id: &'a str,
@@ -1578,6 +1583,24 @@ impl TreePickerState {
             if let Some(near) = self.rows[..upto].iter().rposition(is_pane) {
                 self.selected = near;
             }
+        }
+    }
+
+    pub fn remove_session(&mut self, server_id: &str, session_id: &str) {
+        let Some(srv) = self.servers.iter_mut().find(|s| s.server_id == server_id) else {
+            return;
+        };
+        srv.sessions.retain(|session| session.session_id != session_id);
+        let id = scoped_row_id(server_id, session_id);
+        let selected = self.selected_row().filter(|row| row.id == id).map(|_| self.selected);
+        self.rebuild_rows(None);
+        // The one that took its place, or else the one above, or else the row for a new one.
+        if let Some(at) = selected {
+            let upto = self.rows.len().min(at + 1);
+            let is_near = |row: &PickerRow| {
+                row.server_id == server_id && matches!(row.kind, PickerRowKind::Session)
+            };
+            self.selected = self.rows[..upto].iter().rposition(is_near).unwrap_or(upto - 1);
         }
     }
 

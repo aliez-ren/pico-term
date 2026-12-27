@@ -70,7 +70,7 @@ Controls (`?` in the list of panes shows them on the device; the last line of ea
   | **`F1`** | Back to the last pane |
   | `Shift+Esc` | To the pane with a notification, or the one before |
   | `/` | Find a pane by its name, session or server |
-  | `N` / `X` | New shell in this session, or a new session / close the pane, after a question |
+  | `N` / `X` | New shell in this session, or a new session / close the pane or the whole session, after a question |
   | `R` | Read the list again |
   | `S` / `C` / `W` | Settings / servers / Wi-Fi |
   | `T` / `F` | Dark or light theme / 8 px or 10 px font |

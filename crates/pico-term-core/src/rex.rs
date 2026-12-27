@@ -13,8 +13,8 @@ use crate::config::ThemeMode;
 use crate::protocol::{
     BlockClosePayload, BootstrapPayload, ClientPerformPayload, DATA_SUBPROTOCOL,
     DataConnectPayload, DataConnectResponse, EmptyPayload, PaneEntry, SHELL_LAYOUT,
-    SessionAttachPayload, SessionDisownBlockPayload, SessionNewWindowPayload, SessionNode,
-    SessionOwnBlockPayload, SwitchAppearanceArgs, TERMINAL_DATA_REF, TerminalArea,
+    SessionAttachPayload, SessionDestroyPayload, SessionDisownBlockPayload,
+    SessionNewWindowPayload, SessionNode, SessionOwnBlockPayload, SwitchAppearanceArgs, TERMINAL_DATA_REF, TerminalArea,
     TerminalBlobReadArgs, TerminalBlobReadPayload, TerminalBlobReadResponse, TerminalBlockMeta,
     TerminalFormatArgs, TerminalFormatPayload, TerminalFormatResponse, TerminalModesPayload,
     TerminalProcessPayload, TerminalResizeArgs, TerminalResizePayload, TerminalSetThemeArgs,
@@ -161,6 +161,16 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
 pub(crate) async fn close_pane<H: PlatformHal>(hal: &mut H, pane: &PaneEntry) -> Result<(), ()> {
     let payload = BlockClosePayload { session_id: &pane.session_id, block_id: &pane.block_id };
     rpc(hal, &pane.server_id, "block.close", &payload).await.map(|_| ())
+}
+
+/// Ends what runs in the session, and the session.
+pub(crate) async fn close_session<H: PlatformHal>(
+    hal: &mut H,
+    server_id: &str,
+    session_id: &str,
+) -> Result<(), ()> {
+    let payload = SessionDestroyPayload { session_id };
+    rpc(hal, server_id, "session.destroy", &payload).await.map(|_| ())
 }
 
 /// Takes the pane over at our screen size and colors.

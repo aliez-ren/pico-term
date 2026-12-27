@@ -360,13 +360,19 @@ fn notice_text(tree: &TreePickerState, notices: &[RexNotification]) -> Option<(S
     Some((chip, text))
 }
 
+/// What to close if this is confirmed.
+enum Closing {
+    Pane(PaneEntry),
+    Session { server_id: String, session_id: String, label: String },
+}
+
 /// What the list of panes shows.
 struct Picker<'a> {
     tree: &'a TreePickerState,
     /// Servers whose sessions were read.
     known: &'a [String],
     notices: &'a [RexNotification],
-    closing: Option<&'a PaneEntry>,
+    closing: Option<&'a Closing>,
     toast: Option<&'a (String, Tone, u64)>,
 }
 
@@ -424,6 +430,15 @@ impl<'a> Picker<'a> {
                 &[("Enter", "Open"), ("N", "New"), ("X", "Close"), MORE[0], MORE[1], MORE[2]]
             }
             PickerRowKind::NewSession => &[("Enter", "Create"), MORE[0], MORE[1], MORE[2]],
+            PickerRowKind::Session if backend::can_close(&row.server_id) => {
+                if !row.has_children {
+                    &[("N", "New"), ("X", "Close"), MORE[0], MORE[1], MORE[2]]
+                } else if row.collapsed {
+                    &[("Enter", "Unfold"), ("N", "New"), ("X", "Close"), MORE[0], MORE[1], MORE[2]]
+                } else {
+                    &[("Enter", "Fold"), ("N", "New"), ("X", "Close"), MORE[0], MORE[1], MORE[2]]
+                }
+            }
             PickerRowKind::Server { state: ServerConnState::Connecting, .. } => {
                 &[("C", "Servers"), MORE[0], MORE[1], MORE[2]]
             }
@@ -437,8 +452,13 @@ impl<'a> Picker<'a> {
     }
 
     fn info(&self) -> (Cow<'a, str>, Tone) {
-        if let Some(pane) = self.closing {
-            let text = format!("Close {}? What runs in it ends", pane.title);
+        if let Some(closing) = self.closing {
+            let text = match closing {
+                Closing::Pane(pane) => format!("Close {}? What runs in it ends", pane.title),
+                Closing::Session { label, .. } => {
+                    format!("Close session {label}? All that runs in it ends")
+                }
+            };
             return (Cow::Owned(text), Tone::Warn);
         }
         if let Some(query) = &self.tree.filter {
@@ -496,8 +516,7 @@ pub struct PicoTermApp<D: DictSource> {
     notice_until_us: u64,
     /// What the app did, and until when to say so.
     toast: Option<(String, Tone, u64)>,
-    /// The pane to close if this is confirmed.
-    closing: Option<Box<PaneEntry>>,
+    closing: Option<Box<Closing>>,
     /// Server and block of the pane that was opened last, and of the one before.
     last_pane: Option<(String, String)>,
     previous_pane: Option<(String, String)>,
@@ -924,15 +943,28 @@ impl<D: DictSource> PicoTermApp<D> {
         self.enter_pane(hal, pane).await;
     }
 
-    async fn close_pane<H: PlatformHal>(&mut self, hal: &mut H, pane: &PaneEntry) {
-        self.say_now(hal, format!("Closing {}…", pane.title));
-        if backend::close_pane(hal, pane).await.is_ok() {
-            self.tree.remove_pane(&pane.server_id, &pane.block_id);
-            self.say(hal, format!("Closed {}", pane.title), Tone::Dim);
+    async fn close<H: PlatformHal>(&mut self, hal: &mut H, closing: &Closing) {
+        let (server_id, name) = match closing {
+            Closing::Pane(pane) => (&pane.server_id, &pane.title),
+            Closing::Session { server_id, label, .. } => (server_id, label),
+        };
+        self.say_now(hal, format!("Closing {name}…"));
+        let closed = match closing {
+            Closing::Pane(pane) => backend::close_pane(hal, pane).await,
+            Closing::Session { session_id, .. } => {
+                backend::close_session(hal, server_id, session_id).await
+            }
+        };
+        if closed.is_ok() {
+            match closing {
+                Closing::Pane(pane) => self.tree.remove_pane(server_id, &pane.block_id),
+                Closing::Session { session_id, .. } => self.tree.remove_session(server_id, session_id),
+            }
+            self.say(hal, format!("Closed {name}"), Tone::Dim);
         } else {
-            self.say(hal, format!("Could not close {}", pane.title), Tone::Warn);
+            self.say(hal, format!("Could not close {name}"), Tone::Warn);
         }
-        self.mark_stale(&pane.server_id);
+        self.mark_stale(server_id);
     }
 
     // ------------------------------------------------------------------------
@@ -1232,10 +1264,10 @@ impl<D: DictSource> PicoTermApp<D> {
 
     async fn picker_key<H: PlatformHal>(&mut self, hal: &mut H, key: Key) {
         self.need_full_redraw |= self.toast.take().is_some();
-        if let Some(pane) = self.closing.take() {
+        if let Some(closing) = self.closing.take() {
             self.need_full_redraw = true;
             if matches!(key, Key::Enter | Key::Char('y' | 'Y')) {
-                self.close_pane(hal, &pane).await;
+                self.close(hal, &closing).await;
             }
             return;
         }
@@ -1313,16 +1345,7 @@ impl<D: DictSource> PicoTermApp<D> {
                     None => self.say(hal, "No server is connected", Tone::Warn),
                 }
             }
-            'x' => match self.tree.selected_row().map(|row| &row.kind) {
-                Some(PickerRowKind::Pane(pane)) if backend::can_close(pane) => {
-                    self.closing = Some(Box::new(pane.clone()));
-                    self.need_full_redraw = true;
-                }
-                Some(PickerRowKind::Pane(_)) => {
-                    self.say(hal, "herdr-core closes it when its program ends", Tone::Dim);
-                }
-                _ => self.say(hal, "Select a pane to close", Tone::Dim),
-            },
+            'x' => self.ask_to_close(hal),
             'r' => {
                 let connected = |s: &&ServerNode| s.state == ServerConnState::Connected;
                 let servers = self.tree.servers.iter().filter(connected);
@@ -1340,6 +1363,34 @@ impl<D: DictSource> PicoTermApp<D> {
             't' => self.toggle_theme_and_sync(hal).await,
             'f' => self.toggle_font(hal),
             _ => {}
+        }
+    }
+
+    /// Asks whether to close the selected pane or session.
+    fn ask_to_close<H: PlatformHal>(&mut self, hal: &mut H) {
+        let row = self.tree.selected_row();
+        let closing = row.and_then(|row| match (&row.kind, &row.session_id) {
+            (PickerRowKind::Pane(pane), _) => Some(Closing::Pane(pane.clone())),
+            (PickerRowKind::Session, Some(session_id)) => Some(Closing::Session {
+                server_id: row.server_id.clone(),
+                session_id: session_id.clone(),
+                label: row.label.clone(),
+            }),
+            _ => None,
+        });
+        let can_close = row.is_some_and(|row| backend::can_close(&row.server_id));
+        match closing {
+            Some(closing) if can_close => {
+                self.closing = Some(Box::new(closing));
+                self.need_full_redraw = true;
+            }
+            Some(Closing::Pane(_)) => {
+                self.say(hal, "herdr-core closes it when its program ends", Tone::Dim);
+            }
+            Some(Closing::Session { .. }) => {
+                self.say(hal, "This is a machine of herdr-core, not a session", Tone::Dim);
+            }
+            None => self.say(hal, "Select a pane or a session to close", Tone::Dim),
         }
     }
 
@@ -2202,6 +2253,7 @@ pub mod tests {
         config_pages_let_other_tasks_run,
         settings_are_saved_when_leaving,
         panes_are_opened_closed_and_found,
+        sessions_are_closed_after_a_question,
         herdr_core_terminals_are_listed_by_machine,
         herdr_core_pane_shows_output_and_takes_input,
         herdr_core_history_grows_behind_the_view,
@@ -2335,10 +2387,13 @@ pub mod tests {
     /// Id of a Rex server.
     const REX: &str = "10.0.0.6|me|";
 
-    /// Has one session, with a pane in each tab.
+    /// Has the session `s`, with a pane in each tab, and the empty ones in `others`.
     #[derive(Default)]
     struct FakeRex {
         tabs: Vec<String>,
+        others: Vec<&'static str>,
+        /// Sessions that were closed.
+        closed: Vec<String>,
     }
 
     impl FakeRex {
@@ -2501,9 +2556,22 @@ pub mod tests {
                 }
                 "session.bootstrap" => Ok(Value::Null),
                 "session.list" => {
-                    Ok(serde_json::json!({"sessions": [{"session_id": "s", "label": "work"}]}))
+                    let ids = core::iter::once("s").chain(self.rex.others.iter().copied());
+                    let open = ids.filter(|id| !self.rex.closed.iter().any(|closed| closed == id));
+                    let sessions: Vec<Value> = open
+                        .map(|id| serde_json::json!({"session_id": id, "label": id}))
+                        .collect();
+                    Ok(serde_json::json!({"sessions": sessions}))
                 }
-                "session.attach" => Ok(self.rex.view()),
+                "session.attach" if payload["session_id"] == "s" => Ok(self.rex.view()),
+                "session.attach" => {
+                    let id = &payload["session_id"];
+                    Ok(serde_json::json!({"view": {"session_id": id, "label": id, "windows": []}}))
+                }
+                "session.destroy" => {
+                    self.rex.closed.push(String::from(payload["session_id"].as_str().unwrap()));
+                    Ok(Value::Null)
+                }
                 "session.new_window" => {
                     assert_eq!(payload["session_id"], "s");
                     self.rex.tabs.push(String::from("new"));
@@ -3156,6 +3224,42 @@ pub mod tests {
         press(&mut app, &mut hal, [Key::F(1)]);
         assert_eq!(app.toast.as_ref().unwrap().0, "Mac: refused");
         assert_eq!(app.tree.rows.len(), 1);
+    }
+
+    fn sessions_are_closed_after_a_question(board: &Board) {
+        let mut app = test_app();
+        let mut hal = test_hal(blob(board, [""]));
+        hal.saved.servers.push(RexServerProfile::default());
+        hal.rex.tabs = alloc::vec![String::from("one"), String::from("two")];
+        hal.rex.others = alloc::vec!["empty", "last"];
+        hal.servers = alloc::vec![HalServerInfo {
+            server_id: String::from(REX),
+            label: String::from("Mac"),
+            config_idx: Some(0),
+            state: ServerConnState::Connected,
+        }];
+        app.init(&mut hal);
+        settle(&mut app, &mut hal);
+        let selected = |app: &TestApp| app.tree.selected_row().unwrap().label.clone();
+
+        // A server is nothing to close.
+        press(&mut app, &mut hal, [Key::Home, Key::Char('x')]);
+        assert!(app.closing.is_none());
+
+        press(&mut app, &mut hal, [Key::Down, Key::Char('x'), Key::Esc]);
+        assert_eq!(hal.rex.closed, [""; 0]);
+        press(&mut app, &mut hal, [Key::Char('x'), Key::Enter]);
+        assert_eq!(hal.rex.closed, ["s"]);
+        assert_eq!(app.tree.ordered_panes.len(), 0);
+        // The next one takes its place, then the one above, then the row for a new one.
+        assert_eq!(selected(&app), "empty");
+        press(&mut app, &mut hal, [Key::Down, Key::Char('x'), Key::Enter]);
+        assert_eq!(hal.rex.closed, ["s", "last"]);
+        assert_eq!(selected(&app), "empty");
+        press(&mut app, &mut hal, [Key::Char('x'), Key::Enter]);
+        assert_eq!(selected(&app), "New session");
+        settle(&mut app, &mut hal);
+        assert_eq!(app.tree.rows.len(), 2);
     }
 
     fn herdr_core_terminals_are_listed_by_machine(board: &Board) {

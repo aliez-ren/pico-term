@@ -62,7 +62,7 @@ serde = { version = "1", default-features = false, features = ["derive", "alloc"
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 
 # The build scripts link this folder to the patched sources, `nix build .#tailfeather`.
-tailfeather = { path = "vendor/tailfeather/crates/tailfeather", default-features = false }
+tailfeather = { path = "vendor/tailfeather/crates/tailfeather", default-features = false, features = ["small-policy"] }
 tailfeather-reactor = { path = "vendor/tailfeather/crates/tailfeather-reactor", default-features = false, features = ["alloc", "embassy", "peer-names"] }
 # The same one as tailfeather's.
 embedded-tls = { git = "https://github.com/pawelchcki/embedded-tls", rev = "48fef49e6e7cbdaa44e9003a45078656f8955d3d", default-features = false }

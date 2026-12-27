@@ -1,0 +1,267 @@
+Pass the tests again.
+
+Names of relays may have 64 bytes again, as in the original: a relay with more than 32 was left out without a
+word, such as one of your own with a long domain.
+
+The packet filter has its original size, and the single rule only with the new feature `small-policy`,
+which the firmware sets. The tests that need more run again.
+
+The examples and benchmarks of the reactor did not compile since `run` and `sync` are apart. Now they
+use `run_synced`, which does both.
+
+diff --git a/crates/tailfeather-reactor/benches/throughput/mesh.rs b/crates/tailfeather-reactor/benches/throughput/mesh.rs
+index f6af124..573dddd 100644
+--- a/crates/tailfeather-reactor/benches/throughput/mesh.rs
++++ b/crates/tailfeather-reactor/benches/throughput/mesh.rs
+@@ -259,8 +259,8 @@ pub(super) async fn measure<'a, C: Clock, B: PacketQueue<64>>(
+     };
+     tokio::select! {
+         result = traffic => result,
+-        result = runtime_a.run(&local, &mut buffers_a) => panic!("runtime A: {result:?}"),
+-        result = runtime_b.run(&remote, &mut buffers_b) => panic!("runtime B: {result:?}"),
++        result = runtime_a.run_synced(&local, &mut buffers_a) => panic!("runtime A: {result:?}"),
++        result = runtime_b.run_synced(&remote, &mut buffers_b) => panic!("runtime B: {result:?}"),
+         _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => panic!("mesh deadline"),
+     }
+ }
+diff --git a/crates/tailfeather-reactor/examples/headscale.rs b/crates/tailfeather-reactor/examples/headscale.rs
+index 7f6931c..a17045e 100644
+--- a/crates/tailfeather-reactor/examples/headscale.rs
++++ b/crates/tailfeather-reactor/examples/headscale.rs
+@@ -128,8 +128,8 @@ async fn pair<'a, B: PacketQueue<32>>(
+         );
+     };
+     tokio::select! {
+-        result = server.run(&server_tcp, &mut server_buffers) => panic!("server stopped: {result:?}"),
+-        result = client.run(&client_tcp, &mut client_buffers) => panic!("client stopped: {result:?}"),
++        result = server.run_synced(&server_tcp, &mut server_buffers) => panic!("server stopped: {result:?}"),
++        result = client.run_synced(&client_tcp, &mut client_buffers) => panic!("client stopped: {result:?}"),
+         _ = traffic => {},
+         _ = tokio::time::sleep(Duration::from_secs(100)) => panic!("shared runtime fixture deadline"),
+     }
+@@ -194,7 +194,7 @@ async fn reconnect(root: &Path, rejected: bool) {
+     let mut buffers = Buffers::new();
+     tokio::select! {
+         result = async {
+-            let result = runtime.run(&tcp, &mut buffers).await;
++            let result = runtime.run_synced(&tcp, &mut buffers).await;
+             assert_eq!(result, Err("registration rejected"));
+             assert!(rejected);
+         } => result,
+diff --git a/crates/tailfeather-reactor/examples/lab_node.rs b/crates/tailfeather-reactor/examples/lab_node.rs
+index 67256c2..7b7c5bd 100644
+--- a/crates/tailfeather-reactor/examples/lab_node.rs
++++ b/crates/tailfeather-reactor/examples/lab_node.rs
+@@ -73,7 +73,7 @@ async fn serve(runtime: &Node<'_>, tcp: &Stream<'_>, buffers: &mut Buffers<4>, t
+         }
+     };
+     tokio::select! {
+-        result = runtime.run(tcp, buffers) => panic!("runtime stopped: {result:?}"),
++        result = runtime.run_synced(tcp, buffers) => panic!("runtime stopped: {result:?}"),
+         _ = ready => {},
+         _ = sink => {},
+         _ = source => {},
+diff --git a/crates/tailfeather-reactor/examples/taildrop_node.rs b/crates/tailfeather-reactor/examples/taildrop_node.rs
+index bef446b..566314d 100644
+--- a/crates/tailfeather-reactor/examples/taildrop_node.rs
++++ b/crates/tailfeather-reactor/examples/taildrop_node.rs
+@@ -319,7 +319,7 @@ async fn serve(
+         }
+     };
+     tokio::select! {
+-        result = runtime.run(tcp, buffers) => panic!("runtime stopped: {result:?}"),
++        result = runtime.run_synced(tcp, buffers) => panic!("runtime stopped: {result:?}"),
+         _ = trace => {},
+         _ = ready => {},
+         _ = receive => {},
+diff --git a/crates/tailfeather-reactor/probe/src/lib.rs b/crates/tailfeather-reactor/probe/src/lib.rs
+index 03f6d12..d401831 100644
+--- a/crates/tailfeather-reactor/probe/src/lib.rs
++++ b/crates/tailfeather-reactor/probe/src/lib.rs
+@@ -87,7 +87,7 @@ async fn client(stack: Stack<'static>) {
+     let runtime = Runtime::<_, _, 3, 4>::new(config, node, &network, &FixtureState).unwrap();
+     let tcp = Tcp::new(NetStack::<4, 2>::with_storage(1, TCP.init(Storage::new())));
+     let buffers = BUFFERS.init_with(Buffers::new);
+-    let _ = runtime.run(&tcp, buffers).await;
++    let _ = runtime.run_synced(&tcp, buffers).await;
+ }
+ 
+ pub fn start(stack: Stack<'static>) -> ! {
+diff --git a/crates/tailfeather-reactor/src/runtime/mod.rs b/crates/tailfeather-reactor/src/runtime/mod.rs
+index 8bc9036..93554d8 100644
+--- a/crates/tailfeather-reactor/src/runtime/mod.rs
++++ b/crates/tailfeather-reactor/src/runtime/mod.rs
+@@ -265,6 +265,25 @@ impl<const PEERS: usize> ControlBuffers<PEERS> {
+     }
+ }
+ 
++/// What [`Runtime::run_synced`] works with.
++pub struct Buffers<const PEERS: usize> {
++    control: ControlBuffers<PEERS>,
++    relay: Box<LinkBuffers>,
++}
++impl<const PEERS: usize> Buffers<PEERS> {
++    pub fn new() -> Self {
++        Self {
++            control: ControlBuffers::new(),
++            relay: boxed(LinkBuffers::new),
++        }
++    }
++}
++impl<const PEERS: usize> Default for Buffers<PEERS> {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
+ #[derive(Clone, Copy, Debug, Default)]
+ pub struct Status {
+     pub address: Option<Ipv4Addr>,
+@@ -556,6 +575,30 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+         control::run(self, &reactor, &mut buffers.control, &mut buffers.h2, &mut buffers.staging, &mut buffers.map_working).await
+     }
+ 
++    /// [`Self::run`], with a [`Self::sync`] at the start and every few seconds, for those that do not
++    /// decide themselves when to ask for the netmap.
++    pub async fn run_synced<const N: usize, const Q: usize, B: PacketQueue<Q>>(
++        &self,
++        tcp: &Tcp<'_, N, Q, B>,
++        buffers: &mut Buffers<PEERS>,
++    ) -> Result<(), Error> {
++        const INTERVAL_MS: u64 = 5_000;
++        let Buffers { control, relay } = buffers;
++        let reactor = Reactor::with_clock(self.network);
++        let sync = async {
++            loop {
++                if let Err(error) = self.sync(control).await {
++                    return Err(error);
++                }
++                reactor.sleep(INTERVAL_MS).await;
++            }
++        };
++        match embassy_futures::select::select(self.run(tcp, relay), sync).await {
++            embassy_futures::select::Either::First(result)
++            | embassy_futures::select::Either::Second(result) => result,
++        }
++    }
++
+     pub async fn run<const N: usize, const Q: usize, B: PacketQueue<Q>>(
+         &self,
+         tcp: &Tcp<'_, N, Q, B>,
+diff --git a/crates/tailfeather/Cargo.toml b/crates/tailfeather/Cargo.toml
+index a5c0116..18bd51c 100644
+--- a/crates/tailfeather/Cargo.toml
++++ b/crates/tailfeather/Cargo.toml
+@@ -32,6 +32,9 @@ ssh-policy = []
+ peer-api = []
+ # Larger bounded address lists for workstation/phone fleets; embedded defaults stay small.
+ hosted-policy = []
++# Keep a single rule of the packet filter. What does not fit is refused, so this is for devices that only
++# connect to others.
++small-policy = []
+ # Grow the peer table, per-peer path state and WireGuard peers on the heap up
+ # to `PEERS`, which may be `UNBOUNDED`, instead of reserving them inline. The
+ # DERP map and packet-filter tables also grow without a configured limit.
+diff --git a/crates/tailfeather/src/netmap/mod.rs b/crates/tailfeather/src/netmap/mod.rs
+index 292b45d..9857b24 100644
+--- a/crates/tailfeather/src/netmap/mod.rs
++++ b/crates/tailfeather/src/netmap/mod.rs
+@@ -106,7 +106,7 @@ pub const MAX_DERP_NODES: usize = 2;
+ pub const MAX_DERP_NODES: usize = crate::UNBOUNDED;
+ /// DERP DNS names retained by the embedded map. This keeps the capacity that
+ /// previous releases accepted, including custom relay hostnames.
+-pub const MAX_DERP_HOSTNAME: usize = 32;
++pub const MAX_DERP_HOSTNAME: usize = 64;
+ /// Bytes kept of a region's display code (`RegionCode`). It is never used to
+ /// select or dial a relay, only shown, and the parser keeps whatever prefix
+ /// fits: Tailscale's codes are three letters, Headscale's embedded region is
+diff --git a/crates/tailfeather/src/netmap/policy.rs b/crates/tailfeather/src/netmap/policy.rs
+index 5fda0ba..15d15fa 100644
+--- a/crates/tailfeather/src/netmap/policy.rs
++++ b/crates/tailfeather/src/netmap/policy.rs
+@@ -14,23 +14,23 @@ use crate::BoundedVec;
+ use crate::netmap::{CapacityError, Cidr, Error};
+ 
+ #[cfg(not(feature = "alloc"))]
+-pub const MAX_FILTER_SETS: usize = 1;
++pub const MAX_FILTER_SETS: usize = if cfg!(feature = "small-policy") { 1 } else { 8 };
+ #[cfg(feature = "alloc")]
+ pub const MAX_FILTER_SETS: usize = crate::UNBOUNDED;
+ /// Preserve the hosted-policy capacity supported by earlier firmware while
+ /// keeping every collection statically bounded.
+ #[cfg(not(feature = "alloc"))]
+-pub const MAX_FILTER_RULES: usize = 1;
++pub const MAX_FILTER_RULES: usize = if cfg!(feature = "small-policy") { 1 } else { 32 };
+ #[cfg(feature = "alloc")]
+ pub const MAX_FILTER_RULES: usize = crate::UNBOUNDED;
+ #[cfg(all(not(feature = "alloc"), not(feature = "hosted-policy")))]
+-pub const MAX_FILTER_SOURCES: usize = 1;
++pub const MAX_FILTER_SOURCES: usize = if cfg!(feature = "small-policy") { 1 } else { 8 };
+ #[cfg(all(not(feature = "alloc"), feature = "hosted-policy"))]
+ pub const MAX_FILTER_SOURCES: usize = 512;
+ #[cfg(feature = "alloc")]
+ pub const MAX_FILTER_SOURCES: usize = crate::UNBOUNDED;
+ #[cfg(all(not(feature = "alloc"), not(feature = "hosted-policy")))]
+-pub const MAX_FILTER_DESTINATIONS: usize = 1;
++pub const MAX_FILTER_DESTINATIONS: usize = if cfg!(feature = "small-policy") { 1 } else { 8 };
+ #[cfg(all(not(feature = "alloc"), feature = "hosted-policy"))]
+ pub const MAX_FILTER_DESTINATIONS: usize = 512;
+ #[cfg(feature = "alloc")]
+@@ -50,7 +50,7 @@ pub const MAX_CAP_DESTINATIONS: usize = 4;
+ pub const MAX_CAP_DESTINATIONS: usize = crate::UNBOUNDED;
+ /// Unstored filter sets tracked by name for truncation reporting.
+ #[cfg(not(feature = "alloc"))]
+-const MAX_UNSTORED_SETS: usize = 1;
++const MAX_UNSTORED_SETS: usize = if cfg!(feature = "small-policy") { 1 } else { 2 };
+ #[cfg(feature = "alloc")]
+ const MAX_UNSTORED_SETS: usize = crate::UNBOUNDED;
+ 
+@@ -145,7 +145,7 @@ impl Network {
+ // fit is refused, never broadened. Deleting a named set reclaims
+ // unreferenced ranges.
+ #[cfg(all(not(feature = "alloc"), not(feature = "hosted-policy")))]
+-const MAX_V6_NETWORKS: usize = 1;
++const MAX_V6_NETWORKS: usize = if cfg!(feature = "small-policy") { 1 } else { 32 };
+ #[cfg(all(not(feature = "alloc"), feature = "hosted-policy"))]
+ const MAX_V6_NETWORKS: usize = 256;
+ #[cfg(feature = "alloc")]
+@@ -845,7 +845,6 @@ mod tests {
+     use super::*;
+ 
+     #[test]
+-    #[ignore = "needs the capacity of the full build"]
+     fn ipv6_grants_preserve_prefix_ranges_protocols_and_family_boundaries() {
+         let mut policy = PacketPolicy::new();
+         policy.replace_set("v6").unwrap();
+@@ -945,7 +944,6 @@ mod tests {
+ 
+     #[cfg(not(feature = "alloc"))]
+     #[test]
+-    #[ignore = "needs the capacity of the full build"]
+     fn ipv6_pool_overflow_preserves_existing_grants_and_rejects_new_ones() {
+         let mut policy = PacketPolicy::new();
+         policy.replace_set("v6").unwrap();
+@@ -997,7 +995,6 @@ mod tests {
+     }
+ 
+     #[test]
+-    #[ignore = "needs the capacity of the full build"]
+     fn collecting_ipv6_ranges_renumbers_the_rules_that_remain() {
+         let mut policy = PacketPolicy::new();
+         policy.replace_set("first").unwrap();
+@@ -1111,7 +1108,6 @@ mod tests {
+     }
+ 
+     #[test]
+-    #[ignore = "needs the capacity of the full build"]
+     fn replacement_and_deletion_are_set_scoped() {
+         let mut policy = PacketPolicy::new();
+         policy.replace_set("base").unwrap();
+@@ -1127,7 +1123,6 @@ mod tests {
+     }
+ 
+     #[test]
+-    #[ignore = "needs the capacity of the full build"]
+     fn set_ids_are_reused_after_deletion_without_colliding() {
+         use core::fmt::Write as _;
+         let mut policy = PacketPolicy::new();

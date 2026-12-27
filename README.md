@@ -61,7 +61,7 @@ nix develop   # the first time, this also builds libghostty-vt for the RP2350
 
 Controls (`?` in the list of panes shows most of them on the device; the last line of each screen has the most important ones):
 
-- **List of panes**: a tree of servers, sessions, tabs and panes. Where there is nothing yet, a row adds the first one. In front of a pane is the logo of its agent, or a prompt in a frame for a shell and all other programs. The color of its title tells what the program is doing, if it reports that with [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status): green while it works, yellow when it waits for you, blue when it is done, red after an error, and the color of other text when it is idle. Without a report it is gray. What is folded has a number at the right.
+- **List of panes**: a tree of servers, sessions and panes. A line joins the panes of the same tab, and the name of the tab is at the right of the first one if somebody gave it one. Where there is nothing yet, a row adds the first one. In front of a pane is the logo of its agent, or a prompt in a frame for a shell and all other programs. The color of its title tells what the program is doing, if it reports that with [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status): green while it works, yellow when it waits for you, blue when it is done, red after an error, and the color of other text when it is idle. Without a report it is gray. What is folded has a number at the right.
 
   | Key | |
   | --- | --- |
@@ -73,7 +73,7 @@ Controls (`?` in the list of panes shows most of them on the device; the last li
   | **`F5`** | To the pane that just reported something or whose agent waits for you, or else back and forth between the last two panes |
   | **`F6–F10`** | Tag the selected pane with that key, or untag it if it has that one. Each pane has one key at most, and the tags are kept on the SD card |
   | `/` | Find a pane by its name, tab, session or server |
-  | `N` | Another one of what is selected: a server, a session on the same machine, a tab in the same session, or a pane in the same tab |
+  | `N` | Something new in what is selected: a session on a server, a tab in a session, or next to a pane another one in the same tab. New servers are made in the settings |
   | `X` | Close the pane or the whole session, after a question |
   | `R` | Read the list again |
   | `S` / `W` | Settings, and the servers / Wi-Fi |

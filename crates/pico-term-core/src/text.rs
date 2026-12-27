@@ -301,7 +301,7 @@ texts! {
     KEYS_FOLD: "Fold and unfold", "折叠和展开", "收合和展開", "折りたたみと展開";
     KEYS_PAGE: "Page up and down (Shift+↑ Shift+↓)", "上下翻页（Shift+↑ Shift+↓）", "上下翻頁（Shift+↑ Shift+↓）", "ページ移動（Shift+↑ Shift+↓）";
     KEYS_FIND: "Find a pane by name, tab, session or server", "按名称、标签页、会话或服务器查找窗格", "依名稱、分頁、工作階段或伺服器尋找窗格", "名前、タブ、セッション、サーバーで検索";
-    KEYS_NEW: "Another one of what is selected", "新建一个与所选项同类的项目", "新增一個與所選項目同類的項目", "選択中のものと同じ種類を追加";
+    KEYS_NEW: "New session, tab or pane in the selected row", "在所选项中新建会话、标签页或窗格", "在所選項目中新增工作階段、分頁或窗格", "選択中の項目にセッション、タブ、ペインを追加";
     KEYS_CLOSE: "Close the pane or the session", "关闭窗格或会话", "關閉窗格或工作階段", "ペインかセッションを閉じる";
     KEYS_READ_AGAIN: "Read the list again", "重新读取列表", "重新讀取清單", "一覧を読み直す";
     KEYS_IN_PANE: "In a pane", "在窗格中", "在窗格中", "ペイン内";
@@ -325,7 +325,6 @@ formats! {
     sessions(count: usize, s: &str): "{count} session{s}", "{count} 个会话", "{count} 個工作階段", "{count} セッション";
     tabs(count: usize, s: &str): "{count} tab{s}", "{count} 个标签页", "{count} 個分頁", "{count} タブ";
     panes(count: usize, s: &str): "{count} pane{s}", "{count} 个窗格", "{count} 個窗格", "{count} ペイン";
-    tab_number(number: usize): "Tab {number}", "标签页 {number}", "分頁 {number}", "タブ {number}";
     via(server: &str): "via {server}", "经由 {server}", "經由 {server}", "{server} 経由";
 
     add(what: Text): "Add {what}", "添加{what}", "新增{what}", "{what}を追加";

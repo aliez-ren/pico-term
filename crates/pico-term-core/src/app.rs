@@ -425,7 +425,11 @@ impl<'a> Picker<'a> {
     fn row(&self, row: &'a PickerRow) -> Row<'a> {
         let mut out = Row::new(row.label.as_str()).detail(row.detail.as_str());
         out.tree = (row.depth > 0).then_some((row.ancestor_cont.as_slice(), row.is_last));
-        out.collapsed = row.has_children.then_some(row.collapsed);
+        out.goes_on = row.has_children.then_some(!row.collapsed);
+        if let Some(tab) = &row.tab {
+            out.goes_on = Some(tab.goes_on);
+            out.note = tab.label.as_str().into();
+        }
         match &row.kind {
             PickerRowKind::Server { state, .. } => {
                 let (_, tone) = server_look(state);
@@ -436,15 +440,13 @@ impl<'a> Picker<'a> {
                 out.tone(Tone::Group)
                     .badge(badge, if is_connected { Tone::Dim } else { tone })
             }
-            PickerRowKind::Session | PickerRowKind::Tab => {
-                out.tone(Tone::Group).badge(row.badge.as_str(), Tone::Dim)
-            }
+            PickerRowKind::Session => out.tone(Tone::Group).badge(row.badge.as_str(), Tone::Dim),
             PickerRowKind::Pane(pane) => {
                 out.logo = Some(Logo::of_pane(pane.agent));
                 out.tone(pane_tone(pane)).badge(row.badge.as_str(), Tone::Good)
             }
             PickerRowKind::Add(_) => out.icon('＋', Tone::Good).tone(Tone::Good),
-            PickerRowKind::Block => out.tone(Tone::Dim).badge(row.badge.as_str(), Tone::Dim),
+            PickerRowKind::Block(_) => out.tone(Tone::Dim).badge(row.badge.as_str(), Tone::Dim),
         }
     }
 
@@ -485,7 +487,7 @@ impl<'a> Picker<'a> {
         let mut hints = Vec::with_capacity(6);
         hints.extend(enter.map(|does| ("Enter", does)));
         if !matches!(row.kind, PickerRowKind::Add(_)) {
-            hints.push(("N", self.tree.new_beside().label()));
+            hints.extend(self.tree.new_here().map(|new| ("N", new.label())));
         }
         hints.extend(can_close.then_some(("X", text::CLOSE)));
         hints.extend(MORE);
@@ -1058,8 +1060,11 @@ impl<D: DictSource> PicoTermApp<D> {
             return;
         };
         // A session has a folder of its own.
-        let has_folder = |row: &&PickerRow| {
-            !matches!(row.kind, PickerRowKind::Server { .. } | PickerRowKind::Session)
+        let is_new_session = matches!(new, New::Session { .. });
+        let has_folder = |row: &&PickerRow| match row.kind {
+            PickerRowKind::Server { .. } => false,
+            PickerRowKind::Session => !is_new_session,
+            _ => true,
         };
         let near = self.tree.selected_row().filter(has_folder).and_then(|_| self.tree.selected_pane());
         let near = near.map(|pane| pane.block_id.clone());
@@ -1534,7 +1539,10 @@ impl<D: DictSource> PicoTermApp<D> {
                 self.tree.set_filter(Some(String::new()));
                 self.need_full_redraw = true;
             }
-            'n' => self.make(hal, self.tree.new_beside()).await,
+            'n' => match self.tree.new_here() {
+                Some(new) => self.make(hal, new).await,
+                None => self.say(hal, text::NOT_CONNECTED, Tone::Dim),
+            },
             'x' => self.ask_to_close(hal),
             'r' => {
                 self.read_all_again();
@@ -3757,7 +3765,7 @@ pub mod tests {
 
         // A new tab comes into the session of the selected one.
         press(&mut app, &mut hal, [Key::Left]);
-        assert_eq!(app.tree.selected_row().unwrap().kind, PickerRowKind::Tab);
+        assert_eq!(app.tree.selected_row().unwrap().kind, PickerRowKind::Session);
         press(&mut app, &mut hal, [Key::Char('n')]);
         assert_eq!(open_block(&app), Some("new"));
         press(&mut app, &mut hal, [Key::F(1)]);
@@ -3779,13 +3787,12 @@ pub mod tests {
         assert_eq!(app.toast.as_ref().unwrap().0, "Mac: refused");
         assert_eq!(app.tree.rows.len(), 1);
 
-        // A new server comes from another one, and `C` does nothing.
+        // Nothing new can be made on it, and `C` does nothing.
         press(&mut app, &mut hal, [Key::Home, Key::Char('c')]);
         assert!(matches!(app.mode, AppMode::Picker));
         press(&mut app, &mut hal, [Key::Char('n')]);
-        assert!(matches!(&app.mode, AppMode::Pages(pages) if matches!(pages[..], [Page::Server(_)])));
-        press(&mut app, &mut hal, [Key::Esc]);
         assert!(matches!(app.mode, AppMode::Picker));
+        assert_eq!(app.toast.as_ref().unwrap().0, "Not connected");
         assert_eq!(app.tree.selected, 0);
     }
 
@@ -3833,7 +3840,7 @@ pub mod tests {
 
     /// Whether there is an agent, and the color of the title.
     type Look = (bool, Tone);
-    const SHELL: Look = (false, Tone::Dim);
+    const SHELL: Look = (false, Tone::Group);
 
     fn look(pane: &PaneEntry) -> Look {
         (pane.agent.is_some(), pane_tone(pane))
@@ -3913,7 +3920,7 @@ pub mod tests {
         }
         hal.statuses = alloc::vec![change("one", ProgramStatus::Silent)];
         press(&mut app, &mut hal, [Key::F(1)]);
-        assert_eq!(looks(&app)[0], (true, Tone::Dim));
+        assert_eq!(looks(&app)[0], (true, Tone::Group));
         open_from_list(&mut app, &mut hal, "two");
         for block in ["four", "two"] {
             press(&mut app, &mut hal, [Key::F(5)]);
@@ -3984,8 +3991,8 @@ pub mod tests {
             row(Tone::Good, "four", ""),
             row(Tone::Text, "Idle", "1"),
             row(Tone::Text, "one", "F8"),
-            row(Tone::Dim, "Unknown", "1"),
-            row(Tone::Dim, "two", ""),
+            row(Tone::Group, "Unknown", "1"),
+            row(Tone::Group, "two", ""),
         ];
         assert_eq!(agent_rows(&app), (want, Some(3)));
         assert_eq!(app.tree.pane_for_hotkey(8).unwrap().block_id, "one");
@@ -4060,25 +4067,23 @@ pub mod tests {
             rows_below_server(&app),
             [
                 (1, "api", "", ""),
-                (2, "Tab 1", "", ""),
-                (3, "zsh", "~/src", ""),
-                (3, "make", "", ""),
-                (3, "files", "", "files"),
-                (2, "Tab 2", "", ""),
-                (3, "log", "", ""),
-                // What is in no session is in no tab either.
+                (2, "zsh", "~/src", ""),
+                (2, "make", "", ""),
+                (2, "files", "", "files"),
+                (2, "log", "", ""),
                 (1, "No session", "", ""),
                 (2, "test", "", ""),
                 (0, "away", "via T", "Offline"),
                 (0, "rohan", "via T", ""),
                 (1, "web", "", ""),
-                (2, "fix", "", ""),
-                (3, "claude · Fix it", "", ""),
+                (2, "claude · Fix it", "", ""),
                 (1, "docs", "", ""),
-                (2, "site", "", ""),
-                (3, "serve", "", ""),
+                (2, "serve", "", ""),
             ]
         );
+        let tabs = app.tree.rows.iter().filter_map(|row| row.tab.as_ref());
+        let tabs: Vec<_> = tabs.map(|tab| (tab.label.as_str(), tab.goes_on)).collect();
+        assert_eq!(tabs, [("", true), ("", false), ("", false), ("fix", false), ("site", false)]);
         let agents = app.tree.ordered_panes.iter().map(|pane| pane.agent);
         assert!(agents.eq([None, None, None, None, Some(Agent::Claude), None]));
         assert_eq!(looks(&app)[3..5], [SHELL, (true, Tone::Warn)]);
@@ -4111,7 +4116,7 @@ pub mod tests {
         };
 
         // A new tab on the machine of the session, in the folder of the one next to it.
-        select(&mut app, "site", "");
+        select(&mut app, "docs", "");
         press(&mut app, &mut hal, [Key::Char('n')]);
         assert_eq!(open_block(&app), Some("rohan/t90"));
         let started = &hal.herdr.started[0];
@@ -4128,13 +4133,13 @@ pub mod tests {
 
         // A new session: on the server, on the other machine, and in the folder of a terminal
         // without one.
-        select(&mut app, "api", "");
+        select(&mut app, "T", "");
         press(&mut app, &mut hal, [Key::Char('n')]);
         assert_eq!(open_block(&app), Some("t91"));
         assert_eq!(hal.herdr.started[1]["labels"]["herdr.space"], "sp:t91");
         assert_eq!(hal.herdr.started[1]["cwd"], Value::Null);
         press(&mut app, &mut hal, [Key::F(1)]);
-        select(&mut app, "web", "");
+        select(&mut app, "rohan", "via T");
         press(&mut app, &mut hal, [Key::Char('n')]);
         assert_eq!(open_block(&app), Some("rohan/t92"));
         assert_eq!((&hal.herdr.started[2]["on"], &hal.herdr.started[2]["cwd"]), (&"rohan".into(), &Value::Null));

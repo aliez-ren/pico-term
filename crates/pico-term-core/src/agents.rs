@@ -23,7 +23,7 @@ const fn status_tone(status: ProgramStatus) -> Tone {
         ProgramStatus::Error => Tone::Bad,
         ProgramStatus::Done => Tone::Session,
         ProgramStatus::Idle => Tone::Text,
-        ProgramStatus::Silent => Tone::Dim,
+        ProgramStatus::Silent => Tone::Group,
     }
 }
 

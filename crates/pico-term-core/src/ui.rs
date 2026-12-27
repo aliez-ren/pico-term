@@ -18,7 +18,7 @@ pub enum Tone {
     Dim,
     /// Headings.
     Title,
-    /// Servers, sessions and tabs in the list of panes: between `Text` and `Dim`.
+    /// Servers, sessions, and panes whose program reports nothing: between `Text` and `Dim`.
     Group,
     Session,
     Good,
@@ -63,9 +63,9 @@ pub struct Row<'a> {
     /// For each level above the row, whether the tree goes on below it; then whether the row is the
     /// last one of its own level.
     pub tree: Option<(&'a [bool], bool)>,
-    /// Whether what belongs to the row is hidden, if there is anything. Its line in the tree goes on
-    /// to that, or ends.
-    pub collapsed: Option<bool>,
+    /// Whether the line of the tree goes down from the row to others, or ends there. `None` if there
+    /// are never any.
+    pub goes_on: Option<bool>,
     pub icon: Option<(char, Tone)>,
     /// Before the label.
     pub logo: Option<Logo>,
@@ -73,6 +73,8 @@ pub struct Row<'a> {
     pub tone: Tone,
     /// Follows the label, if there is room.
     pub detail: Cow<'a, str>,
+    /// Before the badge, and less important than the label.
+    pub note: Cow<'a, str>,
     /// On the right.
     pub badge: Cow<'a, str>,
     pub badge_tone: Tone,

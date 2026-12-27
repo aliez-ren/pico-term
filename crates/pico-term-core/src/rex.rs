@@ -21,7 +21,7 @@ use crate::protocol::{
     TerminalSetThemePayload, TerminalTitlePayload, TerminalWriteArgs, TerminalWritePayload,
     extract_panes_from_view, format_pane_display_title, is_alternate_screen,
     parse_other_app_client_ids, parse_session_list, parse_session_view,
-    parse_program_status_resp, parse_terminal_process_resp, parse_terminal_title_resp, number_tabs,
+    parse_program_status_resp, parse_terminal_process_resp, parse_terminal_title_resp,
     session_create_shell_payload, status_of,
 };
 use crate::psram::PsramStore;
@@ -137,7 +137,6 @@ async fn enrich_session_titles<H: PlatformHal>(
             }
         }
     }
-    number_tabs(session);
 }
 
 /// Starts a shell in a new pane, tab or session.

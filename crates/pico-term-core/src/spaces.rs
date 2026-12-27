@@ -11,7 +11,7 @@ use alloc::{format, vec};
 
 use serde::Deserialize;
 
-use crate::protocol::{BlockNode, LayerNode, SessionNode, WindowNode, number_tabs};
+use crate::protocol::{BlockNode, LayerNode, SessionNode, WindowNode};
 use crate::text;
 
 /// Name of the document.
@@ -246,7 +246,6 @@ pub(crate) fn arrange(
 
     // Without a terminal there is nothing to open.
     sessions.retain(|session| session.pane_count() > 0);
-    sessions.iter_mut().for_each(number_tabs);
     let others = (!others.is_empty()).then(|| {
         let mut session = new_session(machine, "", text::NO_SESSION.into());
         // These have no tabs.

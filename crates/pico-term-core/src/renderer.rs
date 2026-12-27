@@ -1261,12 +1261,16 @@ impl StripRenderer {
         if !row.badge.is_empty() {
             limit = self.draw_right(&row.badge, limit, color(row.badge_tone), bg) - cell_w;
         }
+        if !row.note.is_empty() {
+            let note = fit(&row.note, SCREEN_W / cell_w / 4, self.font);
+            limit = self.draw_right(&note, limit, color(Tone::Dim), bg) - cell_w;
+        }
 
         let mut x = cell_w;
         if let Some((above, is_last)) = row.tree {
             // The lines are full-width, so that they meet those of the rows above and below.
             let lines = above.iter().map(|&goes_on| if goes_on { '│' } else { ' ' });
-            let below = row.collapsed.map(|collapsed| if collapsed { '─' } else { '┬' });
+            let below = row.goes_on.map(|goes_on| if goes_on { '┬' } else { '─' });
             for line in lines.chain([if is_last { '└' } else { '├' }]).chain(below) {
                 let g = ui_glyph(line, self.font).rows;
                 self.draw_bitmap(&g, x, 2 * cell_w, color(Tone::Line), bg, false);
@@ -1783,7 +1787,7 @@ pub mod tests {
             let logo = Some(Logo::Shell);
             let rows = alloc::vec![
                 Row { tree: Some((&[true, false], true)), ..Row::new("x").icon('●', Tone::Good) },
-                Row::new(long.as_str()).badge("F2", Tone::Good),
+                Row { note: "n".into(), ..Row::new(long.as_str()).badge("F2", Tone::Good) },
                 Row { logo, ..Row::new("x").tone(Tone::Good).detail("y").badge("z", Tone::Dim) },
                 Row { logo, ..Row::new("").detail("y") },
             ];
@@ -1794,6 +1798,7 @@ pub mod tests {
             assert!(!blank[7] && blank[9] && !blank[10] && blank[11] && blank[12]);
             // Long labels leave a gap before what is on the right.
             assert!(!screen.is_blank(font, 2, last) && screen.is_blank(font, 2, last - 2));
+            assert!(!screen.is_blank(font, 2, last - 3) && screen.is_blank(font, 2, last - 4));
             assert!(screen.is_blank(font, 2, last + 1));
             // A logo of two cells, then the label and what follows it, or that alone.
             assert!(!screen.is_blank(font, 3, 1) && !screen.is_blank(font, 3, 2) && screen.is_blank(font, 3, 3));
@@ -1805,8 +1810,8 @@ pub mod tests {
             assert!(has(1, palette.dim_fg) && has(4, palette.good_fg) && has(6, palette.dim_fg));
 
             // The line goes on to what is below a row, unless that is hidden.
-            let row = |above, collapsed| Row { tree: Some((above, true)), collapsed, ..Row::new("x") };
-            let rows = alloc::vec![row(&[], Some(false)), row(&[false], None), row(&[], Some(true))];
+            let row = |above, goes_on| Row { tree: Some((above, true)), goes_on, ..Row::new("x") };
+            let rows = alloc::vec![row(&[], Some(true)), row(&[false], None), row(&[], Some(false))];
             let screen = draw(font, &view(rows, None), &mut 0);
             let stem = |line: usize, y: usize| screen.cell(font, line, 3)[(y + 1) * font.cell_w() - 1];
             let bottom = font.line_h() - 1;

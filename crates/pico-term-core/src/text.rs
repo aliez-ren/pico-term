@@ -327,7 +327,6 @@ formats! {
     panes(count: usize, s: &str): "{count} pane{s}", "{count} 个窗格", "{count} 個窗格", "{count} ペイン";
     via(server: &str): "via {server}", "经由 {server}", "經由 {server}", "{server} 経由";
 
-    add(what: Text): "Add {what}", "添加{what}", "新增{what}", "{what}を追加";
     starting(what: Text): "Starting a new {what}…", "正在新建{what}…", "正在新增{what}…", "新しい{what}を開始しています…";
     could_not_start(what: Text): "Could not start a new {what}", "无法新建{what}", "無法新增{what}", "新しい{what}を開始できませんでした";
     opening(name: &str): "Opening {name}…", "正在打开 {name}…", "正在開啟 {name}…", "{name} を開いています…";

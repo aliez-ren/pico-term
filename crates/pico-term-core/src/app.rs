@@ -425,7 +425,7 @@ impl<'a> Picker<'a> {
     fn row(&self, row: &'a PickerRow) -> Row<'a> {
         let mut out = Row::new(row.label.as_str()).detail(row.detail.as_str());
         out.tree = (row.depth > 0).then_some((row.ancestor_cont.as_slice(), row.is_last));
-        out.goes_on = row.has_children.then_some(!row.collapsed);
+        out.goes_on = (row.kind == PickerRowKind::Session).then_some(row.has_children && !row.collapsed);
         if let Some(tab) = &row.tab {
             out.goes_on = Some(tab.goes_on);
             out.note = tab.label.as_str().into();
@@ -445,7 +445,7 @@ impl<'a> Picker<'a> {
                 out.logo = Some(Logo::of_pane(pane.agent));
                 out.tone(pane_tone(pane)).badge(row.badge.as_str(), Tone::Good)
             }
-            PickerRowKind::Add(_) => out.icon('＋', Tone::Good).tone(Tone::Good),
+            PickerRowKind::AddServer => out.icon('＋', Tone::Good).tone(Tone::Good),
             PickerRowKind::Block(_) => out.tone(Tone::Dim).badge(row.badge.as_str(), Tone::Dim),
         }
     }
@@ -481,12 +481,12 @@ impl<'a> Picker<'a> {
                 config_idx: Some(_),
             } => Some(text::CONNECT),
             _ if row.has_children => Some(if row.collapsed { text::UNFOLD } else { text::FOLD }),
-            PickerRowKind::Add(new) => Some(new.label()),
+            PickerRowKind::AddServer => Some(text::NEW_SERVER),
             _ => None,
         };
         let mut hints = Vec::with_capacity(6);
         hints.extend(enter.map(|does| ("Enter", does)));
-        if !matches!(row.kind, PickerRowKind::Add(_)) {
+        if row.kind != PickerRowKind::AddServer {
             hints.extend(self.tree.new_here().map(|new| ("N", new.label())));
         }
         hints.extend(can_close.then_some(("X", text::CLOSE)));
@@ -1602,10 +1602,7 @@ impl<D: DictSource> PicoTermApp<D> {
                 let idx = *idx;
                 self.connect(hal, idx).await;
             }
-            PickerRowKind::Add(new) => {
-                let new = new.clone();
-                self.make(hal, new).await;
-            }
+            PickerRowKind::AddServer => self.make(hal, New::Server).await,
             _ => self.need_full_redraw |= self.tree.toggle_selected_fold(),
         }
     }
@@ -3818,19 +3815,18 @@ pub mod tests {
         assert_eq!(app.tree.ordered_panes.len(), 0);
         // The next one takes its place, then the one above, then the server.
         assert_eq!(selected(&app), "empty");
-        press(&mut app, &mut hal, [Key::End, Key::Up, Key::Char('x'), Key::Enter]);
+        press(&mut app, &mut hal, [Key::End, Key::Char('x'), Key::Enter]);
         assert_eq!(hal.rex.closed, ["s", "last"]);
         assert_eq!(selected(&app), "empty");
-        // What is empty has a row for the first one. This server refuses.
-        press(&mut app, &mut hal, [Key::Down, Key::Enter]);
-        assert_eq!((selected(&app).as_str(), app.toast.as_ref().unwrap().0.as_str()), ("Add tab", "Could not start a new tab"));
-        press(&mut app, &mut hal, [Key::Up, Key::Char('x'), Key::Enter]);
+        // `N` makes the first one in what is empty. This server refuses.
+        press(&mut app, &mut hal, [Key::Char('n')]);
+        assert_eq!(app.toast.as_ref().unwrap().0, "Could not start a new tab");
+        press(&mut app, &mut hal, [Key::Char('x'), Key::Enter]);
         assert_eq!(selected(&app), "Mac");
-        press(&mut app, &mut hal, [Key::Down, Key::Enter]);
-        assert_eq!(selected(&app), "Add session");
+        press(&mut app, &mut hal, [Key::Char('n')]);
         assert_eq!(app.toast.as_ref().unwrap().0, "Could not start a new session");
         settle(&mut app, &mut hal);
-        assert_eq!((app.tree.rows.len(), app.tree.rows[0].badge.as_str()), (2, "No sessions"));
+        assert_eq!((app.tree.rows.len(), app.tree.rows[0].badge.as_str()), (1, "No sessions"));
     }
 
     /// Whether there is an agent, and the color of the title.
@@ -4191,7 +4187,7 @@ pub mod tests {
             app.tree.remove_session(HERDR, session);
         }
         assert_eq!(app.tree.selected, 0);
-        assert_eq!((app.tree.rows[1].label.as_str(), app.tree.rows[2].label.as_str()), ("Add session", "away"));
+        assert_eq!(app.tree.rows[1].label, "away");
 
         // The folder of a pane may be gone.
         let new = New::Tab { server_id: String::from(HERDR), session_id: String::from("/sp1") };

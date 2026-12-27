@@ -992,8 +992,8 @@ pub enum PickerRowKind {
     Pane(PaneEntry),
     /// Something that is not a terminal.
     Block(PaneEntry),
-    /// Makes the first one where there is nothing.
-    Add(New),
+    /// Makes the first server.
+    AddServer,
 }
 
 /// What can be made.
@@ -1354,25 +1354,23 @@ fn block_row(server_id: &str, session: &SessionNode, win: &WindowNode, block: &B
     }
 }
 
-/// The row that makes the first one in the row `parent`, or the first server.
-fn add_row(parent: Option<(usize, &PickerRow)>, ancestor_cont: Vec<bool>, new: New) -> PickerRow {
-    let (parent_idx, parent) = parent.unzip();
-    let (server_id, id) = parent.map_or(("", ""), |row| (&row.server_id, &row.id));
+/// The only row without any server.
+fn add_server_row() -> PickerRow {
     PickerRow {
-        id: scoped_row_id(id, "add"),
-        server_id: server_id.to_string(),
-        session_id: parent.and_then(|row| row.session_id.clone()),
-        parent_idx,
-        ancestor_cont,
-        depth: parent.map_or(0, |row| row.depth + 1),
+        id: String::from("add"),
+        server_id: String::new(),
+        session_id: None,
+        parent_idx: None,
+        ancestor_cont: Vec::new(),
+        depth: 0,
         is_last: true,
         has_children: false,
         collapsed: false,
         tab: None,
-        label: text::add(new.name()),
+        label: text::ADD_SERVER.into(),
         detail: String::new(),
         badge: String::new(),
-        kind: PickerRowKind::Add(new),
+        kind: PickerRowKind::AddServer,
     }
 }
 
@@ -1383,7 +1381,7 @@ pub fn build_picker_rows(servers: &[ServerNode], collapsed_ids: &[String]) -> Ve
     let is_collapsed = |id: &String| collapsed_ids.contains(id);
     let mut out = Vec::new();
     if servers.is_empty() {
-        out.push(add_row(None, Vec::new(), New::Server));
+        out.push(add_server_row());
     }
 
     // The server itself, and then the machines that it is connected to.
@@ -1410,7 +1408,7 @@ pub fn build_picker_rows(servers: &[ServerNode], collapsed_ids: &[String]) -> Ve
             ancestor_cont: Vec::new(),
             depth: 0,
             is_last: false,
-            has_children: is_connected && srv.loaded,
+            has_children: is_connected && srv.loaded && !sessions.is_empty(),
             collapsed: server_collapsed,
             tab: None,
             label: String::from(if machine.is_some() { name } else { label }),
@@ -1435,12 +1433,6 @@ pub fn build_picker_rows(servers: &[ServerNode], collapsed_ids: &[String]) -> Ve
         if !is_connected || !srv.loaded || server_collapsed {
             continue;
         }
-        if sessions.is_empty() {
-            let row = &out[server_idx];
-            let near = row.session_id.clone().unwrap_or_default();
-            let new = New::Session { server_id: srv.server_id.clone(), near };
-            out.push(add_row(Some((server_idx, row)), Vec::new(), new));
-        }
 
         let session_total = sessions.len();
         for (at, session) in sessions.into_iter().enumerate() {
@@ -1453,7 +1445,7 @@ pub fn build_picker_rows(servers: &[ServerNode], collapsed_ids: &[String]) -> Ve
                 .map(|win| (win, ordered_blocks(win)))
                 .filter(|(_, blocks)| !blocks.is_empty())
                 .collect();
-            let badge = if !collapsed {
+            let badge = if !collapsed && !tabs.is_empty() {
                 String::new()
             } else if is_session(server_id, &session.session_id) {
                 count_label(tabs.len(), text::tabs)
@@ -1469,7 +1461,7 @@ pub fn build_picker_rows(servers: &[ServerNode], collapsed_ids: &[String]) -> Ve
                 ancestor_cont: Vec::new(),
                 depth: 1,
                 is_last: last_session,
-                has_children: true,
+                has_children: !tabs.is_empty(),
                 collapsed,
                 tab: None,
                 label: session.label.clone(),
@@ -1479,15 +1471,6 @@ pub fn build_picker_rows(servers: &[ServerNode], collapsed_ids: &[String]) -> Ve
             });
             if collapsed {
                 continue;
-            }
-
-            if tabs.is_empty() {
-                let new = New::Tab {
-                    server_id: srv.server_id.clone(),
-                    session_id: session.session_id.clone(),
-                };
-                let row = &out[session_idx];
-                out.push(add_row(Some((session_idx, row)), alloc::vec![!last_session], new));
             }
             let tab_total = tabs.len();
             for (at, (win, blocks)) in tabs.into_iter().enumerate() {
@@ -1678,7 +1661,7 @@ impl TreePickerState {
         match &row.kind {
             PickerRowKind::Pane(pane) => Some(pane),
             PickerRowKind::Session | PickerRowKind::Block(_) => panes.next(),
-            PickerRowKind::Server { .. } | PickerRowKind::Add(_) => None,
+            PickerRowKind::Server { .. } | PickerRowKind::AddServer => None,
         }
     }
 
@@ -1691,7 +1674,7 @@ impl TreePickerState {
         let session_id = row.session_id.clone().unwrap_or_default();
         Some(match &row.kind {
             PickerRowKind::Server { state, .. } if *state != ServerConnState::Connected => return None,
-            PickerRowKind::Add(new) => new.clone(),
+            PickerRowKind::AddServer => New::Server,
             PickerRowKind::Session if is_session(&server_id, &session_id) => New::Tab { server_id, session_id },
             PickerRowKind::Pane(pane) | PickerRowKind::Block(pane) if !pane.window_id.is_empty() => New::Pane {
                 server_id,
@@ -2457,18 +2440,16 @@ pub mod tests {
             st.selected = at;
             assert_eq!(st.new_here(), Some(new));
         }
-        // Where there is nothing, a row makes the first one.
+        // What is empty has nothing to fold.
         let mut empty = node;
         empty.windows.clear();
-        st.set_server_sessions("srv:1", alloc::vec![empty], None);
-        let last = |st: &TreePickerState| {
-            let row = st.rows.last().unwrap();
-            (st.rows.len(), row.depth, row.label.clone(), row.kind.clone())
-        };
-        assert_eq!(last(&st), (4, 2, String::from("Add tab"), PickerRowKind::Add(tab)));
-        assert_eq!(st.rows[3].parent_idx, Some(2));
-        st.set_server_sessions("srv:1", Vec::new(), None);
-        assert_eq!(last(&st), (3, 1, String::from("Add session"), PickerRowKind::Add(session)));
+        for (sessions, badge, new) in [(alloc::vec![empty], "0 tabs", tab), (Vec::new(), "No sessions", session)] {
+            st.set_server_sessions("srv:1", sessions, None);
+            st.selected = st.rows.len() - 1;
+            assert_eq!((st.rows[st.selected].badge.as_str(), st.new_here()), (badge, Some(new)));
+            assert!(!st.toggle_selected_fold());
+        }
+        assert_eq!(st.rows.len(), 2);
     }
 
     fn theme_payload_and_app_client_filter() {

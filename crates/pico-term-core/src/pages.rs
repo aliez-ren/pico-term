@@ -482,7 +482,7 @@ impl ServersPage {
                     .badge(badge, tone),
             );
         }
-        rows.push(Row::new("New server").icon('＋', Tone::Good).tone(Tone::Good));
+        rows.push(Row::new("Add server").icon('＋', Tone::Good).tone(Tone::Good));
         if self.deleting {
             let name = self.cfg.servers.get(at).map_or("", RexServerProfile::display_name);
             info = (Cow::Owned(format!("Delete {name}? What runs there goes on")), Tone::Warn);
@@ -840,7 +840,7 @@ const KEYS: &[(&str, &str)] = &[
     ("← →", "Fold and unfold"),
     ("PgUp PgDn", "Page up and down (Shift+↑ Shift+↓)"),
     ("/", "Find a pane by name, tab, session or server"),
-    ("N", "New server, session or tab, where you are"),
+    ("N", "Another one of what is selected"),
     ("X", "Close the pane or the session"),
     ("R", "Read the list again"),
     ("", "Settings"),

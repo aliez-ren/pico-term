@@ -11,7 +11,7 @@ use alloc::{format, vec};
 
 use serde::Deserialize;
 
-use crate::protocol::{BlockNode, LayerNode, SessionNode, WindowNode, refresh_window_titles};
+use crate::protocol::{BlockNode, LayerNode, SessionNode, WindowNode, number_tabs};
 
 /// Name of the document.
 pub(crate) const DOCUMENT: &str = "herdr-app";
@@ -103,6 +103,14 @@ pub(crate) fn machine(address: &str) -> &str {
 /// What the machine calls `id` itself is `machine/id` on the server, unless it is the server.
 fn qualify(machine: &str, id: &str) -> String {
     if machine.is_empty() { id.to_string() } else { format!("{machine}/{id}") }
+}
+
+/// What the machine calls that itself.
+pub(crate) fn local_id<'a>(machine: &str, id: &'a str) -> &'a str {
+    if machine.is_empty() {
+        return id;
+    }
+    id.strip_prefix(machine).and_then(|id| id.strip_prefix('/')).unwrap_or(id)
 }
 
 /// The session of a space, or of the terminals of the machine that have none if `space` is empty.
@@ -234,7 +242,7 @@ pub(crate) fn arrange(
 
     // Without a terminal there is nothing to open.
     sessions.retain(|session| session.pane_count() > 0);
-    sessions.iter_mut().for_each(refresh_window_titles);
+    sessions.iter_mut().for_each(number_tabs);
     let others = (!others.is_empty()).then(|| {
         let mut session = new_session(machine, "", String::from("No session"));
         // These have no tabs.

@@ -53,13 +53,13 @@ nix develop   # the first time, this also builds libghostty-vt for the RP2350
 ```
 
 - **TF card**: `poc/sd.img`, created on the first run with Wi-Fi configured and, if you built it, the full Rime dictionary. It keeps your settings between runs; `--new-card` starts over.
-- **Network**: the emulated PicoCalc reaches this computer's `127.0.0.1` at **`10.0.2.2`**, and other machines at their usual addresses. To use Rex on this Mac, turn on *System Settings → General → Sharing → Remote Login*, then add a server (`N` on the first row of the list) with the address `10.0.2.2`.
+- **Network**: the emulated PicoCalc reaches this computer's `127.0.0.1` at **`10.0.2.2`**, and other machines at their usual addresses. To use Rex on this Mac, turn on *System Settings → General → Sharing → Remote Login*, then add a server (`N`) with the address `10.0.2.2`.
 - **Changing the emulator**: see [Changing the patches](#7-changing-the-patches).
 - **What it does not show**: radio range and interference, real SD card and Wi-Fi timing, and power problems still need the device.
 
 Controls (`?` in the list of panes shows them on the device; the last line of each screen has the most important ones):
 
-- **List of panes**: a tree of servers, sessions, tabs and panes. Its first row counts them. A tab with only one pane is one row with it.
+- **List of panes**: a tree of servers, sessions, tabs and panes. Where there is nothing yet, a row adds the first one.
 
   | Key | |
   | --- | --- |
@@ -70,7 +70,7 @@ Controls (`?` in the list of panes shows them on the device; the last line of ea
   | **`F1`** | Back to the last pane |
   | `Shift+Esc` | To the pane with a notification, or the one before |
   | `/` | Find a pane by its name, tab, session or server |
-  | `N` | New server on the first row, new session on a server, new tab on all below |
+  | `N` | Another one of what is selected: a server, a session on the same machine, a tab in the same session, or a pane in the same tab |
   | `X` | Close the pane or the whole session, after a question |
   | `R` | Read the list again |
   | `S` / `W` | Settings, and the servers / Wi-Fi |
@@ -133,8 +133,8 @@ Later versions can come over Wi-Fi: see *Update* below. The first one with *Upda
   - If the power fails while it writes, nothing starts any more, but nothing is broken either: the Pico shows up as the `RP2350` drive over USB, and takes `pico-term.uf2` as in step 3. The settings are on the TF card.
 - **Panes with a long history**: Rex sends all of it when a pane is opened, and new output only after that. Until then the bottom right counts the KB that came, and the screen is read again every second and after each key.
 - **herdr-core**: Set `Runs` to `herdr-core` to use the terminals of [herdr-core](https://github.com/herdrdev/herdr-core) instead of Rex. It needs SSH (`ws://` is for Rex only) and `hc` on the server, in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin` or the `PATH` of SSH commands. A program that reports it is blocked, done or failed shows up as a notification.
-  - It works like Rex: the sessions are the spaces of the [Herdr app](https://github.com/herdrdev/herdr-app), with its tabs and panes. The other machines that the server is connected to (`hc machine add`) are servers in the list as well. `N` makes a new tab in the folder of the selected pane, or a new session on a server, and `X` closes a pane or a session. The app shows and drops them as if it had done that itself.
-  - This only reads the app's own document, and labels the terminals that it starts with `herdr.space`. Without the app, sessions are made of these labels alone.
+  - It works like Rex: the sessions are the spaces of the [Herdr app](https://github.com/herdrdev/herdr-app), with its tabs and panes. The other machines that the server is connected to (`hc machine add`) are servers in the list as well. `N` starts new tabs and panes in the folder of the selected one, and `X` closes a pane or a session. The app shows and drops them as if it had done that itself.
+  - This only reads the app's own document, and labels the terminals that it starts with `herdr.space` and `herdr.tab`. Without the app, sessions are made of these labels alone.
   - `No session` has the terminals that the app does not show, such as those that agents started for themselves.
   - When another client gives the open terminal its own size, the screen here is garbled until you press a key, which takes the size back.
   - `Home` goes back up to 4096 lines, fewer if they take more than 992 KiB.

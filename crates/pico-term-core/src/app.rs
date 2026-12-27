@@ -7,7 +7,7 @@
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::format;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
@@ -25,7 +25,7 @@ use crate::pages::{
 };
 use crate::prediction::Prediction;
 use crate::protocol::{
-    PaneEntry, PickerRow, PickerRowKind, RexNotification, ServerConnState, ServerNode,
+    New, PaneEntry, PickerRow, PickerRowKind, RexNotification, ServerConnState, ServerNode,
     TreePickerState,
 };
 use crate::psram::PsramStore;
@@ -382,7 +382,6 @@ impl<'a> Picker<'a> {
         out.tree = (row.depth > 0).then_some((row.ancestor_cont.as_slice(), row.is_last));
         out.collapsed = row.has_children.then_some(row.collapsed);
         match &row.kind {
-            PickerRowKind::Root => out.tone(Tone::Dim),
             PickerRowKind::Server { state, .. } => {
                 let (icon, _, tone) = server_look(state);
                 let is_connected = *state == ServerConnState::Connected;
@@ -408,6 +407,7 @@ impl<'a> Picker<'a> {
                     out.icon(icon, tone).badge(row.badge.as_str(), Tone::Good)
                 }
             }
+            PickerRowKind::Add(_) => out.icon('＋', Tone::Good).tone(Tone::Good),
             PickerRowKind::Block => {
                 out.icon('·', Tone::Dim).tone(Tone::Dim).badge(row.badge.as_str(), Tone::Dim)
             }
@@ -425,8 +425,10 @@ impl<'a> Picker<'a> {
         let Some(row) = self.tree.selected_row() else {
             return MORE.to_vec();
         };
-        let in_session =
-            row.session_id.as_ref().is_some_and(|id| backend::is_session(&row.server_id, id));
+        let is_session =
+            |id: &String| row.kind == PickerRowKind::Session && backend::is_session(&row.server_id, id);
+        let can_close =
+            matches!(row.kind, PickerRowKind::Pane(_)) || row.session_id.as_ref().is_some_and(is_session);
         let enter = match &row.kind {
             PickerRowKind::Pane(_) => Some("Open"),
             // The server connects to its machines by itself.
@@ -434,25 +436,15 @@ impl<'a> Picker<'a> {
                 state: ServerConnState::Disconnected | ServerConnState::Error(_),
                 config_idx: Some(_),
             } => Some("Connect"),
-            _ if !row.has_children => None,
-            _ => Some(if row.collapsed { "Unfold" } else { "Fold" }),
-        };
-        // Always one of the level below, but a tab comes with its pane.
-        let new = match &row.kind {
-            PickerRowKind::Root => Some("New server"),
-            PickerRowKind::Server { state: ServerConnState::Connected, .. } => Some("New session"),
-            PickerRowKind::Server { .. } => None,
-            _ if in_session => Some("New tab"),
-            _ => Some("New session"),
-        };
-        let can_close = match &row.kind {
-            PickerRowKind::Pane(_) => true,
-            PickerRowKind::Session => in_session,
-            _ => false,
+            _ if row.has_children => Some(if row.collapsed { "Unfold" } else { "Fold" }),
+            PickerRowKind::Add(new) => Some(new.label()),
+            _ => None,
         };
         let mut hints = Vec::with_capacity(6);
         hints.extend(enter.map(|does| ("Enter", does)));
-        hints.extend(new.map(|does| ("N", does)));
+        if !matches!(row.kind, PickerRowKind::Add(_)) {
+            hints.push(("N", self.tree.new_beside().label()));
+        }
         hints.extend(can_close.then_some(("X", "Close")));
         hints.extend(MORE);
         hints
@@ -938,23 +930,23 @@ impl<D: DictSource> PicoTermApp<D> {
         }
     }
 
-    /// Makes a tab in the session, or a new session, and opens its pane. That starts in the folder
-    /// of the selected one.
-    async fn new_tab<H: PlatformHal>(&mut self, hal: &mut H, server_id: &str, session_id: Option<&str>) {
-        let near = self.tree.selected_pane().map(|pane| pane.block_id.clone());
-        let in_session = session_id.is_some_and(|id| backend::is_session(server_id, id));
-        let what = if in_session { "tab" } else { "session" };
+    /// Makes it, and opens its pane, or the form for a server.
+    async fn make<H: PlatformHal>(&mut self, hal: &mut H, new: New) {
+        let (New::Session { server_id, .. } | New::Tab { server_id, .. } | New::Pane { server_id, .. }) = &new
+        else {
+            self.open_page(Page::Server(ServerForm::new(None, RexServerProfile::default())));
+            return;
+        };
+        // A session has a folder of its own.
+        let has_folder = |row: &&PickerRow| {
+            !matches!(row.kind, PickerRowKind::Server { .. } | PickerRowKind::Session)
+        };
+        let near = self.tree.selected_row().filter(has_folder).and_then(|_| self.tree.selected_pane());
+        let near = near.map(|pane| pane.block_id.clone());
+        let what = new.name();
         self.say_now(hal, format!("Starting a new {what}…"));
         let font = self.renderer.font();
-        let made = backend::create_shell_pane(
-            hal,
-            server_id,
-            session_id,
-            near.as_deref(),
-            self.theme,
-            font,
-        )
-        .await;
+        let made = backend::create_shell_pane(hal, &new, near.as_deref(), self.theme, font).await;
         self.mark_stale(server_id);
         let Ok(pane) = made else {
             self.say(hal, format!("Could not start a new {what}"), Tone::Warn);
@@ -1359,18 +1351,7 @@ impl<D: DictSource> PicoTermApp<D> {
                 self.tree.set_filter(Some(String::new()));
                 self.need_full_redraw = true;
             }
-            'n' => {
-                if self.tree.selected_row().is_none_or(|row| row.kind == PickerRowKind::Root) {
-                    self.new_server();
-                    return;
-                }
-                let place = self.tree.selected_place();
-                let place = place.map(|(server, session)| (server.to_string(), session.map(String::from)));
-                match place {
-                    Some((server, session)) => self.new_tab(hal, &server, session.as_deref()).await,
-                    None => self.say(hal, "This server is not connected", Tone::Warn),
-                }
-            }
+            'n' => self.make(hal, self.tree.new_beside()).await,
             'x' => self.ask_to_close(hal),
             'r' => {
                 let connected = |s: &&ServerNode| s.state == ServerConnState::Connected;
@@ -1435,6 +1416,10 @@ impl<D: DictSource> PicoTermApp<D> {
                 let idx = *idx;
                 self.connect(hal, idx).await;
             }
+            PickerRowKind::Add(new) => {
+                let new = new.clone();
+                self.make(hal, new).await;
+            }
             _ => self.need_full_redraw |= self.tree.toggle_selected_fold(),
         }
     }
@@ -1474,16 +1459,11 @@ impl<D: DictSource> PicoTermApp<D> {
         self.need_full_redraw = true;
     }
 
-    fn new_server(&mut self) {
-        let form = ServerForm::new(None, RexServerProfile::default());
-        self.open_page(Page::Server(form));
-    }
-
     /// Leaves all pages for the list, with this server selected.
     fn show_server<H: PlatformHal>(&mut self, hal: &mut H, server_id: &str) {
         self.mode = AppMode::Picker;
         self.sync_servers(hal);
-        self.tree.select_server(server_id);
+        self.tree.rebuild_rows(Some(server_id));
         self.need_full_redraw = true;
     }
 
@@ -1649,7 +1629,7 @@ impl<D: DictSource> PicoTermApp<D> {
             ServersAction::None => {}
             ServersAction::Redraw => self.need_full_redraw = true,
             ServersAction::Back => self.close_page(hal),
-            ServersAction::New => self.new_server(),
+            ServersAction::New => self.make(hal, New::Server).await,
             ServersAction::Edit(idx) => self.edit_server(hal, idx),
             ServersAction::Open(idx) => {
                 let mut cfg = hal.load_config();
@@ -2255,6 +2235,7 @@ pub mod tests {
         SCROLLBACK_MAX_LINES, SCROLLBACK_PSRAM_BASE, SCROLLBACK_PSRAM_CAP, SCROLLBACK_SEGMENT_BYTES,
     };
     use crate::selftest::{Board, BoardPsram};
+    use alloc::string::ToString;
     use alloc::collections::VecDeque;
     use pico_term_vt::{Test, test_list};
 
@@ -2410,10 +2391,12 @@ pub mod tests {
     /// Id of a Rex server.
     const REX: &str = "10.0.0.6|me|";
 
-    /// Has the session `s`, with a pane in each tab, and the empty ones in `others`.
+    /// Has the session `s`, with a pane in each tab, and the empty ones in `others`. Splits are in
+    /// the tab of the block that they name.
     #[derive(Default)]
     struct FakeRex {
         tabs: Vec<String>,
+        splits: Vec<(String, &'static str)>,
         others: Vec<&'static str>,
         /// Sessions that were closed.
         closed: Vec<String>,
@@ -2423,8 +2406,12 @@ pub mod tests {
         fn view(&self) -> Value {
             let windows = self.tabs.iter().map(|tab| {
                 let creator = crate::protocol::TERMINAL_CREATOR;
-                let block = serde_json::json!({"block_id": tab, "title": tab, "creator_name": creator});
-                let layer = serde_json::json!({"kind": "tiled", "blocks": [block]});
+                let splits = self.splits.iter().filter(|(of, _)| of == tab).map(|(_, block)| *block);
+                let blocks: Vec<Value> = core::iter::once(tab.as_str())
+                    .chain(splits)
+                    .map(|id| serde_json::json!({"block_id": id, "title": id, "creator_name": creator}))
+                    .collect();
+                let layer = serde_json::json!({"kind": "tiled", "blocks": blocks});
                 serde_json::json!({"window_id": format!("w-{tab}"), "label": tab, "layers": [layer]})
             });
             let windows: Vec<Value> = windows.collect();
@@ -2647,13 +2634,19 @@ pub mod tests {
                     self.rex.closed.push(String::from(payload["session_id"].as_str().unwrap()));
                     Ok(Value::Null)
                 }
+                "session.new_split" => {
+                    assert_eq!((&payload["session_id"], &payload["side"]), (&"s".into(), &"after".into()));
+                    self.rex.splits.push((String::from(payload["anchor_id"].as_str().unwrap()), "split"));
+                    Ok(serde_json::json!({"block_ids": ["split"]}))
+                }
+                "session.new_window" if payload["session_id"] != "s" => Err(()),
                 "session.new_window" => {
-                    assert_eq!(payload["session_id"], "s");
                     self.rex.tabs.push(String::from("new"));
                     Ok(serde_json::json!({"window_id": "w-new"}))
                 }
                 "block.close" => {
                     self.rex.tabs.retain(|tab| payload["block_id"] != tab.as_str());
+                    self.rex.splits.retain(|(_, block)| payload["block_id"] != *block);
                     Ok(Value::Null)
                 }
                 "data.connect" => Ok(serde_json::json!({"ticket": "t", "expires_in_ms": 1000})),
@@ -3233,9 +3226,7 @@ pub mod tests {
         }];
         app.init(&mut hal);
         settle(&mut app, &mut hal);
-        assert_eq!((app.tree.rows.len(), app.tree.selected), (2, 1));
-        press(&mut app, &mut hal, [Key::Char('n')]);
-        assert_eq!(app.toast.as_ref().unwrap().0, "This server is not connected");
+        assert_eq!(app.tree.rows.len(), 1);
         hal.servers[0].state = ServerConnState::Connected;
         settle(&mut app, &mut hal);
         assert_eq!(app.tree.ordered_panes.len(), 3);
@@ -3279,7 +3270,21 @@ pub mod tests {
         assert_eq!(hal.rex.tabs, ["one", "two"]);
         assert_eq!(app.tree.selected_row().unwrap().label, "two");
 
-        // A new shell comes into the selected session.
+        // A new pane comes into the tab of the selected one.
+        press(&mut app, &mut hal, [Key::Char('n')]);
+        assert_eq!(open_block(&app), Some("split"));
+        press(&mut app, &mut hal, [Key::F(1)]);
+        for _ in 0..2 {
+            assert_eq!(app.tree.find_pane(REX, "split").unwrap().window_id, "w-two");
+            assert_eq!(app.tree.selected_row().unwrap().label, "split");
+            settle(&mut app, &mut hal);
+        }
+        press(&mut app, &mut hal, [Key::Char('x'), Key::Enter]);
+        assert_eq!((hal.rex.splits.len(), hal.rex.tabs.len()), (0, 2));
+
+        // A new tab comes into the session of the selected one.
+        press(&mut app, &mut hal, [Key::Left]);
+        assert_eq!(app.tree.selected_row().unwrap().kind, PickerRowKind::Tab);
         press(&mut app, &mut hal, [Key::Char('n')]);
         assert_eq!(open_block(&app), Some("new"));
         assert_eq!(app.tree.hotkey_for_pane(REX, "new"), Some(4));
@@ -3300,9 +3305,9 @@ pub mod tests {
         hal.servers[0].state = ServerConnState::Error(String::from("refused"));
         press(&mut app, &mut hal, [Key::F(1)]);
         assert_eq!(app.toast.as_ref().unwrap().0, "Mac: refused");
-        assert_eq!(app.tree.rows.len(), 2);
+        assert_eq!(app.tree.rows.len(), 1);
 
-        // A new server comes from the root, and `C` does nothing.
+        // A new server comes from another one, and `C` does nothing.
         press(&mut app, &mut hal, [Key::Home, Key::Char('c')]);
         assert!(matches!(app.mode, AppMode::Picker));
         press(&mut app, &mut hal, [Key::Char('n')]);
@@ -3328,10 +3333,8 @@ pub mod tests {
         settle(&mut app, &mut hal);
         let selected = |app: &TestApp| app.tree.selected_row().unwrap().label.clone();
 
-        // The root and a server are nothing to close.
+        // A server is nothing to close.
         press(&mut app, &mut hal, [Key::Home, Key::Char('x')]);
-        assert!(app.closing.is_none());
-        press(&mut app, &mut hal, [Key::Down, Key::Char('x')]);
         assert!(app.closing.is_none());
 
         press(&mut app, &mut hal, [Key::Down, Key::Char('x'), Key::Esc]);
@@ -3341,13 +3344,19 @@ pub mod tests {
         assert_eq!(app.tree.ordered_panes.len(), 0);
         // The next one takes its place, then the one above, then the server.
         assert_eq!(selected(&app), "empty");
-        press(&mut app, &mut hal, [Key::Down, Key::Char('x'), Key::Enter]);
+        press(&mut app, &mut hal, [Key::End, Key::Up, Key::Char('x'), Key::Enter]);
         assert_eq!(hal.rex.closed, ["s", "last"]);
         assert_eq!(selected(&app), "empty");
-        press(&mut app, &mut hal, [Key::Char('x'), Key::Enter]);
+        // What is empty has a row for the first one. This server refuses.
+        press(&mut app, &mut hal, [Key::Down, Key::Enter]);
+        assert_eq!((selected(&app).as_str(), app.toast.as_ref().unwrap().0.as_str()), ("Add tab", "Could not start a new tab"));
+        press(&mut app, &mut hal, [Key::Up, Key::Char('x'), Key::Enter]);
         assert_eq!(selected(&app), "Mac");
+        press(&mut app, &mut hal, [Key::Down, Key::Enter]);
+        assert_eq!(selected(&app), "Add session");
+        assert_eq!(app.toast.as_ref().unwrap().0, "Could not start a new session");
         settle(&mut app, &mut hal);
-        assert_eq!((app.tree.rows.len(), app.tree.rows[1].badge.as_str()), (2, "No sessions"));
+        assert_eq!((app.tree.rows.len(), app.tree.rows[0].badge.as_str()), (2, "No sessions"));
     }
 
     /// Two machines with spaces, and one that is off: `t3` ended, `t4` got its label elsewhere, and `t5` has none.
@@ -3387,9 +3396,9 @@ pub mod tests {
         hal
     }
 
-    /// Depth, label, detail and badge of each row but the first two, the root and the server.
+    /// Depth, label, detail and badge of each row but the first, which is the server.
     fn rows_below_server(app: &TestApp) -> Vec<(usize, &str, &str, &str)> {
-        let rows = app.tree.rows[2..].iter();
+        let rows = app.tree.rows[1..].iter();
         rows.map(|row| (row.depth, row.label.as_str(), row.detail.as_str(), row.badge.as_str())).collect()
     }
 
@@ -3401,24 +3410,26 @@ pub mod tests {
         assert_eq!(
             rows_below_server(&app),
             [
-                (2, "api", "", ""),
-                (3, "zsh · ~/src", "", ""),
-                (4, "zsh · ~/src", "", "F2"),
-                (4, "make", "", "F3"),
-                (4, "files", "", "files"),
+                (1, "api", "", ""),
+                (2, "Tab 1", "", ""),
+                (3, "zsh · ~/src", "", "F2"),
+                (3, "make", "", "F3"),
+                (3, "files", "", "files"),
+                (2, "Tab 2", "", ""),
                 (3, "log", "", "F4"),
-                (2, "No session", "", ""),
-                (3, "test", "", "F5"),
-                (1, "away", "via T", "Offline"),
-                (1, "rohan", "via T", ""),
-                (2, "web", "", ""),
-                (3, "fix", "claude · Fix it", "F6"),
-                (2, "docs", "", ""),
-                (3, "site", "serve", "F7"),
+                // What is in no session is in no tab either.
+                (1, "No session", "", ""),
+                (2, "test", "", "F5"),
+                (0, "away", "via T", "Offline"),
+                (0, "rohan", "via T", ""),
+                (1, "web", "", ""),
+                (2, "fix", "", ""),
+                (3, "claude · Fix it", "", "F6"),
+                (1, "docs", "", ""),
+                (2, "site", "", ""),
+                (3, "serve", "", "F7"),
             ]
         );
-        // What is in no session is in no tab either.
-        assert_eq!(app.tree.rows[0].label, "3 servers · 3 sessions · 4 tabs · 6 panes");
         assert_eq!(app.tree.pane_for_hotkey(6).unwrap().block_id, "rohan/t1");
         let agents = app.tree.ordered_panes.iter().map(|pane| pane.agent);
         assert!(agents.eq([None, None, None, None, Some(Agent::Claude), None]));
@@ -3446,8 +3457,8 @@ pub mod tests {
             app.tree.selected = rows.position(|r| r.label == label && r.detail == detail).unwrap();
         };
 
-        // A new tab on the machine of the session, in the folder of the pane.
-        select(&mut app, "site", "serve");
+        // A new tab on the machine of the session, in the folder of the one next to it.
+        select(&mut app, "site", "");
         press(&mut app, &mut hal, [Key::Char('n')]);
         assert_eq!(open_block(&app), Some("rohan/t90"));
         let started = &hal.herdr.started[0];
@@ -3464,14 +3475,16 @@ pub mod tests {
 
         // A new session: on the server, on the other machine, and in the folder of a terminal
         // without one.
-        press(&mut app, &mut hal, [Key::Home, Key::Down, Key::Char('n')]);
+        select(&mut app, "api", "");
+        press(&mut app, &mut hal, [Key::Char('n')]);
         assert_eq!(open_block(&app), Some("t91"));
         assert_eq!(hal.herdr.started[1]["labels"]["herdr.space"], "sp:t91");
         assert_eq!(hal.herdr.started[1]["cwd"], Value::Null);
         press(&mut app, &mut hal, [Key::F(1)]);
-        select(&mut app, "rohan", "via T");
+        select(&mut app, "web", "");
         press(&mut app, &mut hal, [Key::Char('n')]);
         assert_eq!(open_block(&app), Some("rohan/t92"));
+        assert_eq!((&hal.herdr.started[2]["on"], &hal.herdr.started[2]["cwd"]), (&"rohan".into(), &Value::Null));
         assert_eq!(hal.herdr.started[2]["labels"]["herdr.space"], "sp:t92");
         press(&mut app, &mut hal, [Key::F(1)]);
         select(&mut app, "test", "");
@@ -3485,11 +3498,25 @@ pub mod tests {
         // Folding a machine hides what is on it, until one of its panes is selected.
         select(&mut app, "rohan", "via T");
         press(&mut app, &mut hal, [Key::Enter]);
-        assert_eq!(app.tree.selected_row().unwrap().badge, "4 panes");
+        assert_eq!(app.tree.selected_row().unwrap().badge, "3 sessions");
         assert_eq!(app.tree.selected + 1, app.tree.rows.len());
         let pane = app.tree.find_pane(HERDR, "rohan/t1").unwrap().clone();
         app.tree.select_pane(&pane);
-        assert_eq!(app.tree.selected_row().unwrap().label, "fix");
+        assert_eq!(app.tree.selected_row().unwrap().label, "claude · Fix it");
+
+        // A new pane in a tab of the app, and in one that the app does not know yet.
+        for (near, made, tab) in [("t1", "t94", "tb1"), ("rohan/t90", "rohan/t95", "adopt:tb:t90")] {
+            let pane = app.tree.find_pane(HERDR, near).unwrap().clone();
+            app.tree.select_pane(&pane);
+            press(&mut app, &mut hal, [Key::Char('n')]);
+            assert_eq!(open_block(&app), Some(made));
+            let started = hal.herdr.started.last().unwrap();
+            assert_eq!((&started["labels"]["herdr.tab"], &started["cwd"]), (&tab.into(), &format!("/of/{near}").into()));
+            assert_eq!(place(&app, made), place(&app, near));
+            press(&mut app, &mut hal, [Key::F(1)]);
+            settle(&mut app, &mut hal);
+            assert_eq!(place(&app, made), place(&app, near));
+        }
 
         // Closing a pane, and all of a session but nothing else.
         select(&mut app, "make", "");
@@ -3497,12 +3524,12 @@ pub mod tests {
         assert_eq!(hal.herdr.killed, ["t1"]);
         select(&mut app, "docs", "");
         press(&mut app, &mut hal, [Key::Char('x'), Key::Enter]);
-        assert_eq!(hal.herdr.killed, ["t1", "rohan/t2", "rohan/t90"]);
+        assert_eq!(hal.herdr.killed, ["t1", "rohan/t2", "rohan/t90", "rohan/t95"]);
         settle(&mut app, &mut hal);
         assert!(!app.tree.rows.iter().any(|row| row.label == "docs"));
         select(&mut app, "No session", "");
         press(&mut app, &mut hal, [Key::Char('x'), Key::Enter]);
-        assert_eq!(hal.herdr.killed.len(), 3);
+        assert_eq!(hal.herdr.killed.len(), 4);
 
         // Without sessions, the machine itself is next, not the one below.
         for session in ["/sp1", "/", "/sp:t91", "/sp:t93"] {
@@ -3510,14 +3537,14 @@ pub mod tests {
             app.tree.selected = app.tree.rows.iter().position(is_it).unwrap();
             app.tree.remove_session(HERDR, session);
         }
-        assert_eq!(app.tree.selected, 1);
-        assert_eq!(app.tree.rows[2].label, "away");
+        assert_eq!(app.tree.selected, 0);
+        assert_eq!((app.tree.rows[1].label.as_str(), app.tree.rows[2].label.as_str()), ("Add session", "away"));
 
         // The folder of a pane may be gone.
-        let session = Some("/sp1");
-        let made = backend::create_shell_pane(&mut hal, HERDR, session, Some("gone"), app.theme, FontSize::Px8);
-        assert_eq!(block_on(made).unwrap().block_id, "t94");
-        assert_eq!(hal.herdr.started[4]["cwd"], Value::Null);
+        let new = New::Tab { server_id: String::from(HERDR), session_id: String::from("/sp1") };
+        let made = backend::create_shell_pane(&mut hal, &new, Some("gone"), app.theme, FontSize::Px8);
+        assert_eq!(block_on(made).unwrap().block_id, "t96");
+        assert_eq!(hal.herdr.started[6]["cwd"], Value::Null);
     }
 
     fn herdr_core_pane_shows_output_and_takes_input(board: &Board) {

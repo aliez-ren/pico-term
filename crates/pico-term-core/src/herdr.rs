@@ -18,7 +18,7 @@ use crate::font::FontSize;
 use crate::app::{HistoryPoll, PlatformHal};
 use crate::config::ThemeMode;
 use crate::protocol::{
-    BlockNode, MachineNode, PaneEntry, RexNotification, ServerConnState, SessionNode,
+    BlockNode, MachineNode, New, PaneEntry, RexNotification, ServerConnState, SessionNode,
     TerminalBlockMeta, TerminalSetThemeArgs, collect_ordered_panes, format_pane_display_title, status_summary,
 };
 use crate::psram::PsramStore;
@@ -484,12 +484,12 @@ fn display(theme: ThemeMode, font: FontSize) -> Value {
 /// A call that fails sooner was answered.
 const NO_ANSWER_US: u64 = 5_000_000;
 
-/// Starts a shell as the Herdr app does: in a new tab of the session, or in a new session on the
-/// same machine if that is for the terminals without one. It starts in the folder of `near`.
+/// Starts a shell as the Herdr app does, in a new pane, tab or session. It starts in the folder of
+/// `near`.
 pub(crate) async fn create_shell_pane<H: PlatformHal>(
     hal: &mut H,
     server_id: &str,
-    session_id: Option<&str>,
+    new: &New,
     near: Option<&str>,
     theme: ThemeMode,
     font: FontSize,
@@ -498,7 +498,18 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
     struct Created {
         address: String,
     }
-    let (machine, space) = session_id.map_or(("", ""), spaces::parse_session_id);
+    let (machine, space, tab) = match new {
+        New::Server => return Err(()),
+        New::Session { near, .. } => (spaces::parse_session_id(near).0, "", None),
+        New::Tab { session_id, .. } => {
+            let (machine, space) = spaces::parse_session_id(session_id);
+            (machine, space, None)
+        }
+        New::Pane { session_id, window_id, .. } => {
+            let (machine, space) = spaces::parse_session_id(session_id);
+            (machine, space, Some(window_id))
+        }
+    };
     let folder = match near.filter(|near| spaces::machine(near) == machine) {
         Some(near) => {
             let near: Result<Info, ()> =
@@ -511,6 +522,9 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
     let mut labels = json!({"herdr.seen": "0"});
     if !space.is_empty() {
         labels["herdr.space"] = space.into();
+    }
+    if let Some(tab) = tab {
+        labels["herdr.tab"] = spaces::local_id(machine, tab).into();
     }
     let mut params = json!({
         "size": {"cols": font.cols(), "rows": font.rows()},
@@ -544,7 +558,7 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
         server_id: server_id.to_string(),
         session_id,
         session_label: String::from("shell"),
-        window_id: spaces::window_id(&address),
+        window_id: tab.map_or_else(|| spaces::window_id(&address), Clone::clone),
         window_label: String::new(),
         block_id: address,
         creator_name: String::new(),

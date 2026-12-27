@@ -8,7 +8,7 @@ use pico_term_vt::{Rgb, Terminal};
 use crate::app::PlatformHal;
 use crate::config::{ServerKind, ThemeMode};
 use crate::font::FontSize;
-use crate::protocol::{MachineNode, PaneEntry, SessionNode, TerminalSetThemeArgs};
+use crate::protocol::{MachineNode, New, PaneEntry, SessionNode, TerminalSetThemeArgs};
 use crate::scrollback::PsramScrollback;
 use crate::{herdr, rex, spaces};
 
@@ -41,25 +41,28 @@ pub(crate) fn machine_of<'a>(server_id: &str, session_id: &'a str) -> &'a str {
     }
 }
 
-/// The session to give [`create_shell_pane`] for a new one on another machine.
+/// The session that stands for a new one on the machine.
 pub(crate) fn new_session_on(machine: &str) -> String {
     spaces::session_id(machine, "")
 }
 
-/// Starts a shell in a new tab of the session, or in a new session. `near` is the block of a pane
-/// whose folder it should start in, where the server does not see to that.
+/// Starts a shell in a new pane, tab or session. `near` is the block of a pane whose folder it
+/// should start in, where the server does not see to that.
 pub(crate) async fn create_shell_pane<H: PlatformHal>(
     hal: &mut H,
-    server_id: &str,
-    session_id: Option<&str>,
+    new: &New,
     near: Option<&str>,
     theme: ThemeMode,
     font: FontSize,
 ) -> Result<PaneEntry, ()> {
+    let (New::Session { server_id, .. } | New::Tab { server_id, .. } | New::Pane { server_id, .. }) = new
+    else {
+        return Err(());
+    };
     match ServerKind::of_server_id(server_id) {
-        ServerKind::Rex => rex::create_shell_pane(hal, server_id, session_id).await,
+        ServerKind::Rex => rex::create_shell_pane(hal, server_id, new).await,
         ServerKind::HerdrCore => {
-            herdr::create_shell_pane(hal, server_id, session_id, near, theme, font).await
+            herdr::create_shell_pane(hal, server_id, new, near, theme, font).await
         }
     }
 }

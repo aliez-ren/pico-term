@@ -12,16 +12,16 @@ use crate::backend;
 use crate::config::ThemeMode;
 use crate::protocol::{
     BlockClosePayload, BootstrapPayload, ClientPerformPayload, DATA_SUBPROTOCOL,
-    DataConnectPayload, DataConnectResponse, EmptyPayload, PaneEntry, SHELL_LAYOUT,
+    DataConnectPayload, DataConnectResponse, EmptyPayload, New, PaneEntry, SHELL_LAYOUT,
     SessionAttachPayload, SessionDestroyPayload, SessionDisownBlockPayload,
-    SessionNewWindowPayload, SessionNode, SessionOwnBlockPayload, SwitchAppearanceArgs, TERMINAL_DATA_REF, TerminalArea,
+    SessionNewSplitPayload, SessionNewWindowPayload, SessionNode, SessionOwnBlockPayload, SwitchAppearanceArgs, TERMINAL_DATA_REF, TerminalArea,
     TerminalBlobReadArgs, TerminalBlobReadPayload, TerminalBlobReadResponse, TerminalBlockMeta,
     TerminalFormatArgs, TerminalFormatPayload, TerminalFormatResponse, TerminalModesPayload,
     TerminalProcessPayload, TerminalResizeArgs, TerminalResizePayload, TerminalSetThemeArgs,
     TerminalSetThemePayload, TerminalTitlePayload, TerminalWriteArgs, TerminalWritePayload,
     extract_panes_from_view, format_pane_display_title, is_alternate_screen,
     parse_other_app_client_ids, parse_session_list, parse_session_view,
-    parse_terminal_process_resp, parse_terminal_title_resp, refresh_window_titles,
+    parse_terminal_process_resp, parse_terminal_title_resp, number_tabs,
     session_create_shell_payload,
 };
 use crate::psram::PsramStore;
@@ -123,25 +123,42 @@ async fn enrich_session_titles<H: PlatformHal>(
             }
         }
     }
-    refresh_window_titles(session);
+    number_tabs(session);
 }
 
-/// Starts a shell in a new tab of the session, or in a new session.
+/// Starts a shell in a new pane, tab or session.
 pub(crate) async fn create_shell_pane<H: PlatformHal>(
     hal: &mut H,
     server_id: &str,
-    session_id: Option<&str>,
+    new: &New,
 ) -> Result<PaneEntry, ()> {
-    let created = match session_id {
-        Some(session_id) => {
+    let created = match new {
+        New::Pane { session_id, block_id, .. } => {
+            let payload = SessionNewSplitPayload {
+                session_id,
+                anchor_id: block_id,
+                direction: "horizontal",
+                side: "after",
+                layout: SHELL_LAYOUT,
+            };
+            rpc(hal, server_id, "session.new_split", &payload).await?
+        }
+        New::Tab { session_id, .. } => {
             let payload = SessionNewWindowPayload { session_id, layout: SHELL_LAYOUT };
             rpc(hal, server_id, "session.new_window", &payload).await?
         }
-        None => rpc(hal, server_id, "session.create", &session_create_shell_payload()).await?,
+        _ => rpc(hal, server_id, "session.create", &session_create_shell_payload()).await?,
     };
     let text = |key: &str| created.get(key).and_then(Value::as_str);
-    let session_id = session_id.or(text("session_id")).ok_or(())?;
+    let session_id = match new {
+        New::Pane { session_id, .. } | New::Tab { session_id, .. } => session_id,
+        _ => text("session_id").ok_or(())?,
+    };
     let window_id = text("window_id");
+    let block_id = match new {
+        New::Pane { .. } => Some(created["block_ids"][0].as_str().ok_or(())?),
+        _ => None,
+    };
     let view = rpc(
         hal,
         server_id,
@@ -153,7 +170,9 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
     extract_panes_from_view(server_id, &view, &mut panes);
     panes
         .into_iter()
-        .find(|pane| window_id.is_none_or(|id| pane.window_id == id))
+        .find(|pane| {
+            window_id.is_none_or(|id| pane.window_id == id) && block_id.is_none_or(|id| pane.block_id == id)
+        })
         .ok_or(())
 }
 

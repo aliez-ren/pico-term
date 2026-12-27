@@ -1,0 +1,21 @@
+Give each function a section of its own.
+
+The library is one object file. With all its code in one section, the linker of the firmware has
+to keep the functions that nobody calls.
+
+- build: `link_function_sections` for freestanding static libraries, except on Wasm.
+
+diff --git a/src/build/GhosttyLibVt.zig b/src/build/GhosttyLibVt.zig
+--- a/src/build/GhosttyLibVt.zig
++++ b/src/build/GhosttyLibVt.zig
+@@ -288,6 +288,10 @@ fn initLib(
+         // Native freestanding targets don't have a dynamic loader and some,
+         // such as Xtensa, don't support PIC relocations.
+         lib.root_module.pic = target.result.os.tag != .freestanding;
++
++        // So that the linker can leave out the functions that nobody calls.
++        lib.link_function_sections = target.result.os.tag == .freestanding and
++            !target.result.cpu.arch.isWasm();
+     }
+ 
+     if (target.result.os.tag == .windows) {

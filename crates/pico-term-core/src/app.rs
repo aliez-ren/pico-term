@@ -1,7 +1,7 @@
 //! Unified `#![no_std]` PicoCalc Rex application state machine (`PicoTermApp`).
 //!
 //! The RP2350 firmware (`firmware/`) is a thin HAL adapter implementing [`PlatformHal`] over
-//! this application core, which keeps the features, keybindings, tree picker, Chinese IME,
+//! this application core, which keeps the features, keybindings, tree picker, input methods,
 //! status bar, and terminal lifecycle testable on the host.
 
 use alloc::borrow::Cow;
@@ -20,7 +20,7 @@ use crate::config::{PicoConfig, RexServerProfile, ServerKind, ThemeMode, WifiAp}
 use crate::font::FontSize;
 use crate::herdr::FirstPaint;
 use crate::i18n::{self, Language, Text};
-use crate::ime::{DictSource, ImeAction, PinyinIme};
+use crate::ime::{DictSource, Ime, ImeAction};
 use crate::key::Key;
 use crate::agents::{AgentList, pane_tone};
 use crate::pages::{
@@ -568,7 +568,7 @@ pub struct PicoTermApp<D: DictSource> {
     /// Attempts to read a server that connected.
     bootstraps: usize,
     last_key_us: u64,
-    ime: PinyinIme<D>,
+    ime: Ime<D>,
     tree: TreePickerState,
     agents: AgentList,
     /// Whether [`AppMode::Picker`] has the list of agents instead of that of all panes.
@@ -591,7 +591,7 @@ pub struct PicoTermApp<D: DictSource> {
 
 impl<D: DictSource> PicoTermApp<D> {
     #[must_use]
-    pub fn new(ime: PinyinIme<D>, cfg: AppConfig) -> Self {
+    pub fn new(ime: Ime<D>, cfg: AppConfig) -> Self {
         Self {
             renderer: StripRenderer::new(),
             theme: ThemeMode::Dark,
@@ -624,11 +624,11 @@ impl<D: DictSource> PicoTermApp<D> {
         }
     }
 
-    pub fn into_ime(self) -> PinyinIme<D> {
+    pub fn into_ime(self) -> Ime<D> {
         self.ime
     }
 
-    pub fn ime(&self) -> &PinyinIme<D> {
+    pub fn ime(&self) -> &Ime<D> {
         &self.ime
     }
 
@@ -683,6 +683,7 @@ impl<D: DictSource> PicoTermApp<D> {
         self.set_theme(cfg.theme);
         self.set_font(cfg.font);
         self.sound = cfg.sound;
+        self.ime.set_method(cfg.input_method());
     }
 
     /// Initializes the app on the Wi-Fi page, which it leaves only to join a network. On the first
@@ -1240,7 +1241,7 @@ impl<D: DictSource> PicoTermApp<D> {
         let tone = if is_low { Tone::Warn } else { Tone::Dim };
         let (wifi, battery) = ((None, wifi.as_str(), tone), (None, battery.as_str(), tone));
         let caps_lock = (None, if self.caps_lock { "⇪" } else { "" }, Tone::Dim);
-        let input = (None, if self.ime.is_enabled() { "中" } else { "" }, Tone::Dim);
+        let input = (None, if self.ime.is_enabled() { self.ime.method().mark() } else { "" }, Tone::Dim);
         let own_chip = self.pane_chip(&pane.server_id, &pane.block_id);
         if let Some((notice, _)) = &self.notice {
             let bar = Bar {
@@ -1277,6 +1278,17 @@ impl<D: DictSource> PicoTermApp<D> {
         let _ = hal.save_config(&cfg);
         let text = text::text_size(next.label(), next.cols(), next.rows());
         self.say(hal, text, Tone::Dim);
+    }
+
+    /// Goes on to the next input method, and turns it on.
+    fn next_input_method<H: PlatformHal>(&mut self, hal: &mut H) {
+        let next = if self.ime.is_enabled() { self.ime.method().next() } else { self.ime.method() };
+        self.ime.set_method(next);
+        self.ime.enable();
+        let mut cfg = hal.load_config();
+        cfg.input = Some(next);
+        let _ = hal.save_config(&cfg);
+        self.say(hal, next.label(), Tone::Dim);
     }
 
     /// Toggles Dark/Light mode locally (UI + persisted config) and syncs the new scheme
@@ -1723,6 +1735,7 @@ impl<D: DictSource> PicoTermApp<D> {
                 let action = page.handle_key(key);
                 if action == SettingsAction::Changed {
                     self.sound = page.cfg.sound;
+                    self.ime.set_method(page.cfg.input_method());
                     hal.set_lights(page.cfg.screen_light, page.cfg.key_light);
                     self.need_full_redraw = true;
                 } else if !matches!(action, SettingsAction::None | SettingsAction::Redraw)
@@ -1806,7 +1819,9 @@ impl<D: DictSource> PicoTermApp<D> {
                 }
             }
             SettingsAction::Language => {
-                self.change_language(hal.load_config().language.unwrap_or_default());
+                let cfg = hal.load_config();
+                self.change_language(cfg.language.unwrap_or_default());
+                self.ime.set_method(cfg.input_method());
                 if let AppMode::Pages(pages) = &mut self.mode
                     && let Some(Page::Settings(page)) = pages.last_mut()
                 {
@@ -2116,7 +2131,7 @@ impl<D: DictSource> PicoTermApp<D> {
             _ => return true,
         };
 
-        // 1. Drain keyboard events (F1: picker; F2: agents; F3..F10: switch pane; Ctrl+Space: IME;
+        // 1. Drain keyboard events (F1: picker; F2: agents; F3..F10: switch pane; Ctrl+Space, Ctrl+.: IME;
         //    PageUp: scrollback)
         let mut typed = String::new();
         while let Some(key) = hal.poll_key().await {
@@ -2204,6 +2219,11 @@ impl<D: DictSource> PicoTermApp<D> {
                         continue;
                     }
                 }
+            }
+
+            if key == Key::Ctrl('.') && !self.ime.is_composing() {
+                self.next_input_method(hal);
+                continue;
             }
 
             let to_send: Option<String> = match self.ime.handle_key(key) {
@@ -2500,6 +2520,7 @@ impl<D: DictSource> PicoTermApp<D> {
 #[cfg(feature = "selftest")]
 pub mod tests {
     use super::*;
+    use crate::ime::InputMethod;
     use crate::agent::Agent;
     use crate::protocol::ProgramStatus;
     use crate::psram::PICOCALC_PSRAM_BYTES;
@@ -3020,7 +3041,7 @@ pub mod tests {
     }
 
     fn test_app() -> TestApp {
-        let ime = PinyinIme::new_builtin(crate::ime::UserDb::new(16));
+        let ime = Ime::new(None, crate::ime::UserDb::new(16));
         PicoTermApp::new(ime, AppConfig::default())
     }
 
@@ -3529,12 +3550,21 @@ pub mod tests {
         assert!(matches!(app.mode, AppMode::Picker));
 
         let light = hal.saved.screen_light;
-        hal.keys = [Key::Char('s'), Key::Down, Key::Down, Key::Down, Key::Right, Key::Right].into();
+        hal.keys = [Key::Char('s'), Key::Down, Key::Down, Key::Down, Key::Down, Key::Right, Key::Right].into();
         (0..2).for_each(|_| assert!(block_on(app.step(&mut hal))));
         assert_eq!(hal.saved.screen_light, light);
         hal.keys.push_back(Key::Esc);
         assert!(block_on(app.step(&mut hal)));
         assert_eq!(hal.saved.screen_light, light + 4);
+
+        // The input method is that of the language until another one is chosen.
+        assert_eq!((app.ime.method(), hal.saved.input), (InputMethod::Pinyin, None));
+        press(&mut app, &mut hal, [Key::Char('s')]);
+        press(&mut app, &mut hal, [Key::Down, Key::Down, Key::Right, Key::Right]);
+        assert_eq!((app.ime.method(), hal.saved.input), (InputMethod::PinyinHant, None));
+        press(&mut app, &mut hal, [Key::Down, Key::Left, Key::Left, Key::Esc]);
+        assert_eq!((app.ime.method(), hal.saved.input), (InputMethod::Japanese, Some(InputMethod::Japanese)));
+        i18n::set_language(Language::En);
     }
 
     fn first_start_asks_for_the_language(board: &Board) {
@@ -4211,6 +4241,14 @@ pub mod tests {
         hal.keys = [Key::Char('l'), Key::Char('s'), Key::Enter].into();
         assert!(block_on(app.step(&mut hal)));
         assert_eq!(hal.herdr.input, b"ls\r");
+        // In the pane, a key turns on the input method, and then goes on to the next one.
+        app.ime.set_method(InputMethod::Zhuyin);
+        hal.herdr.input.clear();
+        hal.keys = [Key::Ctrl('.'), Key::Ctrl('.')].into();
+        hal.keys.extend("neko ".chars().map(Key::Char).chain([Key::Enter]));
+        assert!(block_on(app.step(&mut hal)));
+        assert_eq!(hal.herdr.input, "猫".as_bytes());
+        assert_eq!(hal.saved.input, Some(InputMethod::Japanese));
         while !hal.output.is_empty() {
             assert!(block_on(app.step(&mut hal)));
         }

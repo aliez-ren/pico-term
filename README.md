@@ -14,9 +14,12 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
     - **8 px**, the default: 28,348 characters, `4×8` cells, `8×8` CJK, **`80×39`** terminal
     - **10 px**: 25,142 characters, `5×10` cells, `10×10` CJK, **`64×31`** terminal
     - Both are built into the firmware (576 KB, made by `scripts/build-fonts.py`). The font has box drawing, blocks, arrows and other symbols only two cells wide, but programs give them one in a terminal: there they are drawn in full if a blank follows (but for blocks, whose blanks are part of the picture), and otherwise `font.rs` has its own for one cell, or a box if there is none. It also draws what the font lacks, such as Greek letters, Powerline and Nerd Font icons
-  - Full-Pinyin (全拼) Chinese IME (`ime.rs`) powered by Rime `rime-ice` (`PRDB` v1): built-in ~967 KiB Flash dictionary (7,706 chars + 24,000 top words) + optional SD-card full `rime.bin` (888,253 words) cached in upper 4 MB PSRAM + persistent user frequency DB (`userdb.bin`), reusing the single bottom status bar
+  - Input methods (`ime.rs`), which reuse the single bottom status bar and remember what was chosen (`userdb.bin`). Their dictionaries take 953 KiB of the flash, made by `scripts/build-ime-dicts.py`:
+    - Chinese by full Pinyin (全拼) with the words of Rime `rime-ice`, 24,000 of them built in, or 888,253 with the optional `rime.bin` on the SD card, cached in the upper 4 MB of the PSRAM
+    - Traditional Chinese, as written in Taiwan, from the same dictionaries by Pinyin or Zhuyin (注音). [OpenCC](https://github.com/BYVoid/OpenCC)'s words tell which character it is: 头发 is 頭髮, and 发现 is 發現
+    - Japanese by Latin letters (ローマ字), with 45,000 words of [Mozc](https://github.com/google/mozc). It converts whole sentences, by what its words and their sequence cost
   - English, Simplified Chinese, Traditional Chinese and Japanese (`i18n.rs`). All that the app says is in `text.rs`: a text without one of them does not compile, and a test checks that the fonts have its characters and that it fits on a line
-  - 8 MB PIO PSRAM block store abstraction (0–2 MB oversized snapshot pages, 2–3 MB live output held back during requests, 3–4 MB scrollback history, 4–8 MB IME dictionary page cache)
+  - 8 MB PIO PSRAM block store abstraction (0–2 MB oversized snapshot pages, 2–3 MB live output held back during requests, 3–4 MB scrollback history, 4–8 MB page cache of the Chinese dictionary)
 - **`crates/picocalc-chassis`**: The PicoCalc's case and clickable 67-key keyboard and on/off key (sticky modifiers, highlighting of keys that are down), traced from the official product render. A static library with a C API, drawn around the emulator's LCD.
 - **Emulator**: [picocalc-sim](https://github.com/sg/picocalc-sim) (MIT), pinned by `flake.nix` and patched with `patches/picocalc-sim/`. It runs the real `pico-term.uf2` instruction by instruction on an emulated RP2350: both cores, 520 KB SRAM, PIO, DMA, PSRAM, SD card, keyboard controller, LCD, and CYW43439.
 - **`firmware/`**: Standalone RP2350 Embassy firmware (`embassy-rp`, `cyw43`, `embassy-net`, `sunset`, `embedded-sdmmc`):
@@ -92,7 +95,8 @@ Controls (`?` in the list of panes shows most of them on the device; the last li
   | **`F5`** | To the pane that just reported something or whose agent waits for you, or else back and forth between the last two panes |
   | **`F6–F10`** | Switch to the pane with that tag |
   | `PageUp` (`Shift+↑`) | Scroll back: `↑` `↓` `PgUp` `PgDn` `Home` `End`, `Esc` returns. Programs on the alternate screen, such as `vim` and `less`, get the key instead |
-  | **`Ctrl+Space`** | Chinese Pinyin IME (全拼) |
+  | **`Ctrl+Space`** | Turn the input method on and off |
+  | **`Ctrl+.`** | Next input method: `中` Pinyin, `繁` Pinyin for Traditional Chinese, `注` Zhuyin, `あ` Japanese |
   | `Alt+F1–F10` | `F1` to `F10` for the program |
   | `Ctrl+Tab` | `Shift+Tab` for the program, as the keyboard has `Home` there |
   | `Shift+Enter`, `Alt+Enter` | New line in programs where `Enter` sends |
@@ -100,14 +104,17 @@ Controls (`?` in the list of panes shows most of them on the device; the last li
 
 - **All other pages**: `↑` `↓` move, `Enter` opens, goes to the next field or saves, `←` `→` change a value, `Ctrl+U` clears a field, `Esc` goes back
 - **Standby**: press the `ON/OFF` key briefly to turn the screen and the keys dark, and again to go on. The servers stay connected, and the sounds go on. Nothing is drawn meanwhile, the Wi-Fi saves power, which may delay the news a little, and the other keys do nothing. This needs BIOS 1.4 or later on the keyboard; from 1.6 on, that leaves the screen a faint light. A long press still switches off.
-- **Chinese IME (reuses bottom status bar)**: `a–z` / `'` type pinyin, `Space` / `1–5` commit candidate, `-`/`=` or `,`/`.` or `↑`/`↓` flip pages, `←`/`→` move highlight, `Enter` commit raw pinyin, `Esc` cancel
+- **Input methods**: the one to start with is that of the language of the app, or the one chosen last, also in the settings. While something is typed, `←` `→` move to a candidate, `↑` `↓` flip pages, `1–5` choose one, and `Esc` cancels.
+  - **Pinyin**: `a–z` and `'` type, `Space` chooses, `-` `=` or `,` `.` flip pages too, and `Enter` takes the letters.
+  - **Zhuyin**: on the usual keyboard (大千), where digits and marks are symbols, too. `Space` is the first tone, and after a whole syllable it chooses, as `Enter` does. `1–5` choose only after an arrow key. The tones may be left out, and do not narrow down the candidates, as the dictionary has none. `<` and `>` are `，` and `。`.
+  - **Japanese**: `Space` goes to the candidates and on to the next one, and `Enter` takes the one that is selected, or the Hiragana before that. Typing on takes it, too. If a candidate is only the start of the sentence, the rest comes next.
 
 ### 2a. Full Rime `rime-ice` Dictionary on 32 GB SD Card (Optional)
 
-The firmware embeds a 967 KiB built-in dictionary (~31k words, works with no SD card). To unlock the complete 888,253-word `rime-ice` dictionary + persistent user frequency learning on PicoCalc:
+The input methods work without an SD card, with ~32k characters and words for Chinese. To unlock the complete 888,253-word `rime-ice` dictionary + persistent user frequency learning on PicoCalc:
 
 ```sh
-python3 ./scripts/build-rime-dict.py --only full
+python3 ./scripts/build-ime-dicts.py --only full
 # Copy poc/rime-ice/rime.bin to your FAT32 SD card at:
 #   /PICOTERM/RIME.BIN
 ```
@@ -207,4 +214,4 @@ Nix sees only files that Git tracks, so `git add` a new patch before building.
 
 ## License
 
-GPL-3.0-only (`LICENSE`), as the built-in Pinyin dictionary is made from [rime-ice](https://github.com/iDvel/rime-ice), which is GPL-3.0. The files in `firmware/vendor/`, the fonts in `crates/pico-term-core/assets/` and the CYW43439 firmware have licenses of their own.
+GPL-3.0-only (`LICENSE`), as the built-in Pinyin dictionary is made from [rime-ice](https://github.com/iDvel/rime-ice), which is GPL-3.0. The licenses of Mozc and OpenCC, which the other dictionaries are made from, are in `crates/pico-term-core/assets/ime-licenses/`. The files in `firmware/vendor/`, the fonts in `crates/pico-term-core/assets/` and the CYW43439 firmware have licenses of their own.

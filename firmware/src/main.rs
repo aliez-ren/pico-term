@@ -60,7 +60,7 @@ use static_cell::StaticCell;
 use pico_term_core::app::{AppConfig, DataPoll, HalServerInfo, PicoTermApp, PlatformHal};
 use pico_term_core::config::{PicoConfig, RexServerProfile, WifiAp};
 use pico_term_core::ime::{
-    BUILTIN_DICT_BYTES, DictSource, PinyinIme, PrdbDict, PsramCachedDict, SliceDictSource, UserDb,
+    Ime, PrdbDict, PsramCachedDict, UserDb,
 };
 use pico_term_core::key::Key;
 use pico_term_core::protocol::{RexNotification, ServerConnState, StatusChange};
@@ -115,27 +115,8 @@ impl PsramStore for SharedPsram {
     }
 }
 
-/// Tier B (SD-card `RIME.BIN` + upper 4 MB PSRAM page cache) with Tier A Flash fallback.
-enum FirmwareDictSource {
-    SdCached(PsramCachedDict<SdRimeSource, SharedPsram>),
-    Builtin(SliceDictSource),
-}
-
-impl DictSource for FirmwareDictSource {
-    fn len(&self) -> usize {
-        match self {
-            Self::SdCached(c) => c.len(),
-            Self::Builtin(s) => s.len(),
-        }
-    }
-
-    fn read_at(&mut self, offset: usize, out: &mut [u8]) -> bool {
-        match self {
-            Self::SdCached(c) => c.read_at(offset, out),
-            Self::Builtin(s) => s.read_at(offset, out),
-        }
-    }
-}
+/// `RIME.BIN` on the SD card, with a cache in the upper 4 MB of the PSRAM.
+type FirmwareDictSource = PsramCachedDict<SdRimeSource, SharedPsram>;
 
 bind_interrupts!(struct Irqs {
     PIO0_IRQ_0 => PioInterruptHandler<PIO0>;
@@ -1092,7 +1073,7 @@ fn init_tailscale() -> &'static Tailscale {
     TAILSCALE.init_with(Tailscale::new)
 }
 
-/// Initializes the IME dictionary (SD-card + PSRAM cache or built-in ROM) and constructs
+/// Opens the dictionary of the SD card, if there is one, and constructs
 /// `PicoTermApp` in-place inside a static slot so its ~7.2 KiB struct never sits on `main`'s
 /// async stack frame during terminal snapshot decoding.
 #[inline(never)]
@@ -1116,25 +1097,12 @@ fn init_ime_and_app(
 
     // Upper PSRAM (4 MB..8 MB): 4 KiB page cache (1024 slots, 2 KiB of SRAM for their tags).
     // With half the slots, familiar words need about twice as many SD card reads.
-    let ime = if let Some(sd_src) =
-        sd_storage.and_then(|sd| SdRimeSource::new(Rc::clone(sd)))
-    {
-        let cached = PsramCachedDict::new(sd_src, psram.clone(), 4 * 1024 * 1024, 1024);
-        if let Some(dict) = PrdbDict::open(FirmwareDictSource::SdCached(cached)) {
-            PinyinIme::new(dict, userdb, "SD")
-        } else {
-            let dict =
-                PrdbDict::open(FirmwareDictSource::Builtin(SliceDictSource(BUILTIN_DICT_BYTES)))
-                    .expect("built-in PRDB");
-            PinyinIme::new(dict, UserDb::new(256), "ROM")
-        }
-    } else {
-        let dict = PrdbDict::open(FirmwareDictSource::Builtin(SliceDictSource(BUILTIN_DICT_BYTES)))
-            .expect("built-in PRDB");
-        PinyinIme::new(dict, userdb, "ROM")
-    };
+    let dict = sd_storage.and_then(|sd| {
+        let source = SdRimeSource::new(Rc::clone(sd))?;
+        PrdbDict::open(PsramCachedDict::new(source, psram.clone(), 4 * 1024 * 1024, 1024))
+    });
 
-    let mut app = PicoTermApp::new(ime, AppConfig::rp2350());
+    let mut app = PicoTermApp::new(Ime::new(dict, userdb), AppConfig::rp2350());
     app.apply_config(cfg);
     unsafe { (&mut *core::ptr::addr_of_mut!(APP_SLOT)).write(app) }
 }

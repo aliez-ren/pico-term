@@ -1,32 +1,33 @@
-//! `#![no_std]` Full-Pinyin (全拼) Chinese IME powered by Rime `rime-ice`
-//! compiled `PRDB` v1 binary dictionaries.
+//! The input methods: Chinese by Pinyin (Simplified or Traditional) or Zhuyin, and Japanese by Latin
+//! letters.
 //!
-//! Supports:
-//! - Tier A (zero-hardware built-in Flash dict: `BUILTIN_DICT_BYTES`, ~967 KiB)
-//! - Tier B (32 GB SD-card full `rime.bin` + 4 MB PIO PSRAM 4 KiB page cache)
-//! - Full pinyin exact match, prefix completion, initial abbreviation (简拼),
-//!   and greedy multi-syllable sentence composition with partial-commit support
-//! - Persistent user frequency / self-learned phrase DB (`PRUD` v1)
-//! - Smart Chinese punctuation (`，。？！：；（）“”‘’《》、……——`)
-//! - Exact pixel-fitted pagination for the 320×8 px shared status bar
+//! - Dictionaries in the firmware ([`table`]) for all of them. The full Chinese one of Rime `rime-ice`,
+//!   a `PRDB` file of the SD card in a cache in the PSRAM, takes the place of the one for Chinese
+//! - Chinese by syllables, their beginning, or initials (简拼), and sentences of several words. All
+//!   methods for it share the Simplified dictionary, see [`hant`] and [`zhuyin`]
+//! - Japanese sentences ([`kana`])
+//! - Words that were chosen before come first (`PRUD` file)
+//! - Punctuation (`，。？！：；（）“”‘’《》、……——`)
+//! - Pages of candidates that fit into the status bar
+
+pub mod hant;
+pub mod kana;
+pub mod table;
+pub mod zhuyin;
 
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::ops::Range;
+
+use serde::{Deserialize, Serialize};
 
 use crate::font::FontSize;
+use crate::i18n::{Language, Text};
 use crate::key::Key;
 use crate::psram::PsramStore;
-
-/// Built-in Tier A RP2350 Flash dictionary compiled from Rime `rime-ice`
-/// (`8105.dict.yaml` + top 24,000 words from `base.dict.yaml`).
-pub static BUILTIN_DICT_BYTES: &[u8] = &BUILTIN_DICT;
-// See `ASSETS` in the firmware's memory.x.
-#[unsafe(link_section = ".assets")]
-static BUILTIN_DICT: [u8; include_bytes!("../assets/ime_builtin.bin").len()] =
-    *include_bytes!("../assets/ime_builtin.bin");
 
 const PRDB_MAGIC: &[u8; 4] = b"PRDB";
 const PRDB_HEADER_LEN: usize = 48;
@@ -35,6 +36,8 @@ const DIR_BUCKETS: usize = 26 * 27;
 
 const PRUD_MAGIC: &[u8; 4] = b"PRUD";
 const PRUD_VERSION: u16 = 1;
+/// Bytes of the longest keys in it: 16 Hiragana.
+const MAX_USER_KEY: usize = 48;
 
 /// Random-access read-only byte source for a `PRDB` v1 dictionary.
 pub trait DictSource {
@@ -45,7 +48,7 @@ pub trait DictSource {
     fn read_at(&mut self, offset: usize, out: &mut [u8]) -> bool;
 }
 
-/// Zero-copy in-memory / Flash XIP dictionary source (Tier A).
+/// A dictionary in memory.
 #[derive(Clone, Copy)]
 pub struct SliceDictSource(pub &'static [u8]);
 
@@ -506,9 +509,9 @@ impl UserDb {
         self.entries.is_empty()
     }
 
-    /// Records a committed `(pinyin_key, word)` selection to boost its rank next time.
+    /// Records a committed `(key, word)` selection to boost its rank next time.
     pub fn record(&mut self, key: &str, word: &str) {
-        if key.is_empty() || key.len() > 32 || word.is_empty() || word.len() > 63 {
+        if key.is_empty() || key.len() > MAX_USER_KEY || word.is_empty() || word.len() > 63 {
             return;
         }
         self.seq = self.seq.wrapping_add(1).max(1);
@@ -561,7 +564,7 @@ impl UserDb {
         for e in &self.entries {
             let kb = e.key.as_bytes();
             let wb = e.word.as_bytes();
-            if kb.len() > 32 || wb.len() > 63 {
+            if kb.len() > MAX_USER_KEY || wb.len() > 63 {
                 continue;
             }
             out.push(kb.len() as u8);
@@ -723,20 +726,25 @@ pub struct ImeCandidate {
     pub text: String,
     /// Number of leading bytes of `preedit` consumed if this candidate is picked.
     pub consumed_bytes: usize,
-    /// Normalized pinyin key corresponding to this candidate (for `UserDb` recording).
-    pub pinyin_key: String,
+    /// What it is recorded under in the `UserDb`: Pinyin or Hiragana.
+    pub key: String,
+    /// What the next word has to go with, in Japanese.
+    class: u8,
 }
 
 /// View snapshot rendered inside the shared 320x8 bottom status bar when composing.
 pub struct ImeBarView<'a> {
     pub preedit_display: String,
     pub candidates: &'a [ImeCandidate],
-    pub highlighted: usize,
+    /// `None` if `Enter` takes what was typed.
+    pub highlighted: Option<usize>,
+    /// Whether the digits choose a candidate.
+    pub numbered: bool,
     pub has_prev_page: bool,
     pub has_next_page: bool,
 }
 
-/// Result of passing a `Key` into `PinyinIme::handle_key`.
+/// Result of passing a `Key` into `Ime::handle_key`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImeAction {
     PassThrough,
@@ -744,61 +752,152 @@ pub enum ImeAction {
     Commit(String),
 }
 
-/// Stateful `#![no_std]` Full-Pinyin IME engine.
-pub struct PinyinIme<S: DictSource> {
-    dict: PrdbDict<S>,
+/// What the letters stand for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InputMethod {
+    /// Simplified Chinese.
+    #[default]
+    Pinyin,
+    /// Traditional Chinese.
+    PinyinHant,
+    /// Traditional Chinese.
+    Zhuyin,
+    Japanese,
+}
+
+impl InputMethod {
+    pub const ALL: [Self; 4] = [Self::Pinyin, Self::PinyinHant, Self::Zhuyin, Self::Japanese];
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        Self::ALL[(self as usize + 1) % Self::ALL.len()]
+    }
+
+    #[must_use]
+    pub const fn previous(self) -> Self {
+        Self::ALL[(self as usize + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+
+    /// The one for users of the app in this language, until they choose another one.
+    #[must_use]
+    pub const fn of_language(language: Language) -> Self {
+        match language {
+            Language::En | Language::ZhHans => Self::Pinyin,
+            Language::ZhHant => Self::PinyinHant,
+            Language::Ja => Self::Japanese,
+        }
+    }
+
+    /// What those who use it call it.
+    #[must_use]
+    pub const fn label(self) -> Text {
+        Text::name(match self {
+            Self::Pinyin => "拼音（简体）",
+            Self::PinyinHant => "拼音（繁體）",
+            Self::Zhuyin => "注音",
+            Self::Japanese => "日本語（ローマ字）",
+        })
+    }
+
+    /// For the status bar.
+    #[must_use]
+    pub const fn mark(self) -> &'static str {
+        match self {
+            Self::Pinyin => "中",
+            Self::PinyinHant => "繁",
+            Self::Zhuyin => "注",
+            Self::Japanese => "あ",
+        }
+    }
+
+    const fn is_traditional(self) -> bool {
+        matches!(self, Self::PinyinHant | Self::Zhuyin)
+    }
+}
+
+/// Characters that can be typed before something is chosen.
+const MAX_PREEDIT: usize = 32;
+
+/// Stateful `#![no_std]` IME engine.
+pub struct Ime<S: DictSource> {
+    /// The full Chinese dictionary, if there is one on the SD card.
+    dict: Option<PrdbDict<S>>,
     userdb: UserDb,
     enabled: bool,
+    method: InputMethod,
     /// Text already chosen for earlier segments of a multi-segment sentence.
     committed_prefix: String,
-    committed_pinyin: String,
-    /// Remaining ASCII pinyin being typed (`a-z` and `'`).
+    /// The keys of that text.
+    committed_key: String,
+    /// What the next word has to go with, in Japanese.
+    committed_class: u8,
+    /// What is being typed: Pinyin (`a-z` and `'`), Zhuyin, or Hiragana with letters at the end.
     preedit: String,
     /// All ranked candidates for current `preedit`.
     candidates: Vec<ImeCandidate>,
+    /// Whether the user went on from typing to the candidates. In Zhuyin and Japanese, some keys do
+    /// something else then.
+    choosing: bool,
     /// Start index of each pixel-fitted page in `candidates`.
     page_starts: Vec<usize>,
     current_page: usize,
     /// Highlight index within the current page (`0..page_len`).
     page_cursor: usize,
-    /// Paired smart-quote toggle state.
-    open_dquote: bool,
-    open_squote: bool,
-    /// Label indicating active dictionary tier (`"SD"` or `"ROM"`).
-    dict_tag: &'static str,
+    /// Whether the last `"` and the last `'` opened a quotation.
+    open_quotes: [bool; 2],
     /// Of the status bar.
     font: FontSize,
 }
 
-impl PinyinIme<SliceDictSource> {
-    /// Creates an IME backed by the built-in RP2350 Flash dictionary (Tier A).
-    ///
-    /// # Panics
-    /// If the firmware was built with a damaged dictionary.
-    #[must_use]
-    pub fn new_builtin(userdb: UserDb) -> Self {
-        let dict = PrdbDict::open(SliceDictSource(BUILTIN_DICT_BYTES))
-            .expect("built-in PRDB dictionary header must be valid");
-        Self::new(dict, userdb, "ROM")
+/// Chinese syllables that were typed.
+struct Syllables {
+    /// Where each one ends in the `preedit`, and its Pinyin.
+    all: Vec<(usize, String)>,
+    /// If these may be the initials of a word.
+    initials: Option<String>,
+    /// How the Pinyin of a longer word would start.
+    prefix: String,
+}
+
+impl Syllables {
+    /// The Pinyin of the syllables in the range.
+    fn key(&self, range: Range<usize>) -> String {
+        self.all[range].iter().map(|(_, pinyin)| pinyin.as_str()).collect()
     }
 }
 
-impl<S: DictSource> PinyinIme<S> {
-    pub fn new(dict: PrdbDict<S>, userdb: UserDb, dict_tag: &'static str) -> Self {
+/// Adds it, unless the same is there already.
+fn push_unique(out: &mut Vec<ImeCandidate>, candidate: ImeCandidate) {
+    if !out.iter().any(|c| c.text == candidate.text && c.consumed_bytes == candidate.consumed_bytes) {
+        out.push(candidate);
+    }
+}
+
+/// Words with their weight, as `PrdbDict` has them.
+fn weighed(words: table::Words, max_out: usize) -> impl Iterator<Item = (String, u16)> {
+    words.take(max_out).map(|word| (table::decoded(word.text), u16::from(u8::MAX - word.cost)))
+}
+
+impl<S: DictSource> Ime<S> {
+    /// Without `dict`, Chinese words come from the firmware.
+    #[must_use]
+    pub fn new(dict: Option<PrdbDict<S>>, userdb: UserDb) -> Self {
         Self {
             dict,
             userdb,
             enabled: false,
+            method: InputMethod::default(),
             committed_prefix: String::new(),
-            committed_pinyin: String::new(),
+            committed_key: String::new(),
+            committed_class: kana::EDGE,
             preedit: String::new(),
             candidates: Vec::new(),
+            choosing: false,
             page_starts: vec![0],
             current_page: 0,
             page_cursor: 0,
-            open_dquote: false,
-            open_squote: false,
-            dict_tag,
+            open_quotes: [false; 2],
             font: FontSize::default(),
         }
     }
@@ -806,6 +905,22 @@ impl<S: DictSource> PinyinIme<S> {
     /// Call this only between words.
     pub fn set_font(&mut self, font: FontSize) {
         self.font = font;
+    }
+
+    /// Drops what is being typed if that is another one.
+    pub fn set_method(&mut self, method: InputMethod) {
+        if self.method != method {
+            self.clear();
+            self.method = method;
+        }
+    }
+
+    pub const fn method(&self) -> InputMethod {
+        self.method
+    }
+
+    pub fn enable(&mut self) {
+        self.enabled = true;
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -816,14 +931,6 @@ impl<S: DictSource> PinyinIme<S> {
         !self.preedit.is_empty() || !self.committed_prefix.is_empty()
     }
 
-    pub fn dict_tag(&self) -> &'static str {
-        self.dict_tag
-    }
-
-    pub fn dict_words(&self) -> u32 {
-        self.dict.total_words()
-    }
-
     pub fn userdb(&self) -> &UserDb {
         &self.userdb
     }
@@ -832,49 +939,99 @@ impl<S: DictSource> PinyinIme<S> {
         &mut self.userdb
     }
 
-    pub fn dict_mut(&mut self) -> &mut PrdbDict<S> {
-        &mut self.dict
-    }
-
     pub fn clear(&mut self) {
         self.committed_prefix.clear();
-        self.committed_pinyin.clear();
+        self.committed_key.clear();
+        self.committed_class = kana::EDGE;
         self.preedit.clear();
         self.candidates.clear();
+        self.choosing = false;
         self.page_starts.clear();
         self.page_starts.push(0);
         self.current_page = 0;
         self.page_cursor = 0;
     }
 
-    fn normalized_key(raw: &str) -> String {
-        raw.chars().filter(char::is_ascii_lowercase).collect()
+    fn lookup_full(&mut self, key: &str, max_out: usize) -> Vec<(String, u16)> {
+        match &mut self.dict {
+            Some(dict) => dict.lookup_full(key, max_out),
+            None => weighed(table::ZH.find(key.as_bytes()), max_out).collect(),
+        }
+    }
+
+    fn lookup_abbr(&mut self, key: &str, max_out: usize) -> Vec<(String, u16)> {
+        match &mut self.dict {
+            Some(dict) => dict.lookup_abbr(key, max_out),
+            None => weighed(table::ZH_ABBR.find(key.as_bytes()), max_out).collect(),
+        }
+    }
+
+    fn lookup_prefix(&mut self, prefix: &str, max_keys: usize, max_per_key: usize) -> Vec<(String, u16)> {
+        if let Some(dict) = &mut self.dict {
+            return dict.lookup_prefix(prefix, max_keys, max_per_key);
+        }
+        let mut out: Vec<_> = table::ZH
+            .starting_with(prefix.as_bytes())
+            .filter(|(key, _)| key.len() > prefix.len())
+            .take(max_keys)
+            .flat_map(|(_, words)| weighed(words, max_per_key))
+            .collect();
+        out.sort_by_key(|&(_, weight)| core::cmp::Reverse(weight));
+        out
+    }
+
+    /// Splits the `preedit`, if it is Chinese.
+    fn syllables(&self) -> Syllables {
+        if self.method == InputMethod::Zhuyin {
+            let typed = zhuyin::syllables(&self.preedit);
+            let is_initials = typed.len() >= 2 && typed.iter().all(zhuyin::Syllable::is_initial);
+            let initials = || typed.iter().filter_map(|syllable| syllable.initial().chars().next()).collect();
+            let mut prefix: String = typed.iter().map(zhuyin::Syllable::pinyin).collect();
+            if let Some(last) = typed.last().filter(|last| last.is_initial()) {
+                prefix.truncate(prefix.len() - last.pinyin().len() + last.initial().len());
+            }
+            return Syllables {
+                all: typed.iter().map(|syllable| (syllable.end, syllable.pinyin())).collect(),
+                initials: is_initials.then(initials),
+                prefix,
+            };
+        }
+        let letters: String = self.preedit.chars().filter(char::is_ascii_lowercase).collect();
+        Syllables {
+            all: segment_pinyin(&self.preedit)
+                .into_iter()
+                .map(|(start, end)| (end, self.preedit[start..end].to_string()))
+                .collect(),
+            initials: Some(letters.clone()).filter(|letters| letters.len() >= 2),
+            prefix: letters,
+        }
     }
 
     /// Formats `committed_prefix + segmented preedit` (e.g. `"zhong'wen"`),
-    /// trimmed from the left to fit cleanly in the 320px status bar.
+    /// trimmed from the left so that the candidates keep most of the status bar.
     fn format_preedit_display(&self) -> String {
-        // Keep preedit compact so candidates always get >= 210 px of the 320 px bar.
-        const MAX_PREEDIT_PX: usize = 92;
-        let segs = segment_pinyin(&self.preedit);
-        let mut out = String::new();
-        if !self.committed_prefix.is_empty() {
-            out.push_str(&self.committed_prefix);
-        }
-        for (i, &(s, e)) in segs.iter().enumerate() {
-            if i > 0 {
-                out.push('\'');
+        let max_cells = usize::from(self.font.cols()) * 3 / 10;
+        let mut out = self.committed_prefix.clone();
+        match self.method {
+            InputMethod::Pinyin | InputMethod::PinyinHant => {
+                for (i, (s, e)) in segment_pinyin(&self.preedit).into_iter().enumerate() {
+                    if i > 0 {
+                        out.push('\'');
+                    }
+                    out.push_str(&self.preedit[s..e]);
+                }
             }
-            out.push_str(&self.preedit[s..e]);
+            InputMethod::Japanese if self.preedit.ends_with("nn") => out += &kana::finished(&self.preedit),
+            InputMethod::Zhuyin | InputMethod::Japanese => out += &self.preedit,
         }
-        if self.font.text_w(&out) <= MAX_PREEDIT_PX {
+        if self.font.text_cells(&out) <= max_cells {
             return out;
         }
         let chars: Vec<char> = out.chars().collect();
         let mut start = 0usize;
         while start + 1 < chars.len() {
             let tail: String = chars[start..].iter().collect();
-            if self.font.text_w(&tail) <= MAX_PREEDIT_PX - 6 {
+            if self.font.text_cells(&tail) <= max_cells - 2 {
                 return format!("..{tail}");
             }
             start += 1;
@@ -882,7 +1039,7 @@ impl<S: DictSource> PinyinIme<S> {
         out
     }
 
-    /// Computes pixel-fitted pages (up to 5 candidates/page) for the 320px status bar.
+    /// Computes the pages of up to 5 candidates that fit in the status bar.
     fn compute_pages(&mut self) {
         self.page_starts.clear();
         self.page_starts.push(0);
@@ -890,11 +1047,10 @@ impl<S: DictSource> PinyinIme<S> {
             return;
         }
 
-        let pre_w = self.font.text_w(&self.format_preedit_display());
-        let cell_w = self.font.cell_w();
         // Around the candidates are a margin, the preedit, a bar between two blanks, two arrows and
         // a margin. `StripRenderer::draw_ime_status_bar` draws it like that.
-        let avail_px = 320usize.saturating_sub(pre_w + 7 * cell_w).max(80);
+        let around = self.font.text_cells(&self.format_preedit_display()) + 7;
+        let room = usize::from(self.font.cols()).saturating_sub(around);
 
         let mut idx = 0usize;
         while idx < self.candidates.len() {
@@ -902,11 +1058,11 @@ impl<S: DictSource> PinyinIme<S> {
             let mut on_page = 0usize;
             while idx + on_page < self.candidates.len() && on_page < 5 {
                 let label = format!("{}{}", on_page + 1, self.candidates[idx + on_page].text);
-                let item_w = self.font.text_w(&label) + cell_w; // with the blank after it
-                if on_page > 0 && used + item_w > avail_px {
+                let cells = self.font.text_cells(&label) + 1; // with the blank after it
+                if on_page > 0 && used + cells > room {
                     break;
                 }
-                used += item_w;
+                used += cells;
                 on_page += 1;
             }
             let step = on_page.max(1);
@@ -935,156 +1091,210 @@ impl<S: DictSource> PinyinIme<S> {
             return None;
         }
         let slice = self.current_page_slice();
-        let highlighted = if slice.is_empty() {
-            0
-        } else {
-            self.page_cursor.min(slice.len() - 1)
-        };
+        let highlighted = self.page_cursor.min(slice.len().saturating_sub(1));
         Some(ImeBarView {
             preedit_display: self.format_preedit_display(),
             candidates: slice,
-            highlighted,
+            highlighted: (self.method != InputMethod::Japanese || self.choosing).then_some(highlighted),
+            numbered: self.method != InputMethod::Zhuyin || self.choosing,
             has_prev_page: self.current_page > 0,
             has_next_page: self.current_page + 1 < self.page_starts.len(),
         })
     }
 
-    fn best_word_for_key(&mut self, norm_key: &str) -> Option<String> {
-        if let Some(u) = self.userdb.lookup(norm_key).first() {
-            return Some(u.word.clone());
+    /// Chosen words are Traditional or Simplified, and only come back as such.
+    fn user_key(&self, key: &str) -> String {
+        if self.method.is_traditional() { format!("+{key}") } else { key.to_string() }
+    }
+
+    fn user_words(&self, key: &str, max_out: usize) -> Vec<String> {
+        self.userdb.lookup(&self.user_key(key)).into_iter().take(max_out).map(|e| e.word.clone()).collect()
+    }
+
+    /// The word from the dictionary as the input method writes it, maybe in several ways.
+    fn forms(&self, word: String) -> Vec<String> {
+        if self.method.is_traditional() { hant::forms(&word) } else { vec![word] }
+    }
+
+    fn best_word_for_key(&mut self, key: &str) -> Option<String> {
+        if let Some(word) = self.user_words(key, 1).pop() {
+            return Some(word);
         }
-        self.dict
-            .lookup_full(norm_key, 1)
-            .into_iter()
-            .next()
-            .map(|(w, _)| w)
+        let (word, _) = self.lookup_full(key, 1).pop()?;
+        self.forms(word).into_iter().next()
     }
 
     /// Rebuilds the ranked candidate list for the current `preedit`.
     fn refresh_candidates(&mut self) {
-        self.candidates.clear();
         self.current_page = 0;
         self.page_cursor = 0;
+        self.candidates = match self.method {
+            _ if self.preedit.is_empty() => Vec::new(),
+            InputMethod::Japanese => self.japanese_candidates(),
+            _ => self.chinese_candidates(),
+        };
+        self.compute_pages();
+    }
 
-        if self.preedit.is_empty() {
-            self.compute_pages();
-            return;
-        }
-
-        let norm = Self::normalized_key(&self.preedit);
+    fn chinese_candidates(&mut self) -> Vec<ImeCandidate> {
+        let typed = self.syllables();
+        let count = typed.all.len();
+        let norm = typed.key(0..count);
         if norm.is_empty() {
-            self.compute_pages();
-            return;
+            return Vec::new();
         }
         let total_len = self.preedit.len();
-        let segs = segment_pinyin(&self.preedit);
-
-        let push_unique = |text: String, consumed_bytes: usize, pinyin_key: String, out: &mut Vec<ImeCandidate>| {
-            if !out.iter().any(|c| c.text == text && c.consumed_bytes == consumed_bytes) {
-                out.push(ImeCandidate {
-                    text,
-                    consumed_bytes,
-                    pinyin_key,
-                });
-            }
+        let mut cands = Vec::new();
+        let candidate = |text: String, consumed_bytes: usize, key: &str| ImeCandidate {
+            text,
+            consumed_bytes,
+            key: key.to_string(),
+            class: kana::EDGE,
         };
 
-        let mut cands = Vec::new();
-
         // 1. User-learned exact matches (highest priority!)
-        let user_hits: Vec<String> = self
-            .userdb
-            .lookup(&norm)
-            .into_iter()
-            .map(|e| e.word.clone())
-            .collect();
-        for w in user_hits {
-            push_unique(w, total_len, norm.clone(), &mut cands);
+        for w in self.user_words(&norm, usize::MAX) {
+            push_unique(&mut cands, candidate(w, total_len, &norm));
         }
 
         // 2. Exact full-pinyin dictionary matches
-        let exact_hits = self.dict.lookup_full(&norm, 48);
-        let had_exact = !exact_hits.is_empty() || !cands.is_empty();
-        for (w, _) in exact_hits {
-            push_unique(w, total_len, norm.clone(), &mut cands);
+        for (w, _) in self.lookup_full(&norm, 48) {
+            for w in self.forms(w) {
+                push_unique(&mut cands, candidate(w, total_len, &norm));
+            }
         }
 
         // 3. Greedy multi-syllable sentence composition (for multi-word input not in dict)
-        if segs.len() >= 2 && !had_exact {
+        if count >= 2 && cands.is_empty() {
             let mut sentence = String::new();
             let mut i = 0usize;
-            let mut all_matched = true;
-            while i < segs.len() {
-                let mut found = None;
-                let max_span = (segs.len() - i).min(6);
-                for span in (1..=max_span).rev() {
-                    let slice = &self.preedit[segs[i].0..segs[i + span - 1].1];
-                    let k = Self::normalized_key(slice);
-                    if let Some(w) = self.best_word_for_key(&k) {
-                        found = Some((span, w));
-                        break;
-                    }
-                }
-                if let Some((span, w)) = found {
-                    sentence.push_str(&w);
-                    i += span;
-                } else {
-                    all_matched = false;
+            while i < count {
+                let found = (1..=(count - i).min(6)).rev().find_map(|span| {
+                    self.best_word_for_key(&typed.key(i..i + span)).map(|word| (span, word))
+                });
+                let Some((span, word)) = found else {
+                    sentence.clear();
                     break;
-                }
+                };
+                sentence.push_str(&word);
+                i += span;
             }
-            if all_matched && !sentence.is_empty() {
-                push_unique(sentence, total_len, norm.clone(), &mut cands);
+            if !sentence.is_empty() {
+                push_unique(&mut cands, candidate(sentence, total_len, &norm));
             }
         }
 
         // 4. Initial abbreviation (简拼) exact matches (e.g. "zw" -> "中文", "nh" -> "你好")
-        if norm.len() >= 2 && norm.len() <= 5 {
-            let abbr_hits = self.dict.lookup_abbr(&norm, 12);
-            for (w, _) in abbr_hits {
-                push_unique(w, total_len, norm.clone(), &mut cands);
+        if let Some(initials) = typed.initials.as_ref().filter(|initials| initials.len() <= 5) {
+            for (w, _) in self.lookup_abbr(initials, 12) {
+                for w in self.forms(w) {
+                    push_unique(&mut cands, candidate(w, total_len, &norm));
+                }
             }
         }
 
         // 5. Prefix-phrase candidates for partial selection (e.g. pick "我是" from "woshizhongguoren")
-        if segs.len() >= 2 {
-            let max_prefix = (segs.len() - 1).min(5);
-            for span in (1..=max_prefix).rev() {
-                let end_byte = segs[span - 1].1;
-                let k = Self::normalized_key(&self.preedit[..end_byte]);
-                if k.is_empty() {
-                    continue;
-                }
-                let uhits: Vec<String> = self
-                    .userdb
-                    .lookup(&k)
-                    .into_iter()
-                    .take(2)
-                    .map(|e| e.word.clone())
-                    .collect();
-                for w in uhits {
-                    push_unique(w, end_byte, k.clone(), &mut cands);
-                }
-                let limit = if span == 1 { 12 } else { 4 };
-                for (w, _) in self.dict.lookup_full(&k, limit) {
-                    push_unique(w, end_byte, k.clone(), &mut cands);
+        for span in (1..count.min(6)).rev() {
+            let end_byte = typed.all[span - 1].0;
+            let k = typed.key(0..span);
+            for w in self.user_words(&k, 2) {
+                push_unique(&mut cands, candidate(w, end_byte, &k));
+            }
+            let limit = if span == 1 { 12 } else { 4 };
+            for (w, _) in self.lookup_full(&k, limit) {
+                for w in self.forms(w) {
+                    push_unique(&mut cands, candidate(w, end_byte, &k));
                 }
             }
         }
 
         // 6. Prefix completion in full table (e.g. "zhongg" -> "中国", "中共")
-        if cands.len() < 10 && !norm.is_empty() {
-            let pref_hits = self.dict.lookup_prefix(&norm, 8, 3);
-            for (w, _) in pref_hits {
-                push_unique(w, total_len, norm.clone(), &mut cands);
+        if cands.len() < 10 {
+            for (w, _) in self.lookup_prefix(&typed.prefix, 8, 3) {
+                for w in self.forms(w) {
+                    push_unique(&mut cands, candidate(w, total_len, &norm));
+                }
                 if cands.len() >= 25 {
                     break;
                 }
             }
         }
+        cands
+    }
 
-        self.candidates = cands;
-        self.compute_pages();
+    fn japanese_candidates(&self) -> Vec<ImeCandidate> {
+        let reading = kana::Reading::new(&self.preedit);
+        let kana = reading.kana.as_slice();
+        if kana.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut push = |(text, class): (String, u8), len: usize| {
+            let key = kana[..len].iter().collect();
+            push_unique(&mut out, ImeCandidate { text, consumed_bytes: reading.ends[len - 1], key, class });
+        };
+
+        // 1. All of it: what was chosen before, the best sentence, words, and as it is
+        let all = kana.len();
+        let sentence = kana::convert(kana, self.committed_class, &self.userdb);
+        for word in self.user_words(&kana.iter().collect::<String>(), usize::MAX) {
+            push((word, sentence.class), all);
+        }
+        push((sentence.text, sentence.class), all);
+        for word in kana::words(kana) {
+            push(word, all);
+        }
+        push((kana.iter().collect(), sentence.class), all);
+        push((kana::katakana(kana), sentence.class), all);
+
+        // 2. Longer words that start like that
+        if all >= 2 {
+            for word in kana::completions(kana, 4) {
+                push(word, all);
+            }
+        }
+
+        // 3. The start of it, first the first word of the sentence
+        let first = sentence.first;
+        for len in core::iter::once(first).chain((1..all.min(12)).rev().filter(|&len| len != first)) {
+            if len >= all {
+                continue;
+            }
+            for word in self.user_words(&kana[..len].iter().collect::<String>(), 2) {
+                push((word, sentence.class), len);
+            }
+            let limit = if len == first { 16 } else { 4 };
+            for word in kana::words(&kana[..len]).into_iter().take(limit) {
+                push(word, len);
+            }
+        }
+        out
+    }
+
+    /// Everything as it was typed.
+    fn commit_typed(&mut self) -> ImeAction {
+        let mut typed = core::mem::take(&mut self.committed_prefix);
+        if self.method == InputMethod::Japanese {
+            typed += &kana::finished(&self.preedit);
+        } else {
+            typed += &self.preedit;
+        }
+        self.clear();
+        ImeAction::Commit(typed)
+    }
+
+    /// The highlighted candidate, or what was typed if there is none.
+    fn commit_highlighted(&mut self) -> ImeAction {
+        if self.candidates.is_empty() {
+            self.commit_typed()
+        } else {
+            self.commit_candidate_at_page_slot(self.page_cursor)
+        }
+    }
+
+    fn record(&mut self, key: &str, word: &str) {
+        let key = self.user_key(key);
+        self.userdb.record(&key, word);
     }
 
     fn commit_candidate_at_page_slot(&mut self, slot: usize) -> ImeAction {
@@ -1098,22 +1308,28 @@ impl<S: DictSource> PinyinIme<S> {
             return ImeAction::Consumed;
         }
         let chosen = self.candidates[abs_idx].clone();
-        self.userdb.record(&chosen.pinyin_key, &chosen.text);
+        // Japanese sentences that were right at once would fill it in no time.
+        let is_news = self.method != InputMethod::Japanese || abs_idx > 0;
+        if is_news || !self.user_words(&chosen.key, 1).is_empty() {
+            self.record(&chosen.key, &chosen.text);
+        }
 
         if chosen.consumed_bytes >= self.preedit.len() {
             let mut full_word = core::mem::take(&mut self.committed_prefix);
             full_word.push_str(&chosen.text);
-            let mut full_py = core::mem::take(&mut self.committed_pinyin);
-            full_py.push_str(&chosen.pinyin_key);
+            let mut full_key = core::mem::take(&mut self.committed_key);
+            full_key.push_str(&chosen.key);
             // Also learn the complete multi-segment phrase in UserDb!
-            if full_py != chosen.pinyin_key && full_py.len() <= 32 {
-                self.userdb.record(&full_py, &full_word);
+            if full_key != chosen.key {
+                self.record(&full_key, &full_word);
             }
             self.clear();
             ImeAction::Commit(full_word)
         } else {
             self.committed_prefix.push_str(&chosen.text);
-            self.committed_pinyin.push_str(&chosen.pinyin_key);
+            self.committed_key.push_str(&chosen.key);
+            self.committed_class = chosen.class;
+            self.choosing = true;
             let rest = self.preedit[chosen.consumed_bytes..]
                 .trim_start_matches('\'')
                 .to_string();
@@ -1124,7 +1340,34 @@ impl<S: DictSource> PinyinIme<S> {
     }
 
     fn map_punctuation(&mut self, c: char) -> Option<&'static str> {
+        if self.method == InputMethod::Japanese {
+            return Some(match c {
+                ',' => "、",
+                '.' => "。",
+                '?' => "？",
+                '!' => "！",
+                ':' => "：",
+                '(' => "（",
+                ')' => "）",
+                '[' => "「",
+                ']' => "」",
+                '{' => "『",
+                '}' => "』",
+                '/' => "・",
+                '~' => "〜",
+                '-' => "ー",
+                _ => return None,
+            });
+        }
+        let is_traditional = self.method.is_traditional();
         let mapped = match c {
+            // The keys without `Shift` are symbols.
+            '<' if self.method == InputMethod::Zhuyin => "，",
+            '>' if self.method == InputMethod::Zhuyin => "。",
+            '[' if is_traditional => "「",
+            ']' if is_traditional => "」",
+            '{' if is_traditional => "『",
+            '}' if is_traditional => "』",
             ',' => "，",
             '.' => "。",
             '?' => "？",
@@ -1141,12 +1384,22 @@ impl<S: DictSource> PinyinIme<S> {
             '^' => "……",
             '_' => "——",
             '"' => {
-                self.open_dquote = !self.open_dquote;
-                if self.open_dquote { "“" } else { "”" }
+                self.open_quotes[0] = !self.open_quotes[0];
+                match (is_traditional, self.open_quotes[0]) {
+                    (false, true) => "“",
+                    (false, false) => "”",
+                    (true, true) => "「",
+                    (true, false) => "」",
+                }
             }
             '\'' => {
-                self.open_squote = !self.open_squote;
-                if self.open_squote { "‘" } else { "’" }
+                self.open_quotes[1] = !self.open_quotes[1];
+                match (is_traditional, self.open_quotes[1]) {
+                    (false, true) => "‘",
+                    (false, false) => "’",
+                    (true, true) => "『",
+                    (true, false) => "』",
+                }
             }
             _ => return None,
         };
@@ -1155,125 +1408,182 @@ impl<S: DictSource> PinyinIme<S> {
 
     /// Handles a key event in Terminal mode.
     pub fn handle_key(&mut self, key: Key) -> ImeAction {
-        // Ctrl+Space toggles Chinese / English mode
         if key == Key::Ctrl(' ') {
-            if self.enabled {
-                self.enabled = false;
-                if self.is_composing() {
-                    let mut raw = core::mem::take(&mut self.committed_prefix);
-                    raw.push_str(&self.preedit);
-                    self.clear();
-                    return ImeAction::Commit(raw);
-                }
-                return ImeAction::Consumed;
-            }
-            self.enabled = true;
-            return ImeAction::Consumed;
+            self.enabled = !self.enabled;
+            return if self.is_composing() { self.commit_typed() } else { ImeAction::Consumed };
         }
-
         if !self.enabled {
             return ImeAction::PassThrough;
         }
+        let is_composing = self.is_composing();
+        if let Key::Char(c) = key
+            && let Some(action) = self.type_char(c)
+        {
+            return action;
+        }
+        if is_composing {
+            return self.handle_composing_key(key);
+        }
+        if let Key::Char(c) = key
+            && let Some(mark) = self.map_punctuation(c)
+        {
+            return ImeAction::Commit(mark.to_string());
+        }
+        ImeAction::PassThrough
+    }
 
-        if self.is_composing() {
-            match key {
-                Key::Char(c @ ('a'..='z' | '\'')) => {
-                    if self.preedit.len() < 32 {
-                        self.preedit.push(c);
-                        self.refresh_candidates();
-                    }
-                    ImeAction::Consumed
+    /// Takes the character if it is part of what is written, and does not choose from it.
+    fn type_char(&mut self, c: char) -> Option<ImeAction> {
+        let is_composing = self.is_composing();
+        let is_full = self.preedit.chars().count() >= MAX_PREEDIT;
+        match self.method {
+            InputMethod::Pinyin | InputMethod::PinyinHant => {
+                if !(c.is_ascii_lowercase() || c == '\'' && is_composing) {
+                    return None;
                 }
-                Key::Backspace => {
-                    if self.preedit.is_empty() {
-                        self.clear();
-                    } else {
-                        self.preedit.pop();
-                        if self.preedit.is_empty() && !self.committed_prefix.is_empty() {
-                            self.committed_prefix.clear();
-                            self.committed_pinyin.clear();
-                        }
-                        self.refresh_candidates();
-                    }
-                    ImeAction::Consumed
-                }
-                Key::Esc => {
-                    self.clear();
-                    ImeAction::Consumed
-                }
-                Key::Enter => {
-                    let mut raw = core::mem::take(&mut self.committed_prefix);
-                    raw.push_str(&self.preedit);
-                    self.clear();
-                    ImeAction::Commit(raw)
-                }
-                Key::Char(' ') => {
-                    if self.candidates.is_empty() {
-                        let mut raw = core::mem::take(&mut self.committed_prefix);
-                        raw.push_str(&self.preedit);
-                        self.clear();
-                        ImeAction::Commit(raw)
-                    } else {
-                        self.commit_candidate_at_page_slot(self.page_cursor)
-                    }
-                }
-                Key::Char(d @ '1'..='5') => {
-                    let slot = (d as u8 - b'1') as usize;
-                    self.commit_candidate_at_page_slot(slot)
-                }
-                Key::Char('=' | '.') | Key::Down | Key::PageDown => {
-                    if self.current_page + 1 < self.page_starts.len() {
-                        self.current_page += 1;
-                        self.page_cursor = 0;
-                    }
-                    ImeAction::Consumed
-                }
-                Key::Char('-' | ',') | Key::Up | Key::PageUp => {
-                    if self.current_page > 0 {
-                        self.current_page -= 1;
-                        self.page_cursor = 0;
-                    }
-                    ImeAction::Consumed
-                }
-                Key::Right => {
-                    let page_len = self.current_page_slice().len();
-                    if self.page_cursor + 1 < page_len {
-                        self.page_cursor += 1;
-                    } else if self.current_page + 1 < self.page_starts.len() {
-                        self.current_page += 1;
-                        self.page_cursor = 0;
-                    }
-                    ImeAction::Consumed
-                }
-                Key::Left => {
-                    if self.page_cursor > 0 {
-                        self.page_cursor -= 1;
-                    } else if self.current_page > 0 {
-                        self.current_page -= 1;
-                        let page_len = self.current_page_slice().len();
-                        self.page_cursor = page_len.saturating_sub(1);
-                    }
-                    ImeAction::Consumed
-                }
-                _ => ImeAction::Consumed,
-            }
-        } else {
-            match key {
-                Key::Char(c @ 'a'..='z') => {
+                if !is_full {
                     self.preedit.push(c);
-                    self.refresh_candidates();
-                    ImeAction::Consumed
                 }
-                Key::Char(c) => {
-                    if let Some(p) = self.map_punctuation(c) {
-                        ImeAction::Commit(p.to_string())
-                    } else {
-                        ImeAction::PassThrough
+            }
+            InputMethod::Zhuyin => {
+                if self.choosing && matches!(c, '1'..='5') {
+                    return None;
+                }
+                let last = zhuyin::syllables(&self.preedit).pop();
+                let symbol = if c == ' ' {
+                    // It ends a syllable, and only chooses after that.
+                    let is_open = last.is_some_and(|last| !last.has_tone && last.is_whole());
+                    let is_initials = self.syllables().initials.is_some();
+                    (is_open && !is_initials && !self.choosing).then_some(zhuyin::FIRST_TONE)?
+                } else {
+                    zhuyin::symbol(c)?
+                };
+                if zhuyin::is_tone(symbol) {
+                    let last = last.filter(|_| is_composing)?;
+                    if !last.has_tone {
+                        self.preedit.push(symbol);
                     }
+                } else if !is_full {
+                    self.preedit.push(symbol);
                 }
-                _ => ImeAction::PassThrough,
+            }
+            InputMethod::Japanese => {
+                let is_letter = c.is_ascii_lowercase() || c == '\'' && is_composing;
+                let mark = if is_letter || !is_composing { None } else { self.map_punctuation(c) };
+                if !is_letter && mark.is_none() {
+                    return None;
+                }
+                if self.choosing {
+                    // What was chosen is done.
+                    let mut text = String::new();
+                    while self.is_composing() {
+                        if let ImeAction::Commit(done) = self.commit_highlighted() {
+                            text = done;
+                        }
+                    }
+                    if let Some(mark) = mark {
+                        text += mark;
+                    } else if c != '\'' {
+                        self.type_char(c);
+                    }
+                    return Some(ImeAction::Commit(text));
+                }
+                if is_full {
+                    // A letter could only make it longer, or a syllable of the letters before it.
+                } else if let Some(mark) = mark {
+                    self.preedit = kana::finished(&self.preedit) + mark;
+                } else {
+                    kana::type_letter(&mut self.preedit, c);
+                }
             }
         }
+        self.choosing = false;
+        self.refresh_candidates();
+        Some(ImeAction::Consumed)
+    }
+
+    fn handle_composing_key(&mut self, key: Key) -> ImeAction {
+        let is_japanese = self.method == InputMethod::Japanese;
+        match key {
+            // Back from the candidates.
+            Key::Backspace | Key::Esc if is_japanese && self.choosing => {
+                self.choosing = false;
+                self.current_page = 0;
+                self.page_cursor = 0;
+            }
+            Key::Backspace => {
+                self.choosing = false;
+                self.preedit.pop();
+                if self.preedit.is_empty() {
+                    self.clear();
+                }
+                self.refresh_candidates();
+            }
+            Key::Esc => self.clear(),
+            Key::Enter if self.method == InputMethod::Zhuyin || self.choosing && is_japanese => {
+                return self.commit_highlighted();
+            }
+            Key::Enter => return self.commit_typed(),
+            Key::Char(' ') if is_japanese && !self.candidates.is_empty() => {
+                if core::mem::replace(&mut self.choosing, true) && !self.step_right() {
+                    self.current_page = 0;
+                    self.page_cursor = 0;
+                }
+            }
+            Key::Char(' ') => return self.commit_highlighted(),
+            Key::Char(d @ '1'..='5') => {
+                return self.commit_candidate_at_page_slot((d as u8 - b'1') as usize);
+            }
+            // The first one only goes to the candidates, where the first is the one to start with.
+            Key::Down | Key::PageDown | Key::Up | Key::PageUp | Key::Left | Key::Right
+                if is_japanese && !self.choosing =>
+            {
+                self.choosing = !self.candidates.is_empty();
+            }
+            Key::Char('=' | '.') | Key::Down | Key::PageDown => {
+                self.choosing = true;
+                if self.current_page + 1 < self.page_starts.len() {
+                    self.current_page += 1;
+                    self.page_cursor = 0;
+                }
+            }
+            Key::Char('-' | ',') | Key::Up | Key::PageUp => {
+                self.choosing = true;
+                if self.current_page > 0 {
+                    self.current_page -= 1;
+                    self.page_cursor = 0;
+                }
+            }
+            Key::Right => {
+                self.choosing = true;
+                self.step_right();
+            }
+            Key::Left => {
+                self.choosing = true;
+                if self.page_cursor > 0 {
+                    self.page_cursor -= 1;
+                } else if self.current_page > 0 {
+                    self.current_page -= 1;
+                    let page_len = self.current_page_slice().len();
+                    self.page_cursor = page_len.saturating_sub(1);
+                }
+            }
+            _ => {}
+        }
+        ImeAction::Consumed
+    }
+
+    /// Returns whether there was another candidate.
+    fn step_right(&mut self) -> bool {
+        if self.page_cursor + 1 < self.current_page_slice().len() {
+            self.page_cursor += 1;
+        } else if self.current_page + 1 < self.page_starts.len() {
+            self.current_page += 1;
+            self.page_cursor = 0;
+        } else {
+            return false;
+        }
+        true
     }
 }
 
@@ -1287,7 +1597,12 @@ pub mod tests {
 
     pub const TESTS: &[Test] = &test_list![
         segment_pinyin_handles_common_phrases_and_apostrophe,
-        builtin_dict_queries_words_abbr_sentence_and_userdb,
+        pinyin_finds_words_abbr_sentence_and_userdb,
+        traditional_chinese_is_chosen_and_learned_on_its_own,
+        zhuyin_types_with_and_without_tones,
+        japanese_is_converted_and_chosen,
+        japanese_takes_what_was_typed_and_marks,
+        methods_take_turns,
         exact_lookup_finds_every_key,
     ];
 
@@ -1310,58 +1625,189 @@ pub mod tests {
         assert_eq!(xian, vec!["xi", "an"]);
     }
 
-    fn builtin_dict_queries_words_abbr_sentence_and_userdb() {
-        let mut ime = PinyinIme::new_builtin(UserDb::new(64));
+    type TestIme = Ime<SliceDictSource>;
+
+    fn ime(method: InputMethod) -> TestIme {
+        let mut ime = Ime::new(None, UserDb::new(64));
+        ime.set_method(method);
+        ime.enable();
+        ime
+    }
+
+    /// Returns what all of the keys commit.
+    fn type_keys(ime: &mut TestIme, keys: &str) -> String {
+        let mut out = String::new();
+        for key in keys.chars() {
+            let key = match key {
+                '\n' => Key::Enter,
+                '\x08' => Key::Backspace,
+                '\x1b' => Key::Esc,
+                '→' => Key::Right,
+                '↓' => Key::Down,
+                key => Key::Char(key),
+            };
+            match ime.handle_key(key) {
+                ImeAction::Commit(text) => out += &text,
+                ImeAction::Consumed => {}
+                ImeAction::PassThrough => out += &key.to_vt_string(false).unwrap(),
+            }
+        }
+        out
+    }
+
+    /// The candidates of the page.
+    fn page(ime: &TestIme) -> Vec<&str> {
+        ime.current_page_slice().iter().map(|candidate| candidate.text.as_str()).collect()
+    }
+
+    fn pinyin_finds_words_abbr_sentence_and_userdb() {
+        let mut ime = TestIme::new(None, UserDb::new(64));
         // F2 must pass through to terminal; Ctrl+Space toggles IME
         assert_eq!(ime.handle_key(Key::F(2)), ImeAction::PassThrough);
         assert!(!ime.is_enabled());
-
-        assert_eq!(ime.handle_key(Key::Ctrl(' ')), ImeAction::Consumed);
-        assert!(ime.is_enabled());
-        assert_eq!(ime.handle_key(Key::Ctrl(' ')), ImeAction::Consumed);
-        assert!(!ime.is_enabled());
-        assert_eq!(ime.handle_key(Key::Ctrl(' ')), ImeAction::Consumed);
-        assert!(ime.is_enabled());
+        for is_enabled in [true, false, true] {
+            assert_eq!(ime.handle_key(Key::Ctrl(' ')), ImeAction::Consumed);
+            assert_eq!(ime.is_enabled(), is_enabled);
+        }
 
         // Full pinyin: "zhongwen" -> "中文"
-        for ch in "zhongwen".chars() {
-            assert_eq!(ime.handle_key(Key::Char(ch)), ImeAction::Consumed);
-        }
+        assert_eq!(type_keys(&mut ime, "zhongwen"), "");
         let view = ime.bar_view().expect("bar_view active");
-        assert_eq!(view.preedit_display, "zhong'wen");
-        assert!(
-            view.candidates.iter().any(|c| c.text == "中文"),
-            "expected 中文 in {:?}",
-            view.candidates
-        );
-        // Commit candidate 1 with Space
-        let committed = ime.handle_key(Key::Char(' '));
-        assert!(matches!(committed, ImeAction::Commit(ref s) if !s.is_empty()));
+        assert_eq!((view.preedit_display.as_str(), view.highlighted, view.numbered), ("zhong'wen", Some(0), true));
+        assert!(page(&ime).contains(&"中文"), "expected 中文 in {:?}", page(&ime));
+        assert_eq!(type_keys(&mut ime, " ,"), "中文，");
         assert!(!ime.is_composing());
 
         // Initial abbreviation: "zw" -> includes "中文"
-        for ch in "zw".chars() {
-            ime.handle_key(Key::Char(ch));
-        }
+        type_keys(&mut ime, "zw");
         assert!(ime.candidates.iter().any(|c| c.text == "中文"));
-        ime.handle_key(Key::Esc);
+        // `Enter` takes the letters.
+        assert_eq!(type_keys(&mut ime, "\x1bzhongg\n"), "zhongg");
 
         // Sentence composition: "woshizhongguoren" -> "我是中国人"
-        for ch in "woshizhongguoren".chars() {
-            ime.handle_key(Key::Char(ch));
-        }
-        assert!(
-            ime.candidates.iter().any(|c| c.text == "我是中国人"),
-            "expected 我是中国人 in {:?}",
-            ime.candidates.iter().take(5).collect::<Vec<_>>()
-        );
+        assert_eq!(type_keys(&mut ime, "woshizhongguoren1"), "我是中国人");
         // Commit & verify UserDb persistence roundtrip
-        let _ = ime.handle_key(Key::Char('1'));
-        let bytes = ime.userdb().to_bytes();
-        let reloaded = UserDb::from_bytes(&bytes, 64);
-        assert!(!reloaded.is_empty());
+        let reloaded = UserDb::from_bytes(&ime.userdb().to_bytes(), 64);
         assert!(reloaded.lookup("woshizhongguoren").iter().any(|e| e.word == "我是中国人"));
     }
+
+    fn traditional_chinese_is_chosen_and_learned_on_its_own() {
+        let mut ime = ime(InputMethod::PinyinHant);
+        assert_eq!(type_keys(&mut ime, "toufa faxian [ganjing ]"), "頭髮發現「乾淨」");
+        assert_eq!(type_keys(&mut ime, "womenshizhongguoren "), "我們是中國人");
+        // Both ways to write 发 are there.
+        type_keys(&mut ime, "fa");
+        assert_eq!(page(&ime)[..2], ["發", "髮"]);
+        assert_eq!(type_keys(&mut ime, "2"), "髮");
+        type_keys(&mut ime, "fa");
+        assert_eq!(page(&ime)[..2], ["髮", "發"]);
+        // Simplified Chinese does not get them.
+        ime.set_method(InputMethod::Pinyin);
+        assert!(!ime.is_composing());
+        assert_eq!(type_keys(&mut ime, "fa "), "发");
+    }
+
+    fn zhuyin_types_with_and_without_tones() {
+        let mut ime = ime(InputMethod::Zhuyin);
+        type_keys(&mut ime, "su3cl3");
+        let view = ime.bar_view().unwrap();
+        assert_eq!((view.preedit_display.as_str(), view.highlighted, view.numbered), ("ㄋㄧˇㄏㄠˇ", Some(0), false));
+        assert_eq!(type_keys(&mut ime, " <"), "你好，");
+        assert_eq!(type_keys(&mut ime, "sucl\n"), "你好");
+        // `Space` is the first tone first, and then chooses.
+        assert_eq!(type_keys(&mut ime, "5j/ "), "");
+        assert_eq!(ime.preedit, "ㄓㄨㄥˉ");
+        assert_eq!(type_keys(&mut ime, "jp6 >"), "中文。");
+        // Initials alone are those of a word.
+        type_keys(&mut ime, "sc");
+        assert!(ime.candidates.iter().any(|c| c.text == "你好"));
+        assert_ne!(type_keys(&mut ime, " "), "");
+        // Digits are symbols until an arrow goes to the candidates.
+        type_keys(&mut ime, "z8");
+        assert_eq!(page(&ime)[..2], ["發", "髮"]);
+        type_keys(&mut ime, "→");
+        assert!(ime.bar_view().unwrap().numbered);
+        assert_eq!(type_keys(&mut ime, "2"), "髮");
+        assert_eq!(type_keys(&mut ime, "3 A"), "3 A");
+        // A second tone does nothing.
+        type_keys(&mut ime, "su34\x08");
+        assert_eq!(ime.preedit, "ㄋㄧ");
+    }
+
+    fn japanese_is_converted_and_chosen() {
+        let mut ime = ime(InputMethod::Japanese);
+        type_keys(&mut ime, "nihongowonyuuryokushimasu");
+        let view = ime.bar_view().unwrap();
+        assert_eq!((view.highlighted, view.numbered, view.candidates[0].text.as_str()), (None, true, "日本語を入力します"));
+        // The first `Space` goes to the candidates, the next ones go on.
+        type_keys(&mut ime, " ");
+        assert_eq!(ime.bar_view().unwrap().highlighted, Some(0));
+        assert_eq!(type_keys(&mut ime, "\n"), "日本語を入力します");
+        assert!(ime.userdb.is_empty());
+
+        type_keys(&mut ime, "hashi");
+        let words: Vec<_> = ime.candidates.iter().map(|c| c.text.clone()).collect();
+        for word in ["橋", "箸", "端", "はし", "ハシ"] {
+            assert!(words.iter().any(|other| other == word), "{word} in {words:?}");
+        }
+        let at = words.iter().position(|word| word == "箸").unwrap();
+        assert_eq!(type_keys(&mut ime, &(" ".repeat(at + 1) + "\n")), "箸");
+        // It is remembered, also in a sentence.
+        assert_eq!(type_keys(&mut ime, "hashi \n"), "箸");
+        assert_eq!(type_keys(&mut ime, "hashidetaberu \n"), "箸で食べる");
+
+        // After all candidates comes the first one again.
+        type_keys(&mut ime, "neko");
+        let count = ime.candidates.len();
+        assert_eq!(type_keys(&mut ime, &(" ".repeat(count + 1) + "\n")), "猫");
+
+        // A part, and then the rest.
+        type_keys(&mut ime, "watashihagakuseidesu");
+        let at = ime.candidates.iter().position(|c| c.text == "私").unwrap();
+        type_keys(&mut ime, &" ".repeat(at + 1));
+        assert_eq!(type_keys(&mut ime, "\n"), "");
+        assert_eq!(ime.committed_prefix, "私");
+        assert_eq!(type_keys(&mut ime, "\n"), "私は学生です");
+    }
+
+    fn japanese_takes_what_was_typed_and_marks() {
+        let mut ime = ime(InputMethod::Japanese);
+        assert_eq!(type_keys(&mut ime, "arigatou\n"), "ありがとう");
+        assert_eq!(type_keys(&mut ime, "hon\nhonn\n"), "ほんほん");
+        type_keys(&mut ime, "honn");
+        assert_eq!(ime.bar_view().unwrap().preedit_display, "ほん");
+        assert_eq!(type_keys(&mut ime, " \n"), "本");
+        assert_eq!(type_keys(&mut ime, "de-ta \n"), "データ");
+        // Marks are part of the sentence, and after a choice they end it.
+        assert_eq!(type_keys(&mut ime, "hai,wakarimasu.\n"), "はい、わかります。");
+        assert_eq!(type_keys(&mut ime, "neko ."), "猫。");
+        assert_eq!(type_keys(&mut ime, "neko inu \n"), "猫犬");
+        assert_eq!(type_keys(&mut ime, "[-]?10A"), "「ー」？10A");
+        // `Esc` and `Backspace` go back from the candidates first.
+        for back in ["\x1b", "\x08"] {
+            type_keys(&mut ime, &format!("neko →{back}"));
+            assert_eq!((ime.preedit.as_str(), ime.choosing, ime.page_cursor), ("ねこ", false, 0));
+            type_keys(&mut ime, "\x1b");
+            assert!(!ime.is_composing());
+        }
+        // Letters without a vowel stay.
+        assert_eq!(type_keys(&mut ime, "nek\n"), "ねk");
+        // Too long, but still the best that there is.
+        type_keys(&mut ime, &"a".repeat(50));
+        assert_eq!(ime.preedit.chars().count(), MAX_PREEDIT);
+        assert_eq!(ime.handle_key(Key::Ctrl(' ')), ImeAction::Commit("あ".repeat(MAX_PREEDIT)));
+    }
+
+    fn methods_take_turns() {
+        for method in InputMethod::ALL {
+            assert_eq!(method.next().previous(), method);
+        }
+        assert_eq!(serde_json::to_string(&InputMethod::PinyinHant).unwrap(), "\"pinyin-hant\"");
+        assert_eq!(InputMethod::of_language(Language::Ja), InputMethod::Japanese);
+    }
+
+    /// A small dictionary in the format of the one for the SD card.
+    static PRDB: &[u8] = include_bytes!("../assets/selftest/rime.bin");
 
     /// Counts reads from the backing store (the SD card).
     struct CountingSource(SliceDictSource, usize);
@@ -1379,15 +1825,15 @@ pub mod tests {
         board: &Board,
         pages: usize,
     ) -> PrdbDict<PsramCachedDict<CountingSource, BoardPsram>> {
-        let backing = CountingSource(SliceDictSource(BUILTIN_DICT_BYTES), 0);
+        let backing = CountingSource(SliceDictSource(PRDB), 0);
         let psram = board.psram(8 * 1024 * 1024);
         PrdbDict::open(PsramCachedDict::new(backing, psram, 4 * 1024 * 1024, pages)).unwrap()
     }
 
     fn psram_cached_dict_matches_slice_dict(board: &Board) {
-        let mut plain = PrdbDict::open(SliceDictSource(BUILTIN_DICT_BYTES)).unwrap();
-        // The dictionary has ~240 pages: small caches keep evicting them.
-        for pages in [2, 6, 64, 1024] {
+        let mut plain = PrdbDict::open(SliceDictSource(PRDB)).unwrap();
+        // The dictionary has ~55 pages: small caches keep evicting them.
+        for pages in [2, 6, 16, 1024] {
             let mut cached = cached_dict(board, pages);
             for word in ["n", "ni", "nihao", "zhongg", "w", "wo", "women", "sh", "shurufa", "nihao"] {
                 assert_eq!(cached.lookup_full(word, 48), plain.lookup_full(word, 48), "{word}");
@@ -1398,13 +1844,13 @@ pub mod tests {
     }
 
     fn two_pages_of_the_same_slot_stay_cached_together(board: &Board) {
-        let backing = CountingSource(SliceDictSource(BUILTIN_DICT_BYTES), 0);
+        let backing = CountingSource(SliceDictSource(PRDB), 0);
         let mut cache = PsramCachedDict::new(backing, board.psram(64 * 1024), 0, 8);
         let read = |page: usize| {
             let before = cache.backing.1;
             let mut out = [0u8; 16];
             assert!(cache.read_at(page * CACHE_PAGE_SIZE + 100, &mut out));
-            assert_eq!(out, BUILTIN_DICT_BYTES[page * CACHE_PAGE_SIZE + 100..][..16]);
+            assert_eq!(out, PRDB[page * CACHE_PAGE_SIZE + 100..][..16]);
             cache.backing.1 > before
         };
         // Pages 1, 5 and 9 share a slot pair. The one used longest ago makes room.
@@ -1416,7 +1862,7 @@ pub mod tests {
     }
 
     fn exact_lookup_finds_every_key() {
-        let mut dict = PrdbDict::open(SliceDictSource(BUILTIN_DICT_BYTES)).unwrap();
+        let mut dict = PrdbDict::open(SliceDictSource(PRDB)).unwrap();
         for (index_off, dir_off, count) in [
             (dict.hdr.full_index_off, dict.hdr.full_dir_off, dict.hdr.full_count),
             (dict.hdr.abbr_index_off, dict.hdr.abbr_dir_off, dict.hdr.abbr_count),

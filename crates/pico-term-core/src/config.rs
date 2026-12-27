@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::font::FontSize;
 use crate::i18n::{Language, Text};
+use crate::ime::InputMethod;
 use crate::text;
 
 /// UI & Rex terminal color scheme (`Dark` or `Light`).
@@ -221,6 +222,8 @@ pub struct PicoConfig {
     pub font: FontSize,
     /// `None` until it was chosen.
     pub language: Option<Language>,
+    /// `None` until it was chosen: the one of the language.
+    pub input: Option<InputMethod>,
     /// Whether servers at Tailscale's addresses (100.64.0.0/10) are reached through Tailscale.
     pub tailscale: bool,
     /// Networks joined before, the last one first.
@@ -255,6 +258,7 @@ impl Default for PicoConfig {
             theme: ThemeMode::default(),
             font: FontSize::default(),
             language: None,
+            input: None,
             tailscale: false,
             known_wifi: Vec::new(),
             screen_light: 70,
@@ -273,6 +277,11 @@ impl Default for PicoConfig {
 impl PicoConfig {
     /// More than anyone needs, and little on the card.
     const MAX_KNOWN_WIFI: usize = 8;
+
+    #[must_use]
+    pub fn input_method(&self) -> InputMethod {
+        self.input.unwrap_or(InputMethod::of_language(self.language.unwrap_or_default()))
+    }
 
     /// Notes that the network could be joined.
     pub fn remember_wifi(&mut self) {

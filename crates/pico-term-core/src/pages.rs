@@ -57,7 +57,7 @@ pub enum SettingsAction {
     Font,
     /// `cfg` has another language.
     Language,
-    /// `cfg` has new brightness or sound.
+    /// `cfg` has a new input method, brightness or sound.
     Changed,
     Wifi,
     Servers,
@@ -79,15 +79,16 @@ impl SettingsPage {
     const THEME: usize = 0;
     const FONT: usize = 1;
     const LANGUAGE: usize = 2;
-    const SCREEN_LIGHT: usize = 3;
-    const KEY_LIGHT: usize = 4;
-    const SOUND: usize = 5;
-    const WIFI: usize = 6;
-    const SERVERS: usize = 7;
-    const TAILSCALE: usize = 8;
-    const HELP: usize = 9;
-    const UPDATE: usize = 10;
-    const TOTAL: usize = 11;
+    const INPUT: usize = 3;
+    const SCREEN_LIGHT: usize = 4;
+    const KEY_LIGHT: usize = 5;
+    const SOUND: usize = 6;
+    const WIFI: usize = 7;
+    const SERVERS: usize = 8;
+    const TAILSCALE: usize = 9;
+    const HELP: usize = 10;
+    const UPDATE: usize = 11;
+    const TOTAL: usize = 12;
 
     #[must_use]
     pub fn new(cfg: PicoConfig, about: Vec<(Text, String)>) -> Self {
@@ -120,6 +121,11 @@ impl SettingsPage {
                     Some(if key == Key::Left { language.previous() } else { language.next() });
                 SettingsAction::Language
             }
+            (Key::Enter | Key::Left | Key::Right, Self::INPUT) => {
+                let input = self.cfg.input_method();
+                self.cfg.input = Some(if key == Key::Left { input.previous() } else { input.next() });
+                SettingsAction::Changed
+            }
             (Key::Enter | Key::Left | Key::Right, Self::SCREEN_LIGHT) => {
                 self.cfg.screen_light = step(self.cfg.screen_light, 2);
                 SettingsAction::Changed
@@ -151,6 +157,7 @@ impl SettingsPage {
             Row::new(text::THEME).value(cfg.theme.label()),
             Row::new(text::TEXT_SIZE).value(format!("{} ({}×{})", font.label(), font.cols(), font.rows())),
             Row::new(text::LANGUAGE).value(cfg.language.unwrap_or_default().label()),
+            Row::new(text::INPUT).value(cfg.input_method().label()),
             Row::new(text::SCREEN_LIGHT).value(format!("{}%", cfg.screen_light)),
             Row::new(text::KEY_LIGHT).value(format!("{}%", cfg.key_light)),
             Row::new(text::SOUND).value(on_off(cfg.sound)),
@@ -183,6 +190,7 @@ impl SettingsPage {
             info: match at {
                 Self::THEME => text::THEME_INFO.into(),
                 Self::FONT => text::TEXT_SIZE_INFO.into(),
+                Self::INPUT => text::INPUT_INFO.into(),
                 Self::SOUND => text::SOUND_INFO.into(),
                 _ => Cow::Borrowed(""),
             },
@@ -914,6 +922,7 @@ const KEYS: &[(&str, Text)] = &[
     ("F6-F10", text::KEYS_SWITCH),
     ("Shift+↑", text::KEYS_SCROLL),
     ("Ctrl+Space", text::KEYS_IME),
+    ("Ctrl+.", text::KEYS_NEXT_IME),
     ("", text::KEYS_FOR_PROGRAM),
     ("Alt+F1-F10", text::KEYS_F1_F10),
     ("Ctrl+Tab", Text::name("Shift+Tab")),
@@ -1128,7 +1137,7 @@ pub mod tests {
         page.handle_key(Key::Right);
         assert_eq!(page.cfg.key_light, PicoConfig::default().key_light + 10);
         // Each thing to select has its row.
-        for (at, label) in [(0, "Theme"), (2, "Language"), (5, "Sound"), (6, "Wi-Fi"), (8, "Tailscale"), (9, "Help"), (10, "Update")] {
+        for (at, label) in [(0, "Theme"), (2, "Language"), (3, "Input method"), (6, "Sound"), (7, "Wi-Fi"), (9, "Tailscale"), (10, "Help"), (11, "Update")] {
             page.selection.at = at;
             let view = page.view();
             assert_eq!(view.rows[view.selected.unwrap()].label, label);

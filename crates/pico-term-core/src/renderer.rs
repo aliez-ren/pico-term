@@ -401,7 +401,7 @@ impl StripRenderer {
     }
 
     /// Reuses the exact same bottom status bar (the last line) to display
-    /// active Chinese Pinyin preedit + fitted candidates (`1词 2词 ...`).
+    /// what is being typed + fitted candidates (`1词 2词 ...`).
     pub fn draw_ime_status_bar<D: DisplaySink>(&mut self, sink: &mut D, view: &ImeBarView<'_>) {
         let p = self.palette();
         let bg = p.bar_bg;
@@ -420,7 +420,7 @@ impl StripRenderer {
         let has_arrows = view.has_prev_page || view.has_next_page;
         let limit = if has_arrows { end - 3 } else { end };
 
-        // Preedit pinyin on the left
+        // Preedit on the left
         let mut col = self.draw_text(&view.preedit_display, 1, limit, pre_fg, bg);
         col = self.draw_text("|", col + 1, limit, sep_fg, bg) + 1;
 
@@ -428,13 +428,13 @@ impl StripRenderer {
         for (i, cand) in view.candidates.iter().enumerate() {
             let num_ch = (b'1' + (i as u8)) as char;
             let mut num_buf = [0u8; 4];
-            let num_s = num_ch.encode_utf8(&mut num_buf);
+            let num_s = if view.numbered { num_ch.encode_utf8(&mut num_buf) } else { " " };
             let item_end = col + self.font.text_cells(num_s) + self.font.text_cells(&cand.text);
             if item_end > limit && i > 0 {
                 break;
             }
             let (num_fg, cand_fg, bg) =
-                if i == view.highlighted { (hi_fg, hi_fg, hi_bg) } else { (num_fg, cand_fg, bg) };
+                if Some(i) == view.highlighted { (hi_fg, hi_fg, hi_bg) } else { (num_fg, cand_fg, bg) };
             // Characters have a blank column at their right, and here one at the left, too.
             let cell_w = self.font.cell_w();
             self.fill_rect_x(col * cell_w - 1, item_end.min(limit) * cell_w, bg);
@@ -1550,7 +1550,7 @@ pub mod tests {
     }
 
     fn ime_status_bar_reuses_bottom_strip_only() {
-        use crate::ime::{ImeAction, PinyinIme, UserDb};
+        use crate::ime::{Ime, ImeAction, SliceDictSource, UserDb};
         use crate::key::Key;
 
         struct BarSink {
@@ -1562,7 +1562,7 @@ pub mod tests {
             }
         }
 
-        let mut ime = PinyinIme::new_builtin(UserDb::new(32));
+        let mut ime = Ime::<SliceDictSource>::new(None, UserDb::new(32));
         assert_eq!(ime.handle_key(Key::Ctrl(' ')), ImeAction::Consumed);
         for c in "zhongwen".chars() {
             assert_eq!(ime.handle_key(Key::Char(c)), ImeAction::Consumed);
@@ -1584,12 +1584,12 @@ pub mod tests {
     }
 
     fn input_method_bar_is_on_the_grid() {
-        use crate::ime::{PinyinIme, UserDb};
+        use crate::ime::{Ime, SliceDictSource, UserDb};
         use crate::key::Key;
 
         for font in FontSize::ALL {
             let palette = renderer(font).palette();
-            let mut ime = PinyinIme::new_builtin(UserDb::new(32));
+            let mut ime = Ime::<SliceDictSource>::new(None, UserDb::new(32));
             ime.set_font(font);
             for key in [Key::Ctrl(' '), Key::Char('s'), Key::Char('h'), Key::Char('i')] {
                 ime.handle_key(key);

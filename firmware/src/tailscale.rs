@@ -45,6 +45,8 @@ use pico_term_core::config::PicoConfig;
 use pico_term_core::tailscale::{
     TailscaleDevice, TailscaleRequest, TailscaleState, TailscaleView, is_tailscale_address,
 };
+use pico_term_core::i18n::Text;
+use pico_term_core::text;
 
 use crate::core1;
 use crate::net::{KEEP_ALIVE, TIMEOUT, try_boxed};
@@ -64,7 +66,6 @@ const DATAGRAM: usize = tailfeather::tunnel::MAX_DATAGRAM_LEN;
 const ROOM_TO_RUN: usize = 48 * 1024;
 const ROOM_TO_SYNC: usize = 32 * 1024;
 
-const NO_MEMORY: &str = "not enough memory, leave the terminal first";
 
 const CONTROL_URL: &str = match option_env!("CONTROL") {
     Some(url) => url,
@@ -168,7 +169,7 @@ impl Tailscale {
     }
 
     pub async fn connect(&'static self, address: Ipv4Addr, port: u16) -> Result<TailscaleStream, String> {
-        let error = |text: &str| Err(format!("Tailscale: {text}"));
+        let error = |text: Text| Err(format!("Tailscale: {text}"));
         let reactor = Reactor::with_clock(SystemClock);
         for attempt in 0..2 {
             if attempt == 0 && matches!(self.view.borrow().state, TailscaleState::Failed(_)) {
@@ -179,7 +180,7 @@ impl Tailscale {
                 // It may be new, or have a new key.
                 self.sync().await?;
                 if !self.peers.borrow().contains(&address) {
-                    return error("this device is not in your network");
+                    return error(text::TS_NOT_IN_NETWORK);
                 }
             }
             let tcp = self.tcp.connect(&reactor, address, port, 49152 + RoscRng.next_u32() as u16 % 16384);
@@ -188,15 +189,15 @@ impl Tailscale {
                     stream.set_liveness(KEEP_ALIVE.into(), TIMEOUT.into());
                     return Ok(stream);
                 }
-                Ok(Err(tcp_async::Error::Unavailable)) => return error("not enough memory"),
-                Ok(Err(tcp_async::Error::Reset)) => return error("connection refused"),
+                Ok(Err(tcp_async::Error::Unavailable)) => return error(text::NOT_ENOUGH_MEMORY),
+                Ok(Err(tcp_async::Error::Reset)) => return error(text::TS_REFUSED),
                 Ok(Err(tcp_async::Error::TimedOut)) | Err(_) => {}
             }
             if self.synced_at.get().elapsed() < Duration::from_secs(60) {
                 break;
             }
         }
-        error("no answer from this device")
+        error(text::TS_NO_ANSWER)
     }
 
     async fn until_ready(&self) -> Result<(), String> {
@@ -204,8 +205,8 @@ impl Tailscale {
             loop {
                 match &self.view.borrow().state {
                     TailscaleState::Ready(_) => return Ok(()),
-                    TailscaleState::Login(_) => return Err("log in first (S, Tailscale)".to_string()),
-                    TailscaleState::Approval => return Err("not approved yet".to_string()),
+                    TailscaleState::Login(_) => return Err(text::TS_LOG_IN_FIRST.into()),
+                    TailscaleState::Approval => return Err(text::TS_NOT_APPROVED.into()),
                     TailscaleState::Failed(error) => return Err(error.clone()),
                     TailscaleState::Off | TailscaleState::Starting(_) => {}
                 }
@@ -214,7 +215,7 @@ impl Tailscale {
         };
         match with_timeout(Duration::from_secs(40), ready).await {
             Ok(result) => result,
-            Err(_) => Err("cannot reach its server".to_string()),
+            Err(_) => Err(text::TS_NO_CONTROL.into()),
         }
         .map_err(|error| format!("Tailscale: {error}"))
     }
@@ -262,7 +263,7 @@ pub async fn tailscale_task(
         };
         let result = match try_boxed(|| session(this, stack, card.as_ref())) {
             Some(session) => select(session, off).await,
-            None => Either::First(Err(NO_MEMORY.to_string())),
+            None => Either::First(Err(text::TS_NO_MEMORY.into())),
         };
         this.peers.borrow_mut().clear();
         if let Either::First(Err(error)) = result {
@@ -289,16 +290,16 @@ async fn session(
     stack: Stack<'static>,
     card: Option<&Rc<RefCell<SdCardStorage>>>,
 ) -> Result<(), String> {
-    let starting = |doing: &str| this.show(TailscaleState::Starting(doing.to_string()));
-    starting("Waiting for Wi-Fi...");
+    let starting = |doing: Text| this.show(TailscaleState::Starting(doing.into()));
+    starting(text::TS_WAITING_FOR_WIFI);
     stack.wait_config_up().await;
     if <WallClock as embedded_tls::TlsClock>::now().is_none() {
-        starting("Setting the clock...");
+        starting(text::TS_SETTING_CLOCK);
         set_clock(stack).await?;
     }
-    starting("Connecting...");
+    starting(text::TS_CONNECTING);
     if !has_room(ROOM_TO_RUN) {
-        return Err(NO_MEMORY.to_string());
+        return Err(text::TS_NO_MEMORY.into());
     }
     let mut udp_buffers = UdpBuffers::new();
     let network = udp_buffers.open(stack)?;
@@ -306,20 +307,20 @@ async fn session(
     let config = config();
     let mut node: Box<Node> = runtime::restore(&config, &network, &identity)
         .map_err(|error| match error {
-            DAMAGED => "the saved login is damaged, log in as a new device".to_string(),
+            DAMAGED => text::TS_LOGIN_DAMAGED.into(),
             error => error.to_string(),
         })?;
     let runtime = try_boxed(|| Runtime::new(config, &mut node, &network, &identity));
-    let runtime = runtime.ok_or(NO_MEMORY)?;
+    let runtime = runtime.ok_or(text::TS_NO_MEMORY.get())?;
     let runtime = runtime
         .as_ref()
         .get_ref()
         .as_ref()
         .map_err(alloc::string::ToString::to_string)?;
-    let mut buffers = try_boxed(LinkBuffers::new).ok_or(NO_MEMORY)?;
-    let run = try_boxed(|| runtime.run(this.tcp, &mut buffers)).ok_or(NO_MEMORY)?;
+    let mut buffers = try_boxed(LinkBuffers::new).ok_or(text::TS_NO_MEMORY.get())?;
+    let run = try_boxed(|| runtime.run(this.tcp, &mut buffers)).ok_or(text::TS_NO_MEMORY.get())?;
     match select(run, follow(this, stack, runtime, card.is_some())).await {
-        Either::First(result) => Err(result.err().unwrap_or("stopped").to_string()),
+        Either::First(result) => Err(result.err().unwrap_or(text::TS_STOPPED.get()).to_string()),
         Either::Second(result) => result,
     }
 }
@@ -336,7 +337,7 @@ async fn follow(
         let result = if has_room(ROOM_TO_SYNC) {
             select(sync(runtime), show_progress(this, runtime)).await
         } else {
-            Either::First(Err(NO_MEMORY))
+            Either::First(Err(text::TS_NO_MEMORY.get()))
         };
         let Either::First(result) = result;
         let own = runtime.status().address;
@@ -346,7 +347,7 @@ async fn follow(
             if own.is_none() || !refusal.is_empty() {
                 return Err(error.to_string());
             }
-            this.note(&format!("Cannot refresh: {error}"));
+            this.note(&text::ts_cannot_refresh(error));
         } else {
             let mut devices: Vec<_> = runtime.directory.take();
             devices.retain(|device| Some(device.address) != own);
@@ -361,7 +362,7 @@ async fn follow(
                         online: device.online,
                     })
                     .collect();
-                view.note = if has_card { "" } else { "No SD card: power off forgets this login" }.to_string();
+                view.note = if has_card { String::new() } else { text::TS_NO_CARD.into() };
             });
         }
         if let Some(own) = own {
@@ -404,16 +405,16 @@ async fn show_progress(this: &Tailscale, runtime: &Runtime<'_>) -> Infallible {
             Phase::Login if !url.is_empty() => this.show(TailscaleState::Login(url)),
             Phase::Approval => this.show(TailscaleState::Approval),
             _ if known => {}
-            Phase::Map => this.show(TailscaleState::Starting("Reading the devices...".to_string())),
+            Phase::Map => this.show(TailscaleState::Starting(text::TS_READING_DEVICES.into())),
             // It asks again every now and then whether the device is approved.
             _ if !matches!(this.view.borrow().state, TailscaleState::Login(_)) => {
-                this.show(TailscaleState::Starting("Connecting...".to_string()));
+                this.show(TailscaleState::Starting(text::TS_CONNECTING.into()));
             }
             _ => {}
         }
         let error = runtime.control_error.replace("");
         if !error.is_empty() {
-            this.note(&format!("Trying again: {error}"));
+            this.note(&text::ts_trying_again(error));
         }
         Timer::after_millis(100).await;
     }
@@ -421,7 +422,7 @@ async fn show_progress(this: &Tailscale, runtime: &Runtime<'_>) -> Infallible {
 
 async fn sync(runtime: &Runtime<'_>) -> Result<(), &'static str> {
     let mut buffers = ControlBuffers::new();
-    try_boxed(|| runtime.sync(&mut buffers)).ok_or(NO_MEMORY)?.await
+    try_boxed(|| runtime.sync(&mut buffers)).ok_or(text::TS_NO_MEMORY.get())?.await
 }
 
 fn config() -> Config<'static> {
@@ -458,7 +459,7 @@ impl UdpBuffers {
     fn open<'a>(&'a mut self, stack: Stack<'a>) -> Result<Net<'a>, &'static str> {
         let mut udp =
             UdpSocket::new(stack, &mut self.rx_meta, &mut self.rx, &mut self.tx_meta, &mut self.tx);
-        udp.bind(41641).map_err(|_| "its port is in use")?;
+        udp.bind(41641).map_err(|_| text::TS_PORT_IN_USE.get())?;
         Ok(EmbassyNetwork::new(stack, udp, || Rng))
     }
 }
@@ -565,8 +566,8 @@ async fn set_clock(stack: Stack<'static>) -> Result<(), &'static str> {
     let (mut rx_meta, mut tx_meta) = ([PacketMetadata::EMPTY; 1], [PacketMetadata::EMPTY; 1]);
     let (mut rx, mut tx) = ([0; 128], [0; 64]);
     let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);
-    socket.bind(0).map_err(|_| "no port for the clock")?;
-    let mut error = "no address for a time server (DNS)";
+    socket.bind(0).map_err(|_| text::TS_NO_CLOCK_PORT.get())?;
+    let mut error = text::TS_NO_TIME_ADDRESS.get();
     for host in [
         "time.cloudflare.com",
         "time.google.com",
@@ -581,7 +582,7 @@ async fn set_clock(stack: Stack<'static>) -> Result<(), &'static str> {
         let Some(address) = addresses.first() else {
             continue;
         };
-        error = "no time server answered";
+        error = text::TS_NO_TIME_ANSWER.get();
         let mut nonce = [0; 8];
         rand_core::RngCore::fill_bytes(&mut Rng, &mut nonce);
         if socket.send_to(&tailfeather::time::request(nonce), (*address, 123)).await.is_err() {
@@ -623,7 +624,7 @@ impl Files {
         if self.0.borrow_mut().save_file(FILE_NAMES[slot], bytes) {
             Ok(())
         } else {
-            Err("cannot write to the SD card")
+            Err(text::TS_CANNOT_WRITE.get())
         }
     }
 }
@@ -672,7 +673,7 @@ impl State for Identity {
     fn save(&self, bytes: &[u8]) -> Result<(), &'static str> {
         let Some(card) = &self.0 else { return Ok(()) };
         let state = PersistState::from_bytes(bytes).map_err(|_| "identity format")?;
-        TwoSlot::new(Files(card.clone())).save(&state).map_err(|_| "cannot save the identity")
+        TwoSlot::new(Files(card.clone())).save(&state).map_err(|_| text::TS_CANNOT_SAVE.get())
     }
 
     // Handshake timestamps come from the time servers, so they grow across restarts by themselves.

@@ -8,8 +8,10 @@ use alloc::vec::Vec;
 use core::net::Ipv4Addr;
 
 use crate::config::{PicoConfig, RexServerProfile, ServerKind, WifiAp, WifiNetwork};
+use crate::i18n::{self, Language, Text};
 use crate::key::Key;
 use crate::protocol::ServerConnState;
+use crate::text;
 use crate::ui::{Hint, Row, TextInput, Tone, View, row_after};
 
 /// A page's list of things to select.
@@ -38,8 +40,8 @@ impl Selection {
     }
 }
 
-const fn on_off(on: bool) -> &'static str {
-    if on { "On" } else { "Off" }
+const fn on_off(on: bool) -> Text {
+    if on { text::ON } else { text::OFF }
 }
 
 // ============================================================================
@@ -53,6 +55,8 @@ pub enum SettingsAction {
     Back,
     Theme,
     Font,
+    /// `cfg` has another language.
+    Language,
     /// `cfg` has new brightness or sound.
     Changed,
     Wifi,
@@ -67,31 +71,32 @@ pub struct SettingsPage {
     /// Whether `cfg` has changes that are not saved.
     pub unsaved: bool,
     /// Facts about the device.
-    pub about: Vec<(&'static str, String)>,
+    pub about: Vec<(Text, String)>,
     pub selection: Selection,
 }
 
 impl SettingsPage {
     const THEME: usize = 0;
     const FONT: usize = 1;
-    const SCREEN_LIGHT: usize = 2;
-    const KEY_LIGHT: usize = 3;
-    const SOUND: usize = 4;
-    const WIFI: usize = 5;
-    const SERVERS: usize = 6;
-    const TAILSCALE: usize = 7;
-    const HELP: usize = 8;
-    const UPDATE: usize = 9;
-    const TOTAL: usize = 10;
+    const LANGUAGE: usize = 2;
+    const SCREEN_LIGHT: usize = 3;
+    const KEY_LIGHT: usize = 4;
+    const SOUND: usize = 5;
+    const WIFI: usize = 6;
+    const SERVERS: usize = 7;
+    const TAILSCALE: usize = 8;
+    const HELP: usize = 9;
+    const UPDATE: usize = 10;
+    const TOTAL: usize = 11;
 
     #[must_use]
-    pub fn new(cfg: PicoConfig, about: Vec<(&'static str, String)>) -> Self {
+    pub fn new(cfg: PicoConfig, about: Vec<(Text, String)>) -> Self {
         Self { cfg, unsaved: false, about, selection: Selection::default() }
     }
 
     pub fn handle_key(&mut self, key: Key) -> SettingsAction {
         let action = self.action(key);
-        self.unsaved |= action == SettingsAction::Changed;
+        self.unsaved |= matches!(action, SettingsAction::Changed | SettingsAction::Language);
         action
     }
 
@@ -109,6 +114,12 @@ impl SettingsPage {
             (Key::Esc | Key::F(1), _) => SettingsAction::Back,
             (Key::Enter | Key::Left | Key::Right, Self::THEME) => SettingsAction::Theme,
             (Key::Enter | Key::Left | Key::Right, Self::FONT) => SettingsAction::Font,
+            (Key::Enter | Key::Left | Key::Right, Self::LANGUAGE) => {
+                let language = self.cfg.language.unwrap_or_default();
+                self.cfg.language =
+                    Some(if key == Key::Left { language.previous() } else { language.next() });
+                SettingsAction::Language
+            }
             (Key::Enter | Key::Left | Key::Right, Self::SCREEN_LIGHT) => {
                 self.cfg.screen_light = step(self.cfg.screen_light, 2);
                 SettingsAction::Changed
@@ -136,21 +147,22 @@ impl SettingsPage {
         let font = cfg.font;
         let more = |label, value: String| Row::new(label).fixed(value).badge("▸", Tone::Dim);
         let mut rows = alloc::vec![
-            Row::heading("Screen and sound"),
-            Row::new("Theme").value(cfg.theme.label()),
-            Row::new("Text size").value(format!("{} ({}×{})", font.label(), font.cols(), font.rows())),
-            Row::new("Screen light").value(format!("{}%", cfg.screen_light)),
-            Row::new("Key light").value(format!("{}%", cfg.key_light)),
-            Row::new("Sound").value(on_off(cfg.sound)),
+            Row::heading(text::SCREEN_AND_SOUND),
+            Row::new(text::THEME).value(cfg.theme.label()),
+            Row::new(text::TEXT_SIZE).value(format!("{} ({}×{})", font.label(), font.cols(), font.rows())),
+            Row::new(text::LANGUAGE).value(cfg.language.unwrap_or_default().label()),
+            Row::new(text::SCREEN_LIGHT).value(format!("{}%", cfg.screen_light)),
+            Row::new(text::KEY_LIGHT).value(format!("{}%", cfg.key_light)),
+            Row::new(text::SOUND).value(on_off(cfg.sound)),
             Row::default(),
-            Row::heading("Connections"),
-            more("Wi-Fi", cfg.wifi_ssid.clone()),
-            more("Servers", cfg.servers.len().to_string()),
-            more("Tailscale", String::from(on_off(cfg.tailscale))),
+            Row::heading(text::CONNECTIONS),
+            more(text::WIFI, cfg.wifi_ssid.clone()),
+            more(text::SERVERS, cfg.servers.len().to_string()),
+            more(text::TAILSCALE, on_off(cfg.tailscale).into()),
             Row::default(),
-            Row::heading("About"),
-            more("Keys", String::from("what they all do")),
-            more("Update", String::from("from a server, over Wi-Fi")),
+            Row::heading(text::ABOUT),
+            more(text::KEYS, text::WHAT_KEYS_DO.into()),
+            more(text::UPDATE, text::UPDATE_FROM.into()),
         ];
         for (name, value) in &self.about {
             rows.push(Row::new(*name).tone(Tone::Dim).fixed(value.as_str()));
@@ -163,23 +175,70 @@ impl SettingsPage {
         };
         let is_value = at <= Self::SOUND;
         View {
-            title: Cow::Borrowed("Settings"),
+            title: text::SETTINGS.into(),
             status: Cow::Borrowed(""),
             status_tone: Tone::Dim,
             rows,
             selected: Some(selected),
-            info: Cow::Borrowed(match at {
-                Self::THEME => "Also switches the panes and the Rex apps on your servers",
-                Self::FONT => "How much fits in a pane",
-                Self::SOUND => "For bells and notifications",
-                _ => "",
-            }),
+            info: match at {
+                Self::THEME => text::THEME_INFO.into(),
+                Self::FONT => text::TEXT_SIZE_INFO.into(),
+                Self::SOUND => text::SOUND_INFO.into(),
+                _ => Cow::Borrowed(""),
+            },
             info_tone: Tone::Dim,
             hints: if is_value {
-                &[("←→", "Change"), ("↑↓", "Move"), ("Esc", "Back")]
+                &[("←→", text::CHANGE), ("↑↓", text::MOVE), ("Esc", text::BACK)]
             } else {
-                &[("Enter", "Open"), ("↑↓", "Move"), ("Esc", "Back")]
+                &[("Enter", text::OPEN), ("↑↓", text::MOVE), ("Esc", text::BACK)]
             },
+        }
+    }
+}
+
+// ============================================================================
+// Language
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LanguageAction {
+    None,
+    /// Another one is selected, and the page is in that one.
+    Redraw,
+    Choose(Language),
+}
+
+/// Asks for the language on the first start, before anything else.
+#[derive(Default)]
+pub struct LanguagePage {
+    pub selection: Selection,
+}
+
+impl LanguagePage {
+    pub fn handle_key(&mut self, key: Key) -> LanguageAction {
+        let moved = self.selection.handle_key(key, Language::ALL.len());
+        let language = Language::ALL[self.selection.at];
+        match (key, moved) {
+            (_, Some(true)) => {
+                i18n::set_language(language);
+                LanguageAction::Redraw
+            }
+            (Key::Enter, _) => LanguageAction::Choose(language),
+            _ => LanguageAction::None,
+        }
+    }
+
+    #[must_use]
+    pub fn view(&self) -> View<'static> {
+        View {
+            title: text::LANGUAGE.into(),
+            status: Cow::Borrowed(""),
+            status_tone: Tone::Dim,
+            rows: Language::ALL.iter().map(|language| Row::new(language.label())).collect(),
+            selected: Some(self.selection.at),
+            info: text::LANGUAGE_INFO.into(),
+            info_tone: Tone::Dim,
+            hints: &[("Enter", text::CHOOSE), ("↑↓", text::MOVE)],
         }
     }
 }
@@ -284,10 +343,10 @@ impl WifiPage {
         // WPA has no shorter ones.
         if self.ssid.text().trim().is_empty() {
             self.selection.at = Self::SSID;
-            self.message = String::from("Choose a network, or type its name");
+            self.message = text::CHOOSE_A_NETWORK.into();
         } else if (1..8).contains(&self.pass.text().len()) {
             self.selection.at = Self::PASS;
-            self.message = String::from("Passwords have at least 8 characters");
+            self.message = text::PASSWORD_TOO_SHORT.into();
         } else {
             return WifiAction::Join;
         }
@@ -330,7 +389,7 @@ impl WifiPage {
         }
         match (key, self.selection.at) {
             (Key::Esc | Key::F(1), _) if self.mandatory => {
-                self.message = String::from("Nothing works without Wi-Fi yet: join a network");
+                self.message = text::NOTHING_WITHOUT_WIFI.into();
                 WifiAction::Redraw
             }
             (Key::Esc | Key::F(1), _) => WifiAction::Back,
@@ -357,11 +416,11 @@ impl WifiPage {
             ..Row::new(label)
         };
         let mut rows = alloc::vec![
-            field("Network", Some(&self.ssid), Self::SSID),
-            field("Password", Some(&self.pass), Self::PASS),
-            Row::new("Join").tone(Tone::Good),
+            field(text::NETWORK, Some(&self.ssid), Self::SSID),
+            field(text::PASSWORD, Some(&self.pass), Self::PASS),
+            Row::new(text::JOIN).tone(Tone::Good),
             Row::default(),
-            Row::heading("Networks nearby"),
+            Row::heading(text::NETWORKS_NEARBY),
         ];
         for network in self.found() {
             let (bars, tone) = match network.rssi {
@@ -371,31 +430,31 @@ impl WifiPage {
                 _ => ("▂      ", Tone::Warn),
             };
             let note = if joined == Some(network.ssid.as_str()) {
-                "connected"
+                text::NETWORK_CONNECTED.get()
             } else if self.known.iter().any(|k| k.ssid == network.ssid) {
-                "saved"
+                text::NETWORK_SAVED.get()
             } else {
                 ""
             };
             rows.push(Row::new(network.ssid.as_str()).detail(note).badge(bars, tone));
         }
-        let scan = if self.scanning { "Scanning…" } else { "Scan again" };
+        let scan = if self.scanning { text::SCANNING } else { text::SCAN_AGAIN };
         rows.push(Row::new(scan).tone(Tone::Dim));
         let selected = if at < Self::NETWORKS { at } else { at + 2 };
         let hints: &'static [Hint<'static>] = match at {
-            Self::SSID => &[("Enter", "Next"), ("Ctrl+U", "Clear"), ("↑↓", "Move"), ("Esc", "Back")],
-            Self::PASS => &[("Enter", "Join"), ("Ctrl+U", "Clear"), ("↑↓", "Move"), ("Esc", "Back")],
-            Self::JOIN => &[("Enter", "Join"), ("R", "Scan"), ("↑↓", "Move"), ("Esc", "Back")],
-            _ => &[("Enter", "Choose"), ("R", "Scan"), ("↑↓", "Move"), ("Esc", "Back")],
+            Self::SSID => &[("Enter", text::NEXT), ("Ctrl+U", text::CLEAR), ("↑↓", text::MOVE), ("Esc", text::BACK)],
+            Self::PASS => &[("Enter", text::JOIN), ("Ctrl+U", text::CLEAR), ("↑↓", text::MOVE), ("Esc", text::BACK)],
+            Self::JOIN => &[("Enter", text::JOIN), ("R", text::SCAN), ("↑↓", text::MOVE), ("Esc", text::BACK)],
+            _ => &[("Enter", text::CHOOSE), ("R", text::SCAN), ("↑↓", text::MOVE), ("Esc", text::BACK)],
         };
         View {
-            title: Cow::Borrowed("Wi-Fi"),
-            status: Cow::Borrowed(joined.unwrap_or("Not connected")),
+            title: text::WIFI.into(),
+            status: Cow::Borrowed(joined.unwrap_or(text::NOT_CONNECTED.get())),
             status_tone: if joined.is_some() { Tone::Good } else { Tone::Warn },
             rows,
             selected: Some(selected),
             info: if self.message.is_empty() && at == Self::PASS {
-                Cow::Borrowed("Leave it empty if the network has none")
+                text::NO_PASSWORD_INFO.into()
             } else {
                 Cow::Borrowed(&self.message)
             },
@@ -482,13 +541,13 @@ impl ServersPage {
                     .badge(badge, tone),
             );
         }
-        rows.push(Row::new("Add server").icon('＋', Tone::Good).tone(Tone::Good));
+        rows.push(Row::new(text::ADD_SERVER).icon('＋', Tone::Good).tone(Tone::Good));
         if self.deleting {
             let name = self.cfg.servers.get(at).map_or("", RexServerProfile::display_name);
-            info = (Cow::Owned(format!("Delete {name}? What runs there goes on")), Tone::Warn);
+            info = (Cow::Owned(text::ask_delete(name)), Tone::Warn);
         }
         View {
-            title: Cow::Borrowed("Servers"),
+            title: text::SERVERS.into(),
             status: Cow::Borrowed(""),
             status_tone: Tone::Dim,
             rows,
@@ -496,17 +555,17 @@ impl ServersPage {
             info: info.0,
             info_tone: info.1,
             hints: if self.deleting {
-                &[("Enter", "Delete"), ("Esc", "Keep")]
+                &[("Enter", text::DELETE), ("Esc", text::KEEP)]
             } else if at < count {
                 &[
-                    ("Enter", "Connect"),
-                    ("E", "Edit"),
-                    ("D", "Delete"),
-                    ("N", "New server"),
-                    ("Esc", "Back"),
+                    ("Enter", text::CONNECT),
+                    ("E", text::EDIT),
+                    ("D", text::DELETE),
+                    ("N", text::NEW_SERVER),
+                    ("Esc", text::BACK),
                 ]
             } else {
-                &[("Enter", "New server"), ("Esc", "Back")]
+                &[("Enter", text::NEW_SERVER), ("Esc", text::BACK)]
             },
         }
     }
@@ -514,12 +573,12 @@ impl ServersPage {
 
 /// Icon, state and color of a server.
 #[must_use]
-pub const fn server_look(state: &ServerConnState) -> (char, &'static str, Tone) {
+pub const fn server_look(state: &ServerConnState) -> (char, Text, Tone) {
     match state {
-        ServerConnState::Connected => ('◆', "Connected", Tone::Good),
-        ServerConnState::Connecting => ('◈', "Connecting…", Tone::Session),
-        ServerConnState::Disconnected => ('◇', "Offline", Tone::Dim),
-        ServerConnState::Error(_) => ('◇', "Failed", Tone::Warn),
+        ServerConnState::Connected => ('◆', text::CONNECTED, Tone::Good),
+        ServerConnState::Connecting => ('◈', text::CONNECTING, Tone::Session),
+        ServerConnState::Disconnected => ('◇', text::OFFLINE, Tone::Dim),
+        ServerConnState::Error(_) => ('◇', text::FAILED, Tone::Warn),
     }
 }
 
@@ -541,7 +600,7 @@ pub struct ServerForm {
     inputs: [TextInput; 4],
     kind: ServerKind,
     pub selection: Selection,
-    error: &'static str,
+    error: Option<Text>,
     /// What was typed is lost if this is confirmed.
     discarding: bool,
 }
@@ -553,7 +612,7 @@ impl ServerForm {
     const NAME: usize = 3;
     const KIND: usize = 4;
     const SAVE: usize = 5;
-    const LABELS: [&str; 4] = ["Address", "User", "Password", "Name"];
+    const LABELS: [Text; 4] = [text::ADDRESS, text::USER, text::PASSWORD, text::NAME];
 
     #[must_use]
     pub fn new(index: Option<usize>, profile: RexServerProfile) -> Self {
@@ -564,7 +623,7 @@ impl ServerForm {
             kind: profile.kind,
             original: profile,
             selection: Selection::default(),
-            error: "",
+            error: None,
             discarding: false,
         }
     }
@@ -597,17 +656,17 @@ impl ServerForm {
     }
 
     /// What is wrong with it, and where.
-    fn check(profile: &RexServerProfile) -> Result<(), (usize, &'static str)> {
+    fn check(profile: &RexServerProfile) -> Result<(), (usize, Text)> {
         let address = profile.ws_addr().unwrap_or(profile.host.trim());
         let (ip, port) = address.split_once(':').unwrap_or((address, "22"));
         if address.is_empty() {
-            Err((Self::HOST, "The address is missing"))
+            Err((Self::HOST, text::ADDRESS_MISSING))
         } else if ip.parse::<Ipv4Addr>().is_err() || port.parse::<u16>().is_err() {
-            Err((Self::HOST, "This has to be an IP address, such as 192.168.1.50"))
+            Err((Self::HOST, text::ADDRESS_NOT_IP))
         } else if profile.is_ws() && profile.kind == ServerKind::HerdrCore {
-            Err((Self::HOST, "herdr-core needs SSH, not ws://"))
+            Err((Self::HOST, text::HERDR_NEEDS_SSH))
         } else if !profile.is_ws() && profile.user.trim().is_empty() {
-            Err((Self::USER, "SSH needs a user"))
+            Err((Self::USER, text::SSH_NEEDS_USER))
         } else {
             Ok(())
         }
@@ -622,7 +681,7 @@ impl ServerForm {
         }
         let at = self.selection.at;
         if self.inputs.get_mut(at).is_some_and(|input| input.handle_key(key)) {
-            self.error = "";
+            self.error = None;
             return FormAction::Redraw;
         }
         if let Some(moved) = self.selection.handle_key(key, Self::SAVE + 1) {
@@ -640,7 +699,7 @@ impl ServerForm {
                     Ok(()) => FormAction::Save(profile),
                     Err((field, error)) => {
                         self.selection.at = field;
-                        self.error = error;
+                        self.error = Some(error);
                         FormAction::Redraw
                     }
                 }
@@ -664,32 +723,32 @@ impl ServerForm {
         for (idx, (label, input)) in Self::LABELS.iter().zip(&self.inputs).enumerate() {
             let placeholder = match idx {
                 Self::HOST => "192.168.1.50",
-                Self::NAME => "optional",
+                Self::NAME => text::OPTIONAL.get(),
                 _ => "",
             };
             let field = input.field(placeholder, at == idx, idx == Self::PASS);
             rows.push(Row { field: Some(field), ..Row::new(*label) });
         }
-        rows.push(Row::new("Runs").value(self.kind.label()));
+        rows.push(Row::new(text::RUNS).value(self.kind.label()));
         rows.push(Row::default());
-        rows.push(Row::new("Save and connect").tone(Tone::Good));
+        rows.push(Row::new(text::SAVE_AND_CONNECT).tone(Tone::Good));
         let help = match at {
-            Self::HOST => "IP or IP:port for SSH, ws://IP:port for Rex without it",
-            Self::USER => "Your name on the server, for SSH",
-            Self::PASS => "Leave it empty to use /PICOTERM/SSH.KEY on the card",
-            Self::NAME => "What to call it in the list",
-            Self::KIND => "Which program has the sessions",
+            Self::HOST => text::HOST_INFO.get(),
+            Self::USER => text::USER_INFO.get(),
+            Self::PASS => text::PASS_INFO.get(),
+            Self::NAME => text::NAME_INFO.get(),
+            Self::KIND => text::KIND_INFO.get(),
             _ => "",
         };
         let (info, info_tone) = if self.discarding {
-            ("Leave without saving?", Tone::Warn)
-        } else if self.error.is_empty() {
-            (help, Tone::Dim)
+            (text::LEAVE_WITHOUT_SAVING.get(), Tone::Warn)
+        } else if let Some(error) = self.error {
+            (error.get(), Tone::Warn)
         } else {
-            (self.error, Tone::Warn)
+            (help, Tone::Dim)
         };
         View {
-            title: Cow::Borrowed(if self.index.is_some() { "Edit server" } else { "New server" }),
+            title: if self.index.is_some() { text::EDIT_SERVER } else { text::NEW_SERVER }.into(),
             status: Cow::Borrowed(""),
             status_tone: Tone::Dim,
             rows,
@@ -697,10 +756,10 @@ impl ServerForm {
             info: Cow::Borrowed(info),
             info_tone,
             hints: match at {
-                _ if self.discarding => &[("Enter", "Leave"), ("Esc", "Go on editing")],
-                Self::KIND => &[("←→", "Change"), ("Enter", "Next"), ("↑↓", "Move"), ("Esc", "Back")],
-                Self::SAVE => &[("Enter", "Save"), ("↑↓", "Move"), ("Esc", "Back")],
-                _ => &[("Enter", "Next"), ("Ctrl+U", "Clear"), ("↑↓", "Move"), ("Esc", "Back")],
+                _ if self.discarding => &[("Enter", text::LEAVE), ("Esc", text::GO_ON_EDITING)],
+                Self::KIND => &[("←→", text::CHANGE), ("Enter", text::NEXT), ("↑↓", text::MOVE), ("Esc", text::BACK)],
+                Self::SAVE => &[("Enter", text::SAVE), ("↑↓", text::MOVE), ("Esc", text::BACK)],
+                _ => &[("Enter", text::NEXT), ("Ctrl+U", text::CLEAR), ("↑↓", text::MOVE), ("Esc", text::BACK)],
             },
         }
     }
@@ -794,28 +853,28 @@ impl UpdatePage {
         let (rows, info, hints): (_, _, &[Hint<'_>]) = if let Some((_, name)) = server {
             let file = self.file.field("pico-term.uf2", at == Self::FILE, false);
             let rows = alloc::vec![
-                Row::new("Server").value(name.as_str()),
-                Row { field: Some(file), ..Row::new("File") },
+                Row::new(text::UPDATE_SERVER).value(name.as_str()),
+                Row { field: Some(file), ..Row::new(text::FILE) },
                 Row::default(),
-                Row::new("Get it").tone(Tone::Good),
+                Row::new(text::GET_IT).tone(Tone::Good),
             ];
             let info = match at {
-                Self::SERVER => "One that is reached over SSH",
-                Self::FILE => "In your home folder there, or a whole path",
-                _ => "Asks again before it installs anything",
+                Self::SERVER => text::UPDATE_SERVER_INFO.get(),
+                Self::FILE => text::UPDATE_FILE_INFO.get(),
+                _ => text::UPDATE_START_INFO.get(),
             };
             let hints: &[Hint<'_>] = match at {
-                Self::SERVER => &[("←→", "Change"), ("Enter", "Next"), ("↑↓", "Move"), ("Esc", "Back")],
-                Self::FILE => &[("Enter", "Next"), ("Ctrl+U", "Clear"), ("↑↓", "Move"), ("Esc", "Back")],
-                _ => &[("Enter", "Get it"), ("↑↓", "Move"), ("Esc", "Back")],
+                Self::SERVER => &[("←→", text::CHANGE), ("Enter", text::NEXT), ("↑↓", text::MOVE), ("Esc", text::BACK)],
+                Self::FILE => &[("Enter", text::NEXT), ("Ctrl+U", text::CLEAR), ("↑↓", text::MOVE), ("Esc", text::BACK)],
+                _ => &[("Enter", text::GET_IT), ("↑↓", text::MOVE), ("Esc", text::BACK)],
             };
             (rows, info, hints)
         } else {
-            let row = Row::new("This needs a server that is reached over SSH").tone(Tone::Dim);
-            (alloc::vec![row], "", &[("Esc", "Back")])
+            let row = Row::new(text::UPDATE_NEEDS_SSH).tone(Tone::Dim);
+            (alloc::vec![row], "", &[("Esc", text::BACK)])
         };
         View {
-            title: Cow::Borrowed("Update"),
+            title: text::UPDATE.into(),
             status: Cow::Borrowed(""),
             status_tone: Tone::Dim,
             rows,
@@ -832,34 +891,34 @@ impl UpdatePage {
 // ============================================================================
 
 /// Headings have no key.
-const KEYS: &[(&str, &str)] = &[
-    ("", "List of panes"),
-    ("Enter", "Open the pane, connect, fold or unfold"),
-    ("F2-F10", "Open the pane with that key"),
-    ("F1", "Back to the last pane"),
-    ("← →", "Fold and unfold"),
-    ("PgUp PgDn", "Page up and down (Shift+↑ Shift+↓)"),
-    ("/", "Find a pane by name, tab, session or server"),
-    ("N", "Another one of what is selected"),
-    ("X", "Close the pane or the session"),
-    ("R", "Read the list again"),
-    ("", "Settings"),
-    ("S", "All settings, and the servers"),
-    ("W", "Wi-Fi"),
-    ("T", "Dark or light theme"),
-    ("F", "Text size"),
-    ("", "In a pane"),
-    ("F1", "List of panes"),
-    ("F2-F10", "Switch to that pane"),
-    ("Shift+Esc", "To the pane with news, or the one before"),
-    ("Shift+↑", "Scroll back; Esc returns"),
-    ("Ctrl+Space", "Chinese input"),
-    ("", "For the program in it"),
-    ("Alt+F1-F10", "F1 to F10"),
-    ("Ctrl+Tab", "Shift+Tab"),
-    ("Shift+Enter", "New line, where Enter sends"),
-    ("Ctrl Alt ←→", "Move by words"),
-    ("Alt+Bksp", "Delete a word"),
+const KEYS: &[(&str, Text)] = &[
+    ("", text::KEYS_LIST),
+    ("Enter", text::KEYS_OPEN),
+    ("F2-F10", text::KEYS_HOTKEY),
+    ("F1", text::KEYS_LAST),
+    ("← →", text::KEYS_FOLD),
+    ("PgUp PgDn", text::KEYS_PAGE),
+    ("/", text::KEYS_FIND),
+    ("N", text::KEYS_NEW),
+    ("X", text::KEYS_CLOSE),
+    ("R", text::KEYS_READ_AGAIN),
+    ("", text::SETTINGS),
+    ("S", text::KEYS_SETTINGS),
+    ("W", text::WIFI),
+    ("T", text::KEYS_THEME),
+    ("F", text::TEXT_SIZE),
+    ("", text::KEYS_IN_PANE),
+    ("F1", text::KEYS_LIST),
+    ("F2-F10", text::KEYS_SWITCH),
+    ("Shift+Esc", text::KEYS_NEWS),
+    ("Shift+↑", text::KEYS_SCROLL),
+    ("Ctrl+Space", text::KEYS_IME),
+    ("", text::KEYS_FOR_PROGRAM),
+    ("Alt+F1-F10", text::KEYS_F1_F10),
+    ("Ctrl+Tab", Text::name("Shift+Tab")),
+    ("Shift+Enter", text::KEYS_NEW_LINE),
+    ("Ctrl Alt ←→", text::KEYS_WORDS),
+    ("Alt+Bksp", text::KEYS_DELETE_WORD),
 ];
 
 pub struct HelpPage {
@@ -884,7 +943,7 @@ impl HelpPage {
 
     #[must_use]
     pub fn view(&self) -> View<'static> {
-        let row = |&(key, does): &(&'static str, &'static str)| {
+        let row = |&(key, does): &(&'static str, Text)| {
             if key.is_empty() {
                 Row::heading(does)
             } else {
@@ -892,14 +951,14 @@ impl HelpPage {
             }
         };
         View {
-            title: Cow::Borrowed("Keys"),
+            title: text::KEYS.into(),
             status: Cow::Borrowed(""),
             status_tone: Tone::Dim,
             rows: KEYS.iter().map(row).collect(),
             selected: None,
             info: Cow::Borrowed(""),
             info_tone: Tone::Dim,
-            hints: &[("Esc", "Back"), ("↑↓", "Scroll")],
+            hints: &[("Esc", text::BACK), ("↑↓", text::SCROLL)],
         }
     }
 }
@@ -911,6 +970,7 @@ pub mod tests {
     use pico_term_vt::{Test, test_list};
 
     pub const TESTS: &[Test] = &test_list![
+        language_page_speaks_what_is_selected,
         wifi_page_joins_what_is_chosen,
         server_form_checks_what_was_typed,
         servers_are_deleted_only_when_confirmed,
@@ -920,6 +980,19 @@ pub mod tests {
 
     fn type_text(text: &str, mut press: impl FnMut(Key)) {
         text.chars().for_each(|c| press(Key::Char(c)));
+    }
+
+    fn language_page_speaks_what_is_selected() {
+        let mut page = LanguagePage::default();
+        assert_eq!(page.handle_key(Key::Esc), LanguageAction::None);
+        for language in [Language::ZhHans, Language::ZhHant, Language::Ja] {
+            assert_eq!(page.handle_key(Key::Down), LanguageAction::Redraw);
+            assert_eq!(i18n::language(), language);
+        }
+        let view = page.view();
+        assert_eq!((view.rows[3].label.as_ref(), view.hints[0].1.get()), ("日本語", "選択"));
+        assert_eq!(page.handle_key(Key::Enter), LanguageAction::Choose(Language::Ja));
+        i18n::set_language(Language::En);
     }
 
     fn wifi_page_joins_what_is_chosen() {
@@ -1052,7 +1125,7 @@ pub mod tests {
         page.handle_key(Key::Right);
         assert_eq!(page.cfg.key_light, PicoConfig::default().key_light + 10);
         // Each thing to select has its row.
-        for (at, label) in [(0, "Theme"), (4, "Sound"), (5, "Wi-Fi"), (7, "Tailscale"), (8, "Keys"), (9, "Update")] {
+        for (at, label) in [(0, "Theme"), (2, "Language"), (5, "Sound"), (6, "Wi-Fi"), (8, "Tailscale"), (9, "Keys"), (10, "Update")] {
             page.selection.at = at;
             let view = page.view();
             assert_eq!(view.rows[view.selected.unwrap()].label, label);

@@ -194,6 +194,11 @@ pub fn ui_glyph(ch: char, size: FontSize) -> CharGlyph {
     }
 }
 
+#[cfg(feature = "selftest")]
+pub(crate) fn has_glyph(ch: char, size: FontSize) -> bool {
+    font_glyph(ch, size).is_some()
+}
+
 /// Whether the font has the character in two cells only, while it takes one in a terminal.
 fn is_too_wide(ch: char, size: FontSize) -> bool {
     char_width(ch) == 1 && font_glyph(ch, size).is_some_and(|(_, is_full_width)| is_full_width)

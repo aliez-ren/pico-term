@@ -1300,6 +1300,7 @@ impl StripRenderer {
         self.fill_strip(p.bar_bg);
         let mut x = cell_w;
         for (key, does) in hints {
+            let does = does.get();
             let width = self.font.text_w(key) + cell_w + self.font.text_w(does);
             if x + width > SCREEN_W - cell_w {
                 continue;

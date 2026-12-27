@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 
 use crate::agent::Agent;
 use crate::font::FontSize;
+use crate::i18n::Text;
 
 /// What a text is, which decides its color.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -103,7 +104,7 @@ impl<'a> Row<'a> {
 }
 
 /// A key and what it does.
-pub type Hint<'a> = (&'a str, &'a str);
+pub type Hint<'a> = (&'a str, Text);
 
 pub struct View<'a> {
     pub title: Cow<'a, str>,

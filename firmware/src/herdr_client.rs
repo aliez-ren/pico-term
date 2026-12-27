@@ -16,6 +16,8 @@ use pico_term_core::herdr::{
     ResponseHead, encode_frame, encode_request, hello_accepted, parse_event,
 };
 use pico_term_core::protocol::{RexNotification, ServerConnState};
+use pico_term_core::i18n::Text;
+use pico_term_core::text;
 
 use crate::server_pool::{
     HistoryItem, LIVE_CREDIT_STEP, RpcReply, ServerPool, ServerSlot, WorkerCmd, flush_pending_data,
@@ -39,8 +41,8 @@ const REFRESH_PAUSE: Duration = Duration::from_secs(2);
 
 type Res<T> = Result<T, SshFailReason>;
 
-fn fail<T>(reason: &str) -> Res<T> {
-    Err(SshFailReason::Detail(String::from(reason)))
+fn fail<T>(reason: Text) -> Res<T> {
+    Err(SshFailReason::Detail(reason.into()))
 }
 
 /// What to do with the response to a call.
@@ -100,11 +102,11 @@ pub async fn serve_herdr_slot<C: Read + Write>(
 ) -> Res<Option<WorkerCmd>> {
     let mut buf = Vec::new();
     if buf.try_reserve_exact(READ_BUF).is_err() {
-        return fail("hc: out of memory");
+        return fail(text::HC_NO_MEMORY);
     }
     buf.resize(READ_BUF, 0);
     let Ok(rest) = with_timeout(CALL_TIMEOUT, say_hello(&mut io, &mut buf)).await else {
-        return fail("hc: no answer");
+        return fail(text::HC_NO_ANSWER);
     };
     let rest = rest?;
 
@@ -170,7 +172,7 @@ pub async fn serve_herdr_slot<C: Read + Write>(
             Either4::First(WorkerCmd::Disconnect) => return Ok(None),
             Either4::First(cmd) => conn.command(cmd).await?,
             Either4::Second(Ok(n)) if n > 0 => conn.receive(&mut decoder, &buf[..n]).await?,
-            Either4::Second(_) => return fail("hc: connection dropped"),
+            Either4::Second(_) => return fail(text::HC_DROPPED),
             Either4::Third(_) => {}
             Either4::Fourth(()) => conn.on_time()?,
         }
@@ -181,20 +183,20 @@ pub async fn serve_herdr_slot<C: Read + Write>(
 async fn say_hello<C: Read + Write>(io: &mut C, buf: &mut [u8]) -> Res<Vec<u8>> {
     let mut received = Vec::new();
     if io.write_all(HELLO.as_bytes()).await.is_err() || io.flush().await.is_err() {
-        return fail("hc: connection dropped");
+        return fail(text::HC_DROPPED);
     }
     loop {
         while let Some(end) = received.iter().position(|&byte| byte == b'\n') {
             let rest = received.split_off(end + 1);
             match hello_accepted(&received) {
                 Some(true) => return Ok(rest),
-                Some(false) => return fail("hc: unsupported version"),
+                Some(false) => return fail(text::HC_VERSION),
                 None => received = rest,
             }
         }
         match io.read(buf).await {
             Ok(n) if n > 0 && received.len() <= MAX_MESSAGE => received.extend_from_slice(&buf[..n]),
-            _ => return fail("hc connect failed (is hc there?)"),
+            _ => return fail(text::HC_FAILED),
         }
     }
 }
@@ -207,7 +209,7 @@ impl<C: Read + Write> Connection<'_, C> {
         };
         match with_timeout(WRITE_TIMEOUT, write).await {
             Ok(Ok(())) => Ok(()),
-            _ => fail("hc: connection dropped"),
+            _ => fail(text::HC_DROPPED),
         }
     }
 
@@ -335,7 +337,7 @@ impl<C: Read + Write> Connection<'_, C> {
 
     fn fail_call(&mut self) -> Res<()> {
         match self.call.take() {
-            Some((.., Call::Subscribe)) => return fail("hc: no events"),
+            Some((.., Call::Subscribe)) => return fail(text::HC_NO_EVENTS),
             Some((.., Call::OpenData { .. })) => self.slot.open_data_resp.signal(Err(())),
             Some((.., Call::Rpc | Call::OpenHistory { .. })) => self.slot.rpc_resp.signal(Err(())),
             None => {}
@@ -391,7 +393,7 @@ impl<C: Read + Write> Connection<'_, C> {
         } else if let Some(history) = self.history.take_if(|h| h.channel == channel) {
             self.pending_history.push_back(HistoryItem::End(history.generation, false));
         } else if self.events.channel == Some(channel) {
-            return fail("hc: no events");
+            return fail(text::HC_NO_EVENTS);
         }
         Ok(())
     }

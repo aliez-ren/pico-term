@@ -17,11 +17,12 @@ use serde_json::Value;
 use crate::backend;
 use crate::config::{PicoConfig, RexServerProfile, ThemeMode, WifiAp};
 use crate::font::FontSize;
+use crate::i18n::{self, Language, Text};
 use crate::ime::{DictSource, ImeAction, PinyinIme};
 use crate::key::Key;
 use crate::pages::{
-    FormAction, HelpPage, ServerForm, ServersAction, ServersPage, SettingsAction, SettingsPage,
-    UpdateAction, UpdatePage, WifiAction, WifiPage, server_look,
+    FormAction, HelpPage, LanguageAction, LanguagePage, ServerForm, ServersAction, ServersPage,
+    SettingsAction, SettingsPage, UpdateAction, UpdatePage, WifiAction, WifiPage, server_look,
 };
 use crate::prediction::Prediction;
 use crate::protocol::{
@@ -33,6 +34,7 @@ use crate::renderer::{DisplaySink, StripRenderer};
 use crate::scrollback::PsramScrollback;
 use crate::snapshot_stream::{SnapshotAssembler, SnapshotError, SnapshotEvent};
 use crate::tailscale::{TailscaleAction, TailscalePage, TailscaleRequest, TailscaleView};
+use crate::text;
 use crate::ui::{Bar, Hint, Row, Tone, View, view_rows};
 
 /// Result of a non-blocking (or short-timeout) poll on `/api/data`.
@@ -176,7 +178,7 @@ pub trait PlatformHal {
     /// Requests connecting an additional (or disconnected) saved server `config_idx` into the
     /// multi-server pool without tearing down already-connected servers.
     async fn connect_server(&mut self, _config_idx: usize) -> Result<(), String> {
-        Err(String::from("Connect not supported"))
+        Err(text::NOT_CONNECTED.into())
     }
 
     /// Persists updated `UserDb` binary bytes to TF card / host storage.
@@ -198,7 +200,7 @@ pub trait PlatformHal {
     }
 
     /// Facts about the device for the settings page.
-    fn about(&self) -> Vec<(&'static str, String)> {
+    fn about(&self) -> Vec<(Text, String)> {
         Vec::new()
     }
 
@@ -294,6 +296,7 @@ const MAX_NOTICES: usize = 8;
 const LOW_BATTERY: u8 = 10;
 
 enum Page {
+    Language(LanguagePage),
     Settings(SettingsPage),
     Wifi(WifiPage),
     Servers(ServersPage),
@@ -307,6 +310,7 @@ impl Page {
     /// The first visible row.
     fn top(&mut self) -> &mut usize {
         match self {
+            Self::Language(page) => &mut page.selection.top,
             Self::Settings(page) => &mut page.selection.top,
             Self::Wifi(page) => &mut page.selection.top,
             Self::Servers(page) => &mut page.selection.top,
@@ -386,7 +390,7 @@ impl<'a> Picker<'a> {
                 let (icon, _, tone) = server_look(state);
                 let is_connected = *state == ServerConnState::Connected;
                 let is_known = self.known.contains(&row.server_id);
-                let badge = if is_connected && !is_known { "Loading…" } else { &row.badge };
+                let badge = if is_connected && !is_known { text::LOADING.get() } else { &row.badge };
                 out.icon(icon, tone)
                     .tone(if is_connected { Tone::Title } else { Tone::Dim })
                     .badge(badge, if is_connected { Tone::Dim } else { tone })
@@ -415,12 +419,12 @@ impl<'a> Picker<'a> {
     }
 
     fn hints(&self) -> Vec<Hint<'static>> {
-        const MORE: [Hint<'_>; 3] = [("/", "Find"), ("S", "Settings"), ("?", "Keys")];
+        const MORE: [Hint<'_>; 3] = [("/", text::FIND), ("S", text::SETTINGS), ("?", text::KEYS)];
         if self.closing.is_some() {
-            return alloc::vec![("Enter", "Close it"), ("Esc", "Keep")];
+            return alloc::vec![("Enter", text::CLOSE_IT), ("Esc", text::KEEP)];
         }
         if self.tree.filter.is_some() {
-            return alloc::vec![("Enter", "Open"), ("↑↓", "Move"), ("Esc", "Show all")];
+            return alloc::vec![("Enter", text::OPEN), ("↑↓", text::MOVE), ("Esc", text::SHOW_ALL)];
         }
         let Some(row) = self.tree.selected_row() else {
             return MORE.to_vec();
@@ -430,13 +434,13 @@ impl<'a> Picker<'a> {
         let can_close =
             matches!(row.kind, PickerRowKind::Pane(_)) || row.session_id.as_ref().is_some_and(is_session);
         let enter = match &row.kind {
-            PickerRowKind::Pane(_) => Some("Open"),
+            PickerRowKind::Pane(_) => Some(text::OPEN),
             // The server connects to its machines by itself.
             PickerRowKind::Server {
                 state: ServerConnState::Disconnected | ServerConnState::Error(_),
                 config_idx: Some(_),
-            } => Some("Connect"),
-            _ if row.has_children => Some(if row.collapsed { "Unfold" } else { "Fold" }),
+            } => Some(text::CONNECT),
+            _ if row.has_children => Some(if row.collapsed { text::UNFOLD } else { text::FOLD }),
             PickerRowKind::Add(new) => Some(new.label()),
             _ => None,
         };
@@ -445,7 +449,7 @@ impl<'a> Picker<'a> {
         if !matches!(row.kind, PickerRowKind::Add(_)) {
             hints.push(("N", self.tree.new_beside().label()));
         }
-        hints.extend(can_close.then_some(("X", "Close")));
+        hints.extend(can_close.then_some(("X", text::CLOSE)));
         hints.extend(MORE);
         hints
     }
@@ -453,15 +457,13 @@ impl<'a> Picker<'a> {
     fn info(&self) -> (Cow<'a, str>, Tone) {
         if let Some(closing) = self.closing {
             let text = match closing {
-                Closing::Pane(pane) => format!("Close {}? What runs in it ends", pane.title),
-                Closing::Session { label, .. } => {
-                    format!("Close session {label}? All that runs in it ends")
-                }
+                Closing::Pane(pane) => text::ask_close_pane(&pane.title),
+                Closing::Session { label, .. } => text::ask_close_session(label),
             };
             return (Cow::Owned(text), Tone::Warn);
         }
         if let Some(query) = &self.tree.filter {
-            return (Cow::Owned(format!("Find: {query}_")), Tone::Text);
+            return (Cow::Owned(text::find(query)), Tone::Text);
         }
         if let Some((text, tone, _)) = self.toast {
             return (Cow::Borrowed(text), *tone);
@@ -482,7 +484,7 @@ impl<'a> Picker<'a> {
         let mut rows: Vec<Row<'a>> = tree.rows.iter().map(|row| self.row(row)).collect();
         let selected = (!rows.is_empty()).then_some(tree.selected);
         if rows.is_empty() {
-            rows.push(Row::new("No pane has that in its name").tone(Tone::Dim));
+            rows.push(Row::new(text::NO_PANE_FOUND).tone(Tone::Dim));
         }
         let (info, info_tone) = self.info();
         View {
@@ -621,13 +623,17 @@ impl<D: DictSource> PicoTermApp<D> {
         }
     }
 
-    fn apply_config(&mut self, cfg: &PicoConfig) {
+    pub fn apply_config(&mut self, cfg: &PicoConfig) {
+        i18n::set_language(cfg.language.unwrap_or_default());
+        // Some rows say what can be added.
+        self.tree.rebuild_rows(None);
         self.set_theme(cfg.theme);
         self.set_font(cfg.font);
         self.sound = cfg.sound;
     }
 
-    /// Initializes the app on the Wi-Fi page, which it leaves only to join a network.
+    /// Initializes the app on the Wi-Fi page, which it leaves only to join a network. On the first
+    /// start, the page for the language comes before it.
     pub fn init_wifi_config<H: PlatformHal>(
         &mut self,
         hal: &mut H,
@@ -639,11 +645,16 @@ impl<D: DictSource> PicoTermApp<D> {
         self.ime_bar_dirty = false;
         let cfg = hal.load_config();
         self.apply_config(&cfg);
-        let mut page = WifiPage::new(cfg, message, true);
-        if wrong_password {
-            page.correct_password();
-        }
-        self.mode = AppMode::Pages(alloc::vec![Page::Wifi(page)]);
+        let page = if cfg.language.is_none() && !cfg.has_wifi() {
+            Page::Language(LanguagePage::default())
+        } else {
+            let mut page = WifiPage::new(cfg, message, true);
+            if wrong_password {
+                page.correct_password();
+            }
+            Page::Wifi(page)
+        };
+        self.mode = AppMode::Pages(alloc::vec![page]);
         self.need_full_redraw = true;
     }
 
@@ -775,6 +786,14 @@ impl<D: DictSource> PicoTermApp<D> {
         }
     }
 
+    /// Has the sessions of all servers read again.
+    fn read_all_again(&mut self) {
+        let connected = |s: &&ServerNode| s.state == ServerConnState::Connected;
+        let servers = self.tree.servers.iter().filter(connected);
+        self.stale_servers = servers.map(|s| s.server_id.clone()).collect();
+        self.next_refresh_us = 0;
+    }
+
     async fn read_server<H: PlatformHal>(&mut self, hal: &mut H, server_id: &str) -> bool {
         self.stale_servers.retain(|id| id != server_id);
         let Ok((sessions, machines)) = backend::fetch_sessions(hal, server_id).await else {
@@ -816,7 +835,7 @@ impl<D: DictSource> PicoTermApp<D> {
         let (server_id, title) = (pane.server_id.clone(), pane.title.clone());
         if self.open_pane(hal, pane).await.is_err() {
             self.mode = AppMode::Picker;
-            self.say(hal, format!("Could not open {title}"), Tone::Warn);
+            self.say(hal, text::could_not_open(&title), Tone::Warn);
             self.mark_stale(&server_id);
             self.next_refresh_us = 0;
         }
@@ -889,7 +908,7 @@ impl<D: DictSource> PicoTermApp<D> {
     /// Opens the pane of `F2` to `F10`, as the list had them when it was last on the screen.
     async fn open_hotkey<H: PlatformHal>(&mut self, hal: &mut H, f_num: u8) {
         let Some(pane) = self.tree.pane_for_hotkey(f_num) else {
-            self.say(hal, format!("There is no pane for F{f_num}"), Tone::Dim);
+            self.say(hal, text::no_pane_for(f_num), Tone::Dim);
             return;
         };
         if let AppMode::Terminal { pane: current, scrollback, .. } = &mut self.mode
@@ -926,7 +945,7 @@ impl<D: DictSource> PicoTermApp<D> {
         };
         match pane {
             Some(pane) => self.enter_pane(hal, pane).await,
-            None => self.say(hal, "There is no other pane to go back to", Tone::Dim),
+            None => self.say(hal, text::NO_OTHER_PANE, Tone::Dim),
         }
     }
 
@@ -944,12 +963,12 @@ impl<D: DictSource> PicoTermApp<D> {
         let near = self.tree.selected_row().filter(has_folder).and_then(|_| self.tree.selected_pane());
         let near = near.map(|pane| pane.block_id.clone());
         let what = new.name();
-        self.say_now(hal, format!("Starting a new {what}…"));
+        self.say_now(hal, text::starting(what));
         let font = self.renderer.font();
         let made = backend::create_shell_pane(hal, &new, near.as_deref(), self.theme, font).await;
         self.mark_stale(server_id);
         let Ok(pane) = made else {
-            self.say(hal, format!("Could not start a new {what}"), Tone::Warn);
+            self.say(hal, text::could_not_start(what), Tone::Warn);
             return;
         };
         self.tree.insert_pane(&pane);
@@ -961,7 +980,7 @@ impl<D: DictSource> PicoTermApp<D> {
             Closing::Pane(pane) => (&pane.server_id, &pane.title),
             Closing::Session { server_id, label, .. } => (server_id, label),
         };
-        self.say_now(hal, format!("Closing {name}…"));
+        self.say_now(hal, text::closing(name));
         let closed = match closing {
             Closing::Pane(pane) => backend::close_pane(hal, pane).await,
             Closing::Session { session_id, .. } => {
@@ -973,9 +992,9 @@ impl<D: DictSource> PicoTermApp<D> {
                 Closing::Pane(pane) => self.tree.remove_pane(server_id, &pane.block_id),
                 Closing::Session { session_id, .. } => self.tree.remove_session(server_id, session_id),
             }
-            self.say(hal, format!("Closed {name}"), Tone::Dim);
+            self.say(hal, text::closed(name), Tone::Dim);
         } else {
-            self.say(hal, format!("Could not close {name}"), Tone::Warn);
+            self.say(hal, text::could_not_close(name), Tone::Warn);
         }
         self.mark_stale(server_id);
     }
@@ -1040,8 +1059,8 @@ impl<D: DictSource> PicoTermApp<D> {
         if let Page::Tailscale(page) = page
             && let Some((qr, url)) = page.login()
         {
-            let header = ("Tailscale", "Scan this to approve the device");
-            let hints: &[Hint<'_>] = &[("X", "Turn off"), ("Esc", "Back, which goes on")];
+            let header = (text::TAILSCALE.get(), text::TS_SCAN_THIS.get());
+            let hints: &[Hint<'_>] = &[("X", text::TURN_OFF), ("Esc", text::BACK_WHILE_IT_GOES_ON)];
             self.renderer.draw_qr(hal.display_mut(), header, (qr, url), hints);
             return;
         }
@@ -1049,6 +1068,7 @@ impl<D: DictSource> PicoTermApp<D> {
         let servers = &self.tree.servers;
         let state = |idx| servers.iter().find(|s| s.config_idx == Some(idx)).map(|s| s.state.clone());
         let mut view = match &*page {
+            Page::Language(page) => page.view(),
             Page::Settings(page) => page.view(),
             Page::Wifi(page) => page.view(joined.as_deref()),
             Page::Servers(page) => page.view(state),
@@ -1099,7 +1119,7 @@ impl<D: DictSource> PicoTermApp<D> {
 
     fn draw_opening_bar<H: PlatformHal>(&mut self, hal: &mut H, pane: &PaneEntry) {
         let chip = self.pane_chip(pane);
-        let text = format!("Opening {}…", pane.title);
+        let text = text::opening(&pane.title);
         let bar = Bar { chip: &chip, chip_tone: Tone::Session, text: &text, right: &[] };
         self.renderer.draw_bar(hal.display_mut(), &bar);
     }
@@ -1135,7 +1155,7 @@ impl<D: DictSource> PicoTermApp<D> {
                 chip: &chip,
                 chip_tone: Tone::Warn,
                 text: &news,
-                right: &[("Shift+Esc Go", Tone::Dim), input],
+                right: &[(text::BAR_GO.get(), Tone::Dim), input],
             };
             self.renderer.draw_bar(hal.display_mut(), &bar);
             return;
@@ -1144,7 +1164,7 @@ impl<D: DictSource> PicoTermApp<D> {
             chip: &own_chip,
             chip_tone: Tone::Session,
             text: self.toast.as_ref().map_or(&pane.title, |toast| &toast.0),
-            right: &[("F1 List", Tone::Dim), battery, input, (&chip, Tone::Warn), (&loading, Tone::Dim)],
+            right: &[(text::BAR_LIST.get(), Tone::Dim), battery, input, (&chip, Tone::Warn), (&loading, Tone::Dim)],
         };
         self.renderer.draw_bar(hal.display_mut(), &bar);
     }
@@ -1159,7 +1179,7 @@ impl<D: DictSource> PicoTermApp<D> {
         let mut cfg = hal.load_config();
         cfg.font = next;
         let _ = hal.save_config(&cfg);
-        let text = format!("Text size: {} ({}×{})", next.label(), next.cols(), next.rows());
+        let text = text::text_size(next.label(), next.cols(), next.rows());
         self.say(hal, text, Tone::Dim);
     }
 
@@ -1178,10 +1198,10 @@ impl<D: DictSource> PicoTermApp<D> {
 
         let panes = self.tree.ordered_panes.clone();
         if panes.is_empty() {
-            self.say(hal, format!("Theme: {}", next.label()), Tone::Dim);
+            self.say(hal, text::theme(next.label()), Tone::Dim);
             return;
         }
-        self.say_now(hal, format!("Theme: {}, telling the servers…", next.label()));
+        self.say_now(hal, text::theme_syncing(next.label()));
         let mut apps = 0;
         for server_id in self.bootstrapped_servers.clone() {
             apps += backend::switch_app_themes(hal, &server_id, next).await;
@@ -1192,11 +1212,19 @@ impl<D: DictSource> PicoTermApp<D> {
             synced += usize::from(backend::set_pane_theme(hal, server, session, block, next).await);
         }
         let text = match (synced, apps) {
-            (0, 0) => format!("Theme: {}", next.label()),
-            (_, 0) => format!("Theme: {}, also in {synced} panes", next.label()),
-            _ => format!("Theme: {}, also in {synced} panes and {apps} apps", next.label()),
+            (0, 0) => text::theme(next.label()),
+            (_, 0) => text::theme_panes(next.label(), synced),
+            _ => text::theme_panes_apps(next.label(), synced, apps),
         };
         self.say(hal, text, Tone::Dim);
+    }
+
+    fn change_language(&mut self, language: Language) {
+        i18n::set_language(language);
+        self.tree.rebuild_rows(None);
+        // The numbers of tabs are part of what was read.
+        self.read_all_again();
+        self.need_full_redraw = true;
     }
 
     // ------------------------------------------------------------------------
@@ -1223,7 +1251,7 @@ impl<D: DictSource> PicoTermApp<D> {
             self.need_full_redraw |= matches!(self.mode, AppMode::Picker);
             self.ime_bar_dirty = true;
             if let Some(battery) = battery.filter(|&b| b <= LOW_BATTERY && was_fine) {
-                self.say(hal, format!("The battery is low: {battery}%"), Tone::Warn);
+                self.say(hal, text::battery_low(battery), Tone::Warn);
                 if self.sound {
                     hal.beep();
                 }
@@ -1302,7 +1330,7 @@ impl<D: DictSource> PicoTermApp<D> {
             Key::F(1) => {
                 match self.last_pane.as_ref().and_then(|id| self.pane_by_id(id)) {
                     Some(pane) => self.enter_pane(hal, pane).await,
-                    None => self.say(hal, "No pane was open yet", Tone::Dim),
+                    None => self.say(hal, text::NO_PANE_YET, Tone::Dim),
                 }
                 false
             }
@@ -1354,11 +1382,8 @@ impl<D: DictSource> PicoTermApp<D> {
             'n' => self.make(hal, self.tree.new_beside()).await,
             'x' => self.ask_to_close(hal),
             'r' => {
-                let connected = |s: &&ServerNode| s.state == ServerConnState::Connected;
-                let servers = self.tree.servers.iter().filter(connected);
-                self.stale_servers = servers.map(|s| s.server_id.clone()).collect();
-                self.next_refresh_us = 0;
-                self.say(hal, "Reading the list again…", Tone::Dim);
+                self.read_all_again();
+                self.say(hal, text::READING_AGAIN, Tone::Dim);
             }
             's' => {
                 let page = SettingsPage::new(hal.load_config(), hal.about());
@@ -1379,7 +1404,7 @@ impl<D: DictSource> PicoTermApp<D> {
             Some((_, PickerRowKind::Pane(pane), _)) => Closing::Pane(pane.clone()),
             Some((row, PickerRowKind::Session, Some(session_id))) => {
                 if !backend::is_session(&row.server_id, session_id) {
-                    self.say(hal, "These are in no session: close them one by one", Tone::Dim);
+                    self.say(hal, text::CLOSE_ONE_BY_ONE, Tone::Dim);
                     return;
                 }
                 Closing::Session {
@@ -1389,7 +1414,7 @@ impl<D: DictSource> PicoTermApp<D> {
                 }
             }
             _ => {
-                self.say(hal, "Select a pane or a session to close", Tone::Dim);
+                self.say(hal, text::SELECT_TO_CLOSE, Tone::Dim);
                 return;
             }
         };
@@ -1407,7 +1432,7 @@ impl<D: DictSource> PicoTermApp<D> {
                 self.enter_pane(hal, pane).await;
             }
             PickerRowKind::Server { state: ServerConnState::Connecting, .. } => {
-                self.say(hal, "Still connecting…", Tone::Dim);
+                self.say(hal, text::STILL_CONNECTING, Tone::Dim);
             }
             PickerRowKind::Server {
                 state: ServerConnState::Disconnected | ServerConnState::Error(_),
@@ -1523,6 +1548,18 @@ impl<D: DictSource> PicoTermApp<D> {
                 Some(false) => self.need_full_redraw = true,
                 None => {}
             },
+            Some(Page::Language(page)) => match page.handle_key(key) {
+                LanguageAction::None => {}
+                LanguageAction::Redraw => self.need_full_redraw = true,
+                LanguageAction::Choose(language) => {
+                    let mut cfg = hal.load_config();
+                    cfg.language = Some(language);
+                    hal.save_config(&cfg);
+                    // `Esc` returns here.
+                    let page = WifiPage::new(cfg, text::CHOOSE_THE_NETWORK, false);
+                    self.open_page(Page::Wifi(page));
+                }
+            },
             Some(Page::Settings(page)) => {
                 let action = page.handle_key(key);
                 if action == SettingsAction::Changed {
@@ -1564,7 +1601,7 @@ impl<D: DictSource> PicoTermApp<D> {
                     let saved = hal.save_config(&cfg);
                     self.connect_and_show(hal, &cfg, idx).await;
                     if !saved {
-                        self.say(hal, "Without a TF card, this is lost when turned off", Tone::Warn);
+                        self.say(hal, text::LOST_WITHOUT_CARD, Tone::Warn);
                     }
                 }
             },
@@ -1608,6 +1645,14 @@ impl<D: DictSource> PicoTermApp<D> {
                     page.cfg = hal.load_config();
                 }
             }
+            SettingsAction::Language => {
+                self.change_language(hal.load_config().language.unwrap_or_default());
+                if let AppMode::Pages(pages) = &mut self.mode
+                    && let Some(Page::Settings(page)) = pages.last_mut()
+                {
+                    page.about = hal.about();
+                }
+            }
             SettingsAction::Wifi => {
                 self.open_page(Page::Wifi(WifiPage::new(hal.load_config(), "", false)));
             }
@@ -1642,7 +1687,7 @@ impl<D: DictSource> PicoTermApp<D> {
                 let Some(server) = cfg.servers.get(idx) else {
                     return;
                 };
-                let text = format!("Deleted {}", server.display_name());
+                let text = text::deleted(server.display_name());
                 cfg.remove_server(idx);
                 hal.save_config(&cfg);
                 self.sync_servers(hal);
@@ -1798,9 +1843,9 @@ impl<D: DictSource> PicoTermApp<D> {
 
     fn draw_history_bar<H: PlatformHal>(&mut self, hal: &mut H, position: &str) {
         let bar = Bar {
-            chip: "History",
+            chip: text::HISTORY.get(),
             chip_tone: Tone::Tab,
-            text: "↑↓ PgUp PgDn  Esc Live",
+            text: text::HISTORY_KEYS.get(),
             right: &[(position, Tone::Dim)],
         };
         self.renderer.draw_bar(hal.display_mut(), &bar);
@@ -1829,7 +1874,7 @@ impl<D: DictSource> PicoTermApp<D> {
                 .await;
         }
         if backend::write_input(hal, pane, &core::mem::take(typed)).await.is_err() {
-            self.leave_pane(hal, pane.clone(), Some("Lost the connection")).await;
+            self.leave_pane(hal, pane.clone(), Some(text::LOST_CONNECTION.get())).await;
             return false;
         }
         if let AppMode::Terminal { preview, .. } = &mut self.mode {
@@ -2013,7 +2058,7 @@ impl<D: DictSource> PicoTermApp<D> {
                     break;
                 }
                 Ok(DataPoll::Closed) | Err(()) => {
-                    close_reason = Some(String::from("Closed"));
+                    close_reason = Some(text::CLOSED.into());
                     self.tree.remove_pane(&pane_clone.server_id, &pane_clone.block_id);
                     break;
                 }
@@ -2084,18 +2129,14 @@ impl<D: DictSource> PicoTermApp<D> {
                                 Ok(None) => {}
                                 Err(err) => {
                                     let (live, peak) = memory_stats();
-                                    let msg = match err {
-                                        SnapshotError::TooLarge => String::from("Its screen is too large"),
-                                        SnapshotError::InvalidEnvelope => {
-                                            String::from("Its screen came damaged")
+                                    let msg: String = match err {
+                                        SnapshotError::TooLarge => text::SCREEN_TOO_LARGE.into(),
+                                        SnapshotError::InvalidEnvelope => text::SCREEN_DAMAGED.into(),
+                                        SnapshotError::Vt(VtError::OutOfMemory) => {
+                                            text::out_of_memory(live / 1024, peak / 1024)
                                         }
-                                        SnapshotError::Vt(VtError::OutOfMemory) => format!(
-                                            "Out of memory ({}K/{}K)",
-                                            live / 1024,
-                                            peak / 1024
-                                        ),
                                         SnapshotError::Vt(other) => {
-                                            format!("Its screen cannot be shown: {other:?}")
+                                            text::cannot_show(&format!("{other:?}"))
                                         }
                                     };
                                     close_reason = Some(msg);
@@ -2142,7 +2183,7 @@ impl<D: DictSource> PicoTermApp<D> {
             {
                 *loading_idle_ticks = loading_idle_ticks.saturating_add(1);
                 if *loading_idle_ticks >= 2500 {
-                    close_reason = Some(String::from("No answer"));
+                    close_reason = Some(text::NO_ANSWER.into());
                 }
             }
 
@@ -2154,7 +2195,7 @@ impl<D: DictSource> PicoTermApp<D> {
         // Start again from a new snapshot, but not before the user is done with the history.
         if lost && !matches!(self.mode, AppMode::Terminal { scrollback: Some(_), .. }) {
             if self.open_stream(hal, pane_clone.clone()).await.is_err() {
-                self.leave_pane(hal, pane_clone, Some("Closed")).await;
+                self.leave_pane(hal, pane_clone, Some(text::CLOSED.get())).await;
             }
             return true;
         }
@@ -2255,6 +2296,8 @@ pub mod tests {
         heap_stays_within_budget,
         config_pages_let_other_tasks_run,
         settings_are_saved_when_leaving,
+        first_start_asks_for_the_language,
+        rows_change_with_the_language,
         panes_are_opened_closed_and_found,
         sessions_are_closed_after_a_question,
         herdr_core_terminals_are_listed_as_in_the_herdr_app,
@@ -3185,12 +3228,61 @@ pub mod tests {
         assert!(matches!(app.mode, AppMode::Picker));
 
         let light = hal.saved.screen_light;
-        hal.keys = [Key::Char('s'), Key::Down, Key::Down, Key::Right, Key::Right].into();
+        hal.keys = [Key::Char('s'), Key::Down, Key::Down, Key::Down, Key::Right, Key::Right].into();
         (0..2).for_each(|_| assert!(block_on(app.step(&mut hal))));
         assert_eq!(hal.saved.screen_light, light);
         hal.keys.push_back(Key::Esc);
         assert!(block_on(app.step(&mut hal)));
         assert_eq!(hal.saved.screen_light, light + 4);
+    }
+
+    fn first_start_asks_for_the_language(board: &Board) {
+        let mut app = test_app();
+        let mut hal = test_hal(blob(board, [""]));
+        app.init_wifi_config(&mut hal, "", false);
+        assert!(matches!(&app.mode, AppMode::Pages(pages) if matches!(pages[..], [Page::Language(_)])));
+        press(&mut app, &mut hal, [Key::Esc, Key::Down, Key::Down]);
+        assert_eq!((i18n::language(), hal.saved.language), (Language::ZhHant, None));
+        press(&mut app, &mut hal, [Key::Enter]);
+        assert_eq!(hal.saved.language, Some(Language::ZhHant));
+        let is_wifi = |app: &TestApp| {
+            matches!(&app.mode, AppMode::Pages(pages) if matches!(pages[..], [Page::Language(_), Page::Wifi(_)]))
+        };
+        assert!(is_wifi(&app));
+        // Back to choose another one.
+        press(&mut app, &mut hal, [Key::Esc, Key::Down, Key::Enter]);
+        assert!(is_wifi(&app));
+        assert_eq!((i18n::language(), hal.saved.language), (Language::Ja, Some(Language::Ja)));
+
+        // From then on, the Wi-Fi page comes first, as it does if there was a network already.
+        for (language, ssid) in [(Some(Language::En), ""), (None, "Home")] {
+            (hal.saved.language, hal.saved.wifi_ssid) = (language, String::from(ssid));
+            app.init_wifi_config(&mut hal, "", false);
+            assert!(matches!(&app.mode, AppMode::Pages(pages) if matches!(pages[..], [Page::Wifi(_)])));
+            assert_eq!(i18n::language(), Language::En);
+        }
+    }
+
+    fn rows_change_with_the_language(board: &Board) {
+        let mut app = test_app();
+        let mut hal = test_hal(blob(board, [""]));
+        app.mode = AppMode::Picker;
+        assert_eq!(app.tree.rows[0].label, "Add server");
+        press(&mut app, &mut hal, [Key::Char('s'), Key::Down, Key::Down]);
+        for (key, language, label) in [
+            (Key::Right, Language::ZhHans, "添加服务器"),
+            (Key::Left, Language::En, "Add server"),
+            (Key::Left, Language::Ja, "サーバーを追加"),
+            (Key::Enter, Language::En, "Add server"),
+        ] {
+            press(&mut app, &mut hal, [key]);
+            assert_eq!((hal.saved.language, app.tree.rows[0].label.as_str()), (Some(language), label));
+        }
+        // It is there from the start, too.
+        hal.saved.language = Some(Language::Ja);
+        app.init(&mut hal);
+        assert_eq!(app.tree.rows[0].label, "サーバーを追加");
+        i18n::set_language(Language::En);
     }
 
     /// Steps until nothing is left to read, as long as no key is pressed.

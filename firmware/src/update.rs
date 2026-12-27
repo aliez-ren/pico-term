@@ -6,7 +6,6 @@
 //! UF2 file over USB, as with BOOTSEL held down. So if the power fails on the way, that is all it
 //! takes to repair it.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -23,6 +22,8 @@ use pico_term_core::update::{
     CRC_START, FLASH_BYTES, Firmware, INFO_LEN, Receiver, SECTOR, Sector, crc, crc_step,
     firmware_info, read_command,
 };
+use pico_term_core::i18n::Text;
+use pico_term_core::text;
 
 use crate::keyboard;
 use crate::net::{Dialer, alloc_zeroed_box};
@@ -52,11 +53,11 @@ pub async fn download<P: PsramStore>(
     mut progress: impl FnMut(usize, usize),
 ) -> Result<Firmware, String> {
     if psram.capacity() < FLASH_BYTES {
-        return Err(String::from("This needs the PSRAM, which does not answer"));
+        return Err(text::NEEDS_PSRAM.into());
     }
     let endpoint = parse_ipv4_endpoint_with_default_port(server.host.trim(), 22)
-        .map_err(|_| String::from("The address of the server is not right"))?;
-    let no_memory = || String::from("Not enough memory");
+        .map_err(|_| String::from(text::SERVER_ADDRESS_WRONG))?;
+    let no_memory = || String::from(text::NOT_ENOUGH_MEMORY);
     let mut ssh_in = alloc_zeroed_box(8192).ok_or_else(no_memory)?;
     let mut ssh_out = alloc_zeroed_box(1536).ok_or_else(no_memory)?;
     let mut buf = alloc_zeroed_box(2048).ok_or_else(no_memory)?;
@@ -74,19 +75,19 @@ pub async fn download<P: PsramStore>(
     };
 
     let mut receiver = Receiver::default();
-    let fail = |text: &str| SshFailReason::Detail(String::from(text));
+    let fail = |text: Text| SshFailReason::Detail(text.into());
     run_ssh_tunnel(sock, cfg, &mut ssh_in, &mut ssh_out, async |tunnel| {
         let mut io = tunnel.open_dial_stdio().await.map_err(|_| SshFailReason::ChannelTimeout)?;
         while !receiver.is_complete() {
             if keyboard::try_poll_key() == Some(Key::Esc) {
-                return Err(fail("Stopped. Nothing was changed"));
+                return Err(fail(text::UPDATE_STOPPED));
             }
             let read = with_timeout(Duration::from_secs(20), io.read(&mut buf)).await;
             match read {
                 Ok(Ok(0)) => break,
                 Ok(Ok(n)) => receiver.push(psram, &buf[..n]).map_err(|e| fail(e.message()))?,
-                Ok(Err(_)) => return Err(fail("The connection was lost")),
-                Err(_) => return Err(fail("The server stopped sending")),
+                Ok(Err(_)) => return Err(fail(text::CONNECTION_WAS_LOST)),
+                Err(_) => return Err(fail(text::SERVER_STOPPED_SENDING)),
             }
             let (done, total) = receiver.progress();
             progress(done, total);
@@ -97,7 +98,7 @@ pub async fn download<P: PsramStore>(
     .map_err(|error| error.message())?;
 
     if receiver.progress().0 == 0 {
-        return Err(format!("There is no {file} on the server"));
+        return Err(text::no_such_file(file));
     }
     receiver.finish(psram).map_err(|error| String::from(error.message()))
 }

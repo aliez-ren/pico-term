@@ -14,6 +14,7 @@ use embassy_rp::clocks::RoscRng;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Timer, with_timeout};
+use pico_term_core::text;
 use sunset::{CliEvent, SignKey};
 use sunset_async::{ChanInOut, ProgressHolder, SSHClient};
 
@@ -44,20 +45,20 @@ pub enum SshFailReason {
 impl SshFailReason {
     pub fn message(&self) -> String {
         match self {
-            Self::MissingUser => String::from("SSH needs a user"),
-            Self::TcpTimeout => String::from("No answer. Is it on, and is this its address?"),
-            Self::TcpRefused => String::from("It does not take SSH connections"),
-            Self::KeyParseFailed => String::from("SSH.KEY on the TF card is not an OpenSSH key"),
-            Self::NoCredentials => String::from("Needs a password, or SSH.KEY on the TF card"),
-            Self::NoCredentialsNoSd => String::from("Needs a password: there is no TF card with a key"),
-            Self::AuthRejected(_) => String::from("SSH did not take the user, password or key"),
-            Self::AuthTimeout(stage) => format!("SSH took too long ({stage})"),
-            Self::ChannelTimeout => String::from("SSH works, but nothing starts there"),
-            Self::ChannelFailed => String::from("SSH works, but rex cannot be started there"),
-            Self::WsHandshakeTimeout => String::from("SSH works, but rex does not answer"),
-            Self::WsHandshakeFailed => String::from("SSH works, but rex is not running there"),
-            Self::RexHelloFailed => String::from("Rex answers, but not as expected"),
-            Self::RexBootstrapFailed => String::from("Rex answers, but not with its sessions"),
+            Self::MissingUser => text::SSH_NEEDS_USER.into(),
+            Self::TcpTimeout => text::TCP_TIMEOUT.into(),
+            Self::TcpRefused => text::TCP_REFUSED.into(),
+            Self::KeyParseFailed => text::KEY_UNREADABLE.into(),
+            Self::NoCredentials => text::NO_CREDENTIALS.into(),
+            Self::NoCredentialsNoSd => text::NO_CREDENTIALS_NO_CARD.into(),
+            Self::AuthRejected(_) => text::AUTH_REJECTED.into(),
+            Self::AuthTimeout(stage) => text::ssh_too_long(stage),
+            Self::ChannelTimeout => text::CHANNEL_TIMEOUT.into(),
+            Self::ChannelFailed => text::CHANNEL_FAILED.into(),
+            Self::WsHandshakeTimeout => text::REX_NO_ANSWER.into(),
+            Self::WsHandshakeFailed => text::REX_NOT_RUNNING.into(),
+            Self::RexHelloFailed => text::REX_UNEXPECTED.into(),
+            Self::RexBootstrapFailed => text::REX_NO_BOOTSTRAP.into(),
             Self::Detail(s) => s.clone(),
         }
     }
@@ -123,7 +124,7 @@ pub struct SshConfig<'a> {
 impl From<DialError> for SshFailReason {
     fn from(error: DialError) -> Self {
         match error {
-            DialError::NoMemory => Self::Detail(String::from("SSH: OOM alloc buffers")),
+            DialError::NoMemory => Self::Detail(text::SSH_NO_MEMORY.into()),
             DialError::Timeout => Self::TcpTimeout,
             DialError::Refused => Self::TcpRefused,
             DialError::Tailscale(error) => Self::Detail(error),

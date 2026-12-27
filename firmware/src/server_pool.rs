@@ -29,6 +29,7 @@ use pico_term_core::protocol::{
 };
 use pico_term_core::rex_output::Inflater;
 use pico_term_core::ws::WsMessage;
+use pico_term_core::text;
 
 use crate::heap;
 use crate::herdr_client::serve_herdr_slot;
@@ -767,9 +768,7 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
                         Ok(None) => break,
                         Err(_) => {
                             close_active_data(&mut data_ws, opener, &mut pending_data).await;
-                            return Err(SshFailReason::Detail(String::from(
-                                "Control stream damaged",
-                            )));
+                            return Err(SshFailReason::Detail(text::CONTROL_DAMAGED.into()));
                         }
                     };
                     match msg {
@@ -783,7 +782,7 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
                         }
                         WsMessage::Close(_) => {
                             close_active_data(&mut data_ws, opener, &mut pending_data).await;
-                            return Err(SshFailReason::Detail(String::from("Control WS closed")));
+                            return Err(SshFailReason::Detail(text::CONTROL_CLOSED.into()));
                         }
                         _ => {}
                     }
@@ -791,7 +790,7 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
             },
             Step::CtrlRead(Err(_)) => {
                 close_active_data(&mut data_ws, opener, &mut pending_data).await;
-                return Err(SshFailReason::Detail(String::from("Connection lost")));
+                return Err(SshFailReason::Detail(text::CONNECTION_LOST.into()));
             }
             Step::DataRead(Ok(_)) => {
                 if let Some(dws) = data_ws.as_mut() {
@@ -848,7 +847,7 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
                 slot.rpc_resp.signal(res.map(RpcReply::Value).map_err(|_| ()));
                 if lost {
                     close_active_data(&mut data_ws, opener, &mut pending_data).await;
-                    return Err(SshFailReason::Detail(String::from("Control stream lost")));
+                    return Err(SshFailReason::Detail(text::CONTROL_LOST.into()));
                 }
             }
             Step::Cmd(WorkerCmd::OpenData { request: ticket }) => {
@@ -889,15 +888,13 @@ async fn run_server(
     let mut next_cmd_slot: Option<WorkerCmd> = None;
     let herdr_core = profile.kind == ServerKind::HerdrCore;
     let run_res: Result<(), SshFailReason> = if herdr_core && profile.is_ws() {
-        Err(SshFailReason::Detail(String::from("herdr-core needs SSH, not ws://")))
+        Err(SshFailReason::Detail(text::HERDR_NEEDS_SSH.into()))
     } else if !profile.is_ws() && profile.user.trim().is_empty() {
         Err(SshFailReason::MissingUser)
     } else if let Some(ws_addr) = profile.ws_addr() {
         let ws_target = String::from(ws_addr);
         match parse_ipv4_endpoint_with_default_port(&ws_target, 7297) {
-            Err(_) => Err(SshFailReason::Detail(String::from(
-                "Bad WS Host (use ws://IP:port)",
-            ))),
+            Err(_) => Err(SshFailReason::Detail(text::BAD_WS_HOST.into())),
             Ok(endpoint) => {
                 let connect_fut = async {
                     WsClient::connect_stream(
@@ -939,9 +936,7 @@ async fn run_server(
         }
     } else {
         match parse_ipv4_endpoint_with_default_port(profile.host.trim(), 22) {
-            Err(_) => Err(SshFailReason::Detail(String::from(
-                "Bad SSH Host (use IP or IP:port)",
-            ))),
+            Err(_) => Err(SshFailReason::Detail(text::BAD_SSH_HOST.into())),
             Ok(endpoint) => {
                 let dial = select(dialer.dial(endpoint, STREAM_TCP_RX_BUF), slot.cmd_ch.receive());
                 match (dial.await, alloc_zeroed_box(8192), alloc_zeroed_box(1536)) {
@@ -1007,9 +1002,7 @@ async fn run_server(
                         )
                         .await
                     }
-                    _ => Err(SshFailReason::Detail(String::from(
-                        "SSH: OOM alloc buffers",
-                    ))),
+                    _ => Err(SshFailReason::Detail(text::SSH_NO_MEMORY.into())),
                 }
             }
         }
@@ -1067,7 +1060,7 @@ pub async fn server_worker_task(
             try_boxed(|| run_server(pool, slot_idx, dialer, profile, ssh_key, sd_mounted));
         let (run_res, next_cmd_slot) = match connection {
             Some(connection) => connection.await,
-            None => (Err(SshFailReason::Detail(String::from("Not enough memory"))), None),
+            None => (Err(SshFailReason::Detail(text::NOT_ENOUGH_MEMORY.into())), None),
         };
 
         // Release any active data state & update slot connection status.

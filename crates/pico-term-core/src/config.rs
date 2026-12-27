@@ -7,6 +7,8 @@ use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
 use crate::font::FontSize;
+use crate::i18n::{Language, Text};
+use crate::text;
 
 /// UI & Rex terminal color scheme (`Dark` or `Light`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,10 +37,10 @@ impl ThemeMode {
     }
 
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub const fn label(self) -> Text {
         match self {
-            Self::Dark => "Dark",
-            Self::Light => "Light",
+            Self::Dark => text::DARK,
+            Self::Light => text::LIGHT,
         }
     }
 }
@@ -150,7 +152,7 @@ impl RexServerProfile {
         if !h.is_empty() {
             return h;
         }
-        "(unnamed)"
+        text::UNNAMED.get()
     }
 
     /// Compact address summary (e.g. `user@192.168.1.50`, with ` [hc]` for herdr-core, or `ws://...`).
@@ -184,7 +186,7 @@ impl RexServerProfile {
         } else if !ep.is_empty() {
             ep
         } else {
-            String::from("(unnamed)")
+            text::UNNAMED.into()
         }
     }
 }
@@ -207,6 +209,8 @@ pub struct PicoConfig {
     pub active_server: usize,
     pub theme: ThemeMode,
     pub font: FontSize,
+    /// `None` until it was chosen.
+    pub language: Option<Language>,
     /// Whether servers at Tailscale's addresses (100.64.0.0/10) are reached through Tailscale.
     pub tailscale: bool,
     /// Networks joined before, the last one first.
@@ -238,6 +242,7 @@ impl Default for PicoConfig {
             active_server: 0,
             theme: ThemeMode::default(),
             font: FontSize::default(),
+            language: None,
             tailscale: false,
             known_wifi: Vec::new(),
             screen_light: 70,

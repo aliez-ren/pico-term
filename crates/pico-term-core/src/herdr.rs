@@ -27,6 +27,7 @@ use crate::scrollback::{
     SCROLLBACK_PSRAM_BASE, SCROLLBACK_PSRAM_CAP,
 };
 use crate::spaces::{self, Document, Labels};
+use crate::text;
 
 /// The first line to send. Frames follow the line that answers it.
 pub const HELLO: &str =
@@ -428,7 +429,7 @@ impl Machine {
         let state = match self.state.as_str() {
             "connected" => ServerConnState::Connected,
             "connecting" => ServerConnState::Connecting,
-            "needs_login" => ServerConnState::Error(format!("Run on the server: hc machine login {}", self.name)),
+            "needs_login" => ServerConnState::Error(text::machine_login(&self.name)),
             _ => ServerConnState::Disconnected,
         };
         MachineNode { name: self.name, state }

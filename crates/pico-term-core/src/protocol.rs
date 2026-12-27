@@ -12,6 +12,8 @@ use serde_json::Value;
 use crate::agent::{Agent, program_name};
 use crate::backend::{is_session, machine_of, new_session_on};
 use crate::config::ThemeMode;
+use crate::i18n::Text;
+use crate::text;
 use crate::ui::row_after;
 
 pub const CONTROL_PATH: &str = "/api/control";
@@ -418,12 +420,12 @@ pub fn status_summary(state: &str, kind: &str, title: &str, msg: &str) -> Option
         truncate_summary(title, 40)
     } else {
         String::from(match (state, kind) {
-            ("blocked", "permission") => "Permission",
-            ("blocked", "question") => "Question",
-            ("blocked", "auth") => "Auth",
-            ("blocked", _) => "Waiting",
-            ("error", _) => "Error",
-            _ => "Done",
+            ("blocked", "permission") => text::NOTICE_PERMISSION,
+            ("blocked", "question") => text::NOTICE_QUESTION,
+            ("blocked", "auth") => text::NOTICE_AUTH,
+            ("blocked", _) => text::NOTICE_WAITING,
+            ("error", _) => text::NOTICE_ERROR,
+            _ => text::NOTICE_DONE,
         })
     })
 }
@@ -469,7 +471,7 @@ pub fn parse_rex_notification(server_id: &str, event_payload: &Value) -> Option<
             } else if !title.is_empty() {
                 truncate_summary(title, 40)
             } else {
-                String::from("Done")
+                text::NOTICE_DONE.into()
             }
         }
         "program_status_changed" => {
@@ -669,13 +671,9 @@ pub fn format_pane_display_title(raw_label: &str, meta: &TerminalBlockMeta) -> S
 pub fn number_tabs(session: &mut SessionNode) {
     for (at, win) in session.windows.iter_mut().enumerate() {
         if is_default_window_label(&win.window_id, &win.label) {
-            win.label = tab_number(at);
+            win.label = text::tab_number(at + 1);
         }
     }
-}
-
-fn tab_number(at: usize) -> String {
-    format!("Tab {}", at + 1)
 }
 
 /// Returns true if `com.superlogical.terminal.modes` reports the alternate screen
@@ -889,23 +887,23 @@ pub enum New {
 
 impl New {
     #[must_use]
-    pub const fn name(&self) -> &'static str {
+    pub const fn name(&self) -> Text {
         match self {
-            Self::Server => "server",
-            Self::Session { .. } => "session",
-            Self::Tab { .. } => "tab",
-            Self::Pane { .. } => "pane",
+            Self::Server => text::SERVER,
+            Self::Session { .. } => text::SESSION,
+            Self::Tab { .. } => text::TAB,
+            Self::Pane { .. } => text::PANE,
         }
     }
 
     /// What the keys call it.
     #[must_use]
-    pub const fn label(&self) -> &'static str {
+    pub const fn label(&self) -> Text {
         match self {
-            Self::Server => "New server",
-            Self::Session { .. } => "New session",
-            Self::Tab { .. } => "New tab",
-            Self::Pane { .. } => "New pane",
+            Self::Server => text::NEW_SERVER,
+            Self::Session { .. } => text::NEW_SESSION,
+            Self::Tab { .. } => text::NEW_TAB,
+            Self::Pane { .. } => text::NEW_PANE,
         }
     }
 }
@@ -1171,8 +1169,8 @@ pub fn collect_ordered_panes_multi(servers: &[ServerNode]) -> Vec<PaneEntry> {
     out
 }
 
-fn count_label(count: usize, one: &str) -> String {
-    format!("{count} {one}{}", if count == 1 { "" } else { "s" })
+fn count_label(count: usize, label: fn(usize, &str) -> String) -> String {
+    label(count, if count == 1 { "" } else { "s" })
 }
 
 /// `F2` to `F10`, for the first nine panes.
@@ -1231,7 +1229,7 @@ fn add_row(parent: Option<(usize, &PickerRow)>, ancestor_cont: Vec<bool>, new: N
         is_last: true,
         has_children: false,
         collapsed: false,
-        label: format!("Add {}", new.name()),
+        label: text::add(new.name()),
         detail: String::new(),
         badge: String::new(),
         kind: PickerRowKind::Add(new),
@@ -1276,18 +1274,18 @@ pub fn build_picker_rows(servers: &[ServerNode], collapsed_ids: &[String]) -> Ve
             has_children: is_connected && srv.loaded,
             collapsed: server_collapsed,
             label: String::from(if machine.is_some() { name } else { label }),
-            detail: if machine.is_some() { format!("via {label}") } else { String::new() },
+            detail: if machine.is_some() { text::via(label) } else { String::new() },
             badge: match state {
-                ServerConnState::Connected if sessions.is_empty() => String::from("No sessions"),
+                ServerConnState::Connected if sessions.is_empty() => text::NO_SESSIONS.into(),
                 ServerConnState::Connected if server_collapsed => {
                     // What is in no session is not one.
                     let is_one = |session: &&&SessionNode| is_session(server_id, &session.session_id);
-                    count_label(sessions.iter().filter(is_one).count(), "session")
+                    count_label(sessions.iter().filter(is_one).count(), text::sessions)
                 }
                 ServerConnState::Connected => String::new(),
-                ServerConnState::Connecting => String::from("Connecting…"),
-                ServerConnState::Disconnected => String::from("Offline"),
-                ServerConnState::Error(_) => String::from("Failed"),
+                ServerConnState::Connecting => text::CONNECTING.into(),
+                ServerConnState::Disconnected => text::OFFLINE.into(),
+                ServerConnState::Error(_) => text::FAILED.into(),
             },
             kind: PickerRowKind::Server {
                 state: state.clone(),
@@ -1318,9 +1316,9 @@ pub fn build_picker_rows(servers: &[ServerNode], collapsed_ids: &[String]) -> Ve
             let badge = if !collapsed {
                 String::new()
             } else if is_session(server_id, &session.session_id) {
-                count_label(tabs.len(), "tab")
+                count_label(tabs.len(), text::tabs)
             } else {
-                count_label(session.pane_count(), "pane")
+                count_label(session.pane_count(), text::panes)
             };
             let session_idx = out.len();
             out.push(PickerRow {
@@ -1371,7 +1369,7 @@ pub fn build_picker_rows(servers: &[ServerNode], collapsed_ids: &[String]) -> Ve
                         collapsed,
                         label: win.label.clone(),
                         detail: String::new(),
-                        badge: if collapsed { count_label(blocks.len(), "pane") } else { String::new() },
+                        badge: if collapsed { count_label(blocks.len(), text::panes) } else { String::new() },
                         kind: PickerRowKind::Tab,
                     });
                     if collapsed {
@@ -1673,7 +1671,7 @@ impl TreePickerState {
             return;
         }
         let is_unnamed = is_default_window_label(&pane.window_id, &pane.window_label);
-        let label = if is_unnamed { tab_number(windows.len()) } else { pane.window_label.clone() };
+        let label = if is_unnamed { text::tab_number(windows.len() + 1) } else { pane.window_label.clone() };
         windows.push(WindowNode {
             window_id: pane.window_id.clone(),
             label,

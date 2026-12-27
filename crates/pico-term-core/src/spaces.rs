@@ -12,6 +12,7 @@ use alloc::{format, vec};
 use serde::Deserialize;
 
 use crate::protocol::{BlockNode, LayerNode, SessionNode, WindowNode, number_tabs};
+use crate::text;
 
 /// Name of the document.
 pub(crate) const DOCUMENT: &str = "herdr-app";
@@ -244,7 +245,7 @@ pub(crate) fn arrange(
     sessions.retain(|session| session.pane_count() > 0);
     sessions.iter_mut().for_each(number_tabs);
     let others = (!others.is_empty()).then(|| {
-        let mut session = new_session(machine, "", String::from("No session"));
+        let mut session = new_session(machine, "", text::NO_SESSION.into());
         // These have no tabs.
         let blocks = others.into_iter().map(|terminal| terminal.block).collect();
         session.windows.push(new_window(String::new(), String::new(), blocks));

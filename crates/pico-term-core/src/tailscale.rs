@@ -13,6 +13,7 @@ use qrcodegen_no_heap::{QrCode, QrCodeEcc, Version};
 use crate::config::RexServerProfile;
 use crate::key::Key;
 use crate::pages::Selection;
+use crate::text;
 use crate::ui::{Hint, Row, Tone, View};
 
 /// Whether Tailscale gives out this address (100.64.0.0/10).
@@ -66,7 +67,7 @@ const TS_ACTION_REFRESH: usize = 1;
 const TS_ACTION_NEW_LOGIN: usize = 2;
 const TS_LIST_START: usize = 3;
 
-const BACK: Hint<'_> = ("Esc", "Back");
+const BACK: Hint<'_> = ("Esc", text::BACK);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TailscaleAction {
@@ -183,19 +184,19 @@ impl TailscalePage {
     pub fn view(&self) -> View<'_> {
         let failed = matches!(self.view.state, TailscaleState::Failed(_));
         let (status, status_tone) = match &self.view.state {
-            _ if !self.on => ("Off", Tone::Dim),
-            TailscaleState::Off | TailscaleState::Starting(_) => ("Connecting…", Tone::Session),
-            TailscaleState::Login(_) => ("Log in", Tone::Tab),
-            TailscaleState::Approval => ("Waiting for approval", Tone::Tab),
+            _ if !self.on => (text::OFF.get(), Tone::Dim),
+            TailscaleState::Off | TailscaleState::Starting(_) => (text::CONNECTING.get(), Tone::Session),
+            TailscaleState::Login(_) => (text::TS_LOG_IN.get(), Tone::Tab),
+            TailscaleState::Approval => (text::TS_WAITING_FOR_APPROVAL.get(), Tone::Tab),
             TailscaleState::Ready(address) => (address.as_str(), Tone::Good),
-            TailscaleState::Failed(_) => ("Failed", Tone::Warn),
+            TailscaleState::Failed(_) => (text::FAILED.get(), Tone::Warn),
         };
-        let mut rows = vec![Row::new("Tailscale").value(if self.on { "On" } else { "Off" })];
+        let mut rows = vec![Row::new(text::TAILSCALE).value(if self.on { text::ON } else { text::OFF })];
         if self.on {
-            rows.push(Row::new(if failed { "Try again" } else { "Refresh devices" }).tone(Tone::Session));
-            rows.push(Row::new("Log in as a new device").tone(Tone::Session));
+            rows.push(Row::new(if failed { text::TS_TRY_AGAIN } else { text::TS_REFRESH_DEVICES }).tone(Tone::Session));
+            rows.push(Row::new(text::TS_NEW_LOGIN).tone(Tone::Session));
             rows.push(Row::default());
-            rows.push(Row::heading("Devices"));
+            rows.push(Row::heading(text::TS_DEVICES));
             for device in &self.view.devices {
                 let (icon, tone, text) = if device.online {
                     ('◆', Tone::Good, Tone::Text)
@@ -206,22 +207,22 @@ impl TailscalePage {
                 rows.push(row.badge(device.address.to_string(), Tone::Dim));
             }
             if self.view.devices.is_empty() {
-                rows.push(Row::new("None yet").tone(Tone::Dim));
+                rows.push(Row::new(text::TS_NONE_YET).tone(Tone::Dim));
             }
         }
         let at = self.selection.at;
         let (info, info_tone) = match &self.view.state {
-            _ if self.confirming => ("Forget the login of this device?", Tone::Warn),
-            _ if !self.on => ("Reaches your servers from anywhere, as 100.x.y.z", Tone::Dim),
+            _ if self.confirming => (text::TS_FORGET.get(), Tone::Warn),
+            _ if !self.on => (text::TS_INFO.get(), Tone::Dim),
             TailscaleState::Failed(error) => (error.as_str(), Tone::Warn),
             TailscaleState::Starting(doing) => (doing.as_str(), Tone::Dim),
-            TailscaleState::Approval => ("An administrator has to approve this device", Tone::Tab),
+            TailscaleState::Approval => (text::TS_ADMIN.get(), Tone::Tab),
             _ if !self.view.note.is_empty() => (self.view.note.as_str(), Tone::Warn),
-            _ if at >= TS_LIST_START => ("Enter makes a server of it", Tone::Dim),
+            _ if at >= TS_LIST_START => (text::TS_DEVICE_INFO.get(), Tone::Dim),
             _ => ("", Tone::Dim),
         };
         View {
-            title: Cow::Borrowed("Tailscale"),
+            title: text::TAILSCALE.into(),
             status: Cow::Borrowed(status),
             status_tone,
             rows,
@@ -229,11 +230,11 @@ impl TailscalePage {
             info: Cow::Borrowed(info),
             info_tone,
             hints: match at {
-                _ if self.confirming => &[("Enter", "Log in again"), ("Esc", "Keep")],
-                TS_ACTION_TOGGLE if self.on => &[("Enter", "Turn off"), ("↑↓", "Move"), BACK],
-                TS_ACTION_TOGGLE => &[("Enter", "Turn on"), BACK],
-                TS_ACTION_REFRESH | TS_ACTION_NEW_LOGIN => &[("Enter", "Do it"), ("↑↓", "Move"), BACK],
-                _ => &[("Enter", "New server"), ("R", "Refresh"), ("↑↓", "Move"), BACK],
+                _ if self.confirming => &[("Enter", text::LOG_IN_AGAIN), ("Esc", text::KEEP)],
+                TS_ACTION_TOGGLE if self.on => &[("Enter", text::TURN_OFF), ("↑↓", text::MOVE), BACK],
+                TS_ACTION_TOGGLE => &[("Enter", text::TURN_ON), BACK],
+                TS_ACTION_REFRESH | TS_ACTION_NEW_LOGIN => &[("Enter", text::DO_IT), ("↑↓", text::MOVE), BACK],
+                _ => &[("Enter", text::NEW_SERVER), ("R", text::REFRESH), ("↑↓", text::MOVE), BACK],
             },
         }
     }

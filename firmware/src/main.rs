@@ -71,6 +71,8 @@ use pico_term_core::renderer::StripRenderer;
 use pico_term_core::splash;
 use pico_term_core::tailscale::{TailscaleRequest, TailscaleView};
 use pico_term_core::update::{Firmware, SECTOR, Sector};
+use pico_term_core::i18n::Text;
+use pico_term_core::text;
 
 use crate::display::PicoCalcDisplay;
 use crate::keyboard::PicoCalcKeyboard;
@@ -236,12 +238,12 @@ impl HwCtx {
         (!self.joined_ssid.is_empty()).then(|| self.joined_ssid.clone())
     }
 
-    fn about(&self) -> Vec<(&'static str, String)> {
+    fn about(&self) -> Vec<(Text, String)> {
         let psram_mb = self.psram.capacity() / (1024 * 1024);
         alloc::vec![
-            ("Version", String::from(update::VERSION)),
-            ("TF card", String::from(if self.sd.is_some() { "yes" } else { "none: settings are lost" })),
-            ("PSRAM", format!("{psram_mb} MB")),
+            (text::VERSION, String::from(update::VERSION)),
+            (text::TF_CARD, if self.sd.is_some() { text::TF_CARD_YES } else { text::TF_CARD_NONE }.into()),
+            (text::PSRAM, format!("{psram_mb} MB")),
         ]
     }
 
@@ -266,7 +268,7 @@ impl HwCtx {
             self.joined_ssid.clear();
         }
         let ssid = self.cfg.wifi_ssid.clone();
-        app.draw_splash(&mut self.display, &format!("Joining {ssid}…"), now_ms());
+        app.draw_splash(&mut self.display, &text::joining(&ssid), now_ms());
         app.draw_status_bar(&mut self.display, "", "");
 
         let mut join_opts = if self.cfg.wifi_pass.is_empty() {
@@ -277,7 +279,7 @@ impl HwCtx {
         let mut problem = None;
         for attempt in 0..2 {
             if attempt > 0 {
-                app.draw_status_bar(&mut self.display, "Trying once more…", "");
+                app.draw_status_bar(&mut self.display, text::TRYING_ONCE_MORE.get(), "");
             }
             let join = self.wifi_ctrl.join(&ssid, join_opts.clone());
             let hop = |ms| app.draw_splash_logos(&mut self.display, ms);
@@ -286,20 +288,20 @@ impl HwCtx {
             problem = match joined {
                 Ok(Ok(())) => None,
                 Ok(Err(cyw43::JoinError::NetworkNotFound)) => {
-                    Some((format!("{ssid} is not in reach"), true))
+                    Some((text::not_in_reach(&ssid), true))
                 }
                 Ok(Err(cyw43::JoinError::AuthenticationFailure)) => {
                     if join_opts.auth == cyw43::JoinAuth::Wpa2Wpa3 {
                         join_opts.auth = cyw43::JoinAuth::Wpa2;
                     }
-                    Some((format!("{ssid} did not take the password"), false))
+                    Some((text::password_refused(&ssid), false))
                 }
                 Ok(Err(cyw43::JoinError::JoinFailure(_))) => {
-                    Some((format!("{ssid} did not let us in"), true))
+                    Some((text::join_refused(&ssid), true))
                 }
                 Err(_) => {
                     let _ = with_timeout(Duration::from_secs(2), self.wifi_ctrl.leave()).await;
-                    Some((format!("{ssid} did not answer"), true))
+                    Some((text::join_timeout(&ssid), true))
                 }
             };
             if problem.is_none() {
@@ -311,12 +313,12 @@ impl HwCtx {
             return Err(problem);
         }
 
-        app.draw_status_bar(&mut self.display, "Getting an address…", "");
+        app.draw_status_bar(&mut self.display, text::GETTING_AN_ADDRESS.get(), "");
         let hop = |ms| app.draw_splash_logos(&mut self.display, ms);
         let address = with_timeout(Duration::from_secs(12), stack.wait_config_up());
         if while_hopping(pin!(address), hop).await.is_err() {
             let _ = with_timeout(Duration::from_secs(2), self.wifi_ctrl.leave()).await;
-            return Err((format!("{ssid} gave us no address"), true));
+            return Err((text::no_address(&ssid), true));
         }
         self.joined_ssid = ssid;
         // Only a network that works is worth keeping.
@@ -833,10 +835,10 @@ impl PlatformHal for MultiServerHal<'_> {
     async fn connect_server(&mut self, config_idx: usize) -> Result<(), String> {
         self.hw.mark_active().await;
         let Some(prof) = self.hw.cfg.servers.get(config_idx).cloned() else {
-            return Err(String::from("This server is gone"));
+            return Err(text::SERVER_GONE.into());
         };
         if !prof.is_valid() {
-            return Err(String::from("This server has no address"));
+            return Err(text::SERVER_NO_ADDRESS.into());
         }
         self.start_connect(prof);
         Ok(())
@@ -859,10 +861,10 @@ impl PlatformHal for MultiServerHal<'_> {
         self.hw.joined_wifi()
     }
 
-    fn about(&self) -> Vec<(&'static str, String)> {
+    fn about(&self) -> Vec<(Text, String)> {
         let mut about = self.hw.about();
         if let Some(net) = self.stack.config_v4() {
-            about.insert(0, ("Address", format!("{}", net.address.address())));
+            about.insert(0, (text::ADDRESS, format!("{}", net.address.address())));
         }
         about
     }
@@ -944,8 +946,8 @@ async fn run_update(
     hw.mark_active().await;
     let message = match get_update(app, hw, dialer, &server, &file).await {
         Ok(Some((firmware, sectors))) => {
-            app.draw_splash(&mut hw.display, &format!("Installing {}…", firmware.version), splash::STILL);
-            app.draw_status_bar(&mut hw.display, "Do not switch it off", "");
+            app.draw_splash(&mut hw.display, &text::installing(&firmware.version), splash::STILL);
+            app.draw_status_bar(&mut hw.display, text::DO_NOT_SWITCH_OFF.get(), "");
             let _ = with_timeout(Duration::from_secs(2), hw.wifi_ctrl.leave()).await;
             hw.display.finish();
             core1::stop();
@@ -955,7 +957,7 @@ async fn run_update(
         Err(message) => message,
     };
     app.draw_splash(&mut hw.display, &message, splash::STILL);
-    app.draw_status_bar(&mut hw.display, "Any key: go on", "");
+    app.draw_status_bar(&mut hw.display, text::ANY_KEY.get(), "");
     next_key().await;
 }
 
@@ -980,9 +982,9 @@ async fn get_update(
     file: &str,
 ) -> Result<Option<(Firmware, Vec<Sector>)>, String> {
     let ssh_key = hw.load_ssh_key();
-    let message = format!("Getting {file} from {}…", server.display_name());
+    let message = text::getting(file, server.display_name());
     app.draw_splash(&mut hw.display, &message, now_ms());
-    app.draw_status_bar(&mut hw.display, "Connecting…", "");
+    app.draw_status_bar(&mut hw.display, text::CONNECTING.get(), "");
     let mut shown = 0;
     // For the progress and the logos, which take turns.
     let screen = RefCell::new((&mut *app, &mut hw.display));
@@ -991,9 +993,9 @@ async fn get_update(
         // Not for each packet.
         if done >= shown + 64 * 1024 || done == total {
             shown = done;
-            let text = format!("{} of {} KB", done / 1024, total / 1024);
+            let text = text::progress(done / 1024, total / 1024);
             let (app, display) = &mut *screen.borrow_mut();
-            app.draw_status_bar(*display, &text, "Esc: stop");
+            app.draw_status_bar(*display, &text, text::ESC_STOP.get());
         }
     };
     let sd_mounted = hw.sd.is_some();
@@ -1008,19 +1010,19 @@ async fn get_update(
     .await?;
     let sectors = update::changes(&firmware);
     if sectors.is_empty() {
-        return Err(format!("{} is what runs already", firmware.version));
+        return Err(text::runs_already(&firmware.version));
     }
     let kb = sectors.len() * SECTOR / 1024;
-    let message = format!("Install {} over {}?", firmware.version, update::VERSION);
+    let message = text::ask_install(&firmware.version, update::VERSION);
     app.draw_splash(&mut hw.display, &message, splash::STILL);
-    app.draw_status_bar(&mut hw.display, &format!("Enter: install, {kb} KB are new"), "Esc: not now");
+    app.draw_status_bar(&mut hw.display, &text::enter_installs(kb), text::ESC_NOT_NOW.get());
     loop {
         match next_key().await {
             Key::Enter if keyboard::battery_lasts(UPDATE_MIN_BATTERY) => {
                 return Ok(Some((firmware, sectors)));
             }
             Key::Enter => {
-                app.draw_status_bar(&mut hw.display, "The battery is low: plug it in first", "Esc: not now");
+                app.draw_status_bar(&mut hw.display, text::PLUG_IT_IN.get(), text::ESC_NOT_NOW.get());
             }
             Key::Esc | Key::F(1) => return Ok(None),
             _ => {}
@@ -1077,7 +1079,7 @@ async fn show_crash(display: &mut PicoCalcDisplay, kbd: &mut PicoCalcKeyboard<'_
 fn draw_crash(display: &mut PicoCalcDisplay, report: &str) {
     let mut renderer = StripRenderer::new();
     renderer.draw_status_screen(display, "PICO TERM crashed and started again", report);
-    renderer.draw_status_bar(display, "Any key: go on", "");
+    renderer.draw_status_bar(display, text::ANY_KEY.get(), "");
 }
 
 #[inline(never)]
@@ -1149,8 +1151,7 @@ fn init_ime_and_app(
     };
 
     let mut app = PicoTermApp::new(ime, AppConfig::rp2350());
-    app.set_theme(cfg.theme);
-    app.set_font(cfg.font);
+    app.apply_config(cfg);
     unsafe { (&mut *core::ptr::addr_of_mut!(APP_SLOT)).write(app) }
 }
 
@@ -1197,8 +1198,8 @@ async fn main(spawner: Spawner) {
 
     keyboard::set_lights(cfg.screen_light, cfg.key_light);
     let app = init_ime_and_app(sd_storage.as_ref(), &psram, &cfg);
-    // In the colors and the font of the user from here on.
-    app.draw_splash(&mut display, "Starting Wi-Fi…", now_ms());
+    // In the language, the colors and the font of the user from here on.
+    app.draw_splash(&mut display, text::STARTING_WIFI.get(), now_ms());
     app.draw_status_bar(&mut display, "", "");
 
     // 4. Initialize CYW43439 Wi-Fi on PIO0
@@ -1278,7 +1279,7 @@ async fn main(spawner: Spawner) {
     // Each round is one network: joining it, then the app with all its servers.
     loop {
         if !hw.cfg.has_wifi() {
-            run_wifi_page(app, &mut hw, (stack, pool), "Choose the network to join", false).await;
+            run_wifi_page(app, &mut hw, (stack, pool), text::CHOOSE_THE_NETWORK.get(), false).await;
             continue;
         }
         if hw.joined_ssid != hw.cfg.wifi_ssid || !stack.is_config_up() {

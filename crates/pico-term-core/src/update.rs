@@ -6,7 +6,9 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::i18n::Text;
 use crate::psram::PsramStore;
+use crate::text;
 
 /// What the flash is erased by.
 pub const SECTOR: usize = 4096;
@@ -89,14 +91,14 @@ pub enum UpdateError {
 
 impl UpdateError {
     #[must_use]
-    pub const fn message(self) -> &'static str {
+    pub const fn message(self) -> Text {
         match self {
-            Self::NotUf2 => "This is not a UF2 file",
-            Self::OtherChip => "This is not for the Pico 2 W",
-            Self::Damaged => "The file is damaged",
-            Self::Incomplete => "Only a part of the file came",
-            Self::OtherFirmware => "This is not PICO TERM, or too old to update itself",
-            Self::Memory => "The PSRAM does not keep what is written to it",
+            Self::NotUf2 => text::NOT_UF2,
+            Self::OtherChip => text::OTHER_CHIP,
+            Self::Damaged => text::FILE_DAMAGED,
+            Self::Incomplete => text::FILE_INCOMPLETE,
+            Self::OtherFirmware => text::OTHER_FIRMWARE,
+            Self::Memory => text::PSRAM_UNRELIABLE,
         }
     }
 }

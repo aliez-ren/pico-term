@@ -13,6 +13,7 @@ use pico_term_core::ws::{
     encode_text, is_compression_accepted, parse_upgrade_response,
 };
 use pico_term_core::rex_output::{Inflater, RexOutput};
+use pico_term_core::text;
 
 use crate::net::DialError;
 
@@ -32,14 +33,14 @@ pub enum NetError {
 impl NetError {
     pub fn describe(&self) -> &str {
         match self {
-            Self::BadAddress => "WS: bad IPv4/port",
-            Self::Connect => "WS: TCP connect refused",
-            Self::ConnectTimeout => "WS: TCP connect timeout",
-            Self::Handshake => "WS: HTTP 101 handshake failed",
-            Self::HandshakeTimeout => "WS: HTTP 101 handshake timeout",
-            Self::Io => "WS: network I/O error",
-            Self::Protocol => "WS: frame protocol error",
-            Self::Timeout => "WS: read/write timeout",
+            Self::BadAddress => text::WS_BAD_ADDRESS.get(),
+            Self::Connect => text::WS_REFUSED.get(),
+            Self::ConnectTimeout => text::WS_CONNECT_TIMEOUT.get(),
+            Self::Handshake => text::WS_HANDSHAKE.get(),
+            Self::HandshakeTimeout => text::WS_HANDSHAKE_TIMEOUT.get(),
+            Self::Io => text::WS_IO.get(),
+            Self::Protocol => text::WS_PROTOCOL.get(),
+            Self::Timeout => text::WS_TIMEOUT.get(),
             Self::Tailscale(error) => error,
         }
     }

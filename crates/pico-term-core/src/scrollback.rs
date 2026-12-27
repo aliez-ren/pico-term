@@ -9,6 +9,7 @@ use pico_term_vt::Rgb;
 use crate::font::FontSize;
 use crate::herdr::Growth;
 use crate::psram::PsramStore;
+use crate::text;
 
 pub(crate) const SCROLLBACK_PSRAM_BASE: usize = 3 * 1024 * 1024;
 pub(crate) const SCROLLBACK_PSRAM_CAP: usize = 1024 * 1024 - SCROLLBACK_INDEX_BYTES;
@@ -201,12 +202,12 @@ impl PsramScrollback {
         if self.complete {
             format!("L{}-{}/{}", self.top_line + 1, last, self.line_count)
         } else if self.to_oldest && self.growth.is_some() {
-            String::from("Loading...")
+            text::HISTORY_LOADING.into()
         } else if self.to_oldest {
             // Loading ends when either the line index or the text area is full.
-            let text = (self.total - self.loaded_from) * 100 / (self.total - self.window_start);
+            let loaded = (self.total - self.loaded_from) * 100 / (self.total - self.window_start);
             let lines = self.line_count * 100 / SCROLLBACK_MAX_LINES;
-            format!("Loading {}%", text.max(lines))
+            text::history_loading(loaded.max(lines))
         } else {
             // Line numbers count from the oldest line, which is not known yet.
             format!("-{}/{}+", self.line_count - last, self.line_count)

@@ -133,8 +133,8 @@ Later versions can come over Wi-Fi: see *Update* below. The first one with *Upda
 - **Servers (`S`, then *Servers*)**: `Enter` connects, `N` adds, `E` edits, and `D` deletes after a question. Without any server, the form for the first one opens by itself:
   - `Address`: `192.168.1.50` or `192.168.1.50:2222` for SSH, or `ws://192.168.1.50:7297` for Rex on the local network without it
   - `User` and `Password`: for SSH. Leave the password empty to use the key on the SD card
-  - `Name`: what the list shows (`◆` connected, `◇` not)
-  - `Runs`: `Rex` or `herdr-core`
+  - `Name`: what the list shows
+  - `Runs`: `Rex` or `herdr-core`. The lists show the dinosaur of Rex or the ram of Herdr in front of the server: green while it is connected, blue while it connects, yellow after an error, and gray otherwise
 - **Settings (`S`)**: theme, text size, language, light of the screen and the keys, sound, and the way to all other pages.
 - **Update (`S`, then *Update*)**: gets a new `pico-term.uf2` from a server that is reached over SSH, and installs it.
   - `File` is in your home folder there, or a whole path. The build leaves it in this repository, so `~/Projects/pico-term/pico-term.uf2` for example.

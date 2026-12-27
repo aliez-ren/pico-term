@@ -12,7 +12,7 @@ use crate::i18n::{self, Language, Text};
 use crate::key::Key;
 use crate::protocol::ServerConnState;
 use crate::text;
-use crate::ui::{Hint, Row, TextInput, Tone, View, row_after, signal_level};
+use crate::ui::{Hint, Logo, Row, TextInput, Tone, View, row_after, signal_level};
 
 /// A page's list of things to select.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -528,17 +528,19 @@ impl ServersPage {
         let mut rows = Vec::new();
         for (idx, server) in self.cfg.servers.iter().enumerate() {
             let state = state(idx).unwrap_or(ServerConnState::Disconnected);
-            let (icon, badge, tone) = server_look(&state);
+            let (badge, tone) = server_look(&state);
             if let (ServerConnState::Error(error), true) = (state, idx == at) {
                 info = (Cow::Owned(error), Tone::Warn);
             }
             let name = server.display_name();
             let endpoint = server.endpoint_label();
             rows.push(
-                Row::new(name)
-                    .icon(icon, tone)
-                    .detail(if endpoint == name { String::new() } else { endpoint })
-                    .badge(badge, tone),
+                Row {
+                    logo: Some(Logo::Server(server.kind, tone)),
+                    ..Row::new(name)
+                        .detail(if endpoint == name { String::new() } else { endpoint })
+                        .badge(badge, tone)
+                },
             );
         }
         rows.push(Row::new(text::ADD_SERVER).icon('＋', Tone::Good).tone(Tone::Good));
@@ -571,14 +573,14 @@ impl ServersPage {
     }
 }
 
-/// Icon, state and color of a server.
+/// State and color of a server.
 #[must_use]
-pub const fn server_look(state: &ServerConnState) -> (char, Text, Tone) {
+pub const fn server_look(state: &ServerConnState) -> (Text, Tone) {
     match state {
-        ServerConnState::Connected => ('◆', text::CONNECTED, Tone::Good),
-        ServerConnState::Connecting => ('◈', text::CONNECTING, Tone::Session),
-        ServerConnState::Disconnected => ('◇', text::OFFLINE, Tone::Dim),
-        ServerConnState::Error(_) => ('◇', text::FAILED, Tone::Warn),
+        ServerConnState::Connected => (text::CONNECTED, Tone::Good),
+        ServerConnState::Connecting => (text::CONNECTING, Tone::Session),
+        ServerConnState::Disconnected => (text::OFFLINE, Tone::Dim),
+        ServerConnState::Error(_) => (text::FAILED, Tone::Warn),
     }
 }
 

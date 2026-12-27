@@ -16,7 +16,7 @@ use pico_term_vt::{Rgb, Terminal, VtError, memory_stats};
 use serde_json::Value;
 
 use crate::backend;
-use crate::config::{PicoConfig, RexServerProfile, ThemeMode, WifiAp};
+use crate::config::{PicoConfig, RexServerProfile, ServerKind, ThemeMode, WifiAp};
 use crate::font::FontSize;
 use crate::herdr::FirstPaint;
 use crate::i18n::{self, Language, Text};
@@ -428,19 +428,19 @@ impl<'a> Picker<'a> {
         out.collapsed = row.has_children.then_some(row.collapsed);
         match &row.kind {
             PickerRowKind::Server { state, .. } => {
-                let (icon, _, tone) = server_look(state);
+                let (_, tone) = server_look(state);
+                out.logo = Some(Logo::Server(ServerKind::of_server_id(&row.server_id), tone));
                 let is_connected = *state == ServerConnState::Connected;
                 let is_known = self.known.contains(&row.server_id);
                 let badge = if is_connected && !is_known { text::LOADING.get() } else { &row.badge };
-                out.icon(icon, tone)
-                    .tone(Tone::Group)
+                out.tone(Tone::Group)
                     .badge(badge, if is_connected { Tone::Dim } else { tone })
             }
             PickerRowKind::Session | PickerRowKind::Tab => {
                 out.tone(Tone::Group).badge(row.badge.as_str(), Tone::Dim)
             }
             PickerRowKind::Pane(pane) => {
-                out.logo = Some(Logo(pane.agent));
+                out.logo = Some(Logo::of_pane(pane.agent));
                 out.tone(pane_tone(pane)).badge(row.badge.as_str(), Tone::Good)
             }
             PickerRowKind::Add(_) => out.icon('＋', Tone::Good).tone(Tone::Good),
@@ -1255,7 +1255,7 @@ impl<D: DictSource> PicoTermApp<D> {
         // Another pane waits for the user.
         let waiting = self.tree.next_waiting(Some(pane));
         let key = waiting.map_or_else(String::new, |pane| self.pane_chip(&pane.server_id, &pane.block_id));
-        let waiting = (waiting.map(|pane| Logo(pane.agent)), key.as_str(), Tone::Warn);
+        let waiting = (waiting.map(|pane| Logo::of_pane(pane.agent)), key.as_str(), Tone::Warn);
         let bar = Bar {
             chip: &own_chip,
             chip_tone: Tone::Session,

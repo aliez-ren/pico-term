@@ -2,6 +2,7 @@
 
 use pico_term_vt::Rgb;
 
+use crate::config::ServerKind;
 use crate::font::{FontSize, Glyph};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -622,6 +623,61 @@ pub fn shell_logo(font: FontSize) -> Glyph {
     two_cells(font, px8, px10)
 }
 
+/// The logo of what a server runs, two cells wide like those of agents.
+#[must_use]
+pub fn server_logo(kind: ServerKind, font: FontSize) -> Glyph {
+    match kind {
+        // Its dinosaur.
+        ServerKind::Rex => two_cells(
+            font,
+            [
+                0b0010_1110,
+                0b1111_1111,
+                0b0111_1111,
+                0b1110_1111,
+                0b0111_1111,
+                0b1111_0000,
+                0b0111_1100,
+            ],
+            [
+                0b00_0101_1100,
+                0b01_0111_1110,
+                0b01_1111_1111,
+                0b11_1111_1111,
+                0b01_1101_1111,
+                0b11_1101_1111,
+                0b01_1111_1110,
+                0b11_1100_0000,
+                0b00_1111_1000,
+            ],
+        ),
+        // The ram of Herdr, with a curled horn.
+        ServerKind::HerdrCore => two_cells(
+            font,
+            [
+                0b0011_1110,
+                0b0110_0011,
+                0b1011_1011,
+                0b1111_1011,
+                0b1111_0111,
+                0b0001_1111,
+                0b0001_1111,
+            ],
+            [
+                0b00_0111_1110,
+                0b01_1100_0111,
+                0b11_0111_1011,
+                0b11_1101_1011,
+                0b11_1110_0111,
+                0b01_1111_1111,
+                0b00_0111_1111,
+                0b00_0111_1111,
+                0b00_0011_1111,
+            ],
+        ),
+    }
+}
+
 fn two_cells(font: FontSize, px8: [u8; 7], px10: [u16; 9]) -> Glyph {
     let mut rows = Glyph::default();
     match font {
@@ -687,7 +743,9 @@ pub mod tests {
 
     fn logos_leave_a_line_free() {
         for font in FontSize::ALL {
-            for logo in Agent::ALL.map(|agent| agent.logo(font)).into_iter().chain([shell_logo(font)]) {
+            let servers = [ServerKind::Rex, ServerKind::HerdrCore].map(|kind| server_logo(kind, font));
+            let others = servers.into_iter().chain([shell_logo(font)]);
+            for logo in Agent::ALL.map(|agent| agent.logo(font)).into_iter().chain(others) {
                 assert!(logo.iter().any(|&row| row != 0));
                 assert!(logo[font.line_h() - 1..].iter().all(|&row| row == 0));
                 assert!(logo.iter().all(|row| row << (2 * font.cell_w()) == 0));

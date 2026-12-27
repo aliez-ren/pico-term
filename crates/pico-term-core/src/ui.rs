@@ -6,6 +6,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::agent::Agent;
+use crate::config::ServerKind;
 use crate::font::FontSize;
 use crate::i18n::Text;
 
@@ -39,9 +40,23 @@ pub struct Field<'a> {
     pub fixed: bool,
 }
 
-/// What runs in a pane: an agent, or else a shell or any other program.
+/// A picture of two cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Logo(pub Option<Agent>);
+pub enum Logo {
+    /// What runs in a pane.
+    Agent(Agent),
+    /// A shell or any other program in a pane.
+    Shell,
+    /// What a server runs, in the color of its state.
+    Server(ServerKind, Tone),
+}
+
+impl Logo {
+    #[must_use]
+    pub fn of_pane(agent: Option<Agent>) -> Self {
+        agent.map_or(Self::Shell, Self::Agent)
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Row<'a> {

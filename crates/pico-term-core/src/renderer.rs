@@ -9,7 +9,7 @@ use pico_term_vt::{
     CursorShape, HistoryPage, Rgb, RowCells, Terminal, VtError, char_width, grapheme_width,
 };
 
-use crate::agent::{Agent, shell_logo};
+use crate::agent::{Agent, server_logo, shell_logo};
 use crate::config::ThemeMode;
 use crate::font::{FontSize, Glyph, MAX_LINE_H, glyph, ui_glyph};
 use crate::ime::ImeBarView;
@@ -1230,10 +1230,14 @@ impl StripRenderer {
         self.push_row(sink, 0);
     }
 
-    /// Draws the logo of an agent, or that of a shell, in two cells.
-    fn draw_logo(&mut self, Logo(agent): Logo, x: usize, fg: u16, bg: u16) {
-        let logo = agent.map_or_else(|| shell_logo(self.font), |agent| agent.logo(self.font));
-        self.draw_bitmap(&logo, x, 2 * self.font.cell_w(), fg, bg, false);
+    /// Draws the logo in two cells.
+    fn draw_logo(&mut self, logo: Logo, x: usize, fg: u16, bg: u16) {
+        let glyph = match logo {
+            Logo::Agent(agent) => agent.logo(self.font),
+            Logo::Shell => shell_logo(self.font),
+            Logo::Server(kind, _) => server_logo(kind, self.font),
+        };
+        self.draw_bitmap(&glyph, x, 2 * self.font.cell_w(), fg, bg, false);
     }
 
     fn draw_view_row(&mut self, row: &Row<'_>, selected: bool, field_x: usize) {
@@ -1282,22 +1286,26 @@ impl StripRenderer {
             x += cell_w;
         }
         if let Some(logo) = row.logo {
-            let fg = match logo.0 {
-                Some(_) if selected => p.sel_fg,
-                Some(agent) => logo_color(agent, self.theme).to_rgb565(),
-                None => color(Tone::Dim),
+            let fg = match logo {
+                Logo::Agent(_) if selected => p.sel_fg,
+                Logo::Agent(agent) => logo_color(agent, self.theme).to_rgb565(),
+                Logo::Shell => color(Tone::Dim),
+                Logo::Server(_, tone) => vivid(tone),
             };
             self.draw_logo(logo, x, fg, bg);
             x += 3 * cell_w;
         }
         let label_x = x;
         // The title of a pane has the color of its status.
-        let label_fg = if row.logo.is_some() { vivid(row.tone) } else { color(row.tone) };
+        let label_fg = match row.logo {
+            Some(Logo::Agent(_) | Logo::Shell) => vivid(row.tone),
+            _ => color(row.tone),
+        };
         x = self.draw_fitted(&row.label, x, limit, label_fg, bg);
         if let Some(field) = &row.field {
             self.draw_field(field, selected, field_x, limit);
         } else if !row.detail.is_empty() && x + 6 * cell_w <= limit {
-            // The folder of a pane is a part of its title.
+            // The folder of a pane and the server of a machine belong to the label.
             let gap = match row.logo {
                 _ if x == label_x => 0,
                 Some(_) => cell_w,
@@ -1772,7 +1780,7 @@ pub mod tests {
         for font in FontSize::ALL {
             let last = SCREEN_W / font.cell_w() - 2;
             let long = "x".repeat(200);
-            let logo = Some(Logo(None));
+            let logo = Some(Logo::Shell);
             let rows = alloc::vec![
                 Row { tree: Some((&[true, false], true)), ..Row::new("x").icon('●', Tone::Good) },
                 Row::new(long.as_str()).badge("F2", Tone::Good),
@@ -1831,7 +1839,7 @@ pub mod tests {
         for font in FontSize::ALL {
             let last = SCREEN_W / font.cell_w() - 2;
             let palette = renderer(font).palette();
-            let logo = Some(Logo(Some(Agent::Claude)));
+            let logo = Some(Logo::Agent(Agent::Claude));
             let is_drawn = |right: &[BarItem<'_>], cell: usize| {
                 let bar = Bar { chip: "", chip_tone: Tone::Session, text: "x", right };
                 let mut line = LastLine(Vec::new());

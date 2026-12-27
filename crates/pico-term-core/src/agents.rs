@@ -148,7 +148,7 @@ impl AgentList {
                 let key = key.map_or_else(String::new, |key| format!("F{key}"));
                 let (name, folder) = pane.name_and_folder();
                 rows.push(Row {
-                    logo: Some(Logo(pane.agent)),
+                    logo: Some(Logo::of_pane(pane.agent)),
                     ..Row::new(name).tone(pane_tone(pane)).detail(folder).badge(key, Tone::Good)
                 });
                 // In line with the title, which comes after the logo.

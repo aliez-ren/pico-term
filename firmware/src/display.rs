@@ -12,7 +12,6 @@
 //! - DC   : GP14
 //! - RST  : GP15
 
-use core::ops::Range;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{Ordering, compiler_fence};
 
@@ -22,7 +21,7 @@ use embassy_rp::peripherals::{DMA_CH1, PIN_10, PIN_11, PIN_13, PIN_14, PIN_15, S
 use embassy_rp::spi::{Blocking, Config as SpiConfig, Spi};
 use embassy_time::{Duration, Timer};
 use pico_term_core::font::{FontSize, MAX_LINE_H};
-use pico_term_core::renderer::{DisplaySink, PartSink, SCREEN_W};
+use pico_term_core::renderer::{DisplaySink, SCREEN_W};
 use static_cell::ConstStaticCell;
 
 /// Conservative SPI clock for panel register initialization commands.
@@ -348,27 +347,5 @@ impl DisplaySink for PicoCalcDisplay {
         self.set_window(0, y, (SCREEN_W - 1) as u16, y + height - 1);
         self.write_cmd(0x2C);
         self.send_strip(px_count);
-    }
-}
-
-impl PartSink for PicoCalcDisplay {
-    fn push_part(&mut self, y: u16, height: u16, xs: Range<usize>, rgb565: &[u16]) {
-        // The hashes are for whole strips.
-        if height == self.height && y.is_multiple_of(height) && usize::from(y / height) < MAX_ROWS {
-            self.valid &= !(1 << (y / height));
-        } else {
-            self.valid = 0;
-        }
-
-        self.finish();
-        let rows = rgb565.as_chunks::<SCREEN_W>().0.iter().take(usize::from(height));
-        let mut len = 0;
-        for (to, row) in self.strip.chunks_exact_mut(xs.len()).zip(rows) {
-            to.copy_from_slice(&row[xs.clone()]);
-            len += to.len();
-        }
-        self.set_window(xs.start as u16, y, xs.end as u16 - 1, y + height - 1);
-        self.write_cmd(0x2C);
-        self.send_strip(len);
     }
 }

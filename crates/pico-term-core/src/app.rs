@@ -33,7 +33,7 @@ use crate::protocol::{
     StatusChange, TreePickerState,
 };
 use crate::psram::{PARKED_PSRAM_AREA, PsramStore, SNAPSHOT_PSRAM_AREA};
-use crate::renderer::{DisplaySink, PartSink, StripRenderer, scroll_thumb};
+use crate::renderer::{DisplaySink, StripRenderer, scroll_thumb};
 use crate::scrollback::{LineView, Scroll, Scrollback, position_label};
 use crate::snapshot_stream::{SnapshotAssembler, SnapshotError, SnapshotEvent};
 use crate::tailscale::{TailscaleAction, TailscalePage, TailscaleRequest, TailscaleView};
@@ -642,9 +642,9 @@ impl<D: DictSource> PicoTermApp<D> {
         self.renderer.draw_splash(display, message, ms);
     }
 
-    /// Draws only a line of the name on the start screen again, as it is at `ms`.
-    pub fn draw_splash_line<S: PartSink>(&mut self, display: &mut S, line: usize, ms: u64) {
-        self.renderer.draw_splash_line(display, line, ms);
+    /// Draws only the name on the start screen again, as it is at `ms`.
+    pub fn draw_splash_name<S: DisplaySink>(&mut self, display: &mut S, ms: u64) {
+        self.renderer.draw_splash_name(display, ms);
     }
 
     /// Reuses the app's single `StripRenderer` to draw the bottom status bar.

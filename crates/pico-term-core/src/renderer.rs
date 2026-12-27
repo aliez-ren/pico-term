@@ -25,12 +25,6 @@ pub trait DisplaySink {
     fn push_strip(&mut self, y: u16, height: u16, rgb565: &[u16]);
 }
 
-/// A sink for what changes too often to send lines that are as wide as the screen.
-pub trait PartSink: DisplaySink {
-    /// Draws only the columns `xs` of a strip.
-    fn push_part(&mut self, y: u16, height: u16, xs: Range<usize>, rgb565: &[u16]);
-}
-
 /// Theme-aware RGB565 palette shared by all PicoCalc UI screens.
 #[derive(Clone, Copy)]
 struct UiPalette {
@@ -439,28 +433,26 @@ impl StripRenderer {
     }
 
     /// Draws the start screen, with what is going on and the name as it is at `ms` (see
-    /// [`splash::levels`]). The last line is left alone.
+    /// [`splash::level`]). The last line is left alone.
     pub fn draw_splash<D: DisplaySink>(&mut self, sink: &mut D, message: &str, ms: u64) {
         let p = self.palette();
-        let top = self.splash_top();
+        let message_row = self.splash_top() + splash::ROWS + 2;
         for row in 0..self.font.screen_rows() - 1 {
-            self.fill_strip(p.bg);
-            if (top..top + splash::ROWS).contains(&row) {
-                self.fill_splash_line(row - top, ms);
-            } else if row == top + splash::ROWS + 2 {
+            self.fill_splash_row(row, ms);
+            if row == message_row {
                 self.draw_centered(message, p.dim_fg, p.bg);
             }
             self.push_row(sink, row);
         }
     }
 
-    /// Draws only a line of the name on the start screen again, as it is at `ms`. There are
-    /// [`splash::ROWS`].
-    pub fn draw_splash_line<D: PartSink>(&mut self, sink: &mut D, line: usize, ms: u64) {
-        let xs = self.fill_splash_line(line, ms);
-        let line_h = self.font.line_h();
-        let y = (self.splash_top() + line) * line_h;
-        sink.push_part(y as u16, line_h as u16, xs, &self.buf[..SCREEN_W * line_h]);
+    /// Draws only the name on the start screen again, as it is at `ms`.
+    pub fn draw_splash_name<D: DisplaySink>(&mut self, sink: &mut D, ms: u64) {
+        let top = self.splash_top();
+        for row in top..top + splash::ROWS {
+            self.fill_splash_row(row, ms);
+            self.push_row(sink, row);
+        }
     }
 
     /// The first line of the name. It is in the middle together with the message.
@@ -468,38 +460,21 @@ impl StripRenderer {
         (self.font.screen_rows() - 1 - (splash::ROWS + 3)) / 2
     }
 
-    /// Draws a line of the name and the background between its letters, and returns the columns
-    /// that these take. As this runs all the time, it does without `draw_bitmap` for each cell.
-    fn fill_splash_line(&mut self, line: usize, ms: u64) -> Range<usize> {
-        let (cell_w, line_h) = (self.font.cell_w(), self.font.line_h());
-        let width = splash::COLS * cell_w;
-        let left = (SCREEN_W - width) / 2;
-
-        // The background is the same in every row of pixels.
-        let (letter_bg, bg) = (splash::background(self.theme), self.palette().bg);
-        for (col, pixels) in self.buf[left..left + width].chunks_exact_mut(cell_w).enumerate() {
-            pixels.fill(if splash::is_letter(col, line) { letter_bg } else { bg });
-        }
-        for y in 1..line_h {
-            self.buf.copy_within(left..left + width, y * SCREEN_W + left);
-        }
-
-        let glyphs = splash::CHARS.map(|ch| glyph(ch, false, self.font).rows);
+    /// Fills the line with the background and what is on it of the name.
+    fn fill_splash_row(&mut self, row: usize, ms: u64) {
+        self.fill_strip(self.palette().bg);
+        let Some(row) = row.checked_sub(self.splash_top()).filter(|&row| row < splash::ROWS) else {
+            return;
+        };
         let colors = splash::colors(self.theme);
-        let levels = splash::levels(line, ms);
-        for col in (0..splash::COLS).filter(|&col| splash::is_letter(col, line)) {
-            let level = usize::from(levels[col]);
-            for (y, &row) in glyphs[splash::character(level)][..line_h].iter().enumerate() {
-                let start = y * SCREEN_W + left + col * cell_w;
-                let mut bits = row;
-                while bits != 0 {
-                    let x = bits.leading_zeros();
-                    self.buf[start + x as usize] = colors[level];
-                    bits ^= 0x8000 >> x;
-                }
-            }
+        let bg = splash::background(self.theme);
+        let cell_w = self.font.cell_w();
+        let left = (SCREEN_W - splash::COLS * cell_w) / 2;
+        for col in (0..splash::COLS).filter(|&col| splash::is_letter(col, row)) {
+            let level = splash::level(col, row, ms);
+            let rows = glyph(splash::character(level), false, self.font).rows;
+            self.draw_bitmap(&rows, left + col * cell_w, cell_w, colors[level], bg, false);
         }
-        left..left + width
     }
 
     fn draw_centered(&mut self, text: &str, fg: u16, bg: u16) {
@@ -1471,7 +1446,6 @@ pub mod tests {
         message_breaks_at_newlines_and_the_edge,
         views_keep_to_the_grid,
         fields_scroll_to_the_cursor,
-        the_name_is_drawn_line_by_line,
     ];
 
     fn message_breaks_at_newlines_and_the_edge() {
@@ -1743,34 +1717,6 @@ pub mod tests {
         let mut screen = Screen(alloc::vec![0; SCREEN_W * 5 * font.line_h()]);
         renderer(font).draw_view(&mut screen, view, top);
         screen
-    }
-
-    impl PartSink for Screen {
-        fn push_part(&mut self, y: u16, height: u16, xs: Range<usize>, rgb565: &[u16]) {
-            let rows = rgb565.as_chunks::<SCREEN_W>().0.iter().take(usize::from(height));
-            let kept = self.0.as_chunks_mut::<SCREEN_W>().0.iter_mut().skip(usize::from(y));
-            for (kept, row) in kept.zip(rows) {
-                kept[xs.clone()].copy_from_slice(&row[xs.clone()]);
-            }
-        }
-    }
-
-    fn the_name_is_drawn_line_by_line() {
-        for font in FontSize::ALL {
-            let mut renderer = renderer(font);
-            // Without the message, as the heap is small.
-            let height = (renderer.splash_top() + splash::ROWS) * font.line_h();
-            let mut lines = Screen(alloc::vec![0; SCREEN_W * height]);
-            renderer.draw_splash(&mut lines, "", 0);
-            let before = lines.0.clone();
-            for line in 0..splash::ROWS {
-                renderer.draw_splash_line(&mut lines, line, 5000);
-            }
-            assert_ne!(lines.0, before);
-            let mut whole = Screen(before);
-            renderer.draw_splash(&mut whole, "", 5000);
-            assert_eq!(lines.0, whole.0);
-        }
     }
 
     fn view(rows: Vec<Row<'_>>, selected: Option<usize>) -> View<'_> {

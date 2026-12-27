@@ -41,21 +41,19 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::mem::MaybeUninit;
 use core::pin::{Pin, pin};
-use core::sync::atomic::{AtomicU32, Ordering};
 
 use cyw43::aligned_bytes;
 use cyw43_pio::{PioSpi, RM2_CLOCK_DIVIDER};
 use embassy_executor::Spawner;
 use embassy_net::{Config as NetConfig, Stack, StackResources};
 use embassy_rp::block::ImageDef;
-use embassy_rp::clocks::RoscRng;
 use embassy_rp::gpio::{Level, Output};
 use embassy_rp::i2c::I2c;
 use embassy_rp::peripherals::{DMA_CH0, DMA_CH2, I2C1, PIO0, PIO1, TRNG};
 use embassy_rp::pio::{InterruptHandler as PioInterruptHandler, Pio};
 use embassy_rp::{bind_interrupts, dma};
 use embassy_futures::select::{Either, select};
-use embassy_time::{Duration, Instant, Timer, with_timeout};
+use embassy_time::{Duration, Instant, Ticker, Timer, with_timeout};
 use serde_json::Value;
 use static_cell::StaticCell;
 
@@ -281,7 +279,7 @@ impl HwCtx {
                 app.draw_status_bar(&mut self.display, text::TRYING_ONCE_MORE.get(), "");
             }
             let join = self.wifi_ctrl.join(&ssid, join_opts.clone());
-            let wave = |line, ms| app.draw_splash_line(&mut self.display, line, ms);
+            let wave = |ms| app.draw_splash_name(&mut self.display, ms);
             let joined =
                 while_waving(pin!(with_timeout(Duration::from_secs(12), join)), wave).await;
             problem = match joined {
@@ -313,7 +311,7 @@ impl HwCtx {
         }
 
         app.draw_status_bar(&mut self.display, text::GETTING_AN_ADDRESS.get(), "");
-        let wave = |line, ms| app.draw_splash_line(&mut self.display, line, ms);
+        let wave = |ms| app.draw_splash_name(&mut self.display, ms);
         let address = with_timeout(Duration::from_secs(12), stack.wait_config_up());
         if while_waving(pin!(address), wave).await.is_err() {
             let _ = with_timeout(Duration::from_secs(2), self.wifi_ctrl.leave()).await;
@@ -935,9 +933,9 @@ async fn get_update(
         }
     };
     let sd_mounted = hw.sd.is_some();
-    let wave = |line, ms| {
+    let wave = |ms| {
         let (app, display) = &mut *screen.borrow_mut();
-        app.draw_splash_line(*display, line, ms);
+        app.draw_splash_name(*display, ms);
     };
     let firmware = while_waving(
         pin!(update::download(dialer, server, &ssh_key, sd_mounted, file, psram, progress)),
@@ -966,32 +964,24 @@ async fn get_update(
     }
 }
 
-/// Where the time for the name on the start screen starts, which is random.
-static WAVE_START: AtomicU32 = AtomicU32::new(0);
-
 /// The time for the name on the start screen.
 fn now_ms() -> u64 {
-    u64::from(WAVE_START.load(Ordering::Relaxed)) + Instant::now().as_millis()
+    Instant::now().as_millis()
 }
 
-/// Does `work` while drops fall on the name on the start screen, of which `draw` draws a line
-/// as it is at a time. By reference, as each future would be in the static memory twice otherwise.
+/// Does `work` while a wave runs through the name on the start screen, which `draw` draws as it is
+/// at a time.
+/// By reference, as each future would be in the static memory twice otherwise.
 async fn while_waving<T>(
     mut work: Pin<&mut impl Future<Output = T>>,
-    mut draw: impl FnMut(usize, u64),
+    mut draw: impl FnMut(u64),
 ) -> T {
-    // One line at a time: the display has it before the next one, so that nothing waits for that.
-    const LINE: Duration = Duration::from_micros(1_000_000 / (splash::FPS * splash::ROWS as u64));
-    let mut next = Instant::now();
-    let mut line = 0;
+    let mut frames = Ticker::every(Duration::from_millis(splash::FRAME_MS));
     loop {
-        // Does not catch up after something else took long.
-        next = (next + LINE).max(Instant::now());
-        match select(work.as_mut(), Timer::at(next)).await {
+        match select(work.as_mut(), frames.next()).await {
             Either::First(done) => return done,
-            Either::Second(()) => draw(line, now_ms()),
+            Either::Second(()) => draw(now_ms()),
         }
-        line = (line + 1) % splash::ROWS;
     }
 }
 
@@ -1062,7 +1052,7 @@ fn init_ime_and_app(
     psram: &SharedPsram,
     cfg: &PicoConfig,
 ) -> &'static mut PicoTermApp<FirmwareDictSource> {
-    use core::sync::atomic::AtomicBool;
+    use core::sync::atomic::{AtomicBool, Ordering};
     static APP_TAKEN: AtomicBool = AtomicBool::new(false);
     static mut APP_SLOT: MaybeUninit<PicoTermApp<FirmwareDictSource>> = MaybeUninit::uninit();
     assert!(!APP_TAKEN.swap(true, Ordering::AcqRel));
@@ -1115,7 +1105,6 @@ async fn main(spawner: Spawner) {
     core1::start(p.CORE1);
 
     draw_boot_splash(&mut display);
-    WAVE_START.store(RoscRng.next_u32(), Ordering::Relaxed);
 
     // 2. Initialize STM32 I2C1 keyboard & backlight + PWM speaker task
     //    (defer spawning `kbd_task` until after CYW43 init so I2C never delays Wi-Fi boot)
@@ -1168,7 +1157,7 @@ async fn main(spawner: Spawner) {
         dma::Channel::new(p.DMA_CH2, Irqs),
     );
 
-    let mut wave = |line, ms| app.draw_splash_line(&mut display, line, ms);
+    let mut wave = |ms| app.draw_splash_name(&mut display, ms);
     let (net_device, mut control, runner) = while_waving(
         pin!(cyw43::new(init_cyw43_state(), pwr, spi, fw.as_aligned(), nvram)),
         &mut wave,

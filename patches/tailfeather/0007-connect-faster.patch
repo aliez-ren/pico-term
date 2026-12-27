@@ -1,0 +1,1001 @@
+Connect faster.
+
+The key of the control server came over a connection of its own. Now the login goes on with that one, and
+only opens another if the server closes it: each takes a second for the certificates, and four round
+trips.
+
+A session connected to the first relay, measured one after another, and then connected to the nearest one.
+With Tailscale's own 27 regions and 93 relays that took up to 12 seconds, and again at each refresh. Now
+four are measured at the same time, two at most in each region, and none for much longer than the fastest
+took. The relay is chosen after that, and a refresh stays with the one that it has.
+
+The first packet of a TCP connection waits for the session with the peer. It was lost, and TCP sends
+it again only after 1, 3 and 7 seconds.
+
+ECDSA doubles half as often, and a signature of a certificate that was right is not verified again.
+
+diff --git a/crates/tailfeather-reactor/Cargo.lock b/crates/tailfeather-reactor/Cargo.lock
+index 0c1465a..dabc969 100644
+--- a/crates/tailfeather-reactor/Cargo.lock
++++ b/crates/tailfeather-reactor/Cargo.lock
+@@ -499,7 +499,6 @@ dependencies = [
+ [[package]]
+ name = "embedded-tls"
+ version = "0.19.0"
+-source = "git+https://github.com/pawelchcki/embedded-tls?rev=48fef49e6e7cbdaa44e9003a45078656f8955d3d#48fef49e6e7cbdaa44e9003a45078656f8955d3d"
+ dependencies = [
+  "aes-gcm",
+  "digest",
+diff --git a/crates/tailfeather-reactor/src/runtime/control.rs b/crates/tailfeather-reactor/src/runtime/control.rs
+index edaeae2..1e07450 100644
+--- a/crates/tailfeather-reactor/src/runtime/control.rs
++++ b/crates/tailfeather-reactor/src/runtime/control.rs
+@@ -265,11 +265,11 @@ fn validated_home<const PEERS: usize>(
+     }
+ }
+ 
+-struct ClearProbe<'a>(&'a RefCell<Option<Probe>>);
++struct ClearProbe<'a>(&'a RefCell<Probes>);
+ 
+ impl Drop for ClearProbe<'_> {
+     fn drop(&mut self) {
+-        self.0.borrow_mut().take();
++        *self.0.borrow_mut() = Probes::default();
+     }
+ }
+ 
+@@ -322,6 +322,14 @@ const RESWEEP_MAX_MS: u64 = 26_000;
+ /// the sweep is repeated this soon after the previous one completed instead.
+ /// The floor bounds the STUN traffic a flapping peer can cause.
+ const TRIGGERED_RESWEEP_MS: u64 = 2_000;
++/// How long to look for the nearest relay before telling the server and connecting to another one.
++const FIRST_SWEEP_MS: u64 = 2_500;
++/// The longest that a relay may take to answer.
++const STUN_MS: u64 = 200;
++/// How much longer than the fastest one until now.
++const STUN_SLACK_MS: u64 = 50;
++/// How many relays of a region to try.
++const STUN_TRIES: usize = 2;
+ 
+ async fn session<P: Network, S: State, const PEERS: usize, const A: usize>(
+     runtime: &Runtime<'_, P, S, PEERS, A>,
+@@ -336,8 +344,7 @@ async fn session<P: Network, S: State, const PEERS: usize, const A: usize>(
+     let mut host = String::<160>::new();
+     write!(host, "{}:{}", authority.host(), authority.port())
+         .map_err(|_| "control authority length")?;
+-    let key = {
+-        let mut stream = apart!(reactor
++    let mut stream = apart!(reactor
+             .timeout(
+                 35_000,
+                 runtime.network.connect(
+@@ -345,10 +352,11 @@ async fn session<P: Network, S: State, const PEERS: usize, const A: usize>(
+                     authority.port(),
+                     authority.host(),
+                     config.control_ca_der,
+-                    buffers,
++                    &mut *buffers,
+                 ),
+             ))
+             .map_err(|_| "key TLS deadline")??;
++    let (key, stays) = {
+         let candidates = if config.relay_only {
+             Vec::new()
+         } else {
+@@ -356,22 +364,27 @@ async fn session<P: Network, S: State, const PEERS: usize, const A: usize>(
+         };
+         runtime.candidates(candidates);
+         apart!(reactor
+-            .timeout(20_000, transport::fetch_server_key(&mut stream, &host)))
++            .timeout(20_000, transport::fetch_server_key_and_stay(&mut stream, &host)))
+             .map_err(|_| "key fetch deadline")?
+             .map_err(|_| "key fetch")?
+     };
+-    let mut stream = apart!(reactor
+-        .timeout(
+-            35_000,
+-            runtime.network.connect(
+-                authority.host(),
+-                authority.port(),
+-                authority.host(),
+-                config.control_ca_der,
+-                buffers,
+-            ),
+-        ))
+-        .map_err(|_| "control TLS deadline")??;
++    // Another connection costs seconds, but a server may not want more on this one.
++    let reused = stays && !runtime.reconnect.replace(true);
++    if !reused {
++        drop(stream);
++        stream = apart!(reactor
++            .timeout(
++                35_000,
++                runtime.network.connect(
++                    authority.host(),
++                    authority.port(),
++                    authority.host(),
++                    config.control_ca_der,
++                    &mut *buffers,
++                ),
++            ))
++            .map_err(|_| "control TLS deadline")??;
++    }
+     // The session drops its map read whenever discovery needs the
+     // connection. Adapter reads need not be cancellation-safe, so one
+     // persistent read feeds every protocol read for the connection's life.
+@@ -382,7 +395,7 @@ async fn session<P: Network, S: State, const PEERS: usize, const A: usize>(
+         writer,
+     };
+     match select(
+-        control(runtime, reactor, &host, &key, pipe, h2, staging, working),
++        control(runtime, reactor, &host, &key, reused, pipe, h2, staging, working),
+         ahead.pump(&mut reader),
+     )
+     .await
+@@ -397,6 +410,7 @@ async fn control<P: Network, S: State, T: Read + Write, const PEERS: usize, cons
+     reactor: &Reactor<&P>,
+     host: &str,
+     key: &tailfeather::keys::MachinePublic,
++    reused: bool,
+     stream: T,
+     h2: &mut H2State<PEERS>,
+     staging: &mut tailfeather::netmap::Netmap<PEERS>,
+@@ -412,6 +426,9 @@ async fn control<P: Network, S: State, T: Read + Write, const PEERS: usize, cons
+         ))
+         .map_err(|_| "control Noise deadline")?
+         .map_err(|_| "control Noise")?;
++    if reused {
++        runtime.reconnect.set(false);
++    }
+     let mut http = apart!(reactor
+         .timeout(20_000, noise.into_https2_with_storage(&mut h2.buffer, &mut h2.connection)))
+         .map_err(|_| "HTTP/2 deadline")?
+@@ -724,7 +741,8 @@ where
+     D: Future<Output = u16>,
+ {
+     let config = &runtime.config;
+-    let mut home = 0;
++    // Stay with the relay that we have while looking for a nearer one.
++    let mut home = runtime.node.borrow().netmap().home_derp;
+     let mut published_home = None;
+     let mut published_generation = 0;
+     let mut bootstrapped = false;
+@@ -745,9 +763,9 @@ where
+         // answered by it.
+         runtime.restun_requested.set(false);
+         let mut interval = resweep_after();
+-        // One sweep remains pinned across map reads and endpoint writes. Its
+-        // body is not polled until the initial map's fallback home/local
+-        // endpoints have been published successfully.
++        // One sweep remains pinned across map reads and endpoint writes. It
++        // starts after the initial map, and what it finds is published at once
++        // unless it takes long.
+         let sweep = sweep();
+         let mut discovery = core::pin::pin!(async move {
+             let measured = sweep.await;
+@@ -811,6 +829,17 @@ where
+                         crate::exec::yield_now().await;
+                         continue;
+                     }
++                    if !bootstrapped {
++                        let kept = match home {
++                            0 => 0,
++                            home => validated_home(runtime.node.borrow().netmap(), home),
++                        };
++                        let _ = runtime.node.borrow_mut().prefer_derp(kept);
++                        completed = reactor
++                            .timeout(FIRST_SWEEP_MS, discovery.as_mut())
++                            .await
++                            .ok();
++                    }
+                 }
+             }
+ 
+@@ -889,80 +918,96 @@ async fn discover_home<P: Network, S: State, const PEERS: usize, const A: usize>
+     runtime: &Runtime<'_, P, S, PEERS, A>,
+     reactor: &Reactor<&P>,
+ ) -> u16 {
+-    let _clear_probe = ClearProbe(&runtime.probe);
+-    let mut selection = tailfeather::stun::Selection::new(runtime.node.borrow().netmap());
++    let _clear_probe = ClearProbe(&runtime.probes);
++    let selection = RefCell::new(tailfeather::stun::Selection::new(
++        runtime.node.borrow().netmap(),
++    ));
+     if runtime.config.relay_only {
+-        return selection.home();
++        return selection.into_inner().home();
+     }
++    let candidates = RefCell::new(local_candidates(runtime.network));
+     let deadline = reactor.clock_millis().saturating_add(12_000);
+-    let mut candidates = local_candidates(runtime.network);
+-    let mut index = 0;
+-    'regions: loop {
+-        let region = runtime
+-            .node
+-            .borrow()
+-            .netmap()
+-            .derp
+-            .iter()
+-            .nth(index)
+-            .cloned();
+-        let Some(region) = region else {
+-            break;
+-        };
+-        index += 1;
+-        for relay in region.nodes.iter().filter(|relay| relay.stun_port != 0) {
+-            let remaining = deadline.saturating_sub(reactor.clock_millis());
+-            let addresses = match reactor
+-                .timeout(remaining, runtime.network.resolve(&relay.host_name))
+-                .await
+-            {
+-                Ok(Ok(addresses)) => addresses,
+-                Ok(Err(_)) => continue,
+-                Err(_) => break 'regions,
+-            };
+-            for address in addresses {
+-                let now = reactor.clock_millis();
+-                if now >= deadline {
+-                    break 'regions;
+-                }
+-                let mut transaction = [0; 12];
+-                Rng::fill_bytes(&mut runtime.network.rng(), &mut transaction);
+-                let server = SocketAddrV4::new(address, relay.stun_port);
+-                runtime.probed.reset();
+-                *runtime.probe.borrow_mut() = Some(Probe {
+-                    transaction,
+-                    server,
+-                    received: None,
+-                });
+-                let probe = async {
+-                    runtime
+-                        .network
+-                        .send(&tailfeather::stun::request(transaction), server)
+-                        .await?;
+-                    loop {
+-                        if let Some(received) = runtime
+-                            .probe
+-                            .borrow()
+-                            .as_ref()
+-                            .and_then(|probe| probe.received)
+-                        {
+-                            return Ok::<_, Error>(received);
+-                        }
+-                        runtime.probed.wait().await;
+-                    }
++    let next = Cell::new(0);
++    let fastest = Cell::new(STUN_MS);
++    embassy_futures::join::join_array(core::array::from_fn::<_, PROBES, _>(|slot| {
++        let (selection, candidates, next, fastest) = (&selection, &candidates, &next, &fastest);
++        async move {
++            loop {
++                let region = runtime
++                    .node
++                    .borrow()
++                    .netmap()
++                    .derp
++                    .iter()
++                    .nth(next.replace(next.get() + 1))
++                    .cloned();
++                let Some(region) = region else {
++                    return;
+                 };
+-                if let Ok(Ok(mapped)) = reactor.timeout((deadline - now).min(200), probe).await {
+-                    if !candidates.contains(&mapped) {
+-                        let _ = candidates.push(mapped);
++                let relays = region.nodes.iter().filter(|relay| relay.stun_port != 0);
++                for relay in relays.take(STUN_TRIES) {
++                    let remaining = deadline.saturating_sub(reactor.clock_millis());
++                    let addresses = match reactor
++                        .timeout(remaining, runtime.network.resolve(&relay.host_name))
++                        .await
++                    {
++                        Ok(Ok(addresses)) => addresses,
++                        Ok(Err(_)) => continue,
++                        Err(_) => return,
++                    };
++                    let Some(address) = addresses.first() else {
++                        continue;
++                    };
++                    let server = SocketAddrV4::new(*address, relay.stun_port);
++                    let limit = (fastest.get() + STUN_SLACK_MS).min(STUN_MS);
++                    let now = reactor.clock_millis();
++                    if let Ok(Ok(mapped)) = reactor.timeout(limit, probe(runtime, slot, server)).await
++                    {
++                        let latency = reactor.clock_millis().saturating_sub(now);
++                        fastest.set(fastest.get().min(latency));
++                        let mut candidates = candidates.borrow_mut();
++                        if !candidates.contains(&mapped) {
++                            let _ = candidates.push(mapped);
++                        }
++                        selection.borrow_mut().record(&region, latency, mapped);
++                        break;
+                     }
+-                    selection.record(&region, reactor.clock_millis().saturating_sub(now), mapped);
+                 }
+-                runtime.probe.borrow_mut().take();
+             }
+         }
++    }))
++    .await;
++    runtime.candidates(candidates.into_inner());
++    selection.into_inner().home()
++}
++
++/// Ask one server for our address as it sees it.
++async fn probe<P: Network, S: State, const PEERS: usize, const A: usize>(
++    runtime: &Runtime<'_, P, S, PEERS, A>,
++    slot: usize,
++    server: SocketAddrV4,
++) -> Result<SocketAddrV4, Error> {
++    let mut transaction = [0; 12];
++    Rng::fill_bytes(&mut runtime.network.rng(), &mut transaction);
++    runtime.probed[slot].reset();
++    runtime.probes.borrow_mut()[slot] = Some(Probe {
++        transaction,
++        server,
++        received: None,
++    });
++    runtime
++        .network
++        .send(&tailfeather::stun::request(transaction), server)
++        .await?;
++    loop {
++        let received = runtime.probes.borrow()[slot]
++            .as_ref()
++            .and_then(|probe| probe.received);
++        if let Some(received) = received {
++            return Ok(received);
++        }
++        runtime.probed[slot].wait().await;
+     }
+-    runtime.candidates(candidates);
+-    selection.home()
+ }
+ 
+ #[cfg(test)]
+@@ -1154,11 +1199,26 @@ mod tests {
+         }
+ 
+         #[test]
+-        fn a_sweep_completing_during_a_quiet_map_read_is_published_without_a_map_event() {
++        fn the_first_sweep_is_published_once_it_completes() {
+             with_session(|poll, fixture| {
+                 assert!(poll().is_pending());
+-                // The initial map's fallback endpoints are published first; only
+-                // then does the sweep start, beside a quiet pending map read.
++                assert_eq!(fixture.log(), ["map Applied"]);
++                assert_eq!(fixture.started.get(), 1);
++                fixture.finished.set(1);
++                assert_eq!(poll(), Poll::Ready(Err(SYNCED)));
++                assert_eq!(
++                    fixture.log(),
++                    ["map Applied", "publish \"Endpoints\":[\"198.18.0.3:45000\"]"]
++                );
++            });
++        }
++
++        #[test]
++        fn a_long_sweep_is_published_without_a_map_event() {
++            with_session(|poll, fixture| {
++                assert!(poll().is_pending());
++                fixture.clock.set(FIRST_SWEEP_MS);
++                assert!(poll().is_pending());
+                 assert_eq!(fixture.log(), ["map Applied", "publish \"Endpoints\":[]"]);
+                 assert_eq!(fixture.started.get(), 1);
+                 fixture.finished.set(1);
+@@ -1242,6 +1302,8 @@ mod tests {
+         #[test]
+         fn queued_map_input_is_applied_before_a_completed_sweep_is_published() {
+             with_session(|poll, fixture| {
++                assert!(poll().is_pending());
++                fixture.clock.set(FIRST_SWEEP_MS);
+                 assert!(poll().is_pending());
+                 fixture.events.borrow_mut().push_back(MapEvent::Applied);
+                 fixture.finished.set(1);
+@@ -1283,12 +1345,15 @@ mod tests {
+         fn input_without_a_map_event_keeps_the_absolute_liveness_deadline() {
+             with_session(|poll, fixture| {
+                 assert!(poll().is_pending());
+-                fixture.clock.set(MAP_LIVENESS_MS - 10_000);
++                fixture.clock.set(FIRST_SWEEP_MS);
++                assert!(poll().is_pending());
++                let dead_at = FIRST_SWEEP_MS + MAP_LIVENESS_MS;
++                fixture.clock.set(dead_at - 10_000);
+                 fixture.unfinished.set(true);
+                 assert!(poll().is_pending());
+-                fixture.clock.set(MAP_LIVENESS_MS - 1);
++                fixture.clock.set(dead_at - 1);
+                 assert!(poll().is_pending());
+-                fixture.clock.set(MAP_LIVENESS_MS);
++                fixture.clock.set(dead_at);
+                 assert_eq!(poll(), Poll::Ready(Err("map timeout")));
+             });
+         }
+@@ -1565,11 +1630,12 @@ mod tests {
+ 
+     #[test]
+     fn abandoning_a_session_clears_its_pending_stun_probe() {
+-        let probe = RefCell::new(Some(Probe {
++        let probe = RefCell::new(Probes::default());
++        probe.borrow_mut()[1] = Some(Probe {
+             transaction: [17; 12],
+             server: "192.0.2.1:3478".parse().unwrap(),
+             received: None,
+-        }));
++        });
+         {
+             let mut sweep = core::pin::pin!(async {
+                 let _clear = ClearProbe(&probe);
+@@ -1579,9 +1645,9 @@ mod tests {
+                 sweep.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+                 Poll::Pending
+             );
+-            assert!(probe.borrow().is_some());
++            assert!(probe.borrow()[1].is_some());
+         }
+-        assert!(probe.borrow().is_none());
++        assert!(probe.borrow()[1].is_none());
+     }
+ 
+     #[test]
+diff --git a/crates/tailfeather-reactor/src/runtime/mod.rs b/crates/tailfeather-reactor/src/runtime/mod.rs
+index 3eece5d..8bc9036 100644
+--- a/crates/tailfeather-reactor/src/runtime/mod.rs
++++ b/crates/tailfeather-reactor/src/runtime/mod.rs
+@@ -271,6 +271,10 @@ pub struct Status {
+     pub error: Option<Error>,
+ }
+ 
++/// How many STUN servers are asked at the same time. That many names can also be looked up.
++const PROBES: usize = 4;
++type Probes = [Option<Probe>; PROBES];
++
+ struct Probe {
+     transaction: [u8; 12],
+     server: SocketAddrV4,
+@@ -291,8 +295,12 @@ pub struct Runtime<'a, P: Network, S: State, const PEERS: usize, const A: usize
+     slots: Box<[derp::Slot<A>; 2]>,
+     candidates: RefCell<Vec<SocketAddrV4, 8>>,
+     candidate_generation: Cell<u64>,
+-    probe: RefCell<Option<Probe>>,
+-    probed: Signal<NoopRawMutex, ()>,
++    probes: RefCell<Probes>,
++    probed: [Signal<NoopRawMutex, ()>; PROBES],
++    /// The control server did not go on with the connection that it gave its key on.
++    reconnect: Cell<bool>,
++    /// First packets of connections, which wait for a session with the peer, and since when.
++    opening: RefCell<Vec<(u64, Vec<u8, 60>), 8>>,
+     /// A direct peer fell back to DERP, so our public mapping may have
+     /// moved: the control session should re-sweep STUN early.
+     restun_requested: Cell<bool>,
+@@ -399,8 +407,10 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+             slots: boxed(|| [derp::Slot::new(), derp::Slot::new()]),
+             candidates: RefCell::new(Vec::new()),
+             candidate_generation: Cell::new(0),
+-            probe: RefCell::new(None),
+-            probed: Signal::new(),
++            probes: RefCell::new(Probes::default()),
++            probed: [const { Signal::new() }; PROBES],
++            reconnect: Cell::new(false),
++            opening: RefCell::new(Vec::new()),
+             restun_requested: Cell::new(false),
+             restun: Signal::new(),
+             last_timestamp: Cell::new(floor),
+@@ -637,6 +647,61 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+             space.changed().await;
+         }
+     }
++    /// Without a session with the peer a packet is lost, and TCP sends it again only after 1, 3 and 7
++    /// seconds, although the session may be there in between.
++    fn keep_opening(&self, packet: &[u8]) {
++        const SYN: u8 = 2;
++        let header = usize::from(packet.first().map_or(0, |first| first & 15)) * 4;
++        let is_syn = packet.first().is_some_and(|first| first >> 4 == 4)
++            && packet.get(9) == Some(&6)
++            && packet.get(header + 13) == Some(&SYN);
++        if let Ok(kept) = Vec::from_slice(packet)
++            && is_syn
++        {
++            let connection = |packet: &[u8]| {
++                let header = usize::from(packet[0] & 15) * 4;
++                let mut key = [0; 12];
++                key[..8].copy_from_slice(&packet[12..20]);
++                key[8..].copy_from_slice(&packet[header..header + 4]);
++                key
++            };
++            let mut opening = self.opening.borrow_mut();
++            opening.retain(|(_, other)| connection(other) != connection(packet));
++            let _ = opening.push((self.network.now_millis(), kept));
++        }
++    }
++    fn send_opening(&self) {
++        const KEPT_MS: u64 = 10_000;
++        if self.opening.borrow().is_empty() {
++            return;
++        }
++        let now = self.network.now_millis();
++        self.opening.borrow_mut().retain(|(since, packet)| {
++            if now.saturating_sub(*since) >= KEPT_MS {
++                return false;
++            }
++            if self.actions.borrow().len() >= A.div_ceil(2) {
++                return true;
++            }
++            let peer = crate::routing::ipv4_addresses(packet).and_then(|(_, destination)| {
++                crate::routing::route_ip(
++                    self.node.borrow().netmap().peers.iter(),
++                    IpAddr::V4(destination),
++                )
++            });
++            let Some(peer) = peer else {
++                return false;
++            };
++            let action = self.node.borrow_mut().encapsulate_ipv4(&peer, packet, now);
++            match action {
++                Ok(action) => {
++                    self.enqueue(action);
++                    false
++                }
++                Err(_) => true,
++            }
++        });
++    }
+     fn timestamp(&self) -> Result<[u8; 12], Error> {
+         let mut last = self.last_timestamp.get();
+         Ok(crate::routing::next_tai64n(
+@@ -704,6 +769,7 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+                     address6 = current;
+                 }
+             }
++            self.send_opening();
+             for _ in 0..A {
+                 let Some(action) = self.pop() else {
+                     break;
+@@ -890,16 +956,20 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+             if let Either::First(received) = received {
+                 let (len, from) = received?;
+                 let packet = datagram.get(..len).ok_or("UDP receive length")?;
+-                let stun = self.probe.borrow().as_ref().and_then(|probe| {
+-                    (probe.server == from)
+-                        .then(|| tailfeather::stun::response(packet, probe.transaction).ok())
+-                        .flatten()
+-                });
+-                if let Some((ip, port)) = stun {
+-                    if let Some(probe) = self.probe.borrow_mut().as_mut() {
++                let stun = self
++                    .probes
++                    .borrow_mut()
++                    .iter_mut()
++                    .enumerate()
++                    .find_map(|(slot, probe)| {
++                        let probe = probe.as_mut().filter(|probe| probe.server == from)?;
++                        let (ip, port) =
++                            tailfeather::stun::response(packet, probe.transaction).ok()?;
+                         probe.received = Some(SocketAddrV4::new(ip.into(), port));
+-                    }
+-                    self.probed.signal(());
++                        Some(slot)
++                    });
++                if let Some(slot) = stun {
++                    self.probed[slot].signal(());
+                 } else {
+                     self.enqueue(
+                         self.node
+@@ -950,7 +1020,10 @@ impl<P: Network, S: State, const PEERS: usize, const A: usize> PacketIo
+                 node.encapsulate_ipv4(&peer, packet, now)
+             };
+             drop(node);
+-            self.enqueue(action.ok().flatten());
++            match action {
++                Ok(action) => self.enqueue(action),
++                Err(_) => self.keep_opening(packet),
++            }
+         }
+         Ok(())
+     }
+diff --git a/crates/tailfeather/src/control/tls.rs b/crates/tailfeather/src/control/tls.rs
+index 9c2d2d0..bcb28d8 100644
+--- a/crates/tailfeather/src/control/tls.rs
++++ b/crates/tailfeather/src/control/tls.rs
+@@ -14,7 +14,6 @@ use embedded_tls::{
+     SignatureScheme, TlsClock, TlsError, TlsVerifier,
+ };
+ use heapless::String;
+-use p256::ecdsa::signature::Verifier as _;
+ use sha2::Digest as _;
+ 
+ mod rsa;
+@@ -262,16 +261,10 @@ impl<Clock: TlsClock> TlsVerifier<Suite> for TrustVerifier<'_, Clock> {
+ 
+         let result = match verify.signature_scheme {
+             SignatureScheme::EcdsaSecp256r1Sha256 => self.leaf_key.p256().is_some_and(|key| {
+-                p256::ecdsa::VerifyingKey::from_sec1_bytes(key)
+-                    .ok()
+-                    .zip(p256::ecdsa::Signature::from_der(verify.signature).ok())
+-                    .is_some_and(|(key, signature)| key.verify(&message, &signature).is_ok())
++                x509::ecdsa_p256(key, &sha2::Sha256::digest(message), verify.signature)
+             }),
+             SignatureScheme::EcdsaSecp384r1Sha384 => self.leaf_key.p384().is_some_and(|key| {
+-                p384::ecdsa::VerifyingKey::from_sec1_bytes(key)
+-                    .ok()
+-                    .zip(p384::ecdsa::Signature::from_der(verify.signature).ok())
+-                    .is_some_and(|(key, signature)| key.verify(&message, &signature).is_ok())
++                x509::ecdsa_p384(key, &sha2::Sha384::digest(message), verify.signature)
+             }),
+             SignatureScheme::RsaPssRsaeSha256 => self.leaf_key.verify_pss(
+                 HashAlgorithm::Sha256,
+@@ -433,6 +426,73 @@ mod tests {
+         }
+     }
+ 
++    /// Against the verification of the crate that signed.
++    macro_rules! compare {
++        ($curve:ident, $verify:path) => {
++            use $curve::ecdsa::signature::hazmat::{PrehashSigner as _, PrehashVerifier as _};
++            use $curve::ecdsa::{Signature, SigningKey, VerifyingKey};
++            use sha2::Digest as _;
++            let size = $curve::FieldBytes::default().len();
++            let mut right = 0;
++            for round in 0..8u8 {
++                let mut secret = $curve::FieldBytes::default();
++                secret.copy_from_slice(&sha2::Sha512::digest([round, 1])[..size]);
++                let signing = SigningKey::from_bytes(&secret).unwrap();
++                let point = VerifyingKey::from(&signing).to_encoded_point(false);
++                let other = SigningKey::from_bytes(&{
++                    secret[size - 1] ^= 1;
++                    secret
++                });
++                let other = VerifyingKey::from(&other.unwrap()).to_encoded_point(false);
++                let long = sha2::Sha512::digest([round, 2]);
++                for len in [32, 48] {
++                    let mut hash = long[..len].to_vec();
++                    if round == 0 {
++                        hash.fill(0);
++                    } else if round == 1 {
++                        hash.fill(0xFF);
++                    }
++                    let signature: Signature = signing.sign_prehash(&hash).unwrap();
++                    let der = signature.to_der();
++                    let mut check = |key: &[u8], hash: &[u8], der: &[u8]| {
++                        let expected = VerifyingKey::from_sec1_bytes(key).is_ok_and(|key| {
++                            Signature::from_der(der)
++                                .is_ok_and(|signature| key.verify_prehash(hash, &signature).is_ok())
++                        });
++                        assert_eq!($verify(key, hash, der), expected, "round {round}");
++                        right += usize::from(expected);
++                        expected
++                    };
++                    assert!(check(point.as_bytes(), &hash, der.as_bytes()));
++                    assert!(!check(other.as_bytes(), &hash, der.as_bytes()));
++                    let mut wrong = der.as_bytes().to_vec();
++                    for at in (usize::from(round) % 7..wrong.len()).step_by(7) {
++                        wrong[at] ^= 1 << round;
++                        check(point.as_bytes(), &hash, &wrong);
++                        wrong[at] ^= 1 << round;
++                    }
++                    hash[usize::from(round) % 32] ^= 1;
++                    assert!(!check(point.as_bytes(), &hash, der.as_bytes()));
++                    // Not a point of the curve.
++                    let mut key = point.as_bytes().to_vec();
++                    key[size] ^= 1;
++                    assert!(!check(&key, &hash, der.as_bytes()));
++                }
++            }
++            assert_eq!(right, 16);
++        };
++    }
++
++    #[test]
++    fn p256_verifies_like_the_crate() {
++        compare!(p256, x509::ecdsa_p256);
++    }
++
++    #[test]
++    fn p384_verifies_like_the_crate() {
++        compare!(p384, x509::ecdsa_p384);
++    }
++
+     #[test]
+     fn embedded_anchors_have_the_published_sizes() {
+         assert_eq!(ISRG_ROOT_X2_DER.len(), 543);
+diff --git a/crates/tailfeather/src/control/tls/x509.rs b/crates/tailfeather/src/control/tls/x509.rs
+index 7325f1d..5d19afe 100644
+--- a/crates/tailfeather/src/control/tls/x509.rs
++++ b/crates/tailfeather/src/control/tls/x509.rs
+@@ -5,7 +5,6 @@ mod teletex;
+ use core::str::FromStr as _;
+ 
+ use embedded_tls::{CertificateEntryRef, CertificateRef, TlsClock, TlsError};
+-use p256::ecdsa::signature::hazmat::PrehashVerifier as _;
+ use sha2::Digest as _;
+ use zeroize::Zeroize as _;
+ 
+@@ -1042,7 +1041,7 @@ fn valid_ip_constraint(constraint: &[u8]) -> bool {
+ }
+ 
+ #[inline(never)]
+-fn verify_certificate_signature(
++fn check_certificate_signature(
+     certificate: ParsedCertificate<'_>,
+     issuer_key: PublicKey<'_>,
+     workspace: &mut rsa::RsaWorkspace,
+@@ -1051,11 +1050,11 @@ fn verify_certificate_signature(
+         (
+             algorithm @ (SignatureAlgorithm::EcdsaSha256 | SignatureAlgorithm::EcdsaSha384),
+             PublicKey::P256(key),
+-        ) => verify_ecdsa_p256(key, certificate.tbs, certificate.signature, algorithm),
++        ) => verify_ecdsa(ecdsa_p256, key, certificate.tbs, certificate.signature, algorithm),
+         (
+             algorithm @ (SignatureAlgorithm::EcdsaSha256 | SignatureAlgorithm::EcdsaSha384),
+             PublicKey::P384(key),
+-        ) => verify_ecdsa_p384(key, certificate.tbs, certificate.signature, algorithm),
++        ) => verify_ecdsa(ecdsa_p384, key, certificate.tbs, certificate.signature, algorithm),
+         (SignatureAlgorithm::RsaPkcs1(hash), PublicKey::Rsa(key)) => {
+             rsa::verify_pkcs1_with_workspace(
+                 key,
+@@ -1076,50 +1075,129 @@ fn verify_certificate_signature(
+     }
+ }
+ 
+-#[inline(never)]
+-fn verify_ecdsa_p256(
+-    key: &[u8],
+-    message: &[u8],
+-    signature: &[u8],
+-    algorithm: SignatureAlgorithm,
+-) -> bool {
+-    let Ok(key) = p256::ecdsa::VerifyingKey::from_sec1_bytes(key) else {
+-        return false;
++/// Signatures of certificates that were right, by their digests with who signed them. Tailscale's servers
++/// share the same few authorities.
++static KNOWN: critical_section::Mutex<core::cell::Cell<([[u8; 32]; 4], usize)>> =
++    critical_section::Mutex::new(core::cell::Cell::new(([[0; 32]; 4], 0)));
++
++fn signature_digest(certificate: &ParsedCertificate<'_>, issuer: PublicKey<'_>) -> [u8; 32] {
++    let (kind, key) = match issuer {
++        PublicKey::P256(key) => (0, key),
++        PublicKey::P384(key) => (1, key),
++        // The exponent is always 65537.
++        PublicKey::Rsa(key) => (2, key.modulus),
+     };
+-    let Ok(signature) = p256::ecdsa::Signature::from_der(signature) else {
+-        return false;
++    let (algorithm, hash) = match certificate.signature_algorithm {
++        SignatureAlgorithm::EcdsaSha256 => (0, None),
++        SignatureAlgorithm::EcdsaSha384 => (1, None),
++        SignatureAlgorithm::RsaPkcs1(hash) => (2, Some(hash)),
++        SignatureAlgorithm::RsaPss(hash) => (3, Some(hash)),
+     };
+-    match algorithm {
+-        SignatureAlgorithm::EcdsaSha256 => key
+-            .verify_prehash(&sha2::Sha256::digest(message), &signature)
+-            .is_ok(),
+-        SignatureAlgorithm::EcdsaSha384 => key
+-            .verify_prehash(&sha2::Sha384::digest(message), &signature)
+-            .is_ok(),
+-        _ => false,
++    let hash = match hash {
++        None => 0,
++        Some(HashAlgorithm::Sha256) => 1,
++        Some(HashAlgorithm::Sha384) => 2,
++        Some(HashAlgorithm::Sha512) => 3,
++    };
++    let mut digest = sha2::Sha256::new();
++    digest.update([kind, algorithm, hash]);
++    for part in [key, certificate.tbs, certificate.signature] {
++        digest.update((part.len() as u64).to_be_bytes());
++        digest.update(part);
+     }
++    digest.finalize().into()
+ }
+ 
+-#[inline(never)]
+-fn verify_ecdsa_p384(
++/// [`check_certificate_signature`], but once for each. Dates, names and constraints are not part of this.
++fn verify_certificate_signature(
++    certificate: ParsedCertificate<'_>,
++    issuer_key: PublicKey<'_>,
++    workspace: &mut rsa::RsaWorkspace,
++) -> bool {
++    let digest = signature_digest(&certificate, issuer_key);
++    if critical_section::with(|cs| KNOWN.borrow(cs).get().0.contains(&digest)) {
++        return true;
++    }
++    let right = check_certificate_signature(certificate, issuer_key, workspace);
++    if right {
++        critical_section::with(|cs| {
++            let (mut known, next) = KNOWN.borrow(cs).get();
++            known[next] = digest;
++            KNOWN.borrow(cs).set((known, (next + 1) % known.len()));
++        });
++    }
++    right
++}
++
++/// ECDSA that looks at two bits of both scalars at a time, so that it doubles half as often as two
++/// multiplications. That does not take the same time for all signatures, but nothing here is secret.
++macro_rules! ecdsa {
++    ($name:ident, $curve:ident, $uint:ident) => {
++        #[inline(never)]
++        pub(super) fn $name(key: &[u8], digest: &[u8], signature: &[u8]) -> bool {
++            use $curve::elliptic_curve::group::Group as _;
++            use $curve::elliptic_curve::ops::{Invert as _, Reduce};
++            use $curve::elliptic_curve::point::AffineCoordinates as _;
++            use $curve::{ProjectivePoint, Scalar};
++
++            let Ok(key) = $curve::ecdsa::VerifyingKey::from_sec1_bytes(key) else {
++                return false;
++            };
++            let Ok(signature) = $curve::ecdsa::Signature::from_der(signature) else {
++                return false;
++            };
++            let reduce = |bytes: &$curve::FieldBytes| {
++                <Scalar as Reduce<$curve::elliptic_curve::bigint::$uint>>::reduce_bytes(bytes)
++            };
++            let mut hash = $curve::FieldBytes::default();
++            let len = digest.len().min(hash.len());
++            let start = hash.len() - len;
++            hash[start..].copy_from_slice(&digest[..len]);
++            let (r, s) = signature.split_scalars();
++            let inverse = *s.invert();
++            let base = (reduce(&hash) * inverse).to_bytes();
++            let other = (*r * inverse).to_bytes();
++
++            // The one at `i + 4 * j` is `i` times the generator and `j` times the key.
++            let mut sums = [ProjectivePoint::IDENTITY; 16];
++            for at in 1..16 {
++                sums[at] = if at < 4 {
++                    sums[at - 1] + ProjectivePoint::GENERATOR
++                } else {
++                    sums[at - 4] + key.as_affine()
++                };
++            }
++            let mut sum = ProjectivePoint::IDENTITY;
++            for (base, other) in base.iter().zip(&other) {
++                for shift in [6, 4, 2, 0] {
++                    sum = sum.double().double();
++                    let at = usize::from(base >> shift & 3 | (other >> shift & 3) << 2);
++                    if at != 0 {
++                        sum += &sums[at];
++                    }
++                }
++            }
++            !bool::from(sum.is_identity()) && reduce(&sum.to_affine().x()) == *r
++        }
++    };
++}
++ecdsa!(ecdsa_p256, p256, U256);
++ecdsa!(ecdsa_p384, p384, U384);
++
++fn verify_ecdsa(
++    verify: fn(&[u8], &[u8], &[u8]) -> bool,
+     key: &[u8],
+     message: &[u8],
+     signature: &[u8],
+     algorithm: SignatureAlgorithm,
+ ) -> bool {
+-    let Ok(key) = p384::ecdsa::VerifyingKey::from_sec1_bytes(key) else {
+-        return false;
+-    };
+-    let Ok(signature) = p384::ecdsa::Signature::from_der(signature) else {
+-        return false;
+-    };
+     match algorithm {
+-        SignatureAlgorithm::EcdsaSha256 => key
+-            .verify_prehash(&sha2::Sha256::digest(message), &signature)
+-            .is_ok(),
+-        SignatureAlgorithm::EcdsaSha384 => key
+-            .verify_prehash(&sha2::Sha384::digest(message), &signature)
+-            .is_ok(),
++        SignatureAlgorithm::EcdsaSha256 => {
++            verify(key, &sha2::Sha256::digest(message), signature)
++        }
++        SignatureAlgorithm::EcdsaSha384 => {
++            verify(key, &sha2::Sha384::digest(message), signature)
++        }
+         _ => false,
+     }
+ }
+@@ -2255,7 +2333,8 @@ mod tests {
+         let digest = sha2::Sha384::digest(message);
+         let signature: p256::ecdsa::Signature = p256.sign_prehash(&digest).unwrap();
+         let point = p256.verifying_key().to_encoded_point(false);
+-        assert!(verify_ecdsa_p256(
++        assert!(verify_ecdsa(
++            ecdsa_p256,
+             point.as_bytes(),
+             message,
+             signature.to_der().as_bytes(),
+@@ -2266,7 +2345,8 @@ mod tests {
+         let digest = sha2::Sha256::digest(message);
+         let signature: p384::ecdsa::Signature = p384.sign_prehash(&digest).unwrap();
+         let point = p384.verifying_key().to_encoded_point(false);
+-        assert!(verify_ecdsa_p384(
++        assert!(verify_ecdsa(
++            ecdsa_p384,
+             point.as_bytes(),
+             message,
+             signature.to_der().as_bytes(),
+diff --git a/crates/tailfeather/src/control/transport.rs b/crates/tailfeather/src/control/transport.rs
+index 6160232..c17ed82 100644
+--- a/crates/tailfeather/src/control/transport.rs
++++ b/crates/tailfeather/src/control/transport.rs
+@@ -98,6 +98,18 @@ pub async fn fetch_server_key<S>(
+ where
+     S: Read + Write,
+ {
++    Ok(fetch_server_key_and_stay(stream, authority).await?.0)
++}
++
++/// Like [`fetch_server_key`], and also returns whether [`establish`] can go on with the stream.
++pub async fn fetch_server_key_and_stay<S>(
++    stream: &mut S,
++    authority: &str,
++) -> Result<(MachinePublic, bool), Error<S::Error>>
++where
++    S: Read + Write,
++{
++    let mut stays = false;
+     let mut request = [0; upgrade::MAX_REQUEST];
+     let request = upgrade::write_key_request(authority, &mut request).map_err(Error::Noise)?;
+     stream.write_all(request).await.map_err(Error::Io)?;
+@@ -114,6 +126,7 @@ where
+                 return Err(Error::ResponseTooLong);
+             }
+             if filled >= complete {
++                stays = filled == complete && !closes(&response[..filled]);
+                 break;
+             }
+         }
+@@ -132,7 +145,27 @@ where
+     }
+     let body = &response[parsed.header_len..filled];
+     let key = json_string(body, "publicKey").ok_or(Error::NoServerKey)?;
+-    MachinePublic::parse(key).map_err(Error::Key)
++    Ok((MachinePublic::parse(key).map_err(Error::Key)?, stays))
++}
++
++/// Whether the server closes the connection after this response.
++fn closes(response: &[u8]) -> bool {
++    let headers = response
++        .windows(4)
++        .position(|bytes| bytes == b"\r\n\r\n")
++        .and_then(|end| core::str::from_utf8(&response[..end]).ok());
++    headers.is_none_or(|headers| {
++        !headers.starts_with("HTTP/1.1 ")
++            || headers
++                .split("\r\n")
++                .filter_map(|line| line.split_once(':'))
++                .any(|(name, value)| {
++                    name.eq_ignore_ascii_case("connection")
++                        && value
++                            .split(',')
++                            .any(|option| option.trim().eq_ignore_ascii_case("close"))
++                })
++    })
+ }
+ 
+ /// Stop at an explicit HTTP/1 body boundary instead of waiting for the peer to
+diff --git a/crates/tailfeather/src/noise/upgrade.rs b/crates/tailfeather/src/noise/upgrade.rs
+index 1758ca2..2ee2a2a 100644
+--- a/crates/tailfeather/src/noise/upgrade.rs
++++ b/crates/tailfeather/src/noise/upgrade.rs
+@@ -41,7 +41,7 @@ pub fn write_key_request<'o>(host: &str, out: &'o mut [u8]) -> Result<&'o [u8],
+     w.u16(CAPABILITY_VERSION)?;
+     w.str(" HTTP/1.1\r\nHost: ")?;
+     w.str(host)?;
+-    w.str("\r\nConnection: close\r\n\r\n")?;
++    w.str("\r\n\r\n")?;
+     Ok(w.finish())
+ }
+ 
+@@ -208,7 +208,8 @@ mod tests {
+         let text = core::str::from_utf8(request).unwrap();
+         assert!(text.starts_with("GET /key?v=131 HTTP/1.1\r\n"));
+         assert!(text.contains("Host: 127.0.0.1:8080\r\n"));
+-        assert!(text.contains("Connection: close\r\n"));
++        // The upgrade follows on the same connection.
++        assert!(!text.contains("Connection:"));
+         assert!(text.ends_with("\r\n\r\n"));
+     }
+ 

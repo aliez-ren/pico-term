@@ -97,6 +97,11 @@ pub trait PlatformHal {
         false
     }
 
+    /// Whether the user turned the lights off: nobody sees the screen, but wants to hear the news.
+    fn is_standby(&self) -> bool {
+        false
+    }
+
     /// Plays a short, non-blocking terminal BEL (`0x07`) audio beep (PicoCalc PWM speaker / host alert).
     fn beep(&mut self) {}
 
@@ -574,6 +579,8 @@ pub struct PicoTermApp<D: DictSource> {
     ime_bar_dirty: bool,
     last_battery: Option<u8>,
     caps_lock: bool,
+    /// Nothing is drawn in standby, see [`PlatformHal::is_standby`].
+    standby: bool,
 }
 
 impl<D: DictSource> PicoTermApp<D> {
@@ -606,6 +613,7 @@ impl<D: DictSource> PicoTermApp<D> {
             ime_bar_dirty: false,
             last_battery: None,
             caps_lock: false,
+            standby: false,
         }
     }
 
@@ -1325,6 +1333,15 @@ impl<D: DictSource> PicoTermApp<D> {
             self.ime_bar_dirty |= is_news;
         }
         let now = hal.now_us();
+        let standby = hal.is_standby();
+        if self.standby && !standby {
+            self.need_full_redraw = true;
+            // The user has heard it, but not seen it yet.
+            if let Some(notice) = &mut self.notice {
+                notice.1 = now + NOTICE_US;
+            }
+        }
+        self.standby = standby;
         let battery = hal.battery_pct().await;
         if battery != self.last_battery {
             let was_fine = self.last_battery.is_none_or(|b| b > LOW_BATTERY);
@@ -1348,7 +1365,7 @@ impl<D: DictSource> PicoTermApp<D> {
             self.need_full_redraw |= !matches!(self.mode, AppMode::Terminal { .. });
             self.ime_bar_dirty = true;
         }
-        if self.notice.as_ref().is_some_and(|notice| now >= notice.1) {
+        if !standby && self.notice.as_ref().is_some_and(|notice| now >= notice.1) {
             self.notice = None;
             self.need_full_redraw |= matches!(self.mode, AppMode::Picker);
             self.ime_bar_dirty = true;
@@ -1375,7 +1392,7 @@ impl<D: DictSource> PicoTermApp<D> {
             self.mark_stale(&server_id);
         }
         self.need_full_redraw |= self.sync_servers(hal);
-        if self.need_full_redraw {
+        if self.need_full_redraw && !self.standby {
             self.draw_list(hal);
         }
         if hal.now_us() >= self.next_refresh_us.max(self.last_key_us + REFRESH_IDLE_US) {
@@ -1652,7 +1669,7 @@ impl<D: DictSource> PicoTermApp<D> {
             }
             _ => {}
         }
-        if self.need_full_redraw {
+        if self.need_full_redraw && !self.standby {
             self.draw_list(hal);
         }
         hal.idle().await;
@@ -2381,6 +2398,11 @@ impl<D: DictSource> PicoTermApp<D> {
             return true;
         }
 
+        // What changed is drawn after standby.
+        if self.standby {
+            return true;
+        }
+
         // 3. Render either the history or the live terminal + status bar
         if matches!(
             self.mode,
@@ -2481,6 +2503,7 @@ pub mod tests {
         scrollback_opens_with_only_the_newest_text,
         scrollback_segments_may_start_inside_a_character,
         output_bursts_are_drawn_in_few_frames_and_up_to_the_end,
+        nothing_is_drawn_in_standby_but_the_news_are_heard,
         lost_output_is_replaced_by_a_snapshot,
         screen_stays_current_while_history_arrives,
         old_servers_show_the_snapshot_while_history_arrives,
@@ -2622,6 +2645,7 @@ pub mod tests {
         news: Vec<RexNotification>,
         statuses: Vec<StatusChange>,
         chimes: usize,
+        standby: bool,
         network_lost: bool,
         /// What the pane got on Rex.
         typed: String,
@@ -2778,6 +2802,9 @@ pub mod tests {
         }
         fn notify_sound(&mut self) {
             self.chimes += 1;
+        }
+        fn is_standby(&self) -> bool {
+            self.standby
         }
         fn now_us(&self) -> u64 {
             self.display.clock_us
@@ -2997,6 +3024,7 @@ pub mod tests {
             news: Vec::new(),
             statuses: Vec::new(),
             chimes: 0,
+            standby: false,
             network_lost: false,
             typed: String::new(),
         }
@@ -3148,6 +3176,59 @@ pub mod tests {
         // A redraw the user asked for does not wait for the pause to end.
         assert_eq!(step(&mut hal, true), frame);
         assert_eq!(step(&mut hal, true), frame);
+    }
+
+    fn nothing_is_drawn_in_standby_but_the_news_are_heard(board: &Board) {
+        let mut app = test_app();
+        app.mode = AppMode::Terminal {
+            pane: test_pane(),
+            assembler: None,
+            term: Some(Terminal::new(FontSize::Px8.cols(), FontSize::Px8.rows()).unwrap()),
+            first_paint: None,
+            scrollback: None,
+            loading_idle_ticks: 0,
+            sync_skipped_bytes: 0,
+            preview: Preview::default(),
+        };
+        let mut hal = test_hal(blob(board, [""]));
+        assert!(block_on(app.step(&mut hal)));
+        let before = hal.display.strips;
+        assert!(before > 0);
+
+        hal.standby = true;
+        hal.output = (0..100).map(|i| format!("line {i}\r\n").into_bytes()).collect();
+        hal.news.push(RexNotification {
+            server_id: String::from(REX),
+            session_id: String::from("s"),
+            block_id: String::from("other"),
+            summary: String::from("Done"),
+        });
+        while !hal.output.is_empty() {
+            assert!(block_on(app.step(&mut hal)));
+        }
+        hal.display.clock_us += 2 * NOTICE_US;
+        assert!(block_on(app.step(&mut hal)));
+        assert_eq!((hal.display.strips, hal.chimes), (before, 1));
+
+        // Afterwards, everything is drawn at once, with what happened meanwhile.
+        hal.standby = false;
+        assert!(block_on(app.step(&mut hal)));
+        assert_eq!(hal.display.strips, before + ROWS + 1);
+        assert_eq!(row_text(&app, ROWS as u16 - 2), "line 99");
+        assert!(app.notice.is_some());
+        wait_us(&mut app, &mut hal, NOTICE_US + 10_000);
+        assert!(app.notice.is_none());
+
+        // The same goes for the list.
+        app.mode = AppMode::Picker;
+        hal.standby = true;
+        let before = hal.display.strips;
+        app.need_full_redraw = true;
+        assert!(block_on(app.step(&mut hal)));
+        assert_eq!(hal.display.strips, before);
+        hal.standby = false;
+        assert!(block_on(app.step(&mut hal)));
+        assert!(hal.display.strips > before);
     }
 
     fn lost_output_is_replaced_by_a_snapshot(board: &Board) {

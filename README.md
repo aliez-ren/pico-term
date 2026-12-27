@@ -97,6 +97,7 @@ Controls (`?` in the list of panes shows most of them on the device; the last li
   | `Ctrl` or `Alt` with `←` `→` | Move by words |
 
 - **All other pages**: `↑` `↓` move, `Enter` opens, goes to the next field or saves, `←` `→` change a value, `Ctrl+U` clears a field, `Esc` goes back
+- **Standby**: press the `ON/OFF` key briefly to turn the screen and the keys dark, and again to go on. The servers stay connected, and the sounds go on. Nothing is drawn meanwhile, the Wi-Fi saves power, which may delay the news a little, and the other keys do nothing. This needs BIOS 1.4 or later on the keyboard; from 1.6 on, that leaves the screen a faint light. A long press still switches off.
 - **Chinese IME (reuses bottom status bar)**: `a–z` / `'` type pinyin, `Space` / `1–5` commit candidate, `-`/`=` or `,`/`.` or `↑`/`↓` flip pages, `←`/`→` move highlight, `Enter` commit raw pinyin, `Esc` cancel
 
 ### 2a. Full Rime `rime-ice` Dictionary on 32 GB SD Card (Optional)

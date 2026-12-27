@@ -22,11 +22,17 @@ static CHARGING: AtomicBool = AtomicBool::new(false);
 static CAPS_LOCK: AtomicBool = AtomicBool::new(false);
 /// Brightness of the screen and the keys to set, from 0 to 255.
 static LIGHTS: [AtomicU8; 2] = [AtomicU8::new(178), AtomicU8::new(51)];
+/// Whether the on/off key turned the lights off. The other keys do nothing then.
+static STANDBY: AtomicBool = AtomicBool::new(false);
 
 /// How often a key that is held down is pressed again, and for how long at most: if the keyboard
 /// loses the event that ends it, it should not go on forever.
 const REPEAT_EVERY: Duration = Duration::from_millis(50);
 const REPEAT_MAX: Duration = Duration::from_secs(15);
+
+/// How often the keyboard is asked for keys, and how often in standby.
+const POLL_EVERY: Duration = Duration::from_millis(16);
+const STANDBY_POLL_EVERY: Duration = Duration::from_millis(100);
 
 /// Sets the brightness in percent.
 pub fn set_lights(screen: u8, keys: u8) {
@@ -53,6 +59,11 @@ pub fn battery_lasts(percent: u8) -> bool {
     CHARGING.load(Ordering::Relaxed) || cached_battery_pct().is_none_or(|pct| pct > percent)
 }
 
+/// Whether the on/off key turned the lights off, and nobody looks at the screen.
+pub fn is_standby() -> bool {
+    STANDBY.load(Ordering::Relaxed)
+}
+
 /// Whether Caps Lock is on.
 pub fn caps_lock() -> bool {
     CAPS_LOCK.load(Ordering::Relaxed)
@@ -75,7 +86,18 @@ pub async fn kbd_task(mut kbd: PicoCalcKeyboard<'static>) -> ! {
     loop {
         if let Some((state, code)) = kbd.poll_event().await {
             caps_stale = true;
+            if code == POWER {
+                if state == STATE_PRESSED {
+                    STANDBY.store(!is_standby(), Ordering::Relaxed);
+                    held = None;
+                }
+                continue;
+            }
+            // Also in standby, to know which of Shift, Ctrl and Alt are down after it.
             let key = kbd.key(state, code);
+            if is_standby() {
+                continue;
+            }
             match key {
                 // The keyboard says so once.
                 Some(key) if state == STATE_HOLD => {
@@ -112,7 +134,7 @@ pub async fn kbd_task(mut kbd: PicoCalcKeyboard<'static>) -> ! {
             }
         }
         for (at, light) in lights.iter_mut().enumerate() {
-            let level = LIGHTS[at].load(Ordering::Relaxed);
+            let level = if is_standby() { 0 } else { LIGHTS[at].load(Ordering::Relaxed) };
             if *light != Some(level) {
                 *light = Some(level);
                 if at == 0 {
@@ -128,7 +150,7 @@ pub async fn kbd_task(mut kbd: PicoCalcKeyboard<'static>) -> ! {
             }
             last_bat = Instant::now();
         }
-        Timer::after(Duration::from_millis(16)).await;
+        Timer::after(if is_standby() { STANDBY_POLL_EVERY } else { POLL_EVERY }).await;
     }
 }
 
@@ -151,6 +173,10 @@ const MOD_LSHIFT: u8 = 0xA2;
 const MOD_RSHIFT: u8 = 0xA3;
 const MOD_SYM: u8 = 0xA4;
 const MOD_CTRL: u8 = 0xA5;
+
+/// The on/off key after a short press, from BIOS 1.4 on. Nothing says that it was let go. The
+/// keyboard switches off by itself after a long one.
+const POWER: u8 = 0x91;
 
 pub struct PicoCalcKeyboard<'a> {
     i2c: I2c<'a, I2C1, Async>,

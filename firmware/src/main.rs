@@ -192,6 +192,10 @@ async fn scan_cyw43_aps(control: &mut cyw43::Control<'_>) -> Vec<WifiAp> {
 /// to `PowerSave` (wakes back to `Performance` immediately on any key, data, or RPC).
 const WIFI_IDLE_POWERSAVE_SECS: u64 = 45;
 
+/// How long the processor may sleep at a time in standby. The app notices the on/off key and what
+/// other panes report only after that.
+const STANDBY_PAUSE: Duration = Duration::from_millis(100);
+
 /// Without a key for this long, the network that could not be joined is tried again.
 const WIFI_RETRY: Duration = Duration::from_secs(20);
 
@@ -211,6 +215,8 @@ struct HwCtx {
     tailscale: &'static Tailscale,
     last_activity: Instant,
     wifi_power_save: bool,
+    /// What [`keyboard::is_standby`] was when the app asked for a key last.
+    standby: bool,
     /// The server and the file on it to update from.
     update: Option<(RexServerProfile, String)>,
 }
@@ -327,35 +333,48 @@ impl HwCtx {
 
     async fn poll_key(&mut self) -> Option<Key> {
         let key = keyboard::try_poll_key();
-        if key.is_some() {
+        let standby = keyboard::is_standby();
+        if key.is_some() || standby != self.standby {
+            self.standby = standby;
             self.mark_active().await;
         }
         key
     }
 
-    /// Marks user/network activity and wakes CYW43439 back to `Performance` if sleeping.
+    /// Marks user/network activity and wakes CYW43439 back to `Performance` if sleeping, but not in
+    /// standby: nobody waits for the screen then.
     async fn mark_active(&mut self) {
         self.last_activity = Instant::now();
-        if self.wifi_power_save {
-            self.wifi_ctrl
-                .set_power_management(cyw43::PowerManagementMode::Performance)
-                .await;
-            self.wifi_power_save = false;
-        }
+        self.set_wifi_power_save(self.standby).await;
     }
 
     /// Drops CYW43439 into `PowerSave` after `WIFI_IDLE_POWERSAVE_SECS` of inactivity
     /// to cut radio power and heat while keeping TCP keep-alive connections online.
     async fn maybe_enter_power_save(&mut self) {
-        if !self.wifi_power_save
-            && self.last_activity.elapsed() >= Duration::from_secs(WIFI_IDLE_POWERSAVE_SECS)
+        if self.standby
+            || self.last_activity.elapsed() >= Duration::from_secs(WIFI_IDLE_POWERSAVE_SECS)
         {
-            self.wifi_ctrl
-                .set_power_management(cyw43::PowerManagementMode::PowerSave)
-                .await;
-            self.wifi_power_save = true;
+            self.set_wifi_power_save(true).await;
         }
     }
+
+    async fn set_wifi_power_save(&mut self, on: bool) {
+        if on != self.wifi_power_save {
+            let mode = if on {
+                cyw43::PowerManagementMode::PowerSave
+            } else {
+                cyw43::PowerManagementMode::Performance
+            };
+            self.wifi_ctrl.set_power_management(mode).await;
+            self.wifi_power_save = on;
+        }
+    }
+}
+
+/// How long the app waits for something to do: `active`, or longer in standby. Output of the open
+/// pane ends the wait.
+fn pause(active: Duration) -> Duration {
+    if keyboard::is_standby() { STANDBY_PAUSE } else { active }
 }
 
 /// Room kept in the PSRAM queue for the next chunk, which is at most one WebSocket read.
@@ -505,7 +524,7 @@ impl<'a> MultiServerHal<'a> {
     async fn next_data_chunk(&mut self, wait: bool) -> Result<DataPoll, ()> {
         let Some(idx) = self.active_data_slot else {
             if wait {
-                Timer::after(Duration::from_millis(4)).await;
+                Timer::after(pause(Duration::from_millis(4))).await;
             }
             return Ok(DataPoll::None);
         };
@@ -544,7 +563,7 @@ impl<'a> MultiServerHal<'a> {
         if !wait {
             return Ok(DataPoll::None);
         }
-        match with_timeout(Duration::from_millis(3), slot.data_ch.receive()).await {
+        match with_timeout(pause(Duration::from_millis(3)), slot.data_ch.receive()).await {
             Ok(item) => {
                 if matches!(item, DataPoll::Closed) {
                     self.active_data_slot = None;
@@ -612,7 +631,7 @@ impl PlatformHal for MultiServerHal<'_> {
     }
 
     async fn idle(&mut self) {
-        Timer::after(Duration::from_millis(10)).await;
+        Timer::after(pause(Duration::from_millis(10))).await;
     }
 
     async fn battery_pct(&mut self) -> Option<u8> {
@@ -621,6 +640,10 @@ impl PlatformHal for MultiServerHal<'_> {
 
     fn caps_lock(&self) -> bool {
         keyboard::caps_lock()
+    }
+
+    fn is_standby(&self) -> bool {
+        keyboard::is_standby()
     }
 
     fn beep(&mut self) {
@@ -674,7 +697,7 @@ impl PlatformHal for MultiServerHal<'_> {
             self.hw.mark_active().await;
             return first;
         }
-        Timer::after(Duration::from_millis(4)).await;
+        Timer::after(pause(Duration::from_millis(4))).await;
         let second = collect();
         if second.is_empty() {
             self.hw.maybe_enter_power_save().await;
@@ -980,6 +1003,7 @@ async fn while_waving<T>(
     loop {
         match select(work.as_mut(), frames.next()).await {
             Either::First(done) => return done,
+            Either::Second(()) if keyboard::is_standby() => {}
             Either::Second(()) => draw(now_ms()),
         }
     }
@@ -1209,6 +1233,7 @@ async fn main(spawner: Spawner) {
         tailscale,
         last_activity: Instant::now(),
         wifi_power_save: false,
+        standby: false,
         update: None,
     };
 

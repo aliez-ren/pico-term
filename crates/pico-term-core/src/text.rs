@@ -316,6 +316,8 @@ texts! {
     KEYS_NEW_LINE: "New line, where Enter sends", "换行（当 Enter 用于发送时）", "換行（當 Enter 用於傳送時）", "改行（Enter が送信のとき）";
     KEYS_WORDS: "Move by words", "按单词移动", "依單字移動", "単語単位で移動";
     KEYS_DELETE_WORD: "Delete a word", "删除一个单词", "刪除一個單字", "単語を削除";
+    KEYS_ANYWHERE: "Everywhere", "任何页面", "任何頁面", "どの画面でも";
+    KEYS_STANDBY: "Lights off and on; stays connected", "熄灭或点亮，保持连接", "熄滅或點亮，保持連線", "消灯と点灯、接続は維持";
 }
 
 formats! {

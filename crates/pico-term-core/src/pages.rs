@@ -918,6 +918,8 @@ const KEYS: &[(&str, Text)] = &[
     ("Shift+Enter", text::KEYS_NEW_LINE),
     ("Ctrl Alt ←→", text::KEYS_WORDS),
     ("Alt+Bksp", text::KEYS_DELETE_WORD),
+    ("", text::KEYS_ANYWHERE),
+    ("ON/OFF", text::KEYS_STANDBY),
 ];
 
 pub struct HelpPage {

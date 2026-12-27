@@ -611,9 +611,9 @@ impl<D: DictSource> PicoTermApp<D> {
         self.renderer.draw_splash(display, message, ms);
     }
 
-    /// Draws only the logos of the start screen again, as they are at `ms`.
-    pub fn draw_splash_logos<S: DisplaySink>(&mut self, display: &mut S, ms: u64) {
-        self.renderer.draw_splash_logos(display, ms);
+    /// Draws only the name on the start screen again, as it is at `ms`.
+    pub fn draw_splash_name<S: DisplaySink>(&mut self, display: &mut S, ms: u64) {
+        self.renderer.draw_splash_name(display, ms);
     }
 
     /// Reuses the app's single `StripRenderer` to draw the bottom status bar.

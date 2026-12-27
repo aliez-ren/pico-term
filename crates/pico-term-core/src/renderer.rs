@@ -21,13 +21,6 @@ pub trait DisplaySink {
     fn push_strip(&mut self, y: u16, height: u16, rgb565: &[u16]);
 }
 
-/// Pixels on the screen for one of a logo on the start screen.
-const LOGO_PX: usize = 2;
-const LOGO_SIZE: usize = splash::SIZE * LOGO_PX;
-const LOGO_GAP: usize = 12;
-/// Where the logos are while they do not hop.
-const LOGO_TOP: usize = 96;
-
 /// Theme-aware RGB565 palette shared by all PicoCalc UI screens.
 #[derive(Clone, Copy)]
 struct UiPalette {
@@ -435,52 +428,48 @@ impl StripRenderer {
         self.push_row(sink, self.font.screen_rows() - 1);
     }
 
-    /// Draws the start screen, with what is going on and the logos as they are at `ms` (see
-    /// [`splash::height`]). The last line is left alone.
+    /// Draws the start screen, with what is going on and the name as it is at `ms` (see
+    /// [`splash::level`]). The last line is left alone.
     pub fn draw_splash<D: DisplaySink>(&mut self, sink: &mut D, message: &str, ms: u64) {
         let p = self.palette();
-        let name_row = (LOGO_TOP + LOGO_SIZE).div_ceil(self.font.line_h()) + 2;
+        let message_row = self.splash_top() + splash::ROWS + 2;
         for row in 0..self.font.screen_rows() - 1 {
-            self.fill_logo_row(row, ms);
-            if row == name_row {
-                self.draw_centered("PICO TERM", p.pane_fg, p.bg);
-            } else if row == name_row + 2 {
+            self.fill_splash_row(row, ms);
+            if row == message_row {
                 self.draw_centered(message, p.dim_fg, p.bg);
             }
             self.push_row(sink, row);
         }
     }
 
-    /// Draws only the logos of the start screen again, as they are at `ms`.
-    pub fn draw_splash_logos<D: DisplaySink>(&mut self, sink: &mut D, ms: u64) {
-        let line_h = self.font.line_h();
-        for row in (LOGO_TOP - splash::HOP) / line_h..(LOGO_TOP + LOGO_SIZE).div_ceil(line_h) {
-            self.fill_logo_row(row, ms);
+    /// Draws only the name on the start screen again, as it is at `ms`.
+    pub fn draw_splash_name<D: DisplaySink>(&mut self, sink: &mut D, ms: u64) {
+        let top = self.splash_top();
+        for row in top..top + splash::ROWS {
+            self.fill_splash_row(row, ms);
             self.push_row(sink, row);
         }
     }
 
-    /// Fills the line with the background and what is on it of the logos.
-    fn fill_logo_row(&mut self, row: usize, ms: u64) {
-        const WIDTH: usize = splash::LOGOS.len() * (LOGO_SIZE + LOGO_GAP) - LOGO_GAP;
-        const LEFT: usize = (SCREEN_W - WIDTH) / 2;
+    /// The first line of the name. It is in the middle together with the message.
+    const fn splash_top(&self) -> usize {
+        (self.font.screen_rows() - 1 - (splash::ROWS + 3)) / 2
+    }
+
+    /// Fills the line with the background and what is on it of the name.
+    fn fill_splash_row(&mut self, row: usize, ms: u64) {
         self.fill_strip(self.palette().bg);
-        let line_h = self.font.line_h();
-        for (i, logo) in splash::LOGOS.iter().enumerate() {
-            let left = LEFT + i * (LOGO_SIZE + LOGO_GAP);
-            let top = LOGO_TOP - splash::height(i, ms);
-            for line in 0..line_h {
-                let y = (row * line_h + line).wrapping_sub(top) / LOGO_PX;
-                let Some(pixels) = logo.pixels.get(y) else {
-                    continue;
-                };
-                for (x, &letter) in pixels.iter().enumerate() {
-                    if let Some(color) = logo.color(letter) {
-                        let start = line * SCREEN_W + left + x * LOGO_PX;
-                        self.buf[start..start + LOGO_PX].fill(color.to_rgb565());
-                    }
-                }
-            }
+        let Some(row) = row.checked_sub(self.splash_top()).filter(|&row| row < splash::ROWS) else {
+            return;
+        };
+        let colors = splash::colors(self.theme);
+        let bg = splash::background(self.theme);
+        let cell_w = self.font.cell_w();
+        let left = (SCREEN_W - splash::COLS * cell_w) / 2;
+        for col in (0..splash::COLS).filter(|&col| splash::is_letter(col, row)) {
+            let level = splash::level(col, row, ms);
+            let rows = glyph(splash::character(level), false, self.font).rows;
+            self.draw_bitmap(&rows, left + col * cell_w, cell_w, colors[level], bg, false);
         }
     }
 

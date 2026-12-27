@@ -282,9 +282,9 @@ impl HwCtx {
                 app.draw_status_bar(&mut self.display, text::TRYING_ONCE_MORE.get(), "");
             }
             let join = self.wifi_ctrl.join(&ssid, join_opts.clone());
-            let hop = |ms| app.draw_splash_logos(&mut self.display, ms);
+            let wave = |ms| app.draw_splash_name(&mut self.display, ms);
             let joined =
-                while_hopping(pin!(with_timeout(Duration::from_secs(12), join)), hop).await;
+                while_waving(pin!(with_timeout(Duration::from_secs(12), join)), wave).await;
             problem = match joined {
                 Ok(Ok(())) => None,
                 Ok(Err(cyw43::JoinError::NetworkNotFound)) => {
@@ -314,9 +314,9 @@ impl HwCtx {
         }
 
         app.draw_status_bar(&mut self.display, text::GETTING_AN_ADDRESS.get(), "");
-        let hop = |ms| app.draw_splash_logos(&mut self.display, ms);
+        let wave = |ms| app.draw_splash_name(&mut self.display, ms);
         let address = with_timeout(Duration::from_secs(12), stack.wait_config_up());
-        if while_hopping(pin!(address), hop).await.is_err() {
+        if while_waving(pin!(address), wave).await.is_err() {
             let _ = with_timeout(Duration::from_secs(2), self.wifi_ctrl.leave()).await;
             return Err((text::no_address(&ssid), true));
         }
@@ -990,7 +990,7 @@ async fn get_update(
     app.draw_splash(&mut hw.display, &message, now_ms());
     app.draw_status_bar(&mut hw.display, text::CONNECTING.get(), "");
     let mut shown = 0;
-    // For the progress and the logos, which take turns.
+    // For the progress and the name, which take turns.
     let screen = RefCell::new((&mut *app, &mut hw.display));
     let psram = &mut hw.psram;
     let progress = |done: usize, total: usize| {
@@ -1003,13 +1003,13 @@ async fn get_update(
         }
     };
     let sd_mounted = hw.sd.is_some();
-    let hop = |ms| {
+    let wave = |ms| {
         let (app, display) = &mut *screen.borrow_mut();
-        app.draw_splash_logos(*display, ms);
+        app.draw_splash_name(*display, ms);
     };
-    let firmware = while_hopping(
+    let firmware = while_waving(
         pin!(update::download(dialer, server, &ssh_key, sd_mounted, file, psram, progress)),
-        hop,
+        wave,
     )
     .await?;
     let sectors = update::changes(&firmware);
@@ -1034,18 +1034,19 @@ async fn get_update(
     }
 }
 
-/// The time for the logos of the start screen.
+/// The time for the name on the start screen.
 fn now_ms() -> u64 {
     Instant::now().as_millis()
 }
 
-/// Does `work` while the logos of the start screen hop, which `draw` draws as they are at a time.
+/// Does `work` while a wave runs through the name on the start screen, which `draw` draws as it is
+/// at a time.
 /// By reference, as each future would be in the static memory twice otherwise.
-async fn while_hopping<T>(
+async fn while_waving<T>(
     mut work: Pin<&mut impl Future<Output = T>>,
     mut draw: impl FnMut(u64),
 ) -> T {
-    let mut frames = Ticker::every(Duration::from_millis(40));
+    let mut frames = Ticker::every(Duration::from_millis(splash::FRAME_MS));
     loop {
         match select(work.as_mut(), frames.next()).await {
             Either::First(done) => return done,
@@ -1226,10 +1227,10 @@ async fn main(spawner: Spawner) {
         dma::Channel::new(p.DMA_CH2, Irqs),
     );
 
-    let mut hop = |ms| app.draw_splash_logos(&mut display, ms);
-    let (net_device, mut control, runner) = while_hopping(
+    let mut wave = |ms| app.draw_splash_name(&mut display, ms);
+    let (net_device, mut control, runner) = while_waving(
         pin!(cyw43::new(init_cyw43_state(), pwr, spi, fw.as_aligned(), nvram)),
-        &mut hop,
+        &mut wave,
     )
     .await;
     drop(fw);
@@ -1246,7 +1247,7 @@ async fn main(spawner: Spawner) {
         // very first cold-boot `control.join()` succeeds on attempt 1/2 instead of failing.
         Timer::after(Duration::from_millis(500)).await;
     };
-    while_hopping(pin!(set_up), &mut hop).await;
+    while_waving(pin!(set_up), &mut wave).await;
 
     let seed = Instant::now().as_ticks() ^ 0x51A7_9023_u64;
     let (stack, net_runner) = embassy_net::new(

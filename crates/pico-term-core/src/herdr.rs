@@ -5,7 +5,7 @@
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use alloc::{format, vec};
+use alloc::format;
 
 use pico_term_vt::{Rgb, Terminal};
 use serde::Deserialize;
@@ -18,14 +18,15 @@ use crate::font::FontSize;
 use crate::app::{HistoryPoll, PlatformHal};
 use crate::config::ThemeMode;
 use crate::protocol::{
-    BlockNode, LayerNode, PaneEntry, RexNotification, SessionNode, TerminalBlockMeta,
-    TerminalSetThemeArgs, WindowNode, format_pane_display_title, status_summary,
+    BlockNode, PaneEntry, RexNotification, SessionNode, TerminalBlockMeta, TerminalSetThemeArgs,
+    collect_ordered_panes, format_pane_display_title, status_summary,
 };
 use crate::psram::PsramStore;
 use crate::scrollback::{
     PsramScrollback, SCROLLBACK_INDEX_BYTES, SCROLLBACK_MAX_LINES,
     SCROLLBACK_PSRAM_BASE, SCROLLBACK_PSRAM_CAP,
 };
+use crate::spaces::{self, Document, Labels};
 
 /// The first line to send. Frames follow the line that answers it.
 pub const HELLO: &str =
@@ -268,7 +269,8 @@ pub fn parse_event(server_id: &str, line: &[u8]) -> Event {
     };
     match params.kind.as_str() {
         "created" | "restarted" | "finished" | "removed" => event.refresh = Refresh::Now,
-        "title" | "foreground" | "labels" => event.refresh = Refresh::Soon,
+        // The document has the spaces of the Herdr app.
+        "title" | "foreground" | "labels" | "doc" => event.refresh = Refresh::Soon,
         "size" => {
             event.size = params.data.map(|data| (params.terminal, data.cols, data.rows));
         }
@@ -277,7 +279,7 @@ pub fn parse_event(server_id: &str, line: &[u8]) -> Event {
             let summary = status_summary(&status.state, &status.kind, &status.title, &status.msg);
             event.notification = summary.map(|summary| RexNotification {
                 server_id: server_id.to_string(),
-                session_id: session_id(machine(&params.terminal)),
+                session_id: spaces::session_id(spaces::machine(&params.terminal), ""),
                 block_id: params.terminal,
                 summary,
             });
@@ -340,19 +342,6 @@ async fn call<H: PlatformHal, T: for<'de> Deserialize<'de>>(
     Ok(response.result)
 }
 
-/// The machine in `machine/t7`, or nothing for a terminal of the server itself.
-fn machine(address: &str) -> &str {
-    address.rsplit_once('/').map_or("", |(machine, _)| machine)
-}
-
-fn session_id(machine: &str) -> String {
-    format!("machine:{machine}")
-}
-
-fn session_label(machine: &str) -> String {
-    String::from(if machine.is_empty() { "local" } else { machine })
-}
-
 /// `/home/me/src` as `~/src`. Other users' folders look the same, but they are rare.
 fn shorten_home(path: &str) -> String {
     let below_home = ["/home/", "/Users/"].into_iter().find_map(|homes| {
@@ -362,47 +351,54 @@ fn shorten_home(path: &str) -> String {
     below_home.map_or_else(|| path.to_string(), |rest| format!("~{rest}"))
 }
 
-/// Lists the terminals, in a session per machine.
-pub(crate) async fn fetch_sessions<H: PlatformHal>(
-    hal: &mut H,
-    server_id: &str,
-) -> Result<Vec<SessionNode>, ()> {
-    #[derive(Deserialize)]
-    struct List {
-        terminals: Vec<Info>,
-    }
-    #[derive(Deserialize)]
-    struct Info {
-        address: String,
-        #[serde(default)]
-        name: Option<String>,
-        #[serde(default)]
-        title: String,
-        #[serde(default)]
-        cwd: String,
-        #[serde(default)]
-        foreground: Option<Foreground>,
-    }
-    #[derive(Deserialize)]
-    struct Foreground {
-        #[serde(default)]
-        name: String,
-        #[serde(default)]
-        argv: Vec<String>,
-        #[serde(default)]
-        cwd: String,
-    }
+#[derive(Deserialize)]
+struct List {
+    terminals: Vec<Info>,
+    #[serde(default)]
+    machines: Vec<Machine>,
+}
 
-    let list: List = call(hal, server_id, "terminal.list", &json!({})).await?;
-    let mut sessions: Vec<SessionNode> = Vec::new();
-    for info in list.terminals {
-        let foreground = info.foreground.unwrap_or(Foreground {
+#[derive(Deserialize)]
+struct Machine {
+    name: String,
+    #[serde(default)]
+    state: String,
+}
+
+#[derive(Deserialize)]
+struct Info {
+    address: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    cwd: String,
+    #[serde(default)]
+    foreground: Option<Foreground>,
+    #[serde(default)]
+    labels: Labels,
+}
+
+#[derive(Deserialize)]
+struct Foreground {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    argv: Vec<String>,
+    #[serde(default)]
+    cwd: String,
+}
+
+impl Info {
+    fn into_terminal(self) -> spaces::Terminal {
+        let foreground = self.foreground.unwrap_or(Foreground {
             name: String::new(),
             argv: Vec::new(),
-            cwd: info.cwd,
+            cwd: self.cwd,
         });
         let mut meta = TerminalBlockMeta {
-            osc_title: info.title,
+            osc_title: self.title,
             cwd: shorten_home(&foreground.cwd),
             ..Default::default()
         };
@@ -411,43 +407,56 @@ pub(crate) async fn fetch_sessions<H: PlatformHal>(
         let is_interpreter = matches!(program_name(&foreground.name), "node" | "bun");
         let script = argv(1).filter(|arg| is_interpreter && !arg.starts_with('-'));
         meta.set_program([script, argv(0), Some(&foreground.name)]);
-        let title = format_pane_display_title(info.name.as_deref().unwrap_or(""), &meta);
-        let machine = machine(&info.address);
-        let id = session_id(machine);
-        let session = if let Some(i) = sessions.iter().position(|s| s.session_id == id) {
-            &mut sessions[i]
-        } else {
-            sessions.push(SessionNode {
-                session_id: id,
-                label: session_label(machine),
-                active_window_id: None,
-                // There are no tabs.
-                windows: vec![WindowNode {
-                    window_id: String::new(),
-                    label: String::new(),
-                    active: false,
-                    focused_block_id: None,
-                    layers: vec![LayerNode {
-                        layer_id: String::new(),
-                        kind: String::from("tiled"),
-                        layout: None,
-                        blocks: Vec::new(),
-                    }],
-                }],
-            });
-            sessions.last_mut().unwrap()
-        };
-        session.windows[0].layers[0].blocks.push(BlockNode {
-            block_id: info.address,
-            title,
-            creator_name: String::new(),
-            flavor: String::new(),
-            agent: meta.agent,
-            focused: false,
-            is_terminal: true,
-        });
+        spaces::Terminal {
+            block: BlockNode {
+                block_id: self.address,
+                title: format_pane_display_title(self.name.as_deref().unwrap_or(""), &meta),
+                creator_name: String::new(),
+                flavor: String::new(),
+                agent: meta.agent,
+                focused: false,
+                is_terminal: true,
+            },
+            labels: self.labels,
+            folder: meta.cwd,
+        }
     }
-    Ok(sessions)
+}
+
+/// Lists the spaces of the Herdr app on all machines, and the terminals that are in none. Also
+/// returns the names of the other machines that are connected.
+pub(crate) async fn fetch_sessions<H: PlatformHal>(
+    hal: &mut H,
+    server_id: &str,
+) -> Result<(Vec<SessionNode>, Vec<String>), ()> {
+    #[derive(Deserialize)]
+    struct Stored {
+        value: Option<Document>,
+    }
+
+    let list: List = call(hal, server_id, "terminal.list", &json!({})).await?;
+    let connected = list.machines.into_iter().filter(|machine| machine.state == "connected");
+    let mut machines: Vec<String> = connected.map(|machine| machine.name).collect();
+    machines.sort_unstable();
+    let mut terminals: Vec<_> = list.terminals.into_iter().map(Info::into_terminal).collect();
+    let (mut sessions, mut others) = (Vec::new(), Vec::new());
+    for machine in core::iter::once("").chain(machines.iter().map(String::as_str)) {
+        let is_here = |t: &mut spaces::Terminal| spaces::machine(&t.block.block_id) == machine;
+        let here: Vec<_> = terminals.extract_if(.., is_here).collect();
+        if here.is_empty() {
+            continue;
+        }
+        let on = (!machine.is_empty()).then_some(machine);
+        let params = json!({"name": spaces::DOCUMENT, "on": on});
+        // Without it, the labels still tell most.
+        let stored: Result<Stored, ()> = call(hal, server_id, "doc.get", &params).await;
+        let document = stored.ok().and_then(|stored| stored.value).unwrap_or_default();
+        let (spaces, other) = spaces::arrange(machine, document, here);
+        sessions.extend(spaces);
+        others.extend(other);
+    }
+    sessions.append(&mut others);
+    Ok((sessions, machines))
 }
 
 /// Our colors and cell size, which answer the queries of programs.
@@ -461,10 +470,16 @@ fn display(theme: ThemeMode, font: FontSize) -> Value {
     })
 }
 
-/// Starts a shell on the server's own machine.
+/// A call that fails sooner was answered.
+const NO_ANSWER_US: u64 = 5_000_000;
+
+/// Starts a shell as the Herdr app does: in a new tab of the session, or in a new session on the
+/// same machine if that is for the terminals without one. It starts in the folder of `near`.
 pub(crate) async fn create_shell_pane<H: PlatformHal>(
     hal: &mut H,
     server_id: &str,
+    session_id: Option<&str>,
+    near: Option<&str>,
     theme: ThemeMode,
     font: FontSize,
 ) -> Result<PaneEntry, ()> {
@@ -472,24 +487,98 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
     struct Created {
         address: String,
     }
-    let params = json!({
+    let (machine, space) = session_id.map_or(("", ""), spaces::parse_session_id);
+    let folder = match near.filter(|near| spaces::machine(near) == machine) {
+        Some(near) => {
+            let near: Result<Info, ()> =
+                call(hal, server_id, "terminal.get", &json!({"terminal": near})).await;
+            near.ok().map(|near| near.foreground.map_or(near.cwd, |program| program.cwd))
+        }
+        None => None,
+    };
+    // Nobody saw anything of it yet.
+    let mut labels = json!({"herdr.seen": "0"});
+    if !space.is_empty() {
+        labels["herdr.space"] = space.into();
+    }
+    let mut params = json!({
         "size": {"cols": font.cols(), "rows": font.rows()},
         "display": display(theme, font),
+        "on": (!machine.is_empty()).then_some(machine),
+        "cwd": folder.filter(|folder| !folder.is_empty()),
+        "keep": true,
+        "labels": labels,
     });
-    let created: Created = call(hal, server_id, "terminal.run", &params).await?;
-    let machine = machine(&created.address);
+    let asked = hal.now_us();
+    let mut created: Result<Created, ()> = call(hal, server_id, "terminal.run", &params).await;
+    if created.is_err() && !params["cwd"].is_null() && hal.now_us() < asked + NO_ANSWER_US {
+        // The folder may be gone.
+        params["cwd"] = Value::Null;
+        created = call(hal, server_id, "terminal.run", &params).await;
+    }
+    let address = created?.address;
+
+    let mut session_id = spaces::session_id(machine, space);
+    if space.is_empty() {
+        // No other terminal of the machine ever has its address, so no other space has this name.
+        let space = format!("sp:{}", address.rsplit('/').next().unwrap_or(&address));
+        let params = json!({"terminal": address, "labels": {"herdr.space": space}});
+        let labeled: Result<IgnoredAny, ()> = call(hal, server_id, "terminal.label", &params).await;
+        // Otherwise it stays without a session.
+        if labeled.is_ok() {
+            session_id = spaces::session_id(machine, &space);
+        }
+    }
     Ok(PaneEntry {
         server_id: server_id.to_string(),
-        session_id: session_id(machine),
-        session_label: session_label(machine),
-        window_id: String::new(),
+        session_id,
+        session_label: String::from("shell"),
+        window_id: spaces::window_id(&address),
         window_label: String::new(),
-        block_id: created.address,
+        block_id: address,
         creator_name: String::new(),
         title: String::from("shell"),
         agent: None,
         focused: true,
     })
+}
+
+/// Ends the program of a terminal. The Herdr app then drops its pane.
+pub(crate) async fn close_pane<H: PlatformHal>(
+    hal: &mut H,
+    server_id: &str,
+    address: &str,
+) -> Result<(), ()> {
+    #[derive(Deserialize)]
+    struct Killed {
+        state: String,
+    }
+    let killed: Killed = call(hal, server_id, "terminal.kill", &json!({"terminal": address})).await?;
+    if killed.state == "finished" { Ok(()) } else { Err(()) }
+}
+
+/// Whether the session is a space, and not the terminals without one.
+pub(crate) fn is_space(session_id: &str) -> bool {
+    !spaces::parse_session_id(session_id).1.is_empty()
+}
+
+/// Ends all programs in a space. The Herdr app then drops it.
+pub(crate) async fn close_session<H: PlatformHal>(
+    hal: &mut H,
+    server_id: &str,
+    session_id: &str,
+) -> Result<(), ()> {
+    // There may be more in it than when it was listed.
+    let (mut sessions, _) = fetch_sessions(hal, server_id).await?;
+    sessions.retain(|session| is_space(session_id) && session.session_id == session_id);
+    let panes = collect_ordered_panes(server_id, &sessions);
+    for pane in &panes {
+        // Some may have ended with the one that started them.
+        let _ = close_pane(hal, server_id, &pane.block_id).await;
+    }
+    let left: List = call(hal, server_id, "terminal.list", &json!({})).await?;
+    let is_left = |pane: &PaneEntry| left.terminals.iter().any(|t| t.address == pane.block_id);
+    if panes.iter().any(is_left) { Err(()) } else { Ok(()) }
 }
 
 /// Attaches to a terminal, which takes our size. Returns the terminal to write the stream to: it
@@ -769,6 +858,8 @@ pub mod tests {
         assert_eq!(event("created", r#"{"address":"rohan/t7","status":null}"#).refresh, Refresh::Now);
         assert_eq!(event("title", r#"{"title":"x"}"#).refresh, Refresh::Soon);
         assert_eq!(event("foreground", "null").refresh, Refresh::Soon);
+        let doc = br#"{"jsonrpc":"2.0","method":"event","params":{"seq":43,"type":"doc","data":{"name":"herdr-app","version":2}}}"#;
+        assert_eq!(parse_event("srv", doc).refresh, Refresh::Soon);
         let resized = event("size", r#"{"cols":120,"rows":40}"#);
         assert_eq!(resized.size, Some((String::from("rohan/t7"), 120, 40)));
         assert_eq!(resized.refresh, Refresh::No);
@@ -777,7 +868,7 @@ pub mod tests {
         let blocked = status(r#"{"state":"blocked","kind":"question","msg":"Go on?"}"#);
         let want = RexNotification {
             server_id: String::from("srv"),
-            session_id: String::from("machine:rohan"),
+            session_id: String::from("rohan/"),
             block_id: String::from("rohan/t7"),
             summary: String::from("Go on?"),
         };

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::agent::{Agent, program_name};
+use crate::backend::new_session_on;
 use crate::config::ThemeMode;
 
 pub const CONTROL_PATH: &str = "/api/control";
@@ -785,6 +786,8 @@ pub struct SessionSummary {
 pub struct SessionNode {
     pub session_id: String,
     pub label: String,
+    /// The machine that it is on, if that is not the server.
+    pub detail: String,
     pub active_window_id: Option<String>,
     pub windows: Vec<WindowNode>,
 }
@@ -846,6 +849,8 @@ pub struct ServerNode {
     pub config_idx: Option<usize>,
     pub state: ServerConnState,
     pub sessions: Vec<SessionNode>,
+    /// Other machines that sessions can be started on.
+    pub machines: Vec<String>,
 }
 
 impl ServerNode {
@@ -1041,6 +1046,7 @@ pub fn parse_session_view(value: &Value) -> Option<SessionNode> {
 
     Some(SessionNode {
         session_id,
+        detail: String::new(),
         label,
         active_window_id,
         windows,
@@ -1243,7 +1249,7 @@ pub fn build_picker_rows(servers: &[ServerNode], collapsed_ids: &[String]) -> Ve
                 has_children: !tabs.is_empty(),
                 collapsed,
                 label: session.label.clone(),
-                detail: String::new(),
+                detail: session.detail.clone(),
                 badge: if collapsed { count_label(session.pane_count(), "pane") } else { String::new() },
                 kind: PickerRowKind::Session,
             });
@@ -1293,21 +1299,25 @@ pub fn build_picker_rows(servers: &[ServerNode], collapsed_ids: &[String]) -> Ve
             }
         }
 
-        out.push(PickerRow {
-            id: scoped_row_id(server_id, "__new_shell__"),
-            server_id: srv.server_id.clone(),
-            session_id: None,
-            parent_idx: Some(srv_idx),
-            ancestor_cont: Vec::new(),
-            depth: 1,
-            is_last: true,
-            has_children: false,
-            collapsed: false,
-            label: String::from("New session"),
-            detail: String::new(),
-            badge: String::new(),
-            kind: PickerRowKind::NewSession,
-        });
+        // One here, and one on each of the other machines.
+        for at in 0..=srv.machines.len() {
+            let machine = at.checked_sub(1).map(|at| srv.machines[at].as_str());
+            out.push(PickerRow {
+                id: scoped_row_id(server_id, &format!("__new_shell__{}", machine.unwrap_or(""))),
+                server_id: srv.server_id.clone(),
+                session_id: machine.map(new_session_on),
+                parent_idx: Some(srv_idx),
+                ancestor_cont: Vec::new(),
+                depth: 1,
+                is_last: at == srv.machines.len(),
+                has_children: false,
+                collapsed: false,
+                label: String::from("New session"),
+                detail: machine.unwrap_or("").to_string(),
+                badge: String::new(),
+                kind: PickerRowKind::NewSession,
+            });
+        }
     }
 
     out
@@ -1321,8 +1331,10 @@ fn build_filtered_rows(servers: &[ServerNode], query: &str) -> Vec<PickerRow> {
     let mut out = Vec::new();
     for (idx, pane) in ordered_panes.iter().enumerate() {
         let server = servers.iter().find(|s| s.server_id == pane.server_id);
+        let session = server.and_then(|s| s.sessions.iter().find(|s| s.session_id == pane.session_id));
+        let machine = session.map_or("", |s| s.detail.as_str());
         let server = server.map_or("", |s| s.label.as_str());
-        let names = [server, &pane.session_label, &pane.window_label, &pane.title];
+        let names = [server, machine, &pane.session_label, &pane.window_label, &pane.title];
         let text = names.join(" ").to_lowercase();
         if !words.iter().all(|word| text.contains(word.as_str())) {
             continue;
@@ -1414,12 +1426,12 @@ impl TreePickerState {
     ) {
         let old = core::mem::take(&mut self.servers);
         for (server_id, label, config_idx, state) in specs {
-            let sessions = if state == ServerConnState::Connected {
+            let (sessions, machines) = if state == ServerConnState::Connected {
                 old.iter()
                     .find(|s| s.server_id == server_id)
-                    .map_or_default(|s| s.sessions.clone())
+                    .map_or_default(|s| (s.sessions.clone(), s.machines.clone()))
             } else {
-                Vec::new()
+                Default::default()
             };
             self.servers.push(ServerNode {
                 server_id,
@@ -1427,6 +1439,7 @@ impl TreePickerState {
                 config_idx,
                 state,
                 sessions,
+                machines,
             });
         }
         self.rebuild_rows(prefer_id);
@@ -1449,6 +1462,31 @@ impl TreePickerState {
             self.selected = default_picker_selection(&self.rows);
         } else {
             self.rebuild_rows(prefer.as_deref());
+        }
+    }
+
+    /// Sets where sessions can be started. The rows show it after [`Self::set_server_sessions`].
+    pub fn set_server_machines(&mut self, server_id: &str, machines: Vec<String>) {
+        if let Some(srv) = self.servers.iter_mut().find(|s| s.server_id == server_id) {
+            srv.machines = machines;
+        }
+    }
+
+    /// The selected pane, or the first one in the selected tab or session.
+    #[must_use]
+    pub fn selected_pane(&self) -> Option<&PaneEntry> {
+        let row = self.selected_row()?;
+        let in_session = |pane: &&PaneEntry| {
+            pane.server_id == row.server_id && row.session_id.as_ref() == Some(&pane.session_id)
+        };
+        let mut panes = self.ordered_panes.iter().filter(in_session);
+        match &row.kind {
+            PickerRowKind::Pane(pane) => Some(pane),
+            PickerRowKind::Session | PickerRowKind::Block => panes.next(),
+            PickerRowKind::Tab => {
+                panes.find(|pane| scoped_row_id(&pane.server_id, &pane.window_id) == row.id)
+            }
+            PickerRowKind::Server { .. } | PickerRowKind::NewSession => None,
         }
     }
 
@@ -1533,6 +1571,7 @@ impl TreePickerState {
             srv.sessions.push(SessionNode {
                 session_id: pane.session_id.clone(),
                 label: pane.session_label.clone(),
+                detail: String::new(),
                 active_window_id: None,
                 windows: Vec::new(),
             });
@@ -1963,6 +2002,7 @@ pub mod tests {
                 config_idx: Some(0),
                 state: ServerConnState::Connected,
                 sessions: alloc::vec![node.clone()],
+                machines: Vec::new(),
             },
             ServerNode {
                 server_id: String::from("srv:1"),
@@ -1970,6 +2010,7 @@ pub mod tests {
                 config_idx: Some(1),
                 state: ServerConnState::Connected,
                 sessions: alloc::vec![node.clone()],
+                machines: Vec::new(),
             },
             ServerNode {
                 server_id: String::from("srv:2"),
@@ -1977,6 +2018,7 @@ pub mod tests {
                 config_idx: Some(2),
                 state: ServerConnState::Disconnected,
                 sessions: Vec::new(),
+                machines: Vec::new(),
             },
         ];
         let rows = build_picker_rows(&servers, &[]);

@@ -1,5 +1,6 @@
 //! What the app asks of a server, whichever kind it is.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use pico_term_vt::{Rgb, Terminal};
@@ -9,7 +10,7 @@ use crate::config::{ServerKind, ThemeMode};
 use crate::font::FontSize;
 use crate::protocol::{PaneEntry, SessionNode, TerminalSetThemeArgs};
 use crate::scrollback::PsramScrollback;
-use crate::{herdr, rex};
+use crate::{herdr, rex, spaces};
 
 /// Asks a server that just connected to report events.
 pub(crate) async fn bootstrap<H: PlatformHal>(hal: &mut H, server_id: &str) -> Result<(), ()> {
@@ -20,42 +21,54 @@ pub(crate) async fn bootstrap<H: PlatformHal>(hal: &mut H, server_id: &str) -> R
     }
 }
 
-/// Lists the server's sessions, down to their panes.
+/// Lists the server's sessions, down to their panes, and the other machines that it can start
+/// sessions on.
 pub(crate) async fn fetch_sessions<H: PlatformHal>(
     hal: &mut H,
     server_id: &str,
-) -> Result<Vec<SessionNode>, ()> {
+) -> Result<(Vec<SessionNode>, Vec<String>), ()> {
     match ServerKind::of_server_id(server_id) {
-        ServerKind::Rex => rex::fetch_sessions(hal, server_id).await,
+        ServerKind::Rex => rex::fetch_sessions(hal, server_id).await.map(|all| (all, Vec::new())),
         ServerKind::HerdrCore => herdr::fetch_sessions(hal, server_id).await,
     }
 }
 
-/// Starts a shell in a new tab of the session, or in a new session.
+/// The session to give [`create_shell_pane`] for a new one on another machine.
+pub(crate) fn new_session_on(machine: &str) -> String {
+    spaces::session_id(machine, "")
+}
+
+/// Starts a shell in a new tab of the session, or in a new session. `near` is the block of a pane
+/// whose folder it should start in, where the server does not see to that.
 pub(crate) async fn create_shell_pane<H: PlatformHal>(
     hal: &mut H,
     server_id: &str,
     session_id: Option<&str>,
+    near: Option<&str>,
     theme: ThemeMode,
     font: FontSize,
 ) -> Result<PaneEntry, ()> {
     match ServerKind::of_server_id(server_id) {
         ServerKind::Rex => rex::create_shell_pane(hal, server_id, session_id).await,
-        // Its sessions are machines, and it runs on one.
-        ServerKind::HerdrCore => herdr::create_shell_pane(hal, server_id, theme, font).await,
+        ServerKind::HerdrCore => {
+            herdr::create_shell_pane(hal, server_id, session_id, near, theme, font).await
+        }
     }
 }
 
-/// Whether [`close_pane`] and [`close_session`] can work.
-pub(crate) fn can_close(server_id: &str) -> bool {
-    ServerKind::of_server_id(server_id) == ServerKind::Rex
+/// Whether it is a session, and not what herdr-core has outside of them.
+pub(crate) fn can_close_session(server_id: &str, session_id: &str) -> bool {
+    match ServerKind::of_server_id(server_id) {
+        ServerKind::Rex => true,
+        ServerKind::HerdrCore => herdr::is_space(session_id),
+    }
 }
 
 /// Ends what runs in the pane, and the pane.
 pub(crate) async fn close_pane<H: PlatformHal>(hal: &mut H, pane: &PaneEntry) -> Result<(), ()> {
     match ServerKind::of_server_id(&pane.server_id) {
         ServerKind::Rex => rex::close_pane(hal, pane).await,
-        ServerKind::HerdrCore => Err(()),
+        ServerKind::HerdrCore => herdr::close_pane(hal, &pane.server_id, &pane.block_id).await,
     }
 }
 
@@ -67,8 +80,7 @@ pub(crate) async fn close_session<H: PlatformHal>(
 ) -> Result<(), ()> {
     match ServerKind::of_server_id(server_id) {
         ServerKind::Rex => rex::close_session(hal, server_id, session_id).await,
-        // Its sessions are machines.
-        ServerKind::HerdrCore => Err(()),
+        ServerKind::HerdrCore => herdr::close_session(hal, server_id, session_id).await,
     }
 }
 

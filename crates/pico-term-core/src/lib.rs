@@ -24,6 +24,7 @@ mod scrollback;
 #[cfg(feature = "selftest")]
 pub mod selftest;
 pub mod snapshot_stream;
+mod spaces;
 pub mod splash;
 pub mod tailscale;
 pub mod ui;

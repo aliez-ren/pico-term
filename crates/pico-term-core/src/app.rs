@@ -430,7 +430,9 @@ impl<'a> Picker<'a> {
                 &[("Enter", "Open"), ("N", "New"), ("X", "Close"), MORE[0], MORE[1], MORE[2]]
             }
             PickerRowKind::NewSession => &[("Enter", "Create"), MORE[0], MORE[1], MORE[2]],
-            PickerRowKind::Session if backend::can_close(&row.server_id) => {
+            PickerRowKind::Session
+                if backend::can_close_session(&row.server_id, row.session_id.as_deref().unwrap_or("")) =>
+            {
                 if !row.has_children {
                     &[("N", "New"), ("X", "Close"), MORE[0], MORE[1], MORE[2]]
                 } else if row.collapsed {
@@ -782,9 +784,10 @@ impl<D: DictSource> PicoTermApp<D> {
 
     async fn read_server<H: PlatformHal>(&mut self, hal: &mut H, server_id: &str) -> bool {
         self.stale_servers.retain(|id| id != server_id);
-        let Ok(sessions) = backend::fetch_sessions(hal, server_id).await else {
+        let Ok((sessions, machines)) = backend::fetch_sessions(hal, server_id).await else {
             return false;
         };
+        self.tree.set_server_machines(server_id, machines);
         self.tree.set_server_sessions(server_id, sessions, None);
         self.prune_notices();
         self.need_full_redraw = true;
@@ -934,11 +937,21 @@ impl<D: DictSource> PicoTermApp<D> {
         }
     }
 
-    /// Starts a shell in the session, or in a new one, and opens it.
+    /// Starts a shell in the session, or in a new one, and opens it. It starts in the folder of
+    /// the selected pane.
     async fn new_shell<H: PlatformHal>(&mut self, hal: &mut H, server_id: &str, session_id: Option<&str>) {
+        let near = self.tree.selected_pane().map(|pane| pane.block_id.clone());
         self.say_now(hal, "Starting a shell…");
         let font = self.renderer.font();
-        let made = backend::create_shell_pane(hal, server_id, session_id, self.theme, font).await;
+        let made = backend::create_shell_pane(
+            hal,
+            server_id,
+            session_id,
+            near.as_deref(),
+            self.theme,
+            font,
+        )
+        .await;
         self.mark_stale(server_id);
         let Ok(pane) = made else {
             self.say(hal, "Could not start a shell", Tone::Warn);
@@ -1374,29 +1387,26 @@ impl<D: DictSource> PicoTermApp<D> {
     /// Asks whether to close the selected pane or session.
     fn ask_to_close<H: PlatformHal>(&mut self, hal: &mut H) {
         let row = self.tree.selected_row();
-        let closing = row.and_then(|row| match (&row.kind, &row.session_id) {
-            (PickerRowKind::Pane(pane), _) => Some(Closing::Pane(pane.clone())),
-            (PickerRowKind::Session, Some(session_id)) => Some(Closing::Session {
-                server_id: row.server_id.clone(),
-                session_id: session_id.clone(),
-                label: row.label.clone(),
-            }),
-            _ => None,
-        });
-        let can_close = row.is_some_and(|row| backend::can_close(&row.server_id));
-        match closing {
-            Some(closing) if can_close => {
-                self.closing = Some(Box::new(closing));
-                self.need_full_redraw = true;
+        let closing = match row.map(|row| (row, &row.kind, &row.session_id)) {
+            Some((_, PickerRowKind::Pane(pane), _)) => Closing::Pane(pane.clone()),
+            Some((row, PickerRowKind::Session, Some(session_id))) => {
+                if !backend::can_close_session(&row.server_id, session_id) {
+                    self.say(hal, "These are in no session: close them one by one", Tone::Dim);
+                    return;
+                }
+                Closing::Session {
+                    server_id: row.server_id.clone(),
+                    session_id: session_id.clone(),
+                    label: row.label.clone(),
+                }
             }
-            Some(Closing::Pane(_)) => {
-                self.say(hal, "herdr-core closes it when its program ends", Tone::Dim);
+            _ => {
+                self.say(hal, "Select a pane or a session to close", Tone::Dim);
+                return;
             }
-            Some(Closing::Session { .. }) => {
-                self.say(hal, "This is a machine of herdr-core, not a session", Tone::Dim);
-            }
-            None => self.say(hal, "Select a pane or a session to close", Tone::Dim),
-        }
+        };
+        self.closing = Some(Box::new(closing));
+        self.need_full_redraw = true;
     }
 
     async fn open_selected<H: PlatformHal>(&mut self, hal: &mut H) {
@@ -1409,7 +1419,10 @@ impl<D: DictSource> PicoTermApp<D> {
                 let pane = pane.clone();
                 self.enter_pane(hal, pane).await;
             }
-            PickerRowKind::NewSession => self.new_shell(hal, &server_id, None).await,
+            PickerRowKind::NewSession => {
+                let session_id = row.session_id.clone();
+                self.new_shell(hal, &server_id, session_id.as_deref()).await;
+            }
             PickerRowKind::Server { state: ServerConnState::Connecting, .. } => {
                 self.say(hal, "Still connecting…", Tone::Dim);
             }
@@ -2259,7 +2272,8 @@ pub mod tests {
         settings_are_saved_when_leaving,
         panes_are_opened_closed_and_found,
         sessions_are_closed_after_a_question,
-        herdr_core_terminals_are_listed_by_machine,
+        herdr_core_terminals_are_listed_as_in_the_herdr_app,
+        herdr_core_sessions_are_made_and_closed_as_in_the_herdr_app,
         herdr_core_pane_shows_output_and_takes_input,
         herdr_core_history_grows_behind_the_view,
         homepage_switches_the_font,
@@ -2417,6 +2431,11 @@ pub mod tests {
     #[derive(Default)]
     struct FakeHerdr {
         terminals: &'static str,
+        /// The spaces of the Herdr app on each machine.
+        documents: Vec<(&'static str, &'static str)>,
+        /// Terminals that were started, and the addresses of those that were killed.
+        started: Vec<Value>,
+        killed: Vec<String>,
         /// Parameters of the streams opened.
         attached: Vec<Value>,
         input: Vec<u8>,
@@ -2426,6 +2445,53 @@ pub mod tests {
         history_reads: Vec<u64>,
         /// Length of the last one in PSRAM, and how often to ask before it is there.
         history: (usize, usize),
+    }
+
+    impl FakeHerdr {
+        fn answer(&mut self, method: &str, params: &Value) -> Result<Value, ()> {
+            let terminal = params["terminal"].as_str().unwrap_or("");
+            Ok(match method {
+                "terminal.list" => {
+                    let mut list: Value = serde_json::from_str(self.terminals).unwrap();
+                    let terminals = list["terminals"].as_array_mut().unwrap();
+                    terminals.extend(self.started.iter().map(|started| {
+                        let cwd = started["cwd"].as_str().unwrap_or("/home/me");
+                        serde_json::json!({"address": started["address"], "cwd": cwd, "labels": started["labels"]})
+                    }));
+                    terminals.retain(|t| !self.killed.iter().any(|killed| t["address"] == killed.as_str()));
+                    list
+                }
+                "doc.get" => {
+                    assert_eq!(params["name"], "herdr-app");
+                    let machine = params["on"].as_str().unwrap_or("");
+                    let (_, document) = self.documents.iter().find(|(on, _)| *on == machine).ok_or(())?;
+                    let document: Value = serde_json::from_str(document).unwrap();
+                    serde_json::json!({"value": document, "version": 3})
+                }
+                "terminal.get" => serde_json::json!({"address": terminal, "cwd": format!("/of/{terminal}")}),
+                "terminal.run" if params["cwd"] == "/of/gone" => return Err(()),
+                "terminal.run" => {
+                    let id = format!("t{}", 90 + self.started.len());
+                    let on = params["on"].as_str().map_or(String::new(), |on| format!("{on}/"));
+                    let mut terminal = params.clone();
+                    terminal["address"] = format!("{on}{id}").into();
+                    self.started.push(terminal.clone());
+                    terminal
+                }
+                "terminal.label" => {
+                    let started = self.started.iter_mut().find(|t| t["address"] == terminal).unwrap();
+                    for (key, value) in params["labels"].as_object().unwrap() {
+                        started["labels"][key] = value.clone();
+                    }
+                    started.clone()
+                }
+                "terminal.kill" => {
+                    self.killed.push(String::from(terminal));
+                    serde_json::json!({"address": terminal, "state": "finished"})
+                }
+                _ => panic!("{method}"),
+            })
+        }
     }
 
     impl BlobHal {
@@ -2482,10 +2548,10 @@ pub mod tests {
             &mut self,
             _server_id: &str,
             method: &str,
-            _params: &Value,
+            params: &Value,
         ) -> Result<Vec<u8>, ()> {
-            assert_eq!(method, "terminal.list");
-            Ok(format!(r#"{{"id":1,"result":{}}}"#, self.herdr.terminals).into_bytes())
+            let result = self.herdr.answer(method, params)?;
+            Ok(serde_json::json!({"id": 1, "result": result}).to_string().into_bytes())
         }
         async fn write_data_stream(&mut self, input: &[u8]) -> Result<(), ()> {
             self.herdr.input.extend_from_slice(input);
@@ -3267,38 +3333,148 @@ pub mod tests {
         assert_eq!(app.tree.rows.len(), 2);
     }
 
-    fn herdr_core_terminals_are_listed_by_machine(board: &Board) {
+    /// Two machines with spaces: `t3` ended, `t4` got its label elsewhere, and `t5` has none.
+    fn herdr_hal(board: &Board) -> BlobHal {
         let mut hal = test_hal(blob(board, [""]));
-        hal.herdr.terminals = r#"{"hidden_finished":2,"machines":[{"name":"rohan"}],"terminals":[
-            {"address":"t1","name":"build","title":"","cwd":"/","state":"live","foreground":null},
-            {"address":"t2","name":null,"title":"","cwd":"/","foreground":{"pid":1,"name":"zsh","argv":[],"cwd":"/Users/me/src"}},
-            {"address":"rohan/t1","title":"Fix it","cwd":"/home/me","foreground":{"name":"node","argv":["node","/usr/bin/claude"],"cwd":"/home/me"}}
+        hal.saved.servers.push(RexServerProfile::default());
+        hal.servers = alloc::vec![HalServerInfo {
+            server_id: String::from(HERDR),
+            label: String::from("T"),
+            config_idx: Some(0),
+            state: ServerConnState::Connected,
+        }];
+        hal.herdr.terminals = r#"{"hidden_finished":2,"machines":[{"name":"rohan","state":"connected"},{"name":"away","state":"unreachable"}],"terminals":[
+            {"address":"t1","name":"build","title":"","cwd":"/","state":"live","foreground":null,"labels":{"herdr.space":"sp1","herdr.tab":"tb1","where":"api / 1"}},
+            {"address":"t2","name":null,"title":"","cwd":"/","foreground":{"pid":1,"name":"zsh","argv":[],"cwd":"/Users/me/src"},"labels":{"herdr.space":"sp1","herdr.tab":"tb1","where":"api / 1"}},
+            {"address":"t4","name":"log","cwd":"/","labels":{"herdr.space":"sp1"}},
+            {"address":"t5","name":"test","cwd":"/","labels":{}},
+            {"address":"rohan/t1","title":"Fix it","cwd":"/home/me","foreground":{"name":"node","argv":["node","/usr/bin/claude"],"cwd":"/home/me/web"},"labels":{"herdr.space":"sp1","herdr.tab":"tb1"}},
+            {"address":"rohan/t2","name":"serve","cwd":"/","labels":{"herdr.space":"sp2","herdr.tab":"tb2","where":"docs / site"}}
         ]}"#;
+        hal.herdr.documents = alloc::vec![
+            (
+                "",
+                r#"{"spaces":[
+                    {"id":"sp0","name":"old","folder":"/","tabs":[{"id":"tb0","name":"","root":{"id":"tb0","type":"row","children":[{"id":"p3","type":"block","content":{"terminal":"t3"}}]}}]},
+                    {"id":"sp1","name":"api","folder":"/","new":1,"tabs":[{"id":"tb1","name":"","root":{"id":"tb1","type":"row","children":[
+                        {"id":"p2","type":"block","content":{"terminal":"t2"},"size":{"weight":2}},
+                        {"id":"s1","type":"column","children":[
+                            {"id":"p1","type":"block","title":"make","content":{"terminal":"t1"}},
+                            {"id":"p4","type":"block","content":{"mod":"files","props":{"a":[1]}}}]}]}}]}]}"#,
+            ),
+            (
+                "rohan",
+                r#"{"spaces":[{"id":"sp1","name":"","folder":"/home/me","tabs":[{"id":"tb1","name":"fix","root":{"id":"tb1","type":"row","children":[{"id":"p1","type":"block","content":{"terminal":"t1"}}]}}]}]}"#,
+            ),
+        ];
+        hal
+    }
+
+    /// Depth, label, detail and badge of each row but the first, which is the server.
+    fn rows_below_server(app: &TestApp) -> Vec<(usize, &str, &str, &str)> {
+        let rows = app.tree.rows[1..].iter();
+        rows.map(|row| (row.depth, row.label.as_str(), row.detail.as_str(), row.badge.as_str())).collect()
+    }
+
+    fn herdr_core_terminals_are_listed_as_in_the_herdr_app(board: &Board) {
+        let mut hal = herdr_hal(board);
         let mut app = test_app();
-        let server = (String::from(HERDR), String::from("T"), Some(0), ServerConnState::Connected);
-        app.tree.sync_servers(alloc::vec![server], None);
-        let sessions = block_on(backend::fetch_sessions(&mut hal, HERDR)).unwrap();
-        app.tree.set_server_sessions(HERDR, sessions, None);
-        let rows: Vec<_> = app
-            .tree
-            .rows
-            .iter()
-            .map(|row| (row.depth, row.label.as_str(), row.badge.as_str()))
-            .collect();
+        app.init(&mut hal);
+        settle(&mut app, &mut hal);
         assert_eq!(
-            rows[..6],
+            rows_below_server(&app),
             [
-                (0, "T", ""),
-                (1, "local", ""),
-                (2, "build", "F2"),
-                (2, "zsh · ~/src", "F3"),
-                (1, "rohan", ""),
-                (2, "claude · Fix it", "F4"),
+                (1, "api", "", ""),
+                (2, "zsh · ~/src", "", ""),
+                (3, "zsh · ~/src", "", "F2"),
+                (3, "make", "", "F3"),
+                (3, "files", "", "files"),
+                (2, "log", "", "F4"),
+                (1, "web", "rohan", ""),
+                (2, "fix", "claude · Fix it", "F5"),
+                (1, "docs", "rohan", ""),
+                (2, "site", "serve", "F6"),
+                (1, "No session", "", ""),
+                (2, "test", "", "F7"),
+                (1, "New session", "", ""),
+                (1, "New session", "rohan", ""),
             ]
         );
-        assert_eq!(app.tree.pane_for_hotkey(4).unwrap().block_id, "rohan/t1");
+        assert_eq!(app.tree.pane_for_hotkey(5).unwrap().block_id, "rohan/t1");
         let agents = app.tree.ordered_panes.iter().map(|pane| pane.agent);
-        assert!(agents.eq([None, None, Some(Agent::Claude)]));
+        assert!(agents.eq([None, None, None, Some(Agent::Claude), None, None]));
+        press(&mut app, &mut hal, "/rohan".chars().map(Key::Char));
+        assert_eq!(app.tree.rows.len(), 2);
+
+        // Without the documents, the labels still have the spaces.
+        hal.herdr.documents.clear();
+        press(&mut app, &mut hal, [Key::Esc, Key::Char('r')]);
+        settle(&mut app, &mut hal);
+        let sessions = app.tree.servers[0].sessions.iter();
+        let sessions: Vec<_> =
+            sessions.map(|s| (s.label.as_str(), s.detail.as_str(), s.pane_count())).collect();
+        let want = [("api", "", 3), ("web", "rohan", 1), ("docs", "rohan", 1), ("No session", "", 1)];
+        assert_eq!(sessions, want);
+    }
+
+    fn herdr_core_sessions_are_made_and_closed_as_in_the_herdr_app(board: &Board) {
+        let mut hal = herdr_hal(board);
+        let mut app = test_app();
+        app.init(&mut hal);
+        settle(&mut app, &mut hal);
+        let select = |app: &mut TestApp, label: &str, detail: &str| {
+            let mut rows = app.tree.rows.iter();
+            app.tree.selected = rows.position(|r| r.label == label && r.detail == detail).unwrap();
+        };
+
+        // A new tab on the machine of the session, in the folder of the pane.
+        select(&mut app, "site", "serve");
+        press(&mut app, &mut hal, [Key::Char('n')]);
+        assert_eq!(open_block(&app), Some("rohan/t90"));
+        let started = &hal.herdr.started[0];
+        assert_eq!((&started["on"], &started["cwd"]), (&"rohan".into(), &"/of/rohan/t2".into()));
+        assert_eq!(started["labels"], serde_json::json!({"herdr.space": "sp2", "herdr.seen": "0"}));
+        let place = |app: &TestApp, block: &str| {
+            let pane = app.tree.find_pane(HERDR, block).unwrap();
+            (pane.session_id.clone(), pane.window_id.clone())
+        };
+        let before = place(&app, "rohan/t90");
+        press(&mut app, &mut hal, [Key::F(1)]);
+        settle(&mut app, &mut hal);
+        assert_eq!(place(&app, "rohan/t90"), before);
+
+        // A new session, here and there.
+        select(&mut app, "New session", "rohan");
+        press(&mut app, &mut hal, [Key::Enter]);
+        assert_eq!(open_block(&app), Some("rohan/t91"));
+        assert_eq!(hal.herdr.started[1]["labels"]["herdr.space"], "sp:t91");
+        assert_eq!(hal.herdr.started[1]["cwd"], Value::Null);
+        press(&mut app, &mut hal, [Key::F(1)]);
+        select(&mut app, "New session", "");
+        press(&mut app, &mut hal, [Key::Enter, Key::F(1)]);
+        assert_eq!(hal.herdr.started[2]["address"], "t92");
+        settle(&mut app, &mut hal);
+        assert_eq!(place(&app, "rohan/t91").0, "rohan/sp:t91");
+        assert_eq!(place(&app, "t92").0, "/sp:t92");
+
+        // Closing a pane, and all of a session but nothing else.
+        select(&mut app, "make", "");
+        press(&mut app, &mut hal, [Key::Char('x'), Key::Enter]);
+        assert_eq!(hal.herdr.killed, ["t1"]);
+        select(&mut app, "docs", "rohan");
+        press(&mut app, &mut hal, [Key::Char('x'), Key::Enter]);
+        assert_eq!(hal.herdr.killed, ["t1", "rohan/t2", "rohan/t90"]);
+        settle(&mut app, &mut hal);
+        assert!(!app.tree.rows.iter().any(|row| row.label == "docs"));
+        select(&mut app, "No session", "");
+        press(&mut app, &mut hal, [Key::Char('x'), Key::Enter]);
+        assert_eq!(hal.herdr.killed.len(), 3);
+
+        // The folder of a pane may be gone.
+        let session = Some("/sp1");
+        let made = backend::create_shell_pane(&mut hal, HERDR, session, Some("gone"), app.theme, FontSize::Px8);
+        assert_eq!(block_on(made).unwrap().block_id, "t93");
+        assert_eq!(hal.herdr.started[3]["cwd"], Value::Null);
     }
 
     fn herdr_core_pane_shows_output_and_takes_input(board: &Board) {

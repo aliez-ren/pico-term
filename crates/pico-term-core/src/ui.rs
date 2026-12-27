@@ -17,8 +17,8 @@ pub enum Tone {
     Dim,
     /// Servers and headings.
     Title,
+    /// Sessions and tabs.
     Session,
-    Tab,
     Good,
     Warn,
     Bad,
@@ -38,16 +38,26 @@ pub struct Field<'a> {
     pub fixed: bool,
 }
 
+/// What runs in a pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Logo {
+    /// `None` for a shell, or any other program.
+    pub agent: Option<Agent>,
+    /// The color behind it, which says what the program is doing. Without one, it has its own color.
+    pub status: Option<Tone>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Row<'a> {
     /// For each level above the row, whether the tree goes on below it; then whether the row is the
     /// last one of its own level.
     pub tree: Option<(&'a [bool], bool)>,
-    /// Whether what belongs to the row is hidden, if there is anything.
+    /// Whether what belongs to the row is hidden, if there is anything. Its line in the tree goes on
+    /// to that, or ends.
     pub collapsed: Option<bool>,
     pub icon: Option<(char, Tone)>,
     /// Before the label.
-    pub logo: Option<Agent>,
+    pub logo: Option<Logo>,
     pub label: Cow<'a, str>,
     pub tone: Tone,
     /// Follows the label, if there is room.
@@ -124,6 +134,9 @@ pub struct View<'a> {
     pub hints: &'a [Hint<'a>],
 }
 
+/// A logo, if any, and a text after it.
+pub type BarItem<'a> = (Option<Logo>, &'a str, Tone);
+
 /// The status bar under a terminal.
 pub struct Bar<'a> {
     /// In front, on a background of its own.
@@ -131,7 +144,7 @@ pub struct Bar<'a> {
     pub chip_tone: Tone,
     pub text: &'a str,
     /// From right to left. Those that leave no room for the text are left out.
-    pub right: &'a [(&'a str, Tone)],
+    pub right: &'a [BarItem<'a>],
 }
 
 /// How strong a Wi-Fi signal is, from 1 to 4, by its dBm.

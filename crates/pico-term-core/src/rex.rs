@@ -121,10 +121,10 @@ async fn enrich_session_titles<H: PlatformHal>(
                 {
                     parse_terminal_process_resp(&val, &mut meta);
                 }
-                block.title = format_pane_display_title(&block.title, &meta);
+                (block.title, block.folder_len) = format_pane_display_title(&block.title, &meta);
                 block.agent = meta.agent;
                 block.status = status_of(known, &block.block_id);
-                if block.agent.is_some() && block.status.is_none() {
+                if block.status.is_none() {
                     let payload = TerminalProgramStatusPayload {
                         session_id: &sid,
                         block_id: &block.block_id,

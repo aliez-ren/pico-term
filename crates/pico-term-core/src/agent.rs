@@ -65,20 +65,7 @@ impl Agent {
     /// The logo, two cells wide. The last line is free, so that logos below each other do not touch.
     #[must_use]
     pub fn logo(self, font: FontSize) -> Glyph {
-        let mut rows = Glyph::default();
-        match font {
-            FontSize::Px8 => {
-                for (row, bits) in rows.iter_mut().zip(self.logo_8()) {
-                    *row = u16::from(bits) << 8;
-                }
-            }
-            FontSize::Px10 => {
-                for (row, bits) in rows.iter_mut().zip(self.logo_10()) {
-                    *row = bits << 6;
-                }
-            }
-        }
-        rows
+        two_cells(font, self.logo_8(), self.logo_10())
     }
 
     const fn logo_8(self) -> [u8; 7] {
@@ -258,6 +245,49 @@ impl Agent {
     }
 }
 
+/// In place of a logo, where no agent is known to run: a prompt in a frame. The font has none.
+#[must_use]
+pub fn shell_logo(font: FontSize) -> Glyph {
+    let px8 = [
+        0b1111_1111,
+        0b1000_0001,
+        0b1010_0001,
+        0b1001_0001,
+        0b1010_1101,
+        0b1000_0001,
+        0b1111_1111,
+    ];
+    let px10 = [
+        0b11_1111_1111,
+        0b10_0000_0001,
+        0b10_1000_0001,
+        0b10_0100_0001,
+        0b10_0010_0001,
+        0b10_0100_0001,
+        0b10_1001_1101,
+        0b10_0000_0001,
+        0b11_1111_1111,
+    ];
+    two_cells(font, px8, px10)
+}
+
+fn two_cells(font: FontSize, px8: [u8; 7], px10: [u16; 9]) -> Glyph {
+    let mut rows = Glyph::default();
+    match font {
+        FontSize::Px8 => {
+            for (row, bits) in rows.iter_mut().zip(px8) {
+                *row = u16::from(bits) << 8;
+            }
+        }
+        FontSize::Px10 => {
+            for (row, bits) in rows.iter_mut().zip(px10) {
+                *row = bits << 6;
+            }
+        }
+    }
+    rows
+}
+
 /// The name of a program from its path or first argument: login shells have a `-` in front, and what
 /// Nix wraps is called like `.claude-wrapped`.
 #[must_use]
@@ -304,8 +334,7 @@ pub mod tests {
 
     fn logos_leave_a_line_free() {
         for font in FontSize::ALL {
-            for agent in Agent::ALL {
-                let logo = agent.logo(font);
+            for logo in Agent::ALL.map(|agent| agent.logo(font)).into_iter().chain([shell_logo(font)]) {
                 assert!(logo.iter().any(|&row| row != 0));
                 assert!(logo[font.line_h() - 1..].iter().all(|&row| row == 0));
                 assert!(logo.iter().all(|row| row << (2 * font.cell_w()) == 0));

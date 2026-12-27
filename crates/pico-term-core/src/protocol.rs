@@ -721,11 +721,14 @@ fn is_default_window_label(window_id: &str, label: &str) -> bool {
 }
 
 /// Formats a human-friendly pane title from its Rex block label + live OSC title + foreground process.
+/// Also returns how many bytes at its end are the folder, which is there if nothing better is.
 #[must_use]
-pub fn format_pane_display_title(raw_label: &str, meta: &TerminalBlockMeta) -> String {
+pub fn format_pane_display_title(raw_label: &str, meta: &TerminalBlockMeta) -> (String, usize) {
+    let is_path = |text: &str| text.starts_with('~') || text.starts_with('/');
+    let alone = |text: &str| (text.to_string(), if is_path(text) { text.len() } else { 0 });
     let custom_label = !raw_label.is_empty() && raw_label != "shell";
     if custom_label {
-        return raw_label.to_string();
+        return (raw_label.to_string(), 0);
     }
 
     let fg = meta.fg_name.trim();
@@ -734,10 +737,10 @@ pub fn format_pane_display_title(raw_label: &str, meta: &TerminalBlockMeta) -> S
 
     if !osc.is_empty() && fg_set_title {
         // Foreground process itself set the OSC title (e.g. `claude`, `vim foo.rs`, or `zsh` -> `~/Projects/pico-term`)
-        if !fg.is_empty() && !osc.contains(fg) && (osc.starts_with('~') || osc.starts_with('/')) {
-            return format!("{fg} · {osc}");
+        if !fg.is_empty() && is_path(osc) {
+            return (format!("{fg} {osc}"), osc.len());
         }
-        return osc.to_string();
+        return alone(osc);
     }
 
     if !fg.is_empty() {
@@ -748,23 +751,22 @@ pub fn format_pane_display_title(raw_label: &str, meta: &TerminalBlockMeta) -> S
         } else {
             ""
         };
-        if !ctx.is_empty() && !ctx.contains(fg) {
-            return format!("{fg} · {ctx}");
+        if is_path(ctx) {
+            return (format!("{fg} {ctx}"), ctx.len());
         }
-        return fg.to_string();
+        if !ctx.is_empty() && !ctx.contains(fg) {
+            return (format!("{fg} · {ctx}"), 0);
+        }
+        return (fg.to_string(), 0);
     }
 
     if !osc.is_empty() {
-        return osc.to_string();
+        return alone(osc);
     }
     if !meta.cwd.is_empty() {
-        return meta.cwd.clone();
+        return alone(&meta.cwd);
     }
-    if raw_label.is_empty() {
-        String::from("shell")
-    } else {
-        raw_label.to_string()
-    }
+    (String::from("shell"), 0)
 }
 
 /// Gives tabs without a name of their own a number.
@@ -867,6 +869,8 @@ pub struct PaneEntry {
     pub block_id: String,
     pub creator_name: String,
     pub title: String,
+    /// How many bytes at the end of the title are the folder, see [`format_pane_display_title`].
+    pub folder_len: usize,
     /// The coding agent that runs in it.
     pub agent: Option<Agent>,
     /// `None` if nobody asked.
@@ -875,6 +879,13 @@ pub struct PaneEntry {
 }
 
 impl PaneEntry {
+    /// The title in two parts, either of which can be empty.
+    #[must_use]
+    pub fn name_and_folder(&self) -> (&str, &str) {
+        let (name, folder) = self.title.split_at(self.title.len() - self.folder_len);
+        (name.trim_end(), folder)
+    }
+
     /// What the agent in it is doing, if there is one and that is known.
     #[must_use]
     pub fn agent_status(&self) -> Option<ProgramStatus> {
@@ -930,6 +941,8 @@ pub enum LayoutTree {
 pub struct BlockNode {
     pub block_id: String,
     pub title: String,
+    /// See [`PaneEntry::folder_len`].
+    pub folder_len: usize,
     pub creator_name: String,
     pub flavor: String,
     pub agent: Option<Agent>,
@@ -1162,6 +1175,7 @@ pub fn parse_session_view(value: &Value) -> Option<SessionNode> {
                             blocks.push(BlockNode {
                                 block_id: block_id.to_string(),
                                 title,
+                                folder_len: 0,
                                 is_terminal: creator_name == TERMINAL_CREATOR,
                                 creator_name,
                                 flavor,
@@ -1251,6 +1265,7 @@ fn pane_entry(server_id: &str, session: &SessionNode, win: &WindowNode, block: &
         block_id: block.block_id.clone(),
         creator_name: block.creator_name.clone(),
         title: block.title.clone(),
+        folder_len: block.folder_len,
         agent: block.agent,
         status: block.status,
         focused: block.focused,
@@ -1306,8 +1321,11 @@ fn tag_of(tags: &[PaneTag], server_id: &str, block_id: &str) -> Option<u8> {
 
 /// The row of a block, without its place and its key.
 fn block_row(server_id: &str, session: &SessionNode, win: &WindowNode, block: &BlockNode) -> PickerRow {
+    let pane = pane_entry(server_id, session, win, block);
+    let (label, detail) = pane.name_and_folder();
+    let (label, detail) = (String::from(label), String::from(detail));
     let (badge, kind) = if block.is_terminal {
-        (String::new(), PickerRowKind::Pane(pane_entry(server_id, session, win, block)))
+        (String::new(), PickerRowKind::Pane(pane))
     } else {
         (short_creator_name(&block.creator_name), PickerRowKind::Block)
     };
@@ -1321,8 +1339,8 @@ fn block_row(server_id: &str, session: &SessionNode, win: &WindowNode, block: &B
         is_last: false,
         has_children: false,
         collapsed: false,
-        label: block.title.clone(),
-        detail: String::new(),
+        label,
+        detail,
         badge,
         kind,
     }
@@ -1520,6 +1538,8 @@ fn build_filtered_rows(servers: &[ServerNode], query: &str) -> Vec<PickerRow> {
         if !words.iter().all(|word| text.contains(word.as_str())) {
             continue;
         }
+        let (name, folder) = pane.name_and_folder();
+        let gap = if folder.is_empty() { "" } else { "  " };
         out.push(PickerRow {
             id: scoped_row_id(&pane.server_id, &pane.block_id),
             server_id: pane.server_id.clone(),
@@ -1530,8 +1550,8 @@ fn build_filtered_rows(servers: &[ServerNode], query: &str) -> Vec<PickerRow> {
             is_last: false,
             has_children: false,
             collapsed: false,
-            label: pane.title.clone(),
-            detail: pane.session_label.clone(),
+            label: String::from(name),
+            detail: format!("{folder}{gap}{}", pane.session_label),
             badge: String::new(),
             kind: PickerRowKind::Pane(pane),
         });
@@ -1824,6 +1844,7 @@ impl TreePickerState {
         let block = BlockNode {
             block_id: pane.block_id.clone(),
             title: pane.title.clone(),
+            folder_len: pane.folder_len,
             creator_name: pane.creator_name.clone(),
             flavor: String::new(),
             agent: pane.agent,
@@ -2108,6 +2129,7 @@ pub fn extract_panes_from_view(server_id: &str, value: &Value, out: &mut Vec<Pan
                     block_id: block_id.to_string(),
                     creator_name: creator_name.to_string(),
                     title: title.to_string(),
+                    folder_len: 0,
                     agent: None,
                     status: None,
                     focused: focused_block_id == Some(block_id),
@@ -2183,6 +2205,7 @@ pub mod tests {
         data_hello_and_welcome_roundtrip,
         control_hello_is_compact,
         foreground_process_names_the_agent,
+        titles_end_with_the_folder,
         parse_session_view_and_build_tree_rows,
         theme_payload_and_app_client_filter,
         parse_rex_notifications_for_desktop_and_program_status,
@@ -2226,6 +2249,28 @@ pub mod tests {
         let shell = serde_json::json!({ "name": "zsh", "argv0": "-zsh" });
         assert_eq!(parse(shell), (String::from("zsh"), None));
         assert_eq!(parse(Value::Null), (String::new(), None));
+    }
+
+    fn titles_end_with_the_folder() {
+        let title = |fg: &str, osc: &str, cwd: &str, label: &str| {
+            let meta = TerminalBlockMeta {
+                osc_title: osc.to_string(),
+                fg_name: fg.to_string(),
+                cwd: cwd.to_string(),
+                ..Default::default()
+            };
+            let (title, folder_len) = format_pane_display_title(label, &meta);
+            let (name, folder) = title.split_at(title.len() - folder_len);
+            (String::from(name), String::from(folder))
+        };
+        let parts = |name: &str, folder: &str| (String::from(name), String::from(folder));
+        assert_eq!(title("zsh", "", "~/src", "shell"), parts("zsh ", "~/src"));
+        assert_eq!(title("zsh", "/tmp", "~/src", ""), parts("zsh ", "/tmp"));
+        assert_eq!(title("pi", "", "~/pico-term", ""), parts("pi ", "~/pico-term"));
+        assert_eq!(title("claude", "Fix /login", "~/src", ""), parts("claude · Fix /login", ""));
+        assert_eq!(title("", "", "~/源码", ""), parts("", "~/源码"));
+        assert_eq!(title("zsh", "", "~/src", "~/mine"), parts("~/mine", ""));
+        assert_eq!(title("", "", "", ""), parts("shell", ""));
     }
 
     fn parse_session_view_and_build_tree_rows() {

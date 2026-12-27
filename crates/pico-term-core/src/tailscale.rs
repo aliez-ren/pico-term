@@ -186,8 +186,8 @@ impl TailscalePage {
         let (status, status_tone) = match &self.view.state {
             _ if !self.on => (text::OFF.get(), Tone::Dim),
             TailscaleState::Off | TailscaleState::Starting(_) => (text::CONNECTING.get(), Tone::Session),
-            TailscaleState::Login(_) => (text::TS_LOG_IN.get(), Tone::Tab),
-            TailscaleState::Approval => (text::TS_WAITING_FOR_APPROVAL.get(), Tone::Tab),
+            TailscaleState::Login(_) => (text::TS_LOG_IN.get(), Tone::Warn),
+            TailscaleState::Approval => (text::TS_WAITING_FOR_APPROVAL.get(), Tone::Warn),
             TailscaleState::Ready(address) => (address.as_str(), Tone::Good),
             TailscaleState::Failed(_) => (text::FAILED.get(), Tone::Warn),
         };
@@ -216,7 +216,7 @@ impl TailscalePage {
             _ if !self.on => (text::TS_INFO.get(), Tone::Dim),
             TailscaleState::Failed(error) => (error.as_str(), Tone::Warn),
             TailscaleState::Starting(doing) => (doing.as_str(), Tone::Dim),
-            TailscaleState::Approval => (text::TS_ADMIN.get(), Tone::Tab),
+            TailscaleState::Approval => (text::TS_ADMIN.get(), Tone::Warn),
             _ if !self.view.note.is_empty() => (self.view.note.as_str(), Tone::Warn),
             _ if at >= TS_LIST_START => (text::TS_DEVICE_INFO.get(), Tone::Dim),
             _ => ("", Tone::Dim),

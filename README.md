@@ -61,7 +61,7 @@ nix develop   # the first time, this also builds libghostty-vt for the RP2350
 
 Controls (`?` in the list of panes shows most of them on the device; the last line of each screen has the most important ones):
 
-- **List of panes**: a tree of servers, sessions, tabs and panes. Where there is nothing yet, a row adds the first one. The dot of a pane tells what its agent is doing, if it reports that with [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status): green while it works, yellow when it waits for you, blue when it is done, red after an error, hollow when it is idle, and small when the agent does not say. Panes without an agent have a line instead.
+- **List of panes**: a tree of servers, sessions, tabs and panes. Where there is nothing yet, a row adds the first one. In front of a pane is the logo of its agent, or a prompt in a frame for a shell and all other programs. The color behind it tells what the program is doing, if it reports that with [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status): green while it works, yellow when it waits for you, blue when it is done, red after an error, and gray when it is idle. Without a report there is no color. What is folded has a number at the right.
 
   | Key | |
   | --- | --- |

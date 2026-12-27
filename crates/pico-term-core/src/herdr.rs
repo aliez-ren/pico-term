@@ -381,10 +381,12 @@ impl Info {
         let is_interpreter = matches!(program_name(&foreground.name), "node" | "bun");
         let script = argv(1).filter(|arg| is_interpreter && !arg.starts_with('-'));
         meta.set_program([script, argv(0), Some(&foreground.name)]);
+        let (title, folder_len) = format_pane_display_title(self.name.as_deref().unwrap_or(""), &meta);
         spaces::Terminal {
             block: BlockNode {
                 block_id: self.address,
-                title: format_pane_display_title(self.name.as_deref().unwrap_or(""), &meta),
+                title,
+                folder_len,
                 creator_name: String::new(),
                 flavor: String::new(),
                 agent: meta.agent,
@@ -538,6 +540,7 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
         block_id: address,
         creator_name: String::new(),
         title: String::from("shell"),
+        folder_len: 0,
         agent: None,
         status: None,
         focused: true,

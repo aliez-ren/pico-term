@@ -22,7 +22,7 @@ use crate::herdr::FirstPaint;
 use crate::i18n::{self, Language, Text};
 use crate::ime::{DictSource, ImeAction, PinyinIme};
 use crate::key::Key;
-use crate::agents::{AgentList, NO_AGENT, pane_look};
+use crate::agents::{AgentList, pane_logo};
 use crate::pages::{
     FormAction, HelpPage, LanguageAction, LanguagePage, ServerForm, ServersAction, ServersPage,
     SettingsAction, SettingsPage, UpdateAction, UpdatePage, WifiAction, WifiPage, server_look,
@@ -436,18 +436,15 @@ impl<'a> Picker<'a> {
                     .tone(if is_connected { Tone::Title } else { Tone::Dim })
                     .badge(badge, if is_connected { Tone::Dim } else { tone })
             }
-            PickerRowKind::Session => out.tone(Tone::Session).badge(row.badge.as_str(), Tone::Dim),
-            PickerRowKind::Tab => out.tone(Tone::Tab).badge(row.badge.as_str(), Tone::Dim),
+            PickerRowKind::Session | PickerRowKind::Tab => {
+                out.tone(Tone::Session).badge(row.badge.as_str(), Tone::Dim)
+            }
             PickerRowKind::Pane(pane) => {
-                out.logo = pane.agent;
-                let (icon, tone) = pane_look(pane);
-                out.icon(icon, tone).badge(row.badge.as_str(), Tone::Good)
+                out.logo = Some(pane_logo(pane));
+                out.badge(row.badge.as_str(), Tone::Good)
             }
             PickerRowKind::Add(_) => out.icon('＋', Tone::Good).tone(Tone::Good),
-            PickerRowKind::Block => {
-                let (icon, tone) = NO_AGENT;
-                out.icon(icon, tone).tone(Tone::Dim).badge(row.badge.as_str(), Tone::Dim)
-            }
+            PickerRowKind::Block => out.tone(Tone::Dim).badge(row.badge.as_str(), Tone::Dim),
         }
     }
 
@@ -1036,6 +1033,7 @@ impl<D: DictSource> PicoTermApp<D> {
                 block_id: notice.block_id.clone(),
                 creator_name: String::new(),
                 title: notice.summary.clone(),
+                folder_len: 0,
                 agent: None,
                 status: None,
                 focused: true,
@@ -1235,34 +1233,34 @@ impl<D: DictSource> PicoTermApp<D> {
         let icons: Vec<_> = icons.into_iter().flatten().map(|icon| format!("{icon} ")).collect();
         let icons = icons.join(" ");
         let is_low = self.last_battery.is_some_and(|b| b <= LOW_BATTERY);
-        let icons = (icons.as_str(), if is_low { Tone::Warn } else { Tone::Dim });
+        let icons = (None, icons.as_str(), if is_low { Tone::Warn } else { Tone::Dim });
         let input = match (self.ime.is_enabled(), self.caps_lock) {
             (true, true) => "中 A",
             (true, false) => "中",
             (false, true) => "A",
             (false, false) => "",
         };
-        let input = (input, Tone::Good);
+        let input = (None, input, Tone::Good);
         let own_chip = self.pane_chip(&pane.server_id, &pane.block_id);
         if let Some((notice, _)) = &self.notice {
             let bar = Bar {
                 chip: &format!("!{}", self.pane_chip(&notice.server_id, &notice.block_id)),
                 chip_tone: Tone::Warn,
                 text: &notice_text(&self.tree, notice),
-                right: &[(text::BAR_GO.get(), Tone::Dim), input],
+                right: &[(None, text::BAR_GO.get(), Tone::Dim), input],
             };
             self.renderer.draw_bar(hal.display_mut(), &bar);
             return;
         }
         // Another pane waits for the user.
-        let waiting = self.tree.next_waiting(Some(pane)).map_or_else(String::new, |waiting| {
-            format!("●{}", self.pane_chip(&waiting.server_id, &waiting.block_id))
-        });
+        let waiting = self.tree.next_waiting(Some(pane));
+        let key = waiting.map_or_else(String::new, |pane| self.pane_chip(&pane.server_id, &pane.block_id));
+        let waiting = (waiting.map(pane_logo), key.as_str(), Tone::Warn);
         let bar = Bar {
             chip: &own_chip,
             chip_tone: Tone::Session,
             text: self.toast.as_ref().map_or(&pane.title, |toast| &toast.0),
-            right: &[icons, input, (&waiting, Tone::Warn), (&loading, Tone::Dim)],
+            right: &[icons, input, waiting, (None, &loading, Tone::Dim)],
         };
         self.renderer.draw_bar(hal.display_mut(), &bar);
     }
@@ -2070,9 +2068,9 @@ impl<D: DictSource> PicoTermApp<D> {
     fn draw_history_bar<H: PlatformHal>(&mut self, hal: &mut H, position: &str) {
         let bar = Bar {
             chip: text::HISTORY.get(),
-            chip_tone: Tone::Tab,
+            chip_tone: Tone::Session,
             text: text::HISTORY_KEYS.get(),
-            right: &[(position, Tone::Dim)],
+            right: &[(None, position, Tone::Dim)],
         };
         self.renderer.draw_bar(hal.display_mut(), &bar);
     }
@@ -2536,7 +2534,7 @@ pub mod tests {
         panes_are_opened_closed_and_found,
         function_keys_tag_and_switch_panes,
         sessions_are_closed_after_a_question,
-        panes_show_what_agents_do,
+        panes_show_what_programs_do,
         agents_are_listed_by_what_they_do,
         herdr_core_terminals_are_listed_as_in_the_herdr_app,
         herdr_core_sessions_are_made_and_closed_as_in_the_herdr_app,
@@ -2887,7 +2885,9 @@ pub mod tests {
                 "com.superlogical.terminal.program_status" => {
                     self.rex.asked += 1;
                     let agent = self.rex.agents.iter().find(|(block, _)| payload["block_id"] == *block);
-                    let (_, state) = agent.ok_or(())?;
+                    let Some((_, state)) = agent else {
+                        return Ok(serde_json::json!({"records": []}));
+                    };
                     Ok(serde_json::json!({"records": [{"id": "sub", "state": "done"}, {"state": state}]}))
                 }
                 "session.bootstrap" => Ok(Value::Null),
@@ -2986,6 +2986,7 @@ pub mod tests {
             block_id: String::new(),
             creator_name: String::new(),
             title: String::new(),
+            folder_len: 0,
             agent: None,
             status: None,
             focused: true,
@@ -3830,15 +3831,23 @@ pub mod tests {
         assert_eq!((app.tree.rows.len(), app.tree.rows[0].badge.as_str()), (2, "No sessions"));
     }
 
-    fn looks(app: &TestApp) -> Vec<(char, Tone)> {
-        app.tree.ordered_panes.iter().map(pane_look).collect()
+    /// Whether there is an agent, and the color behind its logo.
+    type Look = (bool, Option<Tone>);
+    const SHELL: Look = (false, None);
+
+    fn look(pane: &PaneEntry) -> Look {
+        let logo = pane_logo(pane);
+        (logo.agent.is_some(), logo.status)
     }
 
-    fn panes_show_what_agents_do(board: &Board) {
-        const WORKING: (char, Tone) = ('●', Tone::Good);
-        const WAITING: (char, Tone) = ('●', Tone::Warn);
-        const DONE: (char, Tone) = ('●', Tone::Session);
-        const RESTING: (char, Tone) = ('○', Tone::Dim);
+    fn looks(app: &TestApp) -> Vec<Look> {
+        app.tree.ordered_panes.iter().map(look).collect()
+    }
+
+    fn panes_show_what_programs_do(board: &Board) {
+        const WORKING: Look = (true, Some(Tone::Good));
+        const WAITING: Look = (true, Some(Tone::Warn));
+        const RESTING: Look = (true, Some(Tone::Dim));
         let mut hal = test_hal(blob(board, [""]));
         hal.saved.servers.push(RexServerProfile::default());
         hal.rex.tabs = ["one", "two", "three"].map(String::from).into();
@@ -3852,8 +3861,8 @@ pub mod tests {
         let mut app = test_app();
         app.init(&mut hal);
         settle(&mut app, &mut hal);
-        assert_eq!(looks(&app), [WAITING, WORKING, NO_AGENT]);
-        assert_eq!(hal.rex.asked, 2);
+        assert_eq!(looks(&app), [WAITING, WORKING, SHELL]);
+        assert_eq!(hal.rex.asked, 3);
 
         // Events keep it up to date, also in the rows and when the list is read again.
         let change = |block: &str, status| StatusChange {
@@ -3864,39 +3873,40 @@ pub mod tests {
         hal.statuses = alloc::vec![
             change("one", ProgramStatus::Error),
             change("two", ProgramStatus::Done),
-            // Not an agent, and not a pane.
+            // Not an agent.
             change("three", ProgramStatus::Working),
+            // Not a pane.
             change("gone", ProgramStatus::Working),
         ];
         press(&mut app, &mut hal, []);
-        let want = [('●', Tone::Bad), DONE, NO_AGENT];
+        let want = [(true, Some(Tone::Bad)), (true, Some(Tone::Session)), (false, Some(Tone::Good))];
         assert_eq!(looks(&app), want);
         let in_rows = app.tree.rows.iter().filter_map(|row| match &row.kind {
-            PickerRowKind::Pane(pane) => Some(pane_look(pane)),
+            PickerRowKind::Pane(pane) => Some(look(pane)),
             _ => None,
         });
         assert!(in_rows.eq(want));
         press(&mut app, &mut hal, [Key::Char('r')]);
         settle(&mut app, &mut hal);
-        assert_eq!((looks(&app), hal.rex.asked), (want.to_vec(), 2));
+        assert_eq!((looks(&app), hal.rex.asked), (want.to_vec(), 3));
 
-        // A new agent is asked, and all of them are after the server was away.
+        // A new pane is asked, and all of them are after the server was away.
         hal.rex.tabs.push(String::from("four"));
         hal.rex.agents.push(("four", "working"));
         press(&mut app, &mut hal, [Key::Char('r')]);
         settle(&mut app, &mut hal);
-        assert_eq!((looks(&app)[3], hal.rex.asked), (WORKING, 3));
+        assert_eq!((looks(&app)[3], hal.rex.asked), (WORKING, 4));
         hal.servers[0].state = ServerConnState::Disconnected;
         settle(&mut app, &mut hal);
         hal.servers[0].state = ServerConnState::Connected;
         settle(&mut app, &mut hal);
-        assert_eq!(looks(&app), [WAITING, WORKING, NO_AGENT, WORKING]);
-        assert_eq!(hal.rex.asked, 6);
+        assert_eq!(looks(&app), [WAITING, WORKING, SHELL, WORKING]);
+        assert_eq!(hal.rex.asked, 8);
 
         // `F5` goes round those that wait, and only then to the pane before.
         hal.statuses = alloc::vec![change("two", ProgramStatus::Idle), change("four", ProgramStatus::Blocked)];
         press(&mut app, &mut hal, []);
-        assert_eq!(looks(&app), [WAITING, RESTING, NO_AGENT, WAITING]);
+        assert_eq!(looks(&app), [WAITING, RESTING, SHELL, WAITING]);
         open_from_list(&mut app, &mut hal, "two");
         for block in ["four", "one", "four"] {
             press(&mut app, &mut hal, [Key::F(5)]);
@@ -3904,7 +3914,7 @@ pub mod tests {
         }
         hal.statuses = alloc::vec![change("one", ProgramStatus::Silent)];
         press(&mut app, &mut hal, [Key::F(1)]);
-        assert_eq!(looks(&app)[0], ('•', Tone::Dim));
+        assert_eq!(looks(&app)[0], (true, None));
         open_from_list(&mut app, &mut hal, "two");
         for block in ["four", "two"] {
             press(&mut app, &mut hal, [Key::F(5)]);
@@ -3912,15 +3922,15 @@ pub mod tests {
         }
     }
 
-    /// Icon, label and badge.
-    type AgentRow = (Option<char>, String, String);
+    /// The color behind the logo if there is one, label and badge.
+    type AgentRow = (Option<Option<Tone>>, String, String);
 
     /// The rows without the second lines, and which one is selected.
     fn agent_rows(app: &TestApp) -> (Vec<AgentRow>, Option<usize>) {
         let (rows, selected) = app.agents.rows(&app.tree);
         let selected = selected.map(|at| rows[..at].iter().filter(|row| !row.continues).count());
         let rows = rows.iter().filter(|row| !row.continues);
-        let row = |row: &Row<'_>| (row.icon.map(|icon| icon.0), row.label.to_string(), row.badge.to_string());
+        let row = |row: &Row<'_>| (row.logo.map(|logo| logo.status), row.label.to_string(), row.badge.to_string());
         (rows.map(row).collect(), selected)
     }
 
@@ -3941,17 +3951,27 @@ pub mod tests {
         assert_eq!(agent_rows(&app), (alloc::vec![(None, "No agent is running".into(), String::new())], None));
         assert_eq!(app.toast.as_ref().unwrap().0, text::SELECT_TO_TAG.get());
 
+        let change = |block: &str, status| StatusChange {
+            server_id: String::from(REX),
+            block_id: String::from(block),
+            status,
+        };
         hal.rex.agents = alloc::vec![("one", "working"), ("two", "blocked"), ("four", "working")];
+        hal.statuses = alloc::vec![
+            change("one", ProgramStatus::Working),
+            change("two", ProgramStatus::Blocked),
+            change("four", ProgramStatus::Working),
+        ];
         press(&mut app, &mut hal, [Key::Char('r')]);
         settle(&mut app, &mut hal);
-        let row = |icon: Option<char>, label: &str, badge: &str| (icon, label.into(), badge.into());
-        let dot = Some('●');
+        let row = |logo, label: &str, badge: &str| (logo, label.into(), badge.into());
+        let (waiting, working) = (Some(Some(Tone::Warn)), Some(Some(Tone::Good)));
         let want = alloc::vec![
-            row(dot, "Waiting for you", "1"),
-            row(None, "two", ""),
-            row(dot, "Working", "2"),
-            row(None, "one", ""),
-            row(None, "four", ""),
+            row(None, "Waiting for you", "1"),
+            row(waiting, "two", ""),
+            row(None, "Working", "2"),
+            row(working, "one", ""),
+            row(working, "four", ""),
         ];
         assert_eq!(agent_rows(&app), (want, Some(1)));
         let (rows, _) = app.agents.rows(&app.tree);
@@ -3959,20 +3979,15 @@ pub mod tests {
 
         // The selection goes along into another group.
         press(&mut app, &mut hal, [Key::Down, Key::F(8)]);
-        let change = |block: &str, status| StatusChange {
-            server_id: String::from(REX),
-            block_id: String::from(block),
-            status,
-        };
         hal.statuses = alloc::vec![change("one", ProgramStatus::Idle), change("two", ProgramStatus::Silent)];
         press(&mut app, &mut hal, []);
         let want = alloc::vec![
-            row(dot, "Working", "1"),
-            row(None, "four", ""),
-            row(Some('○'), "Idle", "1"),
-            row(None, "one", "F8"),
-            row(Some('•'), "Unknown", "1"),
-            row(None, "two", ""),
+            row(None, "Working", "1"),
+            row(working, "four", ""),
+            row(None, "Idle", "1"),
+            row(Some(Some(Tone::Dim)), "one", "F8"),
+            row(None, "Unknown", "1"),
+            row(Some(None), "two", ""),
         ];
         assert_eq!(agent_rows(&app), (want, Some(3)));
         assert_eq!(app.tree.pane_for_hotkey(8).unwrap().block_id, "one");
@@ -4048,7 +4063,7 @@ pub mod tests {
             [
                 (1, "api", "", ""),
                 (2, "Tab 1", "", ""),
-                (3, "zsh · ~/src", "", ""),
+                (3, "zsh", "~/src", ""),
                 (3, "make", "", ""),
                 (3, "files", "", "files"),
                 (2, "Tab 2", "", ""),
@@ -4068,9 +4083,13 @@ pub mod tests {
         );
         let agents = app.tree.ordered_panes.iter().map(|pane| pane.agent);
         assert!(agents.eq([None, None, None, None, Some(Agent::Claude), None]));
-        assert_eq!(looks(&app)[3..5], [NO_AGENT, ('●', Tone::Warn)]);
+        assert_eq!(looks(&app)[3..5], [SHELL, (true, Some(Tone::Warn))]);
         press(&mut app, &mut hal, "/rohan".chars().map(Key::Char));
         assert_eq!(app.tree.rows.len(), 2);
+        press(&mut app, &mut hal, [Key::Esc]);
+        press(&mut app, &mut hal, "/src".chars().map(Key::Char));
+        let found: Vec<_> = app.tree.rows.iter().map(|row| (row.label.as_str(), row.detail.as_str())).collect();
+        assert_eq!(found, [("zsh", "~/src  api")]);
 
         // Without the documents, the labels still have the spaces.
         hal.herdr.documents.clear();

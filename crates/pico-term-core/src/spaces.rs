@@ -175,6 +175,7 @@ fn take_panes(
                 }
                 if let Some(title) = title {
                     terminal.block.title = title;
+                    terminal.block.folder_len = 0;
                 }
                 blocks.push(terminal.block);
             }
@@ -182,6 +183,7 @@ fn take_panes(
         Some(Content { module: Some(name), .. }) => blocks.push(BlockNode {
             block_id: qualify(machine, &node.id),
             title: title.unwrap_or_else(|| name.clone()),
+            folder_len: 0,
             creator_name: name,
             flavor: String::new(),
             agent: None,

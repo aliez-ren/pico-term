@@ -9,25 +9,19 @@ use crate::i18n::Text;
 use crate::key::Key;
 use crate::protocol::{PaneEntry, ProgramStatus, TreePickerState};
 use crate::text;
-use crate::ui::{Row, Tone, row_after};
+use crate::ui::{Logo, Row, Tone, row_after};
 
-/// In place of the icon of a pane, where there is no agent. It goes on from the line of the tree.
-pub(crate) const NO_AGENT: (char, Tone) = ('─', Tone::Line);
-
-/// The icon of a pane: what its agent is doing.
-pub(crate) fn pane_look(pane: &PaneEntry) -> (char, Tone) {
-    pane.agent.map_or(NO_AGENT, |_| status_look(status_of(pane)))
-}
-
-const fn status_look(status: ProgramStatus) -> (char, Tone) {
-    match status {
-        ProgramStatus::Working => ('●', Tone::Good),
-        ProgramStatus::Blocked => ('●', Tone::Warn),
-        ProgramStatus::Error => ('●', Tone::Bad),
-        ProgramStatus::Done => ('●', Tone::Session),
-        ProgramStatus::Idle => ('○', Tone::Dim),
-        ProgramStatus::Silent => ('•', Tone::Dim),
-    }
+/// The logo of what runs in a pane, on the color of what that is doing.
+pub(crate) fn pane_logo(pane: &PaneEntry) -> Logo {
+    let status = match status_of(pane) {
+        ProgramStatus::Working => Some(Tone::Good),
+        ProgramStatus::Blocked => Some(Tone::Warn),
+        ProgramStatus::Error => Some(Tone::Bad),
+        ProgramStatus::Done => Some(Tone::Session),
+        ProgramStatus::Idle => Some(Tone::Dim),
+        ProgramStatus::Silent => None,
+    };
+    Logo { agent: pane.agent, status }
 }
 
 fn status_of(pane: &PaneEntry) -> ProgramStatus {
@@ -142,17 +136,17 @@ impl AgentList {
             if count == 0 {
                 continue;
             }
-            let (icon, tone) = status_look(group);
-            rows.push(Row::heading(name).icon(icon, tone).badge(format!("{count}"), Tone::Dim));
+            rows.push(Row::heading(name).badge(format!("{count}"), Tone::Dim));
             for pane in in_group(panes, group) {
                 if selected.is_some_and(|selected| core::ptr::eq(selected, pane)) {
                     selected_row = Some(rows.len());
                 }
                 let key = tree.hotkey_for_pane(&pane.server_id, &pane.block_id);
                 let key = key.map_or_else(String::new, |key| format!("F{key}"));
+                let (name, folder) = pane.name_and_folder();
                 rows.push(Row {
-                    logo: pane.agent,
-                    ..Row::new(pane.title.as_str()).badge(key, Tone::Good)
+                    logo: Some(pane_logo(pane)),
+                    ..Row::new(name).detail(folder).badge(key, Tone::Good)
                 });
                 // In line with the title, which comes after the logo.
                 let place = format!("   {}", place(tree, pane));

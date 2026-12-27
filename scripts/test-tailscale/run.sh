@@ -78,8 +78,9 @@ rm -rf "$DIR"
 mkdir -p "$DIR/elsewhere" "$DIR/files/PICOTERM"
 cd "$DIR"
 # Sockets need a short path, and sshd wants keys that nobody else can change.
-# Its name claims the ports, so that runs at the same time have different ones.
-until base=$((20000 + RANDOM % 2500 * 16)) TMP="/tmp/pico-ts.$base"; mkdir -m 700 "$TMP" 2>/dev/null; do sleep 0.1; done
+# Its name claims the ports, so that runs at the same time have different ones. They are below 32768,
+# where Linux starts to take ports for outgoing connections.
+until base=$((20000 + RANDOM % 798 * 16)) TMP="/tmp/pico-ts.$base"; mkdir -m 700 "$TMP" 2>/dev/null; do sleep 0.1; done
 pids=() lock=""
 cleanup() {
   [[ -z "$lock" ]] || rmdir "$lock"

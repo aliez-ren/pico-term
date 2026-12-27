@@ -1460,7 +1460,8 @@ impl StripRenderer {
         for row in 1 + lines..3 + lines {
             self.fill_strip(p.bg);
             let text = take_line(&mut rest, self.cols() - 2, self.font);
-            self.draw_text(text, 1, self.cols(), p.dim_fg, p.bg);
+            let col = (self.cols() - self.font.text_cells(text)) / 2;
+            self.draw_text(text, col, self.cols(), p.dim_fg, p.bg);
             self.push_row(sink, row);
         }
         self.draw_hints(sink, hints);
@@ -1818,7 +1819,7 @@ pub mod tests {
             let draw = |link: &str| {
                 let qr = Qr::new(link).unwrap();
                 let mut screen = Screen(alloc::vec![0; SCREEN_W * SCREEN_H]);
-                renderer(font).draw_qr(&mut screen, ("T", ""), (&qr, ""), &[]);
+                renderer(font).draw_qr(&mut screen, ("T", ""), (&qr, link), &[]);
                 (qr, screen)
             };
             let first_light = |screen: &Screen| {
@@ -1841,6 +1842,13 @@ pub mod tests {
                     }
                 }
             }
+
+            // The link is in the middle below it.
+            let cols = usize::from(font.cols());
+            let is_drawn = |cell: &usize| !screen.is_blank(font, font.screen_rows() - 3, *cell);
+            let before = (0..cols).find(is_drawn).unwrap();
+            let after = cols - 1 - (0..cols).rfind(is_drawn).unwrap();
+            assert!(before > 1 && before.abs_diff(after) <= 1, "{before}, {after}");
 
             // The largest code fits, too, and starts at a cell.
             let (_, screen) = draw(&"x".repeat(271));

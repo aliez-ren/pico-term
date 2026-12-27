@@ -21,6 +21,9 @@ pub enum Tone {
     Tab,
     Good,
     Warn,
+    Bad,
+    /// The lines of a tree.
+    Line,
 }
 
 /// A text that can be edited, or a value that can be changed.

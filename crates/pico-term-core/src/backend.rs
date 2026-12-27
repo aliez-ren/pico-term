@@ -22,13 +22,16 @@ pub(crate) async fn bootstrap<H: PlatformHal>(hal: &mut H, server_id: &str) -> R
 }
 
 /// Lists the server's sessions, down to their panes, and the other machines that some of them
-/// are on.
+/// are on. `known` is what was read before, whose status events have kept up to date.
 pub(crate) async fn fetch_sessions<H: PlatformHal>(
     hal: &mut H,
     server_id: &str,
+    known: &[SessionNode],
 ) -> Result<(Vec<SessionNode>, Vec<MachineNode>), ()> {
     match ServerKind::of_server_id(server_id) {
-        ServerKind::Rex => rex::fetch_sessions(hal, server_id).await.map(|all| (all, Vec::new())),
+        ServerKind::Rex => {
+            rex::fetch_sessions(hal, server_id, known).await.map(|all| (all, Vec::new()))
+        },
         ServerKind::HerdrCore => herdr::fetch_sessions(hal, server_id).await,
     }
 }

@@ -60,7 +60,7 @@ nix develop   # the first time, this also builds libghostty-vt for the RP2350
 
 Controls (`?` in the list of panes shows them on the device; the last line of each screen has the most important ones):
 
-- **List of panes**: a tree of servers, sessions, tabs and panes. Where there is nothing yet, a row adds the first one.
+- **List of panes**: a tree of servers, sessions, tabs and panes. Where there is nothing yet, a row adds the first one. The dot of a pane tells what its agent is doing, if it reports that with [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status): green while it works, yellow when it waits for you, blue when it is done, red after an error, hollow when it is idle, and small when the agent does not say. Panes without an agent have a line instead.
 
   | Key | |
   | --- | --- |
@@ -69,7 +69,7 @@ Controls (`?` in the list of panes shows them on the device; the last line of ea
   | `←` `→` | Fold and unfold |
   | **`F6–F10`** | Tag the selected pane with that key, or untag it if it has that one. Each pane has one key at most, and the tags are kept on the TF card |
   | **`F1`** | Back to the last pane |
-  | `Shift+Esc` | To the pane with a notification, or the one before |
+  | `Shift+Esc` | To the pane that just reported something or whose agent waits for you, or the one before |
   | `/` | Find a pane by its name, tab, session or server |
   | `N` | Another one of what is selected: a server, a session on the same machine, a tab in the same session, or a pane in the same tab |
   | `X` | Close the pane or the whole session, after a question |
@@ -85,7 +85,7 @@ Controls (`?` in the list of panes shows them on the device; the last line of ea
   | **`F3`** / **`F4`** | Previous / next pane in the list, all servers included |
   | **`F5`** | Refresh the pane: open it again, at the size of this screen |
   | **`F6–F10`** | Switch to the pane with that tag |
-  | **`Shift+Esc`** | To the pane with a notification, or the one before |
+  | **`Shift+Esc`** | To the pane that just reported something or whose agent waits for you, or the one before |
   | `PageUp` (`Shift+↑`) | Scroll back: `↑` `↓` `PgUp` `PgDn` `Home` `End`, `Esc` returns. Programs on the alternate screen, such as `vim` and `less`, get the key instead |
   | **`Ctrl+Space`** | Chinese Pinyin IME (全拼) |
   | `Alt+F1–F10` | `F1` to `F10` for the program |

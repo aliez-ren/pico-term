@@ -65,7 +65,7 @@ use pico_term_core::ime::{
     BUILTIN_DICT_BYTES, DictSource, PinyinIme, PrdbDict, PsramCachedDict, SliceDictSource, UserDb,
 };
 use pico_term_core::key::Key;
-use pico_term_core::protocol::{RexNotification, ServerConnState};
+use pico_term_core::protocol::{RexNotification, ServerConnState, StatusChange};
 use pico_term_core::psram::{PsramQueue, PsramStore};
 use pico_term_core::renderer::StripRenderer;
 use pico_term_core::splash;
@@ -726,6 +726,10 @@ impl PlatformHal for MultiServerHal<'_> {
             out.extend(slot.take_notifications());
         }
         out
+    }
+
+    fn poll_statuses(&mut self) -> Vec<StatusChange> {
+        self.pool.slots.iter().flat_map(ServerSlot::take_statuses).collect()
     }
 
     async fn open_data_stream(&mut self, server_id: &str, request: &str) -> Result<(), ()> {

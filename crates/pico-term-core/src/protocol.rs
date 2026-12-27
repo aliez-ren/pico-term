@@ -390,6 +390,49 @@ pub struct RexNotification {
     pub summary: String,
 }
 
+/// What a program says that it is doing, with OSC 7501.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgramStatus {
+    /// It said nothing, or took it back.
+    Silent,
+    Idle,
+    Working,
+    /// It waits for the user.
+    Blocked,
+    Done,
+    Error,
+}
+
+impl ProgramStatus {
+    #[must_use]
+    pub fn of(state: &str) -> Self {
+        match state {
+            "" => Self::Silent,
+            "working" => Self::Working,
+            "blocked" => Self::Blocked,
+            "done" => Self::Done,
+            "error" => Self::Error,
+            // Also those that are not known yet, as Rex asks for.
+            _ => Self::Idle,
+        }
+    }
+}
+
+/// A pane whose program says that it is doing something else now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusChange {
+    pub server_id: String,
+    pub block_id: String,
+    pub status: ProgramStatus,
+}
+
+impl RexNotification {
+    #[must_use]
+    pub fn is_about(&self, pane: &PaneEntry) -> bool {
+        self.server_id == pane.server_id && self.block_id == pane.block_id
+    }
+}
+
 fn truncate_summary(s: &str, max_chars: usize) -> String {
     let mut out = String::new();
     for (i, ch) in s.chars().enumerate() {
@@ -430,30 +473,80 @@ pub fn status_summary(state: &str, kind: &str, title: &str, msg: &str) -> Option
     })
 }
 
+/// An event of a block, from a `rex.control.v1` `ControlIncoming::Event.payload`.
+struct BlockEvent<'a> {
+    session_id: &'a str,
+    block_id: &'a str,
+    name: &'a str,
+    payload: Option<&'a Value>,
+}
+
+impl<'a> BlockEvent<'a> {
+    fn parse(event_payload: &'a Value) -> Option<Self> {
+        let ev_type = event_payload.get("type").and_then(|v| v.as_str())?;
+        let (session_id, block_ev) = if ev_type == "session_event" {
+            let sp = event_payload.get("payload")?;
+            let sid = sp.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
+            (sid, sp.get("event")?)
+        } else if ev_type == "block_event" {
+            ("", event_payload)
+        } else {
+            return None;
+        };
+
+        if block_ev.get("type").and_then(|v| v.as_str()) != Some("block_event") {
+            return None;
+        }
+        let bp = block_ev.get("payload")?;
+        Some(Self {
+            session_id,
+            block_id: bp.get("block_id").and_then(|v| v.as_str())?,
+            name: bp.get("name").and_then(|v| v.as_str())?,
+            payload: bp.get("payload"),
+        })
+    }
+}
+
+/// The status in the answer of `com.superlogical.terminal.program_status`. Records with an ID are
+/// about parts of what the program does.
+#[must_use]
+pub fn parse_program_status_resp(val: &Value) -> ProgramStatus {
+    let records = val.get("records").and_then(Value::as_array).into_iter().flatten();
+    let mut roots = records.filter(|record| record.get("id").is_none());
+    let state = roots.next().and_then(|record| record.get("state")).and_then(Value::as_str);
+    ProgramStatus::of(state.unwrap_or(""))
+}
+
+/// Parses a `rex.control.v1` `ControlIncoming::Event.payload` for what a program says that it does.
+#[must_use]
+pub fn parse_rex_status(server_id: &str, event_payload: &Value) -> Option<StatusChange> {
+    let event = BlockEvent::parse(event_payload)?;
+    let payload = event.payload?;
+    let status = match event.name {
+        "program_status_changed" => {
+            let record = payload.get("record").filter(|record| record.get("id").is_none())?;
+            ProgramStatus::of(record.get("state")?.as_str()?)
+        }
+        // The program took it back, or ended.
+        "program_status_removed" => {
+            let ids = payload.get("ids")?.as_array()?;
+            ids.iter().any(|id| id == "").then_some(ProgramStatus::Silent)?
+        }
+        _ => return None,
+    };
+    Some(StatusChange {
+        server_id: server_id.to_string(),
+        block_id: event.block_id.to_string(),
+        status,
+    })
+}
+
 /// Parses a `rex.control.v1` `ControlIncoming::Event.payload` for terminal completion /
 /// attention notifications (`desktop_notification` or `program_status_changed` with
 /// state `done`, `blocked`, or `error`).
 #[must_use]
 pub fn parse_rex_notification(server_id: &str, event_payload: &Value) -> Option<RexNotification> {
-    let ev_type = event_payload.get("type").and_then(|v| v.as_str())?;
-    let (session_id, block_ev) = if ev_type == "session_event" {
-        let sp = event_payload.get("payload")?;
-        let sid = sp.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
-        (sid, sp.get("event")?)
-    } else if ev_type == "block_event" {
-        ("", event_payload)
-    } else {
-        return None;
-    };
-
-    if block_ev.get("type").and_then(|v| v.as_str()) != Some("block_event") {
-        return None;
-    }
-    let bp = block_ev.get("payload")?;
-    let block_id = bp.get("block_id").and_then(|v| v.as_str())?;
-    let name = bp.get("name").and_then(|v| v.as_str())?;
-    let inner = bp.get("payload");
-
+    let BlockEvent { session_id, block_id, name, payload: inner } = BlockEvent::parse(event_payload)?;
     let summary = match name {
         "desktop_notification" => {
             let title = inner
@@ -534,6 +627,13 @@ pub struct TerminalModesPayload<'a> {
 
 #[derive(Serialize)]
 pub struct TerminalTitlePayload<'a> {
+    pub session_id: &'a str,
+    pub block_id: &'a str,
+    pub args: EmptyPayload,
+}
+
+#[derive(Serialize)]
+pub struct TerminalProgramStatusPayload<'a> {
     pub session_id: &'a str,
     pub block_id: &'a str,
     pub args: EmptyPayload,
@@ -769,7 +869,17 @@ pub struct PaneEntry {
     pub title: String,
     /// The coding agent that runs in it.
     pub agent: Option<Agent>,
+    /// `None` if nobody asked.
+    pub status: Option<ProgramStatus>,
     pub focused: bool,
+}
+
+impl PaneEntry {
+    /// What the agent in it is doing, if there is one and that is known.
+    #[must_use]
+    pub fn agent_status(&self) -> Option<ProgramStatus> {
+        self.agent.and(self.status)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -823,6 +933,8 @@ pub struct BlockNode {
     pub creator_name: String,
     pub flavor: String,
     pub agent: Option<Agent>,
+    /// `None` if nobody asked.
+    pub status: Option<ProgramStatus>,
     pub focused: bool,
     pub is_terminal: bool,
 }
@@ -1054,6 +1166,7 @@ pub fn parse_session_view(value: &Value) -> Option<SessionNode> {
                                 creator_name,
                                 flavor,
                                 agent: None,
+                                status: None,
                                 focused: focused_block_id.as_deref() == Some(block_id),
                             });
                         }
@@ -1139,8 +1252,22 @@ fn pane_entry(server_id: &str, session: &SessionNode, win: &WindowNode, block: &
         creator_name: block.creator_name.clone(),
         title: block.title.clone(),
         agent: block.agent,
+        status: block.status,
         focused: block.focused,
     }
+}
+
+fn blocks_mut(sessions: &mut [SessionNode]) -> impl Iterator<Item = &mut BlockNode> {
+    let windows = sessions.iter_mut().flat_map(|session| &mut session.windows);
+    windows.flat_map(|win| &mut win.layers).flat_map(|layer| &mut layer.blocks)
+}
+
+/// What the program in a block says that it does, if that is known.
+#[must_use]
+pub fn status_of(sessions: &[SessionNode], block_id: &str) -> Option<ProgramStatus> {
+    let windows = sessions.iter().flat_map(|session| &session.windows);
+    let mut blocks = windows.flat_map(|win| &win.layers).flat_map(|layer| &layer.blocks);
+    blocks.find(|block| block.block_id == block_id)?.status
 }
 
 /// Collects all terminal panes across `sessions` for one server in deterministic tree order.
@@ -1593,11 +1720,48 @@ impl TreePickerState {
         beside.filter(|pane| !is_it(pane))
     }
 
+    /// The first pane after this one, or of all, whose agent waits for the user. After the last pane
+    /// come those before this one.
+    #[must_use]
+    pub fn next_waiting(&self, open: Option<&PaneEntry>) -> Option<&PaneEntry> {
+        let is_open = |p: &PaneEntry| {
+            open.is_some_and(|open| p.server_id == open.server_id && p.block_id == open.block_id)
+        };
+        let at = self.ordered_panes.iter().position(is_open).map_or(0, |at| at + 1);
+        let (before, after) = self.ordered_panes.split_at(at);
+        let waits = |p: &&PaneEntry| p.agent_status() == Some(ProgramStatus::Blocked) && !is_open(p);
+        after.iter().chain(before).find(waits)
+    }
+
     #[must_use]
     pub fn find_pane(&self, server_id: &str, block_id: &str) -> Option<&PaneEntry> {
         self.ordered_panes
             .iter()
             .find(|p| p.server_id == server_id && p.block_id == block_id)
+    }
+
+    /// Returns whether that is news about a pane in the list.
+    pub fn set_status(&mut self, change: &StatusChange) -> bool {
+        let Some(server) = self.servers.iter_mut().find(|s| s.server_id == change.server_id) else {
+            return false;
+        };
+        let Some(block) = blocks_mut(&mut server.sessions).find(|b| b.block_id == change.block_id) else {
+            return false;
+        };
+        let status = Some(change.status);
+        if core::mem::replace(&mut block.status, status) == status {
+            return false;
+        }
+        let in_rows = self.rows.iter_mut().filter_map(|row| match &mut row.kind {
+            PickerRowKind::Pane(pane) => Some(pane),
+            _ => None,
+        });
+        for pane in self.ordered_panes.iter_mut().chain(in_rows) {
+            if pane.server_id == change.server_id && pane.block_id == change.block_id {
+                pane.status = status;
+            }
+        }
+        true
     }
 
     /// The key that the pane has, 6 to 10 for `F6` to `F10`.
@@ -1663,6 +1827,7 @@ impl TreePickerState {
             creator_name: pane.creator_name.clone(),
             flavor: String::new(),
             agent: pane.agent,
+            status: pane.status,
             focused: pane.focused,
             is_terminal: true,
         };
@@ -1944,6 +2109,7 @@ pub fn extract_panes_from_view(server_id: &str, value: &Value, out: &mut Vec<Pan
                     creator_name: creator_name.to_string(),
                     title: title.to_string(),
                     agent: None,
+                    status: None,
                     focused: focused_block_id == Some(block_id),
                 });
             }
@@ -2020,6 +2186,7 @@ pub mod tests {
         parse_session_view_and_build_tree_rows,
         theme_payload_and_app_client_filter,
         parse_rex_notifications_for_desktop_and_program_status,
+        program_status_is_that_of_the_root_record,
     ];
 
     fn data_hello_and_welcome_roundtrip() {
@@ -2375,5 +2542,31 @@ pub mod tests {
             }
         });
         assert!(parse_rex_notification("srv:0", &working).is_none());
+    }
+
+    fn program_status_is_that_of_the_root_record() {
+        let parse = |name: &str, payload: Value| {
+            let event = serde_json::json!({"type": "session_event", "payload": {"session_id": "session:1", "event": {
+                "type": "block_event",
+                "payload": {"block_id": "block:def", "name": name, "payload": payload}
+            }}});
+            let change = parse_rex_status("srv:0", &event)?;
+            assert_eq!((change.server_id.as_str(), change.block_id.as_str()), ("srv:0", "block:def"));
+            Some(change.status)
+        };
+        let report = |record: Value| parse("program_status_changed", serde_json::json!({"record": record}));
+        let removed = |ids: Value| parse("program_status_removed", serde_json::json!({"ids": ids}));
+        assert_eq!(report(serde_json::json!({"state": "working"})), Some(ProgramStatus::Working));
+        assert_eq!(report(serde_json::json!({"state": "napping"})), Some(ProgramStatus::Idle));
+        assert_eq!(report(serde_json::json!({"state": "done", "id": "sub"})), None);
+        assert_eq!(removed(serde_json::json!(["sub"])), None);
+        assert_eq!(removed(serde_json::json!(["sub", ""])), Some(ProgramStatus::Silent));
+        assert_eq!(parse("title_changed", Value::Null), None);
+
+        let answer = |records: Value| parse_program_status_resp(&serde_json::json!({"records": records}));
+        let sub = serde_json::json!({"id": "sub", "state": "done"});
+        assert_eq!(answer(serde_json::json!([sub, {"state": "blocked"}])), ProgramStatus::Blocked);
+        assert_eq!(answer(serde_json::json!([sub])), ProgramStatus::Silent);
+        assert_eq!(answer(serde_json::json!([])), ProgramStatus::Silent);
     }
 }

@@ -17,12 +17,12 @@ use crate::protocol::{
     SessionNewSplitPayload, SessionNewWindowPayload, SessionNode, SessionOwnBlockPayload, SwitchAppearanceArgs, TERMINAL_DATA_REF, TerminalArea,
     TerminalBlobReadArgs, TerminalBlobReadPayload, TerminalBlobReadResponse, TerminalBlockMeta,
     TerminalFormatArgs, TerminalFormatPayload, TerminalFormatResponse, TerminalModesPayload,
-    TerminalProcessPayload, TerminalResizeArgs, TerminalResizePayload, TerminalSetThemeArgs,
+    TerminalProcessPayload, TerminalProgramStatusPayload, TerminalResizeArgs, TerminalResizePayload, TerminalSetThemeArgs,
     TerminalSetThemePayload, TerminalTitlePayload, TerminalWriteArgs, TerminalWritePayload,
     extract_panes_from_view, format_pane_display_title, is_alternate_screen,
     parse_other_app_client_ids, parse_session_list, parse_session_view,
-    parse_terminal_process_resp, parse_terminal_title_resp, number_tabs,
-    session_create_shell_payload,
+    parse_program_status_resp, parse_terminal_process_resp, parse_terminal_title_resp, number_tabs,
+    session_create_shell_payload, status_of,
 };
 use crate::psram::PsramStore;
 use crate::scrollback::{
@@ -52,6 +52,7 @@ pub(crate) async fn bootstrap<H: PlatformHal>(hal: &mut H, server_id: &str) -> R
 pub(crate) async fn fetch_sessions<H: PlatformHal>(
     hal: &mut H,
     server_id: &str,
+    known: &[SessionNode],
 ) -> Result<Vec<SessionNode>, ()> {
     let resp = rpc(hal, server_id, "session.list", &EmptyPayload {}).await?;
     let summaries = parse_session_list(&resp);
@@ -68,7 +69,7 @@ pub(crate) async fn fetch_sessions<H: PlatformHal>(
         .await
             && let Some(mut node) = parse_session_view(&view)
         {
-            enrich_session_titles(hal, server_id, &mut node).await;
+            enrich_session_titles(hal, server_id, &mut node, known).await;
             nodes.push(node);
         }
     }
@@ -77,10 +78,12 @@ pub(crate) async fn fetch_sessions<H: PlatformHal>(
 
 /// Queries `com.superlogical.terminal.title` and `com.superlogical.terminal.process`
 /// for each terminal block so Window/Tab and Pane rows display real titles (matching desktop Rex).
+/// Agents that are not in `known` are also asked what they are doing.
 async fn enrich_session_titles<H: PlatformHal>(
     hal: &mut H,
     server_id: &str,
     session: &mut SessionNode,
+    known: &[SessionNode],
 ) {
     let sid = session.session_id.clone();
     for win in &mut session.windows {
@@ -120,6 +123,17 @@ async fn enrich_session_titles<H: PlatformHal>(
                 }
                 block.title = format_pane_display_title(&block.title, &meta);
                 block.agent = meta.agent;
+                block.status = status_of(known, &block.block_id);
+                if block.agent.is_some() && block.status.is_none() {
+                    let payload = TerminalProgramStatusPayload {
+                        session_id: &sid,
+                        block_id: &block.block_id,
+                        args: EmptyPayload {},
+                    };
+                    let method = "com.superlogical.terminal.program_status";
+                    let answer = rpc(hal, server_id, method, &payload).await;
+                    block.status = answer.ok().map(|val| parse_program_status_resp(&val));
+                }
             }
         }
     }

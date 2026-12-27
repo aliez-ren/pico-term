@@ -423,6 +423,9 @@ impl<C: Read + Write> Connection<'_, C> {
                 self.slot.data_lost.set(true);
             }
         }
+        if let Some(status) = event.status {
+            self.slot.push_status(status);
+        }
         // Programs that report several things at once cause the same event again and again.
         if let Some(notification) = event.notification
             && self.events.last_notification.as_ref() != Some(&notification)

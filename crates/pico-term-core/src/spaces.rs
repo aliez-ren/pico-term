@@ -185,6 +185,7 @@ fn take_panes(
             creator_name: name,
             flavor: String::new(),
             agent: None,
+            status: None,
             focused: false,
             is_terminal: false,
         }),

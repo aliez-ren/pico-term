@@ -305,7 +305,7 @@ texts! {
     KEYS_BESIDE: "Previous and next pane", "上一个和下一个窗格", "上一個和下一個窗格", "前のペインと次のペイン";
     KEYS_REFRESH: "Refresh the pane", "刷新窗格", "重新整理窗格", "ペインを更新";
     KEYS_SWITCH: "Switch to the pane with that tag", "跳转到有该标签的窗格", "跳到有該標籤的窗格", "そのキーを割り当てたペインに切り替える";
-    KEYS_NEWS: "To the pane with news, or the one before", "前往有新消息的窗格，或上一个窗格", "前往有新訊息的窗格，或上一個窗格", "通知のあるペインか、直前のペインへ";
+    KEYS_NEWS: "To the pane that waits, or the one before", "前往等待中的窗格，或上一个窗格", "前往等待中的窗格，或上一個窗格", "待機中のペインか、直前のペインへ";
     KEYS_SCROLL: "Scroll back; Esc returns", "回看历史，Esc 返回", "回看歷史，Esc 返回", "履歴を表示、Esc で戻る";
     KEYS_IME: "Chinese input", "中文输入", "中文輸入", "中国語入力";
     KEYS_FOR_PROGRAM: "For the program in it", "发送给其中的程序", "傳送給其中的程式", "中のプログラム向け";

@@ -26,8 +26,8 @@ use crate::pages::{
 };
 use crate::prediction::Prediction;
 use crate::protocol::{
-    New, PaneEntry, PickerRow, PickerRowKind, RexNotification, ServerConnState, ServerNode,
-    TreePickerState,
+    New, PaneEntry, PickerRow, PickerRowKind, ProgramStatus, RexNotification, ServerConnState,
+    ServerNode, StatusChange, TreePickerState,
 };
 use crate::psram::PsramStore;
 use crate::renderer::{DisplaySink, StripRenderer};
@@ -110,6 +110,12 @@ pub trait PlatformHal {
 
     /// Drains any newly arrived Rex server notifications across all connected servers (non-blocking).
     fn poll_notifications(&mut self) -> Vec<RexNotification> {
+        Vec::new()
+    }
+
+    /// Drains what programs said that they are doing since the last call, on all servers. Only the
+    /// last of each pane matters.
+    fn poll_statuses(&mut self) -> Vec<StatusChange> {
         Vec::new()
     }
 
@@ -291,8 +297,6 @@ const PREVIEW_ECHO_US: u64 = 50_000;
 /// not more often than that.
 const REFRESH_IDLE_US: u64 = 400_000;
 const REFRESH_PAUSE_US: u64 = 1_500_000;
-/// More would not fit on the screen, and nobody would go through them.
-const MAX_NOTICES: usize = 8;
 const LOW_BATTERY: u8 = 10;
 
 enum Page {
@@ -348,20 +352,31 @@ struct Preview {
     next_us: u64,
 }
 
-/// The newest notice, as the key of its pane and what it says.
-fn notice_text(tree: &TreePickerState, notices: &[RexNotification]) -> Option<(String, String)> {
-    let notice = notices.last()?;
-    let chip = match tree.hotkey_for_pane(&notice.server_id, &notice.block_id) {
-        Some(f) => format!("★F{f}"),
-        None => String::from("★"),
-    };
-    let pane = tree.find_pane(&notice.server_id, &notice.block_id);
-    let text = match pane {
+/// What a notice says, and about which pane.
+fn notice_text(tree: &TreePickerState, notice: &RexNotification) -> String {
+    match tree.find_pane(&notice.server_id, &notice.block_id) {
         Some(pane) if notice.summary.is_empty() => pane.title.clone(),
         Some(pane) => format!("{}: {}", pane.title, notice.summary),
         None => notice.summary.clone(),
-    };
-    Some((chip, text))
+    }
+}
+
+/// In place of the icon of a pane, where there is no agent. It goes on from the line of the tree.
+const NO_AGENT: (char, Tone) = ('─', Tone::Line);
+
+/// The icon of a pane: what its agent is doing.
+fn pane_look(pane: &PaneEntry) -> (char, Tone) {
+    if pane.agent.is_none() {
+        return NO_AGENT;
+    }
+    match pane.status {
+        Some(ProgramStatus::Working) => ('●', Tone::Good),
+        Some(ProgramStatus::Blocked) => ('●', Tone::Warn),
+        Some(ProgramStatus::Error) => ('●', Tone::Bad),
+        Some(ProgramStatus::Done) => ('●', Tone::Session),
+        Some(ProgramStatus::Idle) => ('○', Tone::Dim),
+        Some(ProgramStatus::Silent) | None => ('•', Tone::Dim),
+    }
 }
 
 /// What to close if this is confirmed.
@@ -375,7 +390,7 @@ struct Picker<'a> {
     tree: &'a TreePickerState,
     /// Servers whose sessions were read.
     known: &'a [String],
-    notices: &'a [RexNotification],
+    notice: Option<&'a RexNotification>,
     closing: Option<&'a Closing>,
     toast: Option<&'a (String, Tone, u64)>,
 }
@@ -399,21 +414,13 @@ impl<'a> Picker<'a> {
             PickerRowKind::Tab => out.tone(Tone::Tab).badge(row.badge.as_str(), Tone::Dim),
             PickerRowKind::Pane(pane) => {
                 out.logo = pane.agent;
-                let is_it = |n: &&RexNotification| {
-                    n.server_id == pane.server_id && n.block_id == pane.block_id
-                };
-                if let Some(notice) = self.notices.iter().find(is_it) {
-                    out.icon('★', Tone::Warn)
-                        .detail(notice.summary.as_str())
-                        .badge(row.badge.as_str(), Tone::Warn)
-                } else {
-                    let (icon, tone) = if pane.focused { ('●', Tone::Good) } else { ('○', Tone::Dim) };
-                    out.icon(icon, tone).badge(row.badge.as_str(), Tone::Good)
-                }
+                let (icon, tone) = pane_look(pane);
+                out.icon(icon, tone).badge(row.badge.as_str(), Tone::Good)
             }
             PickerRowKind::Add(_) => out.icon('＋', Tone::Good).tone(Tone::Good),
             PickerRowKind::Block => {
-                out.icon('·', Tone::Dim).tone(Tone::Dim).badge(row.badge.as_str(), Tone::Dim)
+                let (icon, tone) = NO_AGENT;
+                out.icon(icon, tone).tone(Tone::Dim).badge(row.badge.as_str(), Tone::Dim)
             }
         }
     }
@@ -473,7 +480,8 @@ impl<'a> Picker<'a> {
         {
             return (Cow::Borrowed(error), Tone::Warn);
         }
-        if let Some((_, text)) = notice_text(self.tree, self.notices) {
+        if let Some(notice) = self.notice {
+            let text = notice_text(self.tree, notice);
             return (Cow::Owned(format!("Shift+Esc  {text}")), Tone::Warn);
         }
         (Cow::Borrowed(""), Tone::Dim)
@@ -507,10 +515,8 @@ pub struct PicoTermApp<D: DictSource> {
     theme: ThemeMode,
     /// Whether there is any sound.
     sound: bool,
-    /// What other panes reported, the newest last.
-    notices: Vec<RexNotification>,
-    /// Until then, the newest one has the status bar of a terminal.
-    notice_until_us: u64,
+    /// What another pane just reported, and until when to say so.
+    notice: Option<(RexNotification, u64)>,
     /// What the app did, and until when to say so.
     toast: Option<(String, Tone, u64)>,
     closing: Option<Box<Closing>>,
@@ -546,8 +552,7 @@ impl<D: DictSource> PicoTermApp<D> {
             renderer: StripRenderer::new(),
             theme: ThemeMode::Dark,
             sound: true,
-            notices: Vec::new(),
-            notice_until_us: 0,
+            notice: None,
             toast: None,
             closing: None,
             last_pane: None,
@@ -663,7 +668,7 @@ impl<D: DictSource> PicoTermApp<D> {
         self.release_terminal_resources();
         self.bootstrapped_servers.clear();
         self.stale_servers.clear();
-        self.notices.clear();
+        self.notice = None;
         self.ime.clear();
         self.ime_bar_dirty = false;
         let cfg = hal.load_config();
@@ -731,7 +736,6 @@ impl<D: DictSource> PicoTermApp<D> {
         });
         let specs = infos.into_iter().map(|i| (i.server_id, i.label, i.config_idx, i.state));
         self.tree.sync_servers(specs.collect(), None);
-        self.prune_notices();
         if let Some(failed) = failed {
             self.say(hal, failed, Tone::Warn);
         }
@@ -796,12 +800,15 @@ impl<D: DictSource> PicoTermApp<D> {
 
     async fn read_server<H: PlatformHal>(&mut self, hal: &mut H, server_id: &str) -> bool {
         self.stale_servers.retain(|id| id != server_id);
-        let Ok((sessions, machines)) = backend::fetch_sessions(hal, server_id).await else {
+        // What came before the server connected again may be out of date.
+        let is_known = self.bootstrapped_servers.iter().any(|id| id == server_id);
+        let server = self.tree.servers.iter().find(|s| is_known && s.server_id == server_id);
+        let known = server.map_or(&[][..], |s| &s.sessions);
+        let Ok((sessions, machines)) = backend::fetch_sessions(hal, server_id, known).await else {
             return false;
         };
         self.tree.set_server_machines(server_id, machines);
         self.tree.set_server_sessions(server_id, sessions, None);
-        self.prune_notices();
         self.need_full_redraw = true;
         true
     }
@@ -842,7 +849,7 @@ impl<D: DictSource> PicoTermApp<D> {
     }
 
     async fn open_pane<H: PlatformHal>(&mut self, hal: &mut H, pane: PaneEntry) -> Result<(), ()> {
-        self.clear_notice(&pane.server_id, &pane.block_id);
+        self.notice = self.notice.take().filter(|(notice, _)| !notice.is_about(&pane));
         self.toast = None;
         self.draw_opening_bar(hal, &pane);
         backend::claim_pane(hal, &pane, self.theme, self.renderer.font()).await;
@@ -953,9 +960,14 @@ impl<D: DictSource> PicoTermApp<D> {
         self.enter_pane(hal, pane).await;
     }
 
-    /// Opens the pane that has something new, or else goes back and forth between the last two.
+    /// Opens the pane that a notice is about or else the next one that waits for the user, or goes
+    /// back and forth between the last two.
     async fn open_next<H: PlatformHal>(&mut self, hal: &mut H) {
-        let pane = if let Some(notice) = self.notices.last() {
+        let open = match &self.mode {
+            AppMode::Terminal { pane, .. } => Some(pane),
+            _ => None,
+        };
+        let pane = if let Some((notice, _)) = &self.notice {
             let known = self.tree.find_pane(&notice.server_id, &notice.block_id).cloned();
             // The list may not have it yet.
             Some(known.unwrap_or_else(|| PaneEntry {
@@ -968,11 +980,13 @@ impl<D: DictSource> PicoTermApp<D> {
                 creator_name: String::new(),
                 title: notice.summary.clone(),
                 agent: None,
+                status: None,
                 focused: true,
             }))
+        } else if let Some(waiting) = self.tree.next_waiting(open) {
+            Some(waiting.clone())
         } else {
-            let in_pane = matches!(self.mode, AppMode::Terminal { .. });
-            let id = if in_pane { &self.previous_pane } else { &self.last_pane };
+            let id = if open.is_some() { &self.previous_pane } else { &self.last_pane };
             id.as_ref().and_then(|id| self.pane_by_id(id))
         };
         match pane {
@@ -1035,19 +1049,6 @@ impl<D: DictSource> PicoTermApp<D> {
     // Notifications
     // ------------------------------------------------------------------------
 
-    fn clear_notice(&mut self, server_id: &str, block_id: &str) {
-        self.notices.retain(|n| n.server_id != server_id || n.block_id != block_id);
-    }
-
-    /// Forgets what panes reported that are gone.
-    fn prune_notices(&mut self) {
-        let tree = &self.tree;
-        let known = &self.bootstrapped_servers;
-        self.notices.retain(|n| {
-            !known.contains(&n.server_id) || tree.find_pane(&n.server_id, &n.block_id).is_some()
-        });
-    }
-
     fn ingest_notifications<H: PlatformHal>(&mut self, hal: &mut H, new: Vec<RexNotification>) {
         if new.is_empty() {
             return;
@@ -1055,18 +1056,15 @@ impl<D: DictSource> PicoTermApp<D> {
         if self.sound {
             hal.notify_sound();
         }
-        for notice in new {
-            self.clear_notice(&notice.server_id, &notice.block_id);
-            // What is on the screen is no news.
-            let is_open = matches!(&self.mode, AppMode::Terminal { pane, .. }
-                if pane.server_id == notice.server_id && pane.block_id == notice.block_id);
-            if !is_open {
-                self.notices.push(notice);
-                self.notice_until_us = hal.now_us() + NOTICE_US;
-            }
+        // What is on the screen is no news.
+        let open = match &self.mode {
+            AppMode::Terminal { pane, .. } => Some(pane),
+            _ => None,
+        };
+        let is_news = |notice: &RexNotification| !open.is_some_and(|pane| notice.is_about(pane));
+        if let Some(notice) = new.into_iter().rfind(is_news) {
+            self.notice = Some((notice, hal.now_us() + NOTICE_US));
         }
-        let extra = self.notices.len().saturating_sub(MAX_NOTICES);
-        self.notices.drain(..extra);
         self.need_full_redraw |= matches!(self.mode, AppMode::Picker);
         self.ime_bar_dirty = true;
     }
@@ -1132,7 +1130,7 @@ impl<D: DictSource> PicoTermApp<D> {
         let picker = Picker {
             tree: &self.tree,
             known: &self.bootstrapped_servers,
-            notices: &self.notices,
+            notice: self.notice.as_ref().map(|(notice, _)| notice),
             closing: self.closing.as_deref(),
             toast: self.toast.as_ref(),
         };
@@ -1144,13 +1142,14 @@ impl<D: DictSource> PicoTermApp<D> {
         self.tree.top = top;
     }
 
-    fn pane_chip(&self, pane: &PaneEntry) -> String {
-        let hotkey = self.tree.hotkey_for_pane(&pane.server_id, &pane.block_id);
+    /// The key of the pane, if it has one.
+    fn pane_chip(&self, server_id: &str, block_id: &str) -> String {
+        let hotkey = self.tree.hotkey_for_pane(server_id, block_id);
         hotkey.map_or_else(String::new, |f| format!("F{f}"))
     }
 
     fn draw_opening_bar<H: PlatformHal>(&mut self, hal: &mut H, pane: &PaneEntry) {
-        let chip = self.pane_chip(pane);
+        let chip = self.pane_chip(&pane.server_id, &pane.block_id);
         let text = text::opening(&pane.title);
         let bar = Bar { chip: &chip, chip_tone: Tone::Session, text: &text, right: &[] };
         self.renderer.draw_bar(hal.display_mut(), &bar);
@@ -1169,7 +1168,6 @@ impl<D: DictSource> PicoTermApp<D> {
             }
             loading = format!("{} KB", *sync_skipped_bytes / 1024);
         }
-        let now = hal.now_us();
         let battery = self.last_battery.map_or_else(String::new, |b| format!("{b}%"));
         let is_low = self.last_battery.is_some_and(|b| b <= LOW_BATTERY);
         let battery = (battery.as_str(), if is_low { Tone::Warn } else { Tone::Dim });
@@ -1180,23 +1178,26 @@ impl<D: DictSource> PicoTermApp<D> {
             (false, false) => "",
         };
         let input = (input, Tone::Good);
-        let own_chip = self.pane_chip(pane);
-        let (chip, news) = notice_text(&self.tree, &self.notices).unwrap_or_default();
-        if !news.is_empty() && now < self.notice_until_us {
+        let own_chip = self.pane_chip(&pane.server_id, &pane.block_id);
+        if let Some((notice, _)) = &self.notice {
             let bar = Bar {
-                chip: &chip,
+                chip: &format!("!{}", self.pane_chip(&notice.server_id, &notice.block_id)),
                 chip_tone: Tone::Warn,
-                text: &news,
+                text: &notice_text(&self.tree, notice),
                 right: &[(text::BAR_GO.get(), Tone::Dim), input],
             };
             self.renderer.draw_bar(hal.display_mut(), &bar);
             return;
         }
+        // Another pane waits for the user.
+        let waiting = self.tree.next_waiting(Some(pane)).map_or_else(String::new, |waiting| {
+            format!("●{}", self.pane_chip(&waiting.server_id, &waiting.block_id))
+        });
         let bar = Bar {
             chip: &own_chip,
             chip_tone: Tone::Session,
             text: self.toast.as_ref().map_or(&pane.title, |toast| &toast.0),
-            right: &[(text::BAR_LIST.get(), Tone::Dim), battery, input, (&chip, Tone::Warn), (&loading, Tone::Dim)],
+            right: &[(text::BAR_LIST.get(), Tone::Dim), battery, input, (&waiting, Tone::Warn), (&loading, Tone::Dim)],
         };
         self.renderer.draw_bar(hal.display_mut(), &bar);
     }
@@ -1275,6 +1276,11 @@ impl<D: DictSource> PicoTermApp<D> {
         }
         let notices = hal.poll_notifications();
         self.ingest_notifications(hal, notices);
+        for change in hal.poll_statuses() {
+            let is_news = self.tree.set_status(&change);
+            self.need_full_redraw |= is_news && matches!(self.mode, AppMode::Picker);
+            self.ime_bar_dirty |= is_news;
+        }
         let now = hal.now_us();
         let battery = hal.battery_pct().await;
         if battery != self.last_battery {
@@ -1299,8 +1305,9 @@ impl<D: DictSource> PicoTermApp<D> {
             self.need_full_redraw |= !matches!(self.mode, AppMode::Terminal { .. });
             self.ime_bar_dirty = true;
         }
-        if self.notice_until_us != 0 && now >= self.notice_until_us {
-            self.notice_until_us = 0;
+        if self.notice.as_ref().is_some_and(|notice| now >= notice.1) {
+            self.notice = None;
+            self.need_full_redraw |= matches!(self.mode, AppMode::Picker);
             self.ime_bar_dirty = true;
         }
         match &self.mode {
@@ -2345,6 +2352,7 @@ pub mod tests {
         panes_are_opened_closed_and_found,
         function_keys_tag_and_switch_panes,
         sessions_are_closed_after_a_question,
+        panes_show_what_agents_do,
         herdr_core_terminals_are_listed_as_in_the_herdr_app,
         herdr_core_sessions_are_made_and_closed_as_in_the_herdr_app,
         herdr_core_pane_shows_output_and_takes_input,
@@ -2470,6 +2478,7 @@ pub mod tests {
         servers: Vec<HalServerInfo>,
         rex: FakeRex,
         news: Vec<RexNotification>,
+        statuses: Vec<StatusChange>,
         chimes: usize,
         network_lost: bool,
         /// What the pane got on Rex.
@@ -2486,6 +2495,9 @@ pub mod tests {
         tabs: Vec<String>,
         splits: Vec<(String, &'static str)>,
         others: Vec<&'static str>,
+        /// The panes that Claude runs in, what it says there, and how often it was asked.
+        agents: Vec<(&'static str, &'static str)>,
+        asked: usize,
         /// Sessions that were closed.
         closed: Vec<String>,
         /// How often a pane was opened, and given back.
@@ -2607,6 +2619,9 @@ pub mod tests {
         fn poll_notifications(&mut self) -> Vec<RexNotification> {
             core::mem::take(&mut self.news)
         }
+        fn poll_statuses(&mut self) -> Vec<StatusChange> {
+            core::mem::take(&mut self.statuses)
+        }
         fn notify_sound(&mut self) {
             self.chimes += 1;
         }
@@ -2707,6 +2722,17 @@ pub mod tests {
                     self.typed.push_str(payload["args"]["data"].as_str().unwrap());
                     Ok(Value::Null)
                 }
+                "com.superlogical.terminal.process" => {
+                    let agent = self.rex.agents.iter().find(|(block, _)| payload["block_id"] == *block);
+                    let name = if agent.is_some() { "claude" } else { "zsh" };
+                    Ok(serde_json::json!({"foreground": {"pid": 1, "name": name}}))
+                }
+                "com.superlogical.terminal.program_status" => {
+                    self.rex.asked += 1;
+                    let agent = self.rex.agents.iter().find(|(block, _)| payload["block_id"] == *block);
+                    let (_, state) = agent.ok_or(())?;
+                    Ok(serde_json::json!({"records": [{"id": "sub", "state": "done"}, {"state": state}]}))
+                }
                 "session.bootstrap" => Ok(Value::Null),
                 "session.list" => {
                     let ids = core::iter::once("s").chain(self.rex.others.iter().copied());
@@ -2803,6 +2829,7 @@ pub mod tests {
             creator_name: String::new(),
             title: String::new(),
             agent: None,
+            status: None,
             focused: true,
         }
     }
@@ -2857,6 +2884,7 @@ pub mod tests {
             servers: Vec::new(),
             rex: FakeRex::default(),
             news: Vec::new(),
+            statuses: Vec::new(),
             chimes: 0,
             network_lost: false,
             typed: String::new(),
@@ -3480,9 +3508,16 @@ pub mod tests {
         };
         hal.news = alloc::vec![news("one"), news("two"), news("one")];
         press(&mut app, &mut hal, []);
-        assert_eq!((app.notices.len(), hal.chimes), (1, 1));
+        assert_eq!((app.notice.as_ref().unwrap().0.block_id.as_str(), hal.chimes), ("one", 1));
         press(&mut app, &mut hal, [Key::Break]);
-        assert_eq!((open_block(&app), app.notices.len()), (Some("one"), 0));
+        assert_eq!((open_block(&app), &app.notice), (Some("one"), &None));
+        // It is only said for a while.
+        hal.news = alloc::vec![news("two")];
+        press(&mut app, &mut hal, []);
+        assert!(app.notice.is_some());
+        hal.display.clock_us += NOTICE_US;
+        press(&mut app, &mut hal, []);
+        assert_eq!(app.notice, None);
 
         // Finding shows only what matches, and the keys are letters.
         press(&mut app, &mut hal, [Key::F(1)]);
@@ -3586,6 +3621,88 @@ pub mod tests {
         assert_eq!((app.tree.rows.len(), app.tree.rows[0].badge.as_str()), (2, "No sessions"));
     }
 
+    fn looks(app: &TestApp) -> Vec<(char, Tone)> {
+        app.tree.ordered_panes.iter().map(pane_look).collect()
+    }
+
+    fn panes_show_what_agents_do(board: &Board) {
+        const WORKING: (char, Tone) = ('●', Tone::Good);
+        const WAITING: (char, Tone) = ('●', Tone::Warn);
+        const DONE: (char, Tone) = ('●', Tone::Session);
+        const RESTING: (char, Tone) = ('○', Tone::Dim);
+        let mut hal = test_hal(blob(board, [""]));
+        hal.saved.servers.push(RexServerProfile::default());
+        hal.rex.tabs = ["one", "two", "three"].map(String::from).into();
+        hal.rex.agents = alloc::vec![("one", "blocked"), ("two", "working")];
+        hal.servers = alloc::vec![HalServerInfo {
+            server_id: String::from(REX),
+            label: String::from("Mac"),
+            config_idx: Some(0),
+            state: ServerConnState::Connected,
+        }];
+        let mut app = test_app();
+        app.init(&mut hal);
+        settle(&mut app, &mut hal);
+        assert_eq!(looks(&app), [WAITING, WORKING, NO_AGENT]);
+        assert_eq!(hal.rex.asked, 2);
+
+        // Events keep it up to date, also in the rows and when the list is read again.
+        let change = |block: &str, status| StatusChange {
+            server_id: String::from(REX),
+            block_id: String::from(block),
+            status,
+        };
+        hal.statuses = alloc::vec![
+            change("one", ProgramStatus::Error),
+            change("two", ProgramStatus::Done),
+            // Not an agent, and not a pane.
+            change("three", ProgramStatus::Working),
+            change("gone", ProgramStatus::Working),
+        ];
+        press(&mut app, &mut hal, []);
+        let want = [('●', Tone::Bad), DONE, NO_AGENT];
+        assert_eq!(looks(&app), want);
+        let in_rows = app.tree.rows.iter().filter_map(|row| match &row.kind {
+            PickerRowKind::Pane(pane) => Some(pane_look(pane)),
+            _ => None,
+        });
+        assert!(in_rows.eq(want));
+        press(&mut app, &mut hal, [Key::Char('r')]);
+        settle(&mut app, &mut hal);
+        assert_eq!((looks(&app), hal.rex.asked), (want.to_vec(), 2));
+
+        // A new agent is asked, and all of them are after the server was away.
+        hal.rex.tabs.push(String::from("four"));
+        hal.rex.agents.push(("four", "working"));
+        press(&mut app, &mut hal, [Key::Char('r')]);
+        settle(&mut app, &mut hal);
+        assert_eq!((looks(&app)[3], hal.rex.asked), (WORKING, 3));
+        hal.servers[0].state = ServerConnState::Disconnected;
+        settle(&mut app, &mut hal);
+        hal.servers[0].state = ServerConnState::Connected;
+        settle(&mut app, &mut hal);
+        assert_eq!(looks(&app), [WAITING, WORKING, NO_AGENT, WORKING]);
+        assert_eq!(hal.rex.asked, 6);
+
+        // `Break` goes round those that wait, and only then to the pane before.
+        hal.statuses = alloc::vec![change("two", ProgramStatus::Idle), change("four", ProgramStatus::Blocked)];
+        press(&mut app, &mut hal, []);
+        assert_eq!(looks(&app), [WAITING, RESTING, NO_AGENT, WAITING]);
+        open_from_list(&mut app, &mut hal, "two");
+        for block in ["four", "one", "four"] {
+            press(&mut app, &mut hal, [Key::Break]);
+            assert_eq!(open_block(&app), Some(block));
+        }
+        hal.statuses = alloc::vec![change("one", ProgramStatus::Silent)];
+        press(&mut app, &mut hal, [Key::F(1)]);
+        assert_eq!(looks(&app)[0], ('•', Tone::Dim));
+        open_from_list(&mut app, &mut hal, "two");
+        for block in ["four", "two"] {
+            press(&mut app, &mut hal, [Key::Break]);
+            assert_eq!(open_block(&app), Some(block));
+        }
+    }
+
     /// Two machines with spaces, and one that is off: `t3` ended, `t4` got its label elsewhere, and `t5` has none.
     fn herdr_hal(board: &Board) -> BlobHal {
         let mut hal = test_hal(blob(board, [""]));
@@ -3601,7 +3718,7 @@ pub mod tests {
             {"address":"t2","name":null,"title":"","cwd":"/","foreground":{"pid":1,"name":"zsh","argv":[],"cwd":"/Users/me/src"},"labels":{"herdr.space":"sp1","herdr.tab":"tb1","where":"api / 1"}},
             {"address":"t4","name":"log","cwd":"/","labels":{"herdr.space":"sp1"}},
             {"address":"t5","name":"test","cwd":"/","labels":{}},
-            {"address":"rohan/t1","title":"Fix it","cwd":"/home/me","foreground":{"name":"node","argv":["node","/usr/bin/claude"],"cwd":"/home/me/web"},"labels":{"herdr.space":"sp1","herdr.tab":"tb1"}},
+            {"address":"rohan/t1","title":"Fix it","cwd":"/home/me","foreground":{"name":"node","argv":["node","/usr/bin/claude"],"cwd":"/home/me/web"},"status":{"state":"blocked","kind":"question"},"labels":{"herdr.space":"sp1","herdr.tab":"tb1"}},
             {"address":"rohan/t2","name":"serve","cwd":"/","labels":{"herdr.space":"sp2","herdr.tab":"tb2","where":"docs / site"}}
         ]}"#;
         hal.herdr.documents = alloc::vec![
@@ -3659,6 +3776,7 @@ pub mod tests {
         );
         let agents = app.tree.ordered_panes.iter().map(|pane| pane.agent);
         assert!(agents.eq([None, None, None, None, Some(Agent::Claude), None]));
+        assert_eq!(looks(&app)[3..5], [NO_AGENT, ('●', Tone::Warn)]);
         press(&mut app, &mut hal, "/rohan".chars().map(Key::Char));
         assert_eq!(app.tree.rows.len(), 2);
 

@@ -18,8 +18,8 @@ use crate::font::FontSize;
 use crate::app::{HistoryPoll, PlatformHal};
 use crate::config::ThemeMode;
 use crate::protocol::{
-    BlockNode, MachineNode, New, PaneEntry, RexNotification, ServerConnState, SessionNode,
-    TerminalBlockMeta, TerminalSetThemeArgs, collect_ordered_panes, format_pane_display_title, status_summary,
+    BlockNode, MachineNode, New, PaneEntry, ProgramStatus, RexNotification, ServerConnState, SessionNode,
+    StatusChange, TerminalBlockMeta, TerminalSetThemeArgs, collect_ordered_panes, format_pane_display_title, status_summary,
 };
 use crate::psram::PsramStore;
 use crate::scrollback::{
@@ -214,6 +214,7 @@ pub enum Refresh {
 pub struct Event {
     pub refresh: Refresh,
     pub notification: Option<RexNotification>,
+    pub status: Option<StatusChange>,
     /// `(terminal, cols, rows)` of a terminal that changed size.
     pub size: Option<(String, u16, u16)>,
 }
@@ -257,6 +258,7 @@ pub fn parse_event(server_id: &str, line: &[u8]) -> Event {
     let mut event = Event {
         refresh: Refresh::No,
         notification: None,
+        status: None,
         size: None,
     };
     let Ok(line) = serde_json::from_slice::<Line>(line) else {
@@ -277,6 +279,11 @@ pub fn parse_event(server_id: &str, line: &[u8]) -> Event {
         }
         "status" => {
             let status = params.data.and_then(|data| data.status).unwrap_or_default();
+            event.status = Some(StatusChange {
+                server_id: server_id.to_string(),
+                block_id: params.terminal.clone(),
+                status: ProgramStatus::of(&status.state),
+            });
             let summary = status_summary(&status.state, &status.kind, &status.title, &status.msg);
             event.notification = summary.map(|summary| RexNotification {
                 server_id: server_id.to_string(),
@@ -379,6 +386,14 @@ struct Info {
     foreground: Option<Foreground>,
     #[serde(default)]
     labels: Labels,
+    #[serde(default)]
+    status: Option<Reported>,
+}
+
+/// What the program says that it is doing.
+#[derive(Deserialize)]
+struct Reported {
+    state: String,
 }
 
 #[derive(Deserialize)]
@@ -415,6 +430,7 @@ impl Info {
                 creator_name: String::new(),
                 flavor: String::new(),
                 agent: meta.agent,
+                status: Some(ProgramStatus::of(self.status.as_ref().map_or("", |status| &status.state))),
                 focused: false,
                 is_terminal: true,
             },
@@ -565,6 +581,7 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
         creator_name: String::new(),
         title: String::from("shell"),
         agent: None,
+        status: None,
         focused: true,
     })
 }
@@ -899,8 +916,16 @@ pub mod tests {
             summary: String::from("Go on?"),
         };
         assert_eq!(blocked.notification, Some(want));
-        assert_eq!(status(r#"{"state":"working"}"#).notification, None);
-        assert_eq!(status("null").notification, None);
+        let want = |status| StatusChange {
+            server_id: String::from("srv"),
+            block_id: String::from("rohan/t7"),
+            status,
+        };
+        assert_eq!(blocked.status, Some(want(ProgramStatus::Blocked)));
+        let working = status(r#"{"state":"working"}"#);
+        assert_eq!((working.notification, working.status), (None, Some(want(ProgramStatus::Working))));
+        let gone = status("null");
+        assert_eq!((gone.notification, gone.status), (None, Some(want(ProgramStatus::Silent))));
 
         let heartbeat = br#"{"jsonrpc":"2.0","method":"heartbeat","params":{"seq":42}}"#;
         assert_eq!(parse_event("srv", heartbeat).refresh, Refresh::No);

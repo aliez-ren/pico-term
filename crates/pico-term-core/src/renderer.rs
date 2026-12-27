@@ -53,6 +53,7 @@ struct UiPalette {
     notice_bg: u16,
     notice_fg: u16,
     warn_fg: u16,
+    bad_fg: u16,
     scroll_track: u16,
     scroll_thumb: u16,
 }
@@ -84,6 +85,7 @@ impl UiPalette {
                 notice_bg: c(230, 168, 46),
                 notice_fg: c(14, 17, 24),
                 warn_fg: c(255, 214, 102),
+                bad_fg: c(255, 128, 118),
                 scroll_track: c(28, 36, 52),
                 scroll_thumb: c(100, 185, 255),
             },
@@ -110,6 +112,7 @@ impl UiPalette {
                 notice_bg: c(217, 119, 6),
                 notice_fg: c(255, 255, 255),
                 warn_fg: c(180, 83, 9),
+                bad_fg: c(200, 30, 40),
                 scroll_track: c(226, 232, 240),
                 scroll_thumb: c(59, 130, 246),
             },
@@ -1114,6 +1117,8 @@ impl StripRenderer {
             Tone::Tab => p.tab_fg,
             Tone::Good => p.good_fg,
             Tone::Warn => p.warn_fg,
+            Tone::Bad => p.bad_fg,
+            Tone::Line => p.tree_fg,
         }
     }
 
@@ -1193,7 +1198,7 @@ impl StripRenderer {
         let cell_w = self.font.cell_w();
         let bg = if selected { p.sel_bg } else { p.bg };
         let color = |tone: Tone| match tone {
-            Tone::Dim if selected => p.sel_dim_fg,
+            Tone::Dim | Tone::Line if selected => p.sel_dim_fg,
             _ if selected => p.sel_fg,
             _ => Self::tone(&p, tone),
         };
@@ -1206,11 +1211,10 @@ impl StripRenderer {
         let mut x = cell_w;
         if let Some((above, is_last)) = row.tree {
             // The lines are full-width, so that they meet those of the rows above and below.
-            let tree_fg = if selected { p.sel_dim_fg } else { p.tree_fg };
             let lines = above.iter().map(|&goes_on| if goes_on { '│' } else { ' ' });
             for line in lines.chain([if is_last { '└' } else { '├' }]) {
                 let g = ui_glyph(line, self.font).rows;
-                self.draw_bitmap(&g, x, 2 * cell_w, tree_fg, bg, false);
+                self.draw_bitmap(&g, x, 2 * cell_w, color(Tone::Line), bg, false);
                 x += 2 * cell_w;
             }
         }
@@ -1227,7 +1231,14 @@ impl StripRenderer {
             // Icons that can be two cells wide take the blank.
             text[len] = b' ';
             let text = core::str::from_utf8(&text[..=len]).unwrap_or_default();
-            self.draw_ui_str(text, x, limit, color(tone), bg);
+            // Some differ only in color. That of the selection is dark in both themes.
+            let fg = match tone {
+                Tone::Good | Tone::Warn | Tone::Bad | Tone::Session if selected => {
+                    Self::tone(&UiPalette::for_theme(ThemeMode::Dark), tone)
+                }
+                _ => color(tone),
+            };
+            self.draw_ui_str(text, x, limit, fg, bg);
             x += 2 * cell_w;
         }
         if x > cell_w {

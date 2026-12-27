@@ -134,6 +134,35 @@ pub struct Bar<'a> {
     pub right: &'a [(&'a str, Tone)],
 }
 
+/// How strong a Wi-Fi signal is, from 1 to 4, by its dBm.
+#[must_use]
+pub const fn signal_level(rssi: i16) -> usize {
+    match rssi {
+        -55.. => 4,
+        -67..-55 => 3,
+        -78..-67 => 2,
+        _ => 1,
+    }
+}
+
+/// The icon for a Wi-Fi signal. It needs a blank after it, which it takes.
+#[must_use]
+pub const fn wifi_icon(rssi: i16) -> char {
+    ['\u{F091F}', '\u{F0922}', '\u{F0925}', '\u{F0928}'][signal_level(rssi) - 1]
+}
+
+/// The icon for what is left in the battery. It needs a blank after it, which it takes.
+#[must_use]
+pub const fn battery_icon(percent: u8) -> char {
+    match percent {
+        ..=10 => '\u{F244}',
+        11..=37 => '\u{F243}',
+        38..=62 => '\u{F242}',
+        63..=87 => '\u{F241}',
+        88.. => '\u{F240}',
+    }
+}
+
 /// Rows of a [`View`]: all but the header, the explanation and the keys.
 #[must_use]
 pub const fn view_rows(font: FontSize) -> usize {

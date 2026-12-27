@@ -79,6 +79,8 @@ Controls (`?` in the list of panes shows most of them on the device; the last li
   | `S` / `W` | Settings, and the servers / Wi-Fi |
   | `T` / `F` | Dark or light theme / 8 px or 10 px font |
 
+  The top right has the network with the strength of its signal, and the battery. In a terminal, the right of the last line has the two icons alone.
+
 - **List of agents**: the panes with an agent, by what the agents are doing: waiting for you, error, done, working, idle and unknown. The second line of each says which server, session and tab it is in. `Enter`, `F5–F10`, `X`, `R`, `S`, `W`, `T` and `F` do what they do in the list of panes, `F1` or `Esc` goes to that, and `F2` back to the last pane.
 
 - **Terminal**: type normally.

@@ -12,7 +12,7 @@ use crate::i18n::{self, Language, Text};
 use crate::key::Key;
 use crate::protocol::ServerConnState;
 use crate::text;
-use crate::ui::{Hint, Row, TextInput, Tone, View, row_after};
+use crate::ui::{Hint, Row, TextInput, Tone, View, row_after, signal_level};
 
 /// A page's list of things to select.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -423,10 +423,10 @@ impl WifiPage {
             Row::heading(text::NETWORKS_NEARBY),
         ];
         for network in self.found() {
-            let (bars, tone) = match network.rssi {
-                -55.. => ("▂▄▆█", Tone::Good),
-                -67..-55 => ("▂▄▆  ", Tone::Good),
-                -78..-67 => ("▂▄    ", Tone::Warn),
+            let (bars, tone) = match signal_level(network.rssi) {
+                4 => ("▂▄▆█", Tone::Good),
+                3 => ("▂▄▆  ", Tone::Good),
+                2 => ("▂▄    ", Tone::Warn),
                 _ => ("▂      ", Tone::Warn),
             };
             let note = if joined == Some(network.ssid.as_str()) {

@@ -1027,7 +1027,7 @@ const fn font_twin(ch: char) -> Option<char> {
 }
 
 /// Geometric, bullet, status, spinner and arrow symbols of one cell, which align with box drawing
-/// (`└`) in the interfaces of terminal programs, and Greek letters.
+/// (`└`) in the interfaces of terminal programs, Greek letters, and the icons of the status bar.
 fn symbol_5x10(ch: char) -> Option<Glyph> {
     let rows = match ch {
         '∙' => [0, 0, 0, 0, 0x4000, 0, 0, 0, 0, 0],
@@ -1148,6 +1148,17 @@ fn symbol_5x10(ch: char) -> Option<Glyph> {
         'Φ' => [0, 0x2000, 0x7000, 0xA800, 0xA800, 0xA800, 0x7000, 0x2000, 0, 0],
         'Ψ' => [0, 0xA800, 0xA800, 0xA800, 0xA800, 0x7000, 0x2000, 0x2000, 0, 0],
         'Ω' | '\u{2126}' => [0, 0x7000, 0x8800, 0x8800, 0x8800, 0x8800, 0x5000, 0xD800, 0, 0],
+
+        // Nerd Font icons, two cells wide: the strength of the Wi-Fi, and what is left in the battery
+        '\u{F091F}' => [0, 0, 0x3E00, 0xC180, 0x4100, 0x2200, 0x1400, 0x0800, 0, 0],
+        '\u{F0922}' => [0, 0, 0x3E00, 0xC180, 0x4100, 0x3E00, 0x1C00, 0x0800, 0, 0],
+        '\u{F0925}' => [0, 0, 0x3E00, 0xC180, 0x7F00, 0x3E00, 0x1C00, 0x0800, 0, 0],
+        '\u{F0928}' => [0, 0, 0x3E00, 0xFF80, 0x7F00, 0x3E00, 0x1C00, 0x0800, 0, 0],
+        '\u{F244}' => [0, 0, 0xFF00, 0x8180, 0x8180, 0x8180, 0x8180, 0xFF00, 0, 0],
+        '\u{F243}' => [0, 0, 0xFF00, 0xC180, 0xC180, 0xC180, 0xC180, 0xFF00, 0, 0],
+        '\u{F242}' => [0, 0, 0xFF00, 0xF180, 0xF180, 0xF180, 0xF180, 0xFF00, 0, 0],
+        '\u{F241}' => [0, 0, 0xFF00, 0xFD80, 0xFD80, 0xFD80, 0xFD80, 0xFF00, 0, 0],
+        '\u{F240}' => [0, 0, 0xFF00, 0xFF80, 0xFF80, 0xFF80, 0xFF80, 0xFF00, 0, 0],
         _ => return None,
     };
     Some(rows)
@@ -1279,6 +1290,17 @@ fn symbol_4x8(ch: char) -> Option<[u8; 8]> {
         'Φ' => [0x40, 0xE0, 0xA0, 0xA0, 0xE0, 0x40, 0x00, 0x00],
         'Ψ' => [0xA0, 0xA0, 0xA0, 0xE0, 0x40, 0x40, 0x00, 0x00],
         'Ω' | '\u{2126}' => [0x60, 0x90, 0x90, 0x90, 0x60, 0x90, 0x00, 0x00],
+
+        // Nerd Font icons, two cells wide: the strength of the Wi-Fi, and what is left in the battery
+        '\u{F091F}' => [0x00, 0x7C, 0x82, 0x44, 0x28, 0x10, 0x00, 0x00],
+        '\u{F0922}' => [0x00, 0x7C, 0x82, 0x44, 0x38, 0x10, 0x00, 0x00],
+        '\u{F0925}' => [0x00, 0x7C, 0x82, 0x7C, 0x38, 0x10, 0x00, 0x00],
+        '\u{F0928}' => [0x00, 0x7C, 0xFE, 0x7C, 0x38, 0x10, 0x00, 0x00],
+        '\u{F244}' => [0x00, 0xFC, 0x86, 0x86, 0x86, 0xFC, 0x00, 0x00],
+        '\u{F243}' => [0x00, 0xFC, 0xC6, 0xC6, 0xC6, 0xFC, 0x00, 0x00],
+        '\u{F242}' => [0x00, 0xFC, 0xE6, 0xE6, 0xE6, 0xFC, 0x00, 0x00],
+        '\u{F241}' => [0x00, 0xFC, 0xF6, 0xF6, 0xF6, 0xFC, 0x00, 0x00],
+        '\u{F240}' => [0x00, 0xFC, 0xFE, 0xFE, 0xFE, 0xFC, 0x00, 0x00],
         _ => return None,
     };
     Some(rows)
@@ -1368,7 +1390,6 @@ fn extra_symbol(ch: char) -> Option<[u8; 8]> {
         '\u{F044}' => [0x00, 0xE8, 0x90, 0xA8, 0x88, 0xF8, 0x00, 0x00], // pencil in a square: changed files
         '\u{F046}' => [0x00, 0xF8, 0x98, 0xD8, 0xA8, 0xF8, 0x00, 0x00], // check in a square: staged files
         '\u{F1E6}' => [0x50, 0x50, 0xF8, 0x70, 0x20, 0x20, 0x00, 0x00], // plug
-        '\u{F240}' => [0x00, 0xF0, 0xF8, 0xF8, 0xF0, 0x00, 0x00, 0x00], // full battery
         '\u{E234}' => [0x40, 0x40, 0x50, 0xA8, 0x20, 0x20, 0x00, 0x00], // pulse
 
         // Languages and tools in prompts
@@ -1400,6 +1421,7 @@ pub mod tests {
         text_keeps_to_its_cells,
         only_draws_what_the_font_lacks,
         terminal_symbols_take_one_cell,
+        status_icons_differ_and_leave_a_gap,
     ];
 
     fn chars(range: core::ops::RangeInclusive<u32>) -> impl Iterator<Item = char> {
@@ -1455,6 +1477,23 @@ pub mod tests {
                     assert_eq!(left_half(ch, drawn, size), None, "U+{:04X}", ch as u32);
                     assert!(!FontSize::ALL.into_iter().all(fits), "{ch:?} U+{:04X}", ch as u32);
                 }
+            }
+        }
+    }
+
+    fn status_icons_differ_and_leave_a_gap() {
+        for size in FontSize::ALL {
+            let icons = "\u{F091F}\u{F0922}\u{F0925}\u{F0928}\u{F244}\u{F243}\u{F242}\u{F241}\u{F240}";
+            let ink = |rows: Glyph| rows.iter().map(|row| row.count_ones()).sum::<u32>();
+            let mut last = 0;
+            for ch in icons.chars() {
+                assert_eq!(char_width(ch), 1, "{ch:?}");
+                let rows = ui_glyph(ch, size).spread.unwrap();
+                // The last column is free, for the text that follows.
+                assert!(rows.iter().all(|row| row << (size.line_h() - 1) == 0), "{ch:?}");
+                // Each one is fuller than the one before.
+                assert!(ch == '\u{F244}' || ink(rows) > last, "{ch:?}");
+                last = ink(rows);
             }
         }
     }

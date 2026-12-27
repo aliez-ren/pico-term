@@ -38,7 +38,7 @@ use crate::scrollback::{LineView, Scroll, Scrollback, position_label};
 use crate::snapshot_stream::{SnapshotAssembler, SnapshotError, SnapshotEvent};
 use crate::tailscale::{TailscaleAction, TailscalePage, TailscaleRequest, TailscaleView};
 use crate::text;
-use crate::ui::{Bar, Hint, Row, Tone, View, view_rows};
+use crate::ui::{Bar, Hint, Row, Tone, View, battery_icon, view_rows, wifi_icon};
 
 /// Result of a non-blocking (or short-timeout) poll on `/api/data`.
 pub enum DataPoll {
@@ -89,6 +89,11 @@ pub trait PlatformHal {
 
     /// Optional hardware battery percentage (RP2350 I2C returns `Some(pct)`).
     async fn battery_pct(&mut self) -> Option<u8> {
+        None
+    }
+
+    /// How strong the signal of the Wi-Fi network that we are in is, in dBm.
+    async fn wifi_rssi(&mut self) -> Option<i16> {
         None
     }
 
@@ -578,6 +583,8 @@ pub struct PicoTermApp<D: DictSource> {
     next_live_draw_us: u64,
     ime_bar_dirty: bool,
     last_battery: Option<u8>,
+    /// For the strength of the signal.
+    wifi_icon: Option<char>,
     caps_lock: bool,
     /// Nothing is drawn in standby, see [`PlatformHal::is_standby`].
     standby: bool,
@@ -612,6 +619,7 @@ impl<D: DictSource> PicoTermApp<D> {
             next_live_draw_us: 0,
             ime_bar_dirty: false,
             last_battery: None,
+            wifi_icon: None,
             caps_lock: false,
             standby: false,
         }
@@ -1168,10 +1176,13 @@ impl<D: DictSource> PicoTermApp<D> {
     }
 
     fn draw_picker<H: PlatformHal>(&mut self, hal: &mut H, joined: Option<String>) {
-        let mut status = joined.unwrap_or_default();
+        let mut status = match (joined, self.wifi_icon) {
+            (Some(joined), Some(icon)) => format!("{icon}  {joined}"),
+            (joined, _) => joined.unwrap_or_default(),
+        };
         let mut status_tone = Tone::Dim;
         if let Some(battery) = self.last_battery {
-            let _ = write!(status, "  {battery}%");
+            let _ = write!(status, "  {}  {battery}%", battery_icon(battery));
             if battery <= LOW_BATTERY {
                 status_tone = Tone::Warn;
             }
@@ -1219,9 +1230,12 @@ impl<D: DictSource> PicoTermApp<D> {
             }
             loading = format!("{} KB", *sync_skipped_bytes / 1024);
         }
-        let battery = self.last_battery.map_or_else(String::new, |b| format!("{b}%"));
+        // The list of panes has the network and the percentage, too.
+        let icons = [self.wifi_icon, self.last_battery.map(battery_icon)];
+        let icons: Vec<_> = icons.into_iter().flatten().map(|icon| format!("{icon} ")).collect();
+        let icons = icons.join(" ");
         let is_low = self.last_battery.is_some_and(|b| b <= LOW_BATTERY);
-        let battery = (battery.as_str(), if is_low { Tone::Warn } else { Tone::Dim });
+        let icons = (icons.as_str(), if is_low { Tone::Warn } else { Tone::Dim });
         let input = match (self.ime.is_enabled(), self.caps_lock) {
             (true, true) => "中 A",
             (true, false) => "中",
@@ -1248,7 +1262,7 @@ impl<D: DictSource> PicoTermApp<D> {
             chip: &own_chip,
             chip_tone: Tone::Session,
             text: self.toast.as_ref().map_or(&pane.title, |toast| &toast.0),
-            right: &[battery, input, (&waiting, Tone::Warn), (&loading, Tone::Dim)],
+            right: &[icons, input, (&waiting, Tone::Warn), (&loading, Tone::Dim)],
         };
         self.renderer.draw_bar(hal.display_mut(), &bar);
     }
@@ -1354,6 +1368,12 @@ impl<D: DictSource> PicoTermApp<D> {
                     hal.beep();
                 }
             }
+        }
+        let wifi_icon = hal.wifi_rssi().await.map(wifi_icon);
+        if wifi_icon != self.wifi_icon {
+            self.wifi_icon = wifi_icon;
+            self.need_full_redraw |= matches!(self.mode, AppMode::Picker);
+            self.ime_bar_dirty = true;
         }
         let caps_lock = hal.caps_lock();
         if caps_lock != self.caps_lock {

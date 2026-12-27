@@ -192,6 +192,9 @@ async fn scan_cyw43_aps(control: &mut cyw43::Control<'_>) -> Vec<WifiAp> {
 /// to `PowerSave` (wakes back to `Performance` immediately on any key, data, or RPC).
 const WIFI_IDLE_POWERSAVE_SECS: u64 = 45;
 
+/// How often the strength of the Wi-Fi signal is read.
+const RSSI_EVERY: Duration = Duration::from_secs(10);
+
 /// How long the processor may sleep at a time in standby. The app notices the on/off key and what
 /// other panes report only after that.
 const STANDBY_PAUSE: Duration = Duration::from_millis(100);
@@ -212,6 +215,8 @@ struct HwCtx {
     cfg: PicoConfig,
     /// Empty while there is none.
     joined_ssid: String,
+    /// The strength of its signal in dBm, and when that was read.
+    rssi: (Option<i16>, Option<Instant>),
     tailscale: &'static Tailscale,
     last_activity: Instant,
     wifi_power_save: bool,
@@ -248,6 +253,21 @@ impl HwCtx {
             (text::SD_CARD, if self.sd.is_some() { text::SD_CARD_YES } else { text::SD_CARD_NONE }.into()),
             (text::PSRAM, format!("{psram_mb} MB")),
         ]
+    }
+
+    /// Only the radio is asked, nothing is sent. In standby nobody sees the answer.
+    async fn wifi_rssi(&mut self) -> Option<i16> {
+        let is_old = self.rssi.1.is_none_or(|read| read.elapsed() >= RSSI_EVERY);
+        if is_old && !self.standby {
+            let read = with_timeout(Duration::from_millis(100), self.wifi_ctrl.get_rssi()).await;
+            if let Ok(rssi) = read {
+                // It is 0 outside of a network.
+                let rssi = rssi.filter(|&rssi| rssi < 0);
+                self.rssi.0 = rssi.and_then(|rssi| i16::try_from(rssi).ok());
+            }
+            self.rssi.1 = Some(Instant::now());
+        }
+        self.rssi.0
     }
 
     async fn scan_wifi(&mut self) -> Vec<WifiAp> {
@@ -324,6 +344,7 @@ impl HwCtx {
             return Err((text::no_address(&ssid), true));
         }
         self.joined_ssid = ssid;
+        self.rssi = (None, None);
         // Only a network that works is worth keeping.
         let mut cfg = self.cfg.clone();
         cfg.remember_wifi();
@@ -636,6 +657,10 @@ impl PlatformHal for MultiServerHal<'_> {
 
     async fn battery_pct(&mut self) -> Option<u8> {
         keyboard::cached_battery_pct()
+    }
+
+    async fn wifi_rssi(&mut self) -> Option<i16> {
+        self.hw.wifi_rssi().await
     }
 
     fn caps_lock(&self) -> bool {
@@ -1230,6 +1255,7 @@ async fn main(spawner: Spawner) {
         wifi_ctrl: control,
         cfg,
         joined_ssid: String::new(),
+        rssi: (None, None),
         tailscale,
         last_activity: Instant::now(),
         wifi_power_save: false,

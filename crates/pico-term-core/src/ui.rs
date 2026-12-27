@@ -56,6 +56,8 @@ pub struct Row<'a> {
     pub badge: Cow<'a, str>,
     pub badge_tone: Tone,
     pub field: Option<Field<'a>>,
+    /// Whether it is the second line of the row above, and selected with it.
+    pub continues: bool,
 }
 
 impl<'a> Row<'a> {

@@ -69,6 +69,7 @@ Controls (`?` in the list of panes shows them on the device; the last line of ea
   | `←` `→` | Fold and unfold |
   | **`F6–F10`** | Tag the selected pane with that key, or untag it if it has that one. Each pane has one key at most, and the tags are kept on the TF card |
   | **`F1`** | Back to the last pane |
+  | **`F2`** | List of agents |
   | `Shift+Esc` | To the pane that just reported something or whose agent waits for you, or the one before |
   | `/` | Find a pane by its name, tab, session or server |
   | `N` | Another one of what is selected: a server, a session on the same machine, a tab in the same session, or a pane in the same tab |
@@ -77,11 +78,13 @@ Controls (`?` in the list of panes shows them on the device; the last line of ea
   | `S` / `W` | Settings, and the servers / Wi-Fi |
   | `T` / `F` | Dark or light theme / 8 px or 10 px font |
 
+- **List of agents**: the panes with an agent, by what the agents are doing: waiting for you, error, done, working, idle and unknown. The second line of each says which server, session and tab it is in. `Enter`, `F6–F10`, `Shift+Esc`, `X`, `R`, `S`, `W`, `T` and `F` do what they do in the list of panes, `F1` or `Esc` goes to that, and `F2` back to the last pane.
+
 - **Terminal**: type normally.
 
   | Key | |
   | --- | --- |
-  | **`F1`** | List of panes |
+  | **`F1`** / **`F2`** | List of panes / of agents |
   | **`F3`** / **`F4`** | Previous / next pane in the list, all servers included |
   | **`F5`** | Refresh the pane: open it again, at the size of this screen |
   | **`F6–F10`** | Switch to the pane with that tag |

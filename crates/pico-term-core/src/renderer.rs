@@ -1161,7 +1161,9 @@ impl StripRenderer {
             let idx = *top + at;
             if let Some(row) = view.rows.get(idx) {
                 let folds = folds && row.tree.is_none() && row.field.is_none();
-                self.draw_view_row(row, view.selected == Some(idx), folds, field_x);
+                let first = if row.continues { idx.checked_sub(1) } else { Some(idx) };
+                let selected = view.selected.is_some() && view.selected == first;
+                self.draw_view_row(row, selected, folds, field_x);
             } else {
                 self.fill_strip(p.bg);
             }
@@ -1732,6 +1734,12 @@ pub mod tests {
             // Without a chevron of its own, the label is still in line. It is selected.
             assert_ne!(screen.cell(font, 4, 4), screen.cell(font, 3, 4));
             assert!(screen.is_blank(font, 4, 1) && !screen.is_blank(font, 4, 4));
+            // The second line of a row is selected with it.
+            let second = || Row { continues: true, ..Row::new("") };
+            let rows = alloc::vec![Row::new(""), second(), Row::new(""), second()];
+            let screen = draw(font, &view(rows, Some(2)), &mut 0);
+            let cells = [1, 2, 3, 4].map(|row| screen.cell(font, row, 9));
+            assert!(cells[0] == cells[1] && cells[1] != cells[2] && cells[2] == cells[3]);
 
             let mut top = 0;
             let rows = (0..200).map(|i| Row::new(alloc::format!("{i}"))).collect();

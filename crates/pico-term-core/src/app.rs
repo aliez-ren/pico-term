@@ -20,14 +20,15 @@ use crate::font::FontSize;
 use crate::i18n::{self, Language, Text};
 use crate::ime::{DictSource, ImeAction, PinyinIme};
 use crate::key::Key;
+use crate::agents::{AgentList, NO_AGENT, pane_look};
 use crate::pages::{
     FormAction, HelpPage, LanguageAction, LanguagePage, ServerForm, ServersAction, ServersPage,
     SettingsAction, SettingsPage, UpdateAction, UpdatePage, WifiAction, WifiPage, server_look,
 };
 use crate::prediction::Prediction;
 use crate::protocol::{
-    New, PaneEntry, PickerRow, PickerRowKind, ProgramStatus, RexNotification, ServerConnState,
-    ServerNode, StatusChange, TreePickerState,
+    New, PaneEntry, PickerRow, PickerRowKind, RexNotification, ServerConnState, ServerNode,
+    StatusChange, TreePickerState,
 };
 use crate::psram::PsramStore;
 use crate::renderer::{DisplaySink, StripRenderer};
@@ -328,7 +329,7 @@ impl Page {
 
 #[expect(clippy::large_enum_variant, reason = "there is only one, in the app")]
 enum AppMode {
-    /// The list of panes.
+    /// The list of panes, or that of agents.
     Picker,
     /// The last one is visible, and returns to the one before.
     Pages(Vec<Page>),
@@ -361,24 +362,6 @@ fn notice_text(tree: &TreePickerState, notice: &RexNotification) -> String {
     }
 }
 
-/// In place of the icon of a pane, where there is no agent. It goes on from the line of the tree.
-const NO_AGENT: (char, Tone) = ('─', Tone::Line);
-
-/// The icon of a pane: what its agent is doing.
-fn pane_look(pane: &PaneEntry) -> (char, Tone) {
-    if pane.agent.is_none() {
-        return NO_AGENT;
-    }
-    match pane.status {
-        Some(ProgramStatus::Working) => ('●', Tone::Good),
-        Some(ProgramStatus::Blocked) => ('●', Tone::Warn),
-        Some(ProgramStatus::Error) => ('●', Tone::Bad),
-        Some(ProgramStatus::Done) => ('●', Tone::Session),
-        Some(ProgramStatus::Idle) => ('○', Tone::Dim),
-        Some(ProgramStatus::Silent) | None => ('•', Tone::Dim),
-    }
-}
-
 /// What to close if this is confirmed.
 enum Closing {
     Pane(PaneEntry),
@@ -388,6 +371,8 @@ enum Closing {
 /// What the list of panes shows.
 struct Picker<'a> {
     tree: &'a TreePickerState,
+    /// Shown instead of the tree, if any.
+    agents: Option<&'a AgentList>,
     /// Servers whose sessions were read.
     known: &'a [String],
     notice: Option<&'a RexNotification>,
@@ -430,6 +415,14 @@ impl<'a> Picker<'a> {
         if self.closing.is_some() {
             return alloc::vec![("Enter", text::CLOSE_IT), ("Esc", text::KEEP)];
         }
+        if let Some(agents) = self.agents {
+            let mut hints = Vec::with_capacity(4);
+            if agents.selected(&self.tree.ordered_panes).is_some() {
+                hints.extend([("Enter", text::OPEN), ("X", text::CLOSE)]);
+            }
+            hints.extend([("S", text::SETTINGS), ("?", text::KEYS)]);
+            return hints;
+        }
         if self.tree.filter.is_some() {
             return alloc::vec![("Enter", text::OPEN), ("↑↓", text::MOVE), ("Esc", text::SHOW_ALL)];
         }
@@ -469,14 +462,14 @@ impl<'a> Picker<'a> {
             };
             return (Cow::Owned(text), Tone::Warn);
         }
-        if let Some(query) = &self.tree.filter {
+        if let Some(query) = self.tree.filter.as_ref().filter(|_| self.agents.is_none()) {
             return (Cow::Owned(text::find(query)), Tone::Text);
         }
         if let Some((text, tone, _)) = self.toast {
             return (Cow::Borrowed(text), *tone);
         }
         if let Some(PickerRowKind::Server { state: ServerConnState::Error(error), .. }) =
-            self.tree.selected_row().map(|row| &row.kind)
+            self.tree.selected_row().filter(|_| self.agents.is_none()).map(|row| &row.kind)
         {
             return (Cow::Borrowed(error), Tone::Warn);
         }
@@ -489,14 +482,18 @@ impl<'a> Picker<'a> {
 
     fn view(&self, status: String, status_tone: Tone, hints: &'a [Hint<'a>]) -> View<'a> {
         let tree = self.tree;
-        let mut rows: Vec<Row<'a>> = tree.rows.iter().map(|row| self.row(row)).collect();
-        let selected = (!rows.is_empty()).then_some(tree.selected);
-        if rows.is_empty() {
-            rows.push(Row::new(text::NO_PANE_FOUND).tone(Tone::Dim));
-        }
+        let (title, (rows, selected)) = if let Some(agents) = self.agents {
+            (text::AGENTS.into(), agents.rows(tree))
+        } else if tree.rows.is_empty() {
+            let nothing = Row::new(text::NO_PANE_FOUND).tone(Tone::Dim);
+            (Cow::Borrowed("PICO TERM"), (alloc::vec![nothing], None))
+        } else {
+            let rows = tree.rows.iter().map(|row| self.row(row)).collect();
+            (Cow::Borrowed("PICO TERM"), (rows, Some(tree.selected)))
+        };
         let (info, info_tone) = self.info();
         View {
-            title: Cow::Borrowed("PICO TERM"),
+            title,
             status: Cow::Owned(status),
             status_tone,
             rows,
@@ -533,6 +530,9 @@ pub struct PicoTermApp<D: DictSource> {
     last_key_us: u64,
     ime: PinyinIme<D>,
     tree: TreePickerState,
+    agents: AgentList,
+    /// Whether [`AppMode::Picker`] has the list of agents instead of that of all panes.
+    shows_agents: bool,
     bootstrapped_servers: Vec<String>,
     mode: AppMode,
     cfg: AppConfig,
@@ -564,6 +564,8 @@ impl<D: DictSource> PicoTermApp<D> {
             last_key_us: 0,
             ime,
             tree: TreePickerState::new(),
+            agents: AgentList::default(),
+            shows_agents: false,
             bootstrapped_servers: Vec::new(),
             mode: AppMode::Picker,
             cfg,
@@ -897,6 +899,9 @@ impl<D: DictSource> PicoTermApp<D> {
         if self.tree.find_pane(&pane.server_id, &pane.block_id).is_some() {
             self.tree.select_pane(&pane);
         }
+        if self.tree.find_pane(&pane.server_id, &pane.block_id).is_some_and(|pane| pane.agent.is_some()) {
+            self.agents.select(&pane);
+        }
         if let Some(problem) = problem {
             self.say(hal, format!("{}: {problem}", pane.title), Tone::Warn);
         }
@@ -914,7 +919,12 @@ impl<D: DictSource> PicoTermApp<D> {
 
     /// Gives the selected pane the key `F6` to `F10`, or takes it away if the pane has it.
     fn tag_selected<H: PlatformHal>(&mut self, hal: &mut H, key: u8) {
-        let Some(PickerRowKind::Pane(pane)) = self.tree.selected_row().map(|row| &row.kind) else {
+        let pane = match self.tree.selected_row().map(|row| &row.kind) {
+            _ if self.shows_agents => self.agents.selected(&self.tree.ordered_panes),
+            Some(PickerRowKind::Pane(pane)) => Some(pane),
+            _ => None,
+        };
+        let Some(pane) = pane else {
             self.say(hal, text::SELECT_TO_TAG, Tone::Dim);
             return;
         };
@@ -1127,8 +1137,10 @@ impl<D: DictSource> PicoTermApp<D> {
                 status_tone = Tone::Warn;
             }
         }
+        self.agents.settle(&self.tree.ordered_panes);
         let picker = Picker {
             tree: &self.tree,
+            agents: self.shows_agents.then_some(&self.agents),
             known: &self.bootstrapped_servers,
             notice: self.notice.as_ref().map(|(notice, _)| notice),
             closing: self.closing.as_deref(),
@@ -1136,10 +1148,10 @@ impl<D: DictSource> PicoTermApp<D> {
         };
         let hints = picker.hints();
         let view = picker.view(status, status_tone, &hints);
-        let mut top = self.tree.top;
+        let mut top = if self.shows_agents { self.agents.top } else { self.tree.top };
         self.renderer.draw_view(hal.display_mut(), &view, &mut top);
         drop(view);
-        self.tree.top = top;
+        *(if self.shows_agents { &mut self.agents.top } else { &mut self.tree.top }) = top;
     }
 
     /// The key of the pane, if it has one.
@@ -1197,7 +1209,7 @@ impl<D: DictSource> PicoTermApp<D> {
             chip: &own_chip,
             chip_tone: Tone::Session,
             text: self.toast.as_ref().map_or(&pane.title, |toast| &toast.0),
-            right: &[(text::BAR_LIST.get(), Tone::Dim), battery, input, (&waiting, Tone::Warn), (&loading, Tone::Dim)],
+            right: &[battery, input, (&waiting, Tone::Warn), (&loading, Tone::Dim)],
         };
         self.renderer.draw_bar(hal.display_mut(), &bar);
     }
@@ -1352,6 +1364,10 @@ impl<D: DictSource> PicoTermApp<D> {
             }
             return;
         }
+        if self.shows_agents {
+            self.agents_key(hal, key).await;
+            return;
+        }
         let page = view_rows(self.renderer.font()).cast_signed() - 1;
         let moved = match key {
             Key::Up => self.tree.move_around(false),
@@ -1367,11 +1383,12 @@ impl<D: DictSource> PicoTermApp<D> {
                 false
             }
             Key::F(1) => {
-                match self.last_pane.as_ref().and_then(|id| self.pane_by_id(id)) {
-                    Some(pane) => self.enter_pane(hal, pane).await,
-                    None => self.say(hal, text::NO_PANE_YET, Tone::Dim),
-                }
+                self.open_last(hal).await;
                 false
+            }
+            Key::F(2) => {
+                self.shows_agents = true;
+                true
             }
             Key::F(key @ 6..=10) => {
                 self.tag_selected(hal, key);
@@ -1389,6 +1406,39 @@ impl<D: DictSource> PicoTermApp<D> {
             _ => false,
         };
         self.need_full_redraw |= moved;
+    }
+
+    async fn agents_key<H: PlatformHal>(&mut self, hal: &mut H, key: Key) {
+        let visible = view_rows(self.renderer.font());
+        match key {
+            Key::Enter => {
+                if let Some(pane) = self.agents.selected(&self.tree.ordered_panes).cloned() {
+                    self.enter_pane(hal, pane).await;
+                }
+            }
+            Key::F(1) | Key::Esc => {
+                self.shows_agents = false;
+                self.need_full_redraw = true;
+            }
+            Key::F(2) => self.open_last(hal).await,
+            Key::F(key @ 6..=10) => self.tag_selected(hal, key),
+            Key::Break => self.open_next(hal).await,
+            // These are about the tree.
+            Key::Char('/' | 'n' | 'N') => {}
+            Key::Char(c) => self.picker_command(hal, c.to_ascii_lowercase()).await,
+            _ => {
+                let moved = self.agents.handle_key(key, &self.tree.ordered_panes, visible);
+                self.need_full_redraw |= moved;
+            }
+        }
+    }
+
+    /// Goes back to the pane that was opened last.
+    async fn open_last<H: PlatformHal>(&mut self, hal: &mut H) {
+        match self.last_pane.as_ref().and_then(|id| self.pane_by_id(id)) {
+            Some(pane) => self.enter_pane(hal, pane).await,
+            None => self.say(hal, text::NO_PANE_YET, Tone::Dim),
+        }
     }
 
     /// Changes what to find. Returns whether the key did.
@@ -1439,7 +1489,10 @@ impl<D: DictSource> PicoTermApp<D> {
     /// Asks whether to close the selected pane or session.
     fn ask_to_close<H: PlatformHal>(&mut self, hal: &mut H) {
         let row = self.tree.selected_row();
+        let agent = self.agents.selected(&self.tree.ordered_panes).filter(|_| self.shows_agents);
         let closing = match row.map(|row| (row, &row.kind, &row.session_id)) {
+            _ if let Some(pane) = agent => Closing::Pane(pane.clone()),
+            _ if self.shows_agents => return,
             Some((_, PickerRowKind::Pane(pane), _)) => Closing::Pane(pane.clone()),
             Some((row, PickerRowKind::Session, Some(session_id))) => {
                 if !backend::is_session(&row.server_id, session_id) {
@@ -1526,6 +1579,7 @@ impl<D: DictSource> PicoTermApp<D> {
     /// Leaves all pages for the list, with this server selected.
     fn show_server<H: PlatformHal>(&mut self, hal: &mut H, server_id: &str) {
         self.mode = AppMode::Picker;
+        self.shows_agents = false;
         self.sync_servers(hal);
         self.tree.rebuild_rows(Some(server_id));
         self.need_full_redraw = true;
@@ -1933,7 +1987,7 @@ impl<D: DictSource> PicoTermApp<D> {
             _ => return true,
         };
 
-        // 1. Drain keyboard events (F1: picker; F3, F4, F6..F10, Break: switch pane; F5: open it
+        // 1. Drain keyboard events (F1: picker; F2: agents; F3, F4, F6..F10, Break: switch pane; F5: open it
         //    again; Ctrl+Space: IME; PageUp: scrollback)
         let mut typed = String::new();
         while let Some(key) = hal.poll_key().await {
@@ -1944,7 +1998,8 @@ impl<D: DictSource> PicoTermApp<D> {
                 return true;
             }
             match key {
-                Key::F(1) => {
+                Key::F(key @ (1 | 2)) => {
+                    self.shows_agents = key == 2;
                     self.leave_pane(hal, pane_clone, None).await;
                     return true;
                 }
@@ -2322,6 +2377,7 @@ impl<D: DictSource> PicoTermApp<D> {
 pub mod tests {
     use super::*;
     use crate::agent::Agent;
+    use crate::protocol::ProgramStatus;
     use crate::psram::PICOCALC_PSRAM_BYTES;
     use crate::scrollback::{
         SCROLLBACK_MAX_LINES, SCROLLBACK_PSRAM_BASE, SCROLLBACK_PSRAM_CAP, SCROLLBACK_SEGMENT_BYTES,
@@ -2353,6 +2409,7 @@ pub mod tests {
         function_keys_tag_and_switch_panes,
         sessions_are_closed_after_a_question,
         panes_show_what_agents_do,
+        agents_are_listed_by_what_they_do,
         herdr_core_terminals_are_listed_as_in_the_herdr_app,
         herdr_core_sessions_are_made_and_closed_as_in_the_herdr_app,
         herdr_core_pane_shows_output_and_takes_input,
@@ -3420,7 +3477,7 @@ pub mod tests {
             press(&mut app, &mut hal, [Key::F(key)]);
             assert_eq!((toast(&app), badge(&app)), (format!("F{key} is now {block}"), format!("F{key}")));
         }
-        press(&mut app, &mut hal, [2, 3, 4, 5].map(Key::F));
+        press(&mut app, &mut hal, [3, 4, 5].map(Key::F));
         assert_eq!((open_block(&app), badge(&app).as_str()), (None, "F10"));
 
         // In a pane, they switch to what has the tag.
@@ -3436,15 +3493,14 @@ pub mod tests {
             press(&mut app, &mut hal, [Key::F(key)]);
             assert_eq!(open_block(&app), Some(block));
         }
-        // `F5` opens the same one again, `F2` does nothing, and the program gets none of them.
+        // `F5` opens the same one again, and the program does not get it.
         // `F5` keeps the pane, as its size would change twice otherwise.
         let (opened, given_back) = (hal.rex.opened, hal.rex.given_back);
         assert!(given_back > 0);
         press(&mut app, &mut hal, [Key::F(5)]);
         assert_eq!((open_block(&app), hal.rex.opened), (Some("one"), opened + 1));
         assert_eq!(hal.rex.given_back, given_back);
-        press(&mut app, &mut hal, [Key::F(2)]);
-        assert_eq!((open_block(&app), hal.rex.opened, hal.typed.as_str()), (Some("one"), opened + 1, ""));
+        assert_eq!(hal.typed, "");
         // That does not count as another pane to go back to.
         press(&mut app, &mut hal, [Key::Break]);
         assert_eq!(open_block(&app), Some("three"));
@@ -3701,6 +3757,89 @@ pub mod tests {
             press(&mut app, &mut hal, [Key::Break]);
             assert_eq!(open_block(&app), Some(block));
         }
+    }
+
+    /// Icon, label and badge.
+    type AgentRow = (Option<char>, String, String);
+
+    /// The rows without the second lines, and which one is selected.
+    fn agent_rows(app: &TestApp) -> (Vec<AgentRow>, Option<usize>) {
+        let (rows, selected) = app.agents.rows(&app.tree);
+        let selected = selected.map(|at| rows[..at].iter().filter(|row| !row.continues).count());
+        let rows = rows.iter().filter(|row| !row.continues);
+        let row = |row: &Row<'_>| (row.icon.map(|icon| icon.0), row.label.to_string(), row.badge.to_string());
+        (rows.map(row).collect(), selected)
+    }
+
+    fn agents_are_listed_by_what_they_do(board: &Board) {
+        let mut hal = test_hal(blob(board, [""]));
+        hal.saved.servers.push(RexServerProfile::default());
+        hal.rex.tabs = ["one", "two", "three", "four"].map(String::from).into();
+        hal.servers = alloc::vec![HalServerInfo {
+            server_id: String::from(REX),
+            label: String::from("Mac · 10.0.0.6"),
+            config_idx: Some(0),
+            state: ServerConnState::Connected,
+        }];
+        let mut app = test_app();
+        app.init(&mut hal);
+        settle(&mut app, &mut hal);
+        press(&mut app, &mut hal, [Key::F(2), Key::Down, Key::Enter, Key::Char('x'), Key::F(6)]);
+        assert_eq!(agent_rows(&app), (alloc::vec![(None, "No agent is running".into(), String::new())], None));
+        assert_eq!(app.toast.as_ref().unwrap().0, text::SELECT_TO_TAG.get());
+
+        hal.rex.agents = alloc::vec![("one", "working"), ("two", "blocked"), ("four", "working")];
+        press(&mut app, &mut hal, [Key::Char('r')]);
+        settle(&mut app, &mut hal);
+        let row = |icon: Option<char>, label: &str, badge: &str| (icon, label.into(), badge.into());
+        let dot = Some('●');
+        let want = alloc::vec![
+            row(dot, "Waiting for you", "1"),
+            row(None, "two", ""),
+            row(dot, "Working", "2"),
+            row(None, "one", ""),
+            row(None, "four", ""),
+        ];
+        assert_eq!(agent_rows(&app), (want, Some(1)));
+        let (rows, _) = app.agents.rows(&app.tree);
+        assert_eq!((rows[2].continues, rows[2].label.trim()), (true, "Mac · work · two"));
+
+        // The selection goes along into another group.
+        press(&mut app, &mut hal, [Key::Down, Key::F(8)]);
+        let change = |block: &str, status| StatusChange {
+            server_id: String::from(REX),
+            block_id: String::from(block),
+            status,
+        };
+        hal.statuses = alloc::vec![change("one", ProgramStatus::Idle), change("two", ProgramStatus::Silent)];
+        press(&mut app, &mut hal, []);
+        let want = alloc::vec![
+            row(dot, "Working", "1"),
+            row(None, "four", ""),
+            row(Some('○'), "Idle", "1"),
+            row(None, "one", "F8"),
+            row(Some('•'), "Unknown", "1"),
+            row(None, "two", ""),
+        ];
+        assert_eq!(agent_rows(&app), (want, Some(3)));
+        assert_eq!(app.tree.pane_for_hotkey(8).unwrap().block_id, "one");
+
+        // The first one comes after the last. `F2` goes back and forth, as `F1` does.
+        press(&mut app, &mut hal, [Key::Down, Key::Down, Key::Enter]);
+        assert_eq!(open_block(&app), Some("four"));
+        press(&mut app, &mut hal, [Key::F(2)]);
+        assert_eq!((open_block(&app), agent_rows(&app).1, hal.typed.as_str()), (None, Some(1), ""));
+        press(&mut app, &mut hal, [Key::F(2)]);
+        assert_eq!(open_block(&app), Some("four"));
+        press(&mut app, &mut hal, [Key::F(1)]);
+        assert!(!app.shows_agents && app.tree.selected_row().unwrap().label == "four");
+
+        // What is closed is the agent, not what is selected in the tree.
+        press(&mut app, &mut hal, [Key::Home, Key::F(2), Key::End, Key::Char('x'), Key::Enter]);
+        assert_eq!(hal.rex.tabs, ["one", "three", "four"]);
+        assert_eq!(agent_rows(&app).1, Some(3));
+        press(&mut app, &mut hal, [Key::Esc]);
+        assert!(!app.shows_agents);
     }
 
     /// Two machines with spaces, and one that is off: `t3` ended, `t4` got its label elsewhere, and `t5` has none.

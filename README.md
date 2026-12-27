@@ -70,7 +70,7 @@ Controls (`?` in the list of panes shows most of them on the device; the last li
   | `←` `→` | Fold and unfold |
   | **`F1`** | Back to the last pane |
   | **`F2`** | List of agents |
-  | **`F5`** | To the pane that just reported something or whose agent waits for you, or the one before |
+  | **`F5`** | To the pane that just reported something or whose agent waits for you, or else back and forth between the last two panes |
   | **`F6–F10`** | Tag the selected pane with that key, or untag it if it has that one. Each pane has one key at most, and the tags are kept on the SD card |
   | `/` | Find a pane by its name, tab, session or server |
   | `N` | Another one of what is selected: a server, a session on the same machine, a tab in the same session, or a pane in the same tab |
@@ -89,7 +89,7 @@ Controls (`?` in the list of panes shows most of them on the device; the last li
   | --- | --- |
   | **`F1`** / **`F2`** | List of panes / of agents |
   | **`F3`** / **`F4`** | Previous / next pane in the list, all servers included |
-  | **`F5`** | To the pane that just reported something or whose agent waits for you, or the one before |
+  | **`F5`** | To the pane that just reported something or whose agent waits for you, or else back and forth between the last two panes |
   | **`F6–F10`** | Switch to the pane with that tag |
   | `PageUp` (`Shift+↑`) | Scroll back: `↑` `↓` `PgUp` `PgDn` `Home` `End`, `Esc` returns. Programs on the alternate screen, such as `vim` and `less`, get the key instead |
   | **`Ctrl+Space`** | Chinese Pinyin IME (全拼) |

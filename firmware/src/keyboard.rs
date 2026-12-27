@@ -286,8 +286,7 @@ impl<'a> PicoCalcKeyboard<'a> {
             0x88 => Some(Key::F(8)),
             0x89 => Some(Key::F(9)),
             0x90 => Some(Key::F(10)),
-            // Shift with Esc and Enter.
-            0xD0 => Some(Key::Break),
+            // Shift with Enter. That with Esc is 0xD0.
             0xD1 => Some(Key::ShiftEnter),
             0x20..=0x7E => {
                 let mut ch = code as char;

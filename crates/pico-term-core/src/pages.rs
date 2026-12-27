@@ -161,7 +161,7 @@ impl SettingsPage {
             more(text::TAILSCALE, on_off(cfg.tailscale).into()),
             Row::default(),
             Row::heading(text::ABOUT),
-            more(text::KEYS, text::WHAT_KEYS_DO.into()),
+            more(text::HELP, text::WHAT_KEYS_DO.into()),
             more(text::UPDATE, text::UPDATE_FROM.into()),
         ];
         for (name, value) in &self.about {
@@ -894,27 +894,22 @@ impl UpdatePage {
 const KEYS: &[(&str, Text)] = &[
     ("", text::KEYS_LIST),
     ("Enter", text::KEYS_OPEN),
-    ("F6-F10", text::KEYS_TAG),
     ("F1", text::KEYS_LAST),
     ("F2", text::KEYS_AGENTS),
+    ("F6-F10", text::KEYS_TAG),
     ("← →", text::KEYS_FOLD),
     ("PgUp PgDn", text::KEYS_PAGE),
     ("/", text::KEYS_FIND),
     ("N", text::KEYS_NEW),
     ("X", text::KEYS_CLOSE),
     ("R", text::KEYS_READ_AGAIN),
-    ("", text::SETTINGS),
-    ("S", text::KEYS_SETTINGS),
-    ("W", text::WIFI),
-    ("T", text::KEYS_THEME),
-    ("F", text::TEXT_SIZE),
     ("", text::KEYS_IN_PANE),
     ("F1", text::KEYS_LIST),
     ("F2", text::KEYS_AGENTS),
-    ("F3 F4", text::KEYS_BESIDE),
-    ("F5", text::KEYS_REFRESH),
+    ("F3", text::KEYS_BEFORE),
+    ("F4", text::KEYS_AFTER),
+    ("F5", text::KEYS_NEWS),
     ("F6-F10", text::KEYS_SWITCH),
-    ("Shift+Esc", text::KEYS_NEWS),
     ("Shift+↑", text::KEYS_SCROLL),
     ("Ctrl+Space", text::KEYS_IME),
     ("", text::KEYS_FOR_PROGRAM),
@@ -955,7 +950,7 @@ impl HelpPage {
             }
         };
         View {
-            title: text::KEYS.into(),
+            title: text::HELP.into(),
             status: Cow::Borrowed(""),
             status_tone: Tone::Dim,
             rows: KEYS.iter().map(row).collect(),
@@ -1129,7 +1124,7 @@ pub mod tests {
         page.handle_key(Key::Right);
         assert_eq!(page.cfg.key_light, PicoConfig::default().key_light + 10);
         // Each thing to select has its row.
-        for (at, label) in [(0, "Theme"), (2, "Language"), (5, "Sound"), (6, "Wi-Fi"), (8, "Tailscale"), (9, "Keys"), (10, "Update")] {
+        for (at, label) in [(0, "Theme"), (2, "Language"), (5, "Sound"), (6, "Wi-Fi"), (8, "Tailscale"), (9, "Help"), (10, "Update")] {
             page.selection.at = at;
             let view = page.view();
             assert_eq!(view.rows[view.selected.unwrap()].label, label);

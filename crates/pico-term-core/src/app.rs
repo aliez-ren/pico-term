@@ -411,7 +411,7 @@ impl<'a> Picker<'a> {
     }
 
     fn hints(&self) -> Vec<Hint<'static>> {
-        const MORE: [Hint<'_>; 3] = [("/", text::FIND), ("S", text::SETTINGS), ("?", text::KEYS)];
+        const MORE: [Hint<'_>; 3] = [("/", text::FIND), ("S", text::SETTINGS), ("?", text::HELP)];
         if self.closing.is_some() {
             return alloc::vec![("Enter", text::CLOSE_IT), ("Esc", text::KEEP)];
         }
@@ -420,7 +420,7 @@ impl<'a> Picker<'a> {
             if agents.selected(&self.tree.ordered_panes).is_some() {
                 hints.extend([("Enter", text::OPEN), ("X", text::CLOSE)]);
             }
-            hints.extend([("S", text::SETTINGS), ("?", text::KEYS)]);
+            hints.extend([("S", text::SETTINGS), ("?", text::HELP)]);
             return hints;
         }
         if self.tree.filter.is_some() {
@@ -475,7 +475,7 @@ impl<'a> Picker<'a> {
         }
         if let Some(notice) = self.notice {
             let text = notice_text(self.tree, notice);
-            return (Cow::Owned(format!("Shift+Esc  {text}")), Tone::Warn);
+            return (Cow::Owned(format!("F5  {text}")), Tone::Warn);
         }
         (Cow::Borrowed(""), Tone::Dim)
     }
@@ -945,15 +945,6 @@ impl<D: DictSource> PicoTermApp<D> {
         }
     }
 
-    /// Opens the pane that is open again, without giving it back meanwhile: it would get the size of
-    /// another client and then ours again, and what shells redraw after that damages the screen a
-    /// bit more each time.
-    async fn refresh_pane<H: PlatformHal>(&mut self, hal: &mut H, pane: PaneEntry) {
-        if self.open_pane(hal, pane.clone()).await.is_err() {
-            self.leave_pane(hal, pane, Some(text::CLOSED.get())).await;
-        }
-    }
-
     /// Opens the pane that has the key `F6` to `F10`.
     async fn open_hotkey<H: PlatformHal>(&mut self, hal: &mut H, key: u8) {
         let Some(pane) = self.tree.pane_for_hotkey(key).cloned() else {
@@ -1394,7 +1385,7 @@ impl<D: DictSource> PicoTermApp<D> {
                 self.tag_selected(hal, key);
                 false
             }
-            Key::Break => {
+            Key::F(5) => {
                 self.open_next(hal).await;
                 false
             }
@@ -1422,7 +1413,7 @@ impl<D: DictSource> PicoTermApp<D> {
             }
             Key::F(2) => self.open_last(hal).await,
             Key::F(key @ 6..=10) => self.tag_selected(hal, key),
-            Key::Break => self.open_next(hal).await,
+            Key::F(5) => self.open_next(hal).await,
             // These are about the tree.
             Key::Char('/' | 'n' | 'N') => {}
             Key::Char(c) => self.picker_command(hal, c.to_ascii_lowercase()).await,
@@ -1987,12 +1978,12 @@ impl<D: DictSource> PicoTermApp<D> {
             _ => return true,
         };
 
-        // 1. Drain keyboard events (F1: picker; F2: agents; F3, F4, F6..F10, Break: switch pane; F5: open it
-        //    again; Ctrl+Space: IME; PageUp: scrollback)
+        // 1. Drain keyboard events (F1: picker; F2: agents; F3..F10: switch pane; Ctrl+Space: IME;
+        //    PageUp: scrollback)
         let mut typed = String::new();
         while let Some(key) = hal.poll_key().await {
             self.last_key_us = hal.now_us();
-            if matches!(key, Key::F(_) | Key::Break | Key::PageUp)
+            if matches!(key, Key::F(_) | Key::PageUp)
                 && !self.send_typed(hal, &pane_clone, &mut typed).await
             {
                 return true;
@@ -2008,7 +1999,7 @@ impl<D: DictSource> PicoTermApp<D> {
                     return true;
                 }
                 Key::F(5) => {
-                    Box::pin(self.refresh_pane(hal, pane_clone)).await;
+                    Box::pin(self.open_next(hal)).await;
                     return true;
                 }
                 Key::F(key @ 6..=10) => {
@@ -2017,10 +2008,6 @@ impl<D: DictSource> PicoTermApp<D> {
                 }
                 // Programs get it with Alt, as all of them.
                 Key::F(_) => continue,
-                Key::Break => {
-                    Box::pin(self.open_next(hal)).await;
-                    return true;
-                }
                 _ => {}
             }
 
@@ -2557,9 +2544,6 @@ pub mod tests {
         asked: usize,
         /// Sessions that were closed.
         closed: Vec<String>,
-        /// How often a pane was opened, and given back.
-        opened: usize,
-        given_back: usize,
     }
 
     impl FakeRex {
@@ -2823,12 +2807,7 @@ pub mod tests {
                     self.rex.splits.retain(|(_, block)| payload["block_id"] != *block);
                     Ok(Value::Null)
                 }
-                "session.disown_block" => {
-                    self.rex.given_back += 1;
-                    Ok(Value::Null)
-                }
                 "data.connect" => {
-                    self.rex.opened += 1;
                     Ok(serde_json::json!({"ticket": "t", "expires_in_ms": 1000}))
                 }
                 _ => Err(()),
@@ -3493,17 +3472,10 @@ pub mod tests {
             press(&mut app, &mut hal, [Key::F(key)]);
             assert_eq!(open_block(&app), Some(block));
         }
-        // `F5` opens the same one again, and the program does not get it.
-        // `F5` keeps the pane, as its size would change twice otherwise.
-        let (opened, given_back) = (hal.rex.opened, hal.rex.given_back);
-        assert!(given_back > 0);
+        // `F5` goes to the one before, and the program does not get it.
         press(&mut app, &mut hal, [Key::F(5)]);
-        assert_eq!((open_block(&app), hal.rex.opened), (Some("one"), opened + 1));
-        assert_eq!(hal.rex.given_back, given_back);
-        assert_eq!(hal.typed, "");
-        // That does not count as another pane to go back to.
-        press(&mut app, &mut hal, [Key::Break]);
         assert_eq!(open_block(&app), Some("three"));
+        assert_eq!(hal.typed, "");
 
         // Tags are still there after a start. The same key again takes one away.
         press(&mut app, &mut hal, [Key::F(1)]);
@@ -3550,10 +3522,10 @@ pub mod tests {
         assert_eq!(app.tree.selected_row().unwrap().label, "two");
         press(&mut app, &mut hal, [Key::F(1)]);
         assert_eq!(open_block(&app), Some("two"));
-        // `Break` does between two panes, unless there is something new.
+        // `F5` does between two panes, unless there is something new.
         press(&mut app, &mut hal, [Key::F(4)]);
         for block in ["two", "three", "two"] {
-            press(&mut app, &mut hal, [Key::Break]);
+            press(&mut app, &mut hal, [Key::F(5)]);
             assert_eq!(open_block(&app), Some(block));
         }
         let news = |block: &str| RexNotification {
@@ -3565,7 +3537,7 @@ pub mod tests {
         hal.news = alloc::vec![news("one"), news("two"), news("one")];
         press(&mut app, &mut hal, []);
         assert_eq!((app.notice.as_ref().unwrap().0.block_id.as_str(), hal.chimes), ("one", 1));
-        press(&mut app, &mut hal, [Key::Break]);
+        press(&mut app, &mut hal, [Key::F(5)]);
         assert_eq!((open_block(&app), &app.notice), (Some("one"), &None));
         // It is only said for a while.
         hal.news = alloc::vec![news("two")];
@@ -3740,13 +3712,13 @@ pub mod tests {
         assert_eq!(looks(&app), [WAITING, WORKING, NO_AGENT, WORKING]);
         assert_eq!(hal.rex.asked, 6);
 
-        // `Break` goes round those that wait, and only then to the pane before.
+        // `F5` goes round those that wait, and only then to the pane before.
         hal.statuses = alloc::vec![change("two", ProgramStatus::Idle), change("four", ProgramStatus::Blocked)];
         press(&mut app, &mut hal, []);
         assert_eq!(looks(&app), [WAITING, RESTING, NO_AGENT, WAITING]);
         open_from_list(&mut app, &mut hal, "two");
         for block in ["four", "one", "four"] {
-            press(&mut app, &mut hal, [Key::Break]);
+            press(&mut app, &mut hal, [Key::F(5)]);
             assert_eq!(open_block(&app), Some(block));
         }
         hal.statuses = alloc::vec![change("one", ProgramStatus::Silent)];
@@ -3754,7 +3726,7 @@ pub mod tests {
         assert_eq!(looks(&app)[0], ('•', Tone::Dim));
         open_from_list(&mut app, &mut hal, "two");
         for block in ["four", "two"] {
-            press(&mut app, &mut hal, [Key::Break]);
+            press(&mut app, &mut hal, [Key::F(5)]);
             assert_eq!(open_block(&app), Some(block));
         }
     }

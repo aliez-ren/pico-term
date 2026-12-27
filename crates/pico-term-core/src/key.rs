@@ -21,8 +21,6 @@ pub enum Key {
     PageDown,
     Delete,
     ShiftEnter,
-    /// `Shift+Esc` on the PicoCalc.
-    Break,
     F(u8),
     /// Keys held together that only programs know, as what they send.
     Sequence(&'static str),
@@ -68,7 +66,7 @@ impl Key {
     pub const fn repeats(self) -> bool {
         !matches!(
             self,
-            Self::Enter | Self::Esc | Self::Break | Self::ShiftEnter | Self::F(_)
+            Self::Enter | Self::Esc | Self::ShiftEnter | Self::F(_)
         )
     }
 
@@ -117,7 +115,6 @@ impl Key {
             Key::Delete => s.push_str("\x1b[3~"),
             // What programs take for it that cannot tell it from `Enter`.
             Key::ShiftEnter => s.push_str("\x1b\r"),
-            Key::Break => return None,
             Key::Sequence(sequence) => s.push_str(sequence),
             Key::F(n) => s.push_str(function_key(n)?),
         }
@@ -168,6 +165,5 @@ pub mod tests {
         }
         // This one stays ours.
         assert_eq!(Key::F(5).held_with(true, false), Key::F(5));
-        assert_eq!(Key::Break.to_vt_string(false), None);
     }
 }

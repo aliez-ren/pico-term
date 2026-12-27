@@ -71,7 +71,7 @@ texts! {
     GO_ON_EDITING: "Go on editing", "继续编辑", "繼續編輯", "編集を続ける";
     JOIN: "Join", "加入", "加入", "接続";
     KEEP: "Keep", "保留", "保留", "やめる";
-    KEYS: "Keys", "按键", "按鍵", "キー操作";
+    HELP: "Help", "帮助", "說明", "ヘルプ";
     LEAVE: "Leave", "离开", "離開", "破棄";
     LOG_IN_AGAIN: "Log in again", "重新登录", "重新登入", "再ログイン";
     MOVE: "Move", "移动", "移動", "移動";
@@ -187,7 +187,7 @@ texts! {
     NOTICE_WAITING: "Waiting", "正在等待", "正在等待", "待機中";
     NOTICE_ERROR: "Error", "出错", "發生錯誤", "エラー";
     NOTICE_DONE: "Done", "完成", "完成", "完了";
-    BAR_GO: "Shift+Esc Go", "Shift+Esc 前往", "Shift+Esc 前往", "Shift+Esc 移動";
+    BAR_GO: "F5 Go", "F5 前往", "F5 前往", "F5 移動";
     HISTORY: "History", "历史", "歷史", "履歴";
     HISTORY_KEYS: "↑↓ PgUp PgDn  Esc Live", "↑↓ PgUp PgDn  Esc 实时", "↑↓ PgUp PgDn  Esc 即時", "↑↓ PgUp PgDn  Esc 最新";
     HISTORY_LOADING: "Loading...", "正在加载...", "正在載入...", "読み込み中...";
@@ -305,11 +305,9 @@ texts! {
     KEYS_NEW: "Another one of what is selected", "新建一个与所选项同类的项目", "新增一個與所選項目同類的項目", "選択中のものと同じ種類を追加";
     KEYS_CLOSE: "Close the pane or the session", "关闭窗格或会话", "關閉窗格或工作階段", "ペインかセッションを閉じる";
     KEYS_READ_AGAIN: "Read the list again", "重新读取列表", "重新讀取清單", "一覧を読み直す";
-    KEYS_SETTINGS: "All settings, and the servers", "所有设置和服务器", "所有設定和伺服器", "すべての設定とサーバー";
-    KEYS_THEME: "Dark or light theme", "深色或浅色主题", "深色或淺色主題", "ダークテーマとライトテーマ";
     KEYS_IN_PANE: "In a pane", "在窗格中", "在窗格中", "ペイン内";
-    KEYS_BESIDE: "Previous and next pane", "上一个和下一个窗格", "上一個和下一個窗格", "前のペインと次のペイン";
-    KEYS_REFRESH: "Refresh the pane", "刷新窗格", "重新整理窗格", "ペインを更新";
+    KEYS_BEFORE: "Previous pane", "上一个窗格", "上一個窗格", "前のペイン";
+    KEYS_AFTER: "Next pane", "下一个窗格", "下一個窗格", "次のペイン";
     KEYS_SWITCH: "Switch to the pane with that tag", "跳转到有该标签的窗格", "跳到有該標籤的窗格", "そのキーを割り当てたペインに切り替える";
     KEYS_NEWS: "To the pane that waits, or the one before", "前往等待中的窗格，或上一个窗格", "前往等待中的窗格，或上一個窗格", "待機中のペインか、直前のペインへ";
     KEYS_SCROLL: "Scroll back; Esc returns", "回看历史，Esc 返回", "回看歷史，Esc 返回", "履歴を表示、Esc で戻る";

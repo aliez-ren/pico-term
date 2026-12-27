@@ -58,7 +58,7 @@ nix develop   # the first time, this also builds libghostty-vt for the RP2350
 - **Changing the emulator**: see [Changing the patches](#7-changing-the-patches).
 - **What it does not show**: radio range and interference, real SD card and Wi-Fi timing, and power problems still need the device.
 
-Controls (`?` in the list of panes shows them on the device; the last line of each screen has the most important ones):
+Controls (`?` in the list of panes shows most of them on the device; the last line of each screen has the most important ones):
 
 - **List of panes**: a tree of servers, sessions, tabs and panes. Where there is nothing yet, a row adds the first one. The dot of a pane tells what its agent is doing, if it reports that with [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status): green while it works, yellow when it waits for you, blue when it is done, red after an error, hollow when it is idle, and small when the agent does not say. Panes without an agent have a line instead.
 
@@ -67,10 +67,10 @@ Controls (`?` in the list of panes shows them on the device; the last line of ea
   | `↑` `↓`, `PgUp` `PgDn` (`Shift+↑` `Shift+↓`), `Home` `End` | Move; the first one comes after the last |
   | `Enter` | Open the pane, connect the server, fold or unfold |
   | `←` `→` | Fold and unfold |
-  | **`F6–F10`** | Tag the selected pane with that key, or untag it if it has that one. Each pane has one key at most, and the tags are kept on the TF card |
   | **`F1`** | Back to the last pane |
   | **`F2`** | List of agents |
-  | `Shift+Esc` | To the pane that just reported something or whose agent waits for you, or the one before |
+  | **`F5`** | To the pane that just reported something or whose agent waits for you, or the one before |
+  | **`F6–F10`** | Tag the selected pane with that key, or untag it if it has that one. Each pane has one key at most, and the tags are kept on the TF card |
   | `/` | Find a pane by its name, tab, session or server |
   | `N` | Another one of what is selected: a server, a session on the same machine, a tab in the same session, or a pane in the same tab |
   | `X` | Close the pane or the whole session, after a question |
@@ -78,7 +78,7 @@ Controls (`?` in the list of panes shows them on the device; the last line of ea
   | `S` / `W` | Settings, and the servers / Wi-Fi |
   | `T` / `F` | Dark or light theme / 8 px or 10 px font |
 
-- **List of agents**: the panes with an agent, by what the agents are doing: waiting for you, error, done, working, idle and unknown. The second line of each says which server, session and tab it is in. `Enter`, `F6–F10`, `Shift+Esc`, `X`, `R`, `S`, `W`, `T` and `F` do what they do in the list of panes, `F1` or `Esc` goes to that, and `F2` back to the last pane.
+- **List of agents**: the panes with an agent, by what the agents are doing: waiting for you, error, done, working, idle and unknown. The second line of each says which server, session and tab it is in. `Enter`, `F5–F10`, `X`, `R`, `S`, `W`, `T` and `F` do what they do in the list of panes, `F1` or `Esc` goes to that, and `F2` back to the last pane.
 
 - **Terminal**: type normally.
 
@@ -86,9 +86,8 @@ Controls (`?` in the list of panes shows them on the device; the last line of ea
   | --- | --- |
   | **`F1`** / **`F2`** | List of panes / of agents |
   | **`F3`** / **`F4`** | Previous / next pane in the list, all servers included |
-  | **`F5`** | Refresh the pane: open it again, at the size of this screen |
+  | **`F5`** | To the pane that just reported something or whose agent waits for you, or the one before |
   | **`F6–F10`** | Switch to the pane with that tag |
-  | **`Shift+Esc`** | To the pane that just reported something or whose agent waits for you, or the one before |
   | `PageUp` (`Shift+↑`) | Scroll back: `↑` `↓` `PgUp` `PgDn` `Home` `End`, `Esc` returns. Programs on the alternate screen, such as `vim` and `less`, get the key instead |
   | **`Ctrl+Space`** | Chinese Pinyin IME (全拼) |
   | `Alt+F1–F10` | `F1` to `F10` for the program |

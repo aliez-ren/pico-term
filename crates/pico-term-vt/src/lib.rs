@@ -527,6 +527,13 @@ impl Terminal {
         self.mode(ffi::GHOSTTY_MODE_CURSOR_KEYS)
     }
 
+    /// Whether the program is in the middle of a frame, which is not to be shown before it is
+    /// complete (synchronized output).
+    #[must_use]
+    pub fn is_mid_frame(&self) -> bool {
+        self.mode(ffi::GHOSTTY_MODE_SYNCHRONIZED_OUTPUT)
+    }
+
     fn mode(&self, mode: u16) -> bool {
         let mut config = ffi::GhosttyTerminalModeConfig { mode, value: false };
         self.get_into(ffi::GHOSTTY_TERMINAL_DATA_MODE, &mut config);

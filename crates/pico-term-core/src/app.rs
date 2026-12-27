@@ -263,6 +263,12 @@ impl AppConfig {
 
 /// Longest pause between two frames of the live screen (usually as long as drawing took).
 const LIVE_DRAW_PAUSE_MAX_US: u64 = 100_000;
+/// How long to wait for the end of a frame ([`Terminal::is_mid_frame`]) without any output, in case
+/// the program does not get there.
+const FRAME_SILENCE_US: u64 = 1_000_000;
+/// And how long with output. To change what is no longer on the screen, some programs, such as pi,
+/// print all of a long conversation again in one frame.
+const FRAME_MAX_US: u64 = 10_000_000;
 
 /// How long the app says what it did, and what is new in another pane.
 const TOAST_US: u64 = 4_000_000;
@@ -579,6 +585,9 @@ pub struct PicoTermApp<D: DictSource> {
     prediction: Prediction,
     /// New output is not drawn before this time ([`PlatformHal::now_us`]).
     next_live_draw_us: u64,
+    /// Since when the program is in the middle of a frame.
+    frame_since_us: Option<u64>,
+    last_output_us: u64,
     ime_bar_dirty: bool,
     last_battery: Option<Battery>,
     /// For the strength of the signal.
@@ -615,6 +624,8 @@ impl<D: DictSource> PicoTermApp<D> {
             need_full_redraw: true,
             prediction: Prediction::default(),
             next_live_draw_us: 0,
+            frame_since_us: None,
+            last_output_us: 0,
             ime_bar_dirty: false,
             last_battery: None,
             wifi_icon: None,
@@ -2382,16 +2393,25 @@ impl<D: DictSource> PicoTermApp<D> {
                                 }
                             }
                         } else if let Some(t) = term.as_mut() {
+                            let was_mid_frame = t.is_mid_frame();
                             t.vt_write_with(hal.psram_mut(), PARKED_PSRAM_AREA, &bytes);
                             let is_old = first_paint.as_ref().is_some_and(FirstPaint::is_arriving);
                             bell_rang |= t.take_bell() && !is_old;
                             if let Some(paint) = first_paint {
                                 self.need_full_redraw |= paint.ends_with(&bytes, t, hal.now_us());
                             }
+                            // Draw it before the next one begins.
+                            if was_mid_frame && !t.is_mid_frame() {
+                                break;
+                            }
                         }
                     }
                 }
             }
+        }
+
+        if got_chunk {
+            self.last_output_us = hal.now_us();
         }
 
         let mut is_arriving = false;
@@ -2504,10 +2524,17 @@ impl<D: DictSource> PicoTermApp<D> {
         let mut redrew_bar = false;
         let draw_start = hal.now_us();
         let mut draw_error = None;
-        if let AppMode::Terminal { term: Some(term), .. } = &mut self.mode {
+        if let AppMode::Terminal { term: Some(term), assembler, .. } = &mut self.mode {
             let full = self.need_full_redraw;
+            // While the history arrives, `term` does not follow the output.
+            let is_mid_frame = assembler.is_none() && term.is_mid_frame();
+            self.frame_since_us = is_mid_frame.then(|| self.frame_since_us.unwrap_or(draw_start));
+            let waits = self.frame_since_us.is_some_and(|since| {
+                draw_start < (since + FRAME_MAX_US).min(self.last_output_us + FRAME_SILENCE_US)
+            });
             if full
-                || (draw_start >= self.next_live_draw_us
+                || (!waits
+                    && draw_start >= self.next_live_draw_us
                     && (term.take_changed() | self.prediction.take_changed()))
             {
                 let (renderer, prediction) = (&mut self.renderer, &self.prediction);
@@ -2567,6 +2594,7 @@ pub mod tests {
         scrollback_opens_with_only_the_newest_text,
         scrollback_segments_may_start_inside_a_character,
         output_bursts_are_drawn_in_few_frames_and_up_to_the_end,
+        frames_are_drawn_when_they_are_complete,
         nothing_is_drawn_in_standby_but_the_news_are_heard,
         lost_output_is_replaced_by_a_snapshot,
         screen_stays_current_while_history_arrives,
@@ -3191,6 +3219,49 @@ pub mod tests {
             misaligned += assert_holds_newest_lines(blob(board, text.chain([String::from("x").repeat(pad)])));
         }
         assert!(misaligned > 0, "test must cover reads that start inside a character");
+    }
+
+    fn frames_are_drawn_when_they_are_complete(board: &Board) {
+        let mut app = test_app();
+        app.mode = AppMode::Terminal {
+            pane: test_pane(),
+            assembler: None,
+            term: Some(Terminal::new(FontSize::Px8.cols(), FontSize::Px8.rows()).unwrap()),
+            first_paint: None,
+            scrollback: None,
+            loading_idle_ticks: 0,
+            sync_skipped_bytes: 0,
+            preview: Preview::default(),
+        };
+        app.need_full_redraw = true;
+        let mut hal = test_hal(blob(board, [""]));
+        // How much is drawn until there is no more output, and for a moment after that.
+        let mut run = |hal: &mut BlobHal, output: &[&str]| {
+            hal.output.extend(output.iter().map(|part| part.as_bytes().to_vec()));
+            let before = hal.display.strips;
+            for _ in 0..output.len() + 100 {
+                assert!(block_on(app.step(hal)));
+            }
+            hal.display.strips - before
+        };
+        assert!(run(&mut hal, &["old"]) > 0);
+
+        // As pi does it: everything once more, from the start.
+        assert_eq!(run(&mut hal, &["\x1b[?2026h\x1b[2J\x1b[H\x1b[3J"]), 0);
+        assert_eq!(run(&mut hal, &["line\r\n"; 300]), 0);
+        let strips = run(&mut hal, &["the end\x1b[?2026l"]);
+        assert!((1..=ROWS + 1).contains(&strips), "{strips} strips");
+
+        // One frame right after another does not keep the first one from being drawn.
+        hal.display.clock_us += LIVE_DRAW_PAUSE_MAX_US;
+        assert!(run(&mut hal, &["\x1b[?2026h", "\r\none\x1b[?2026l", "\x1b[?2026h\r\ntwo"]) > 0);
+        // A program that stops in the middle of one does not hide what it said for long.
+        hal.display.clock_us += FRAME_SILENCE_US;
+        assert!(run(&mut hal, &[]) > 0);
+        // Neither does one that never ends it.
+        assert_eq!(run(&mut hal, &["\r\nthree"]), 0);
+        hal.display.clock_us += FRAME_MAX_US;
+        assert!(run(&mut hal, &["\r\nfour"]) > 0);
     }
 
     fn output_bursts_are_drawn_in_few_frames_and_up_to_the_end(board: &Board) {

@@ -170,6 +170,8 @@ pub struct GhosttyTerminalModeConfig {
 pub const GHOSTTY_MODE_CURSOR_KEYS: u16 = 1;
 /// DECSCNM: swaps the default foreground and background.
 pub const GHOSTTY_MODE_REVERSE_COLORS: u16 = 5;
+/// The program is in the middle of a frame.
+pub const GHOSTTY_MODE_SYNCHRONIZED_OUTPUT: u16 = 2026;
 /// Characters that belong together share their cells.
 pub const GHOSTTY_MODE_GRAPHEME_CLUSTER: u16 = 2027;
 

@@ -72,6 +72,8 @@ pico-term-vt = { path = "../crates/pico-term-vt" }
 pico-term-core = { path = "../crates/pico-term-core" }
 
 [patch.crates-io]
+cyw43 = { path = "vendor/cyw43" }
+cyw43-pio = { path = "vendor/cyw43-pio" }
 wirefeather = { path = "vendor/tailfeather/crates/wirefeather" }
 
 [patch."https://github.com/pawelchcki/embedded-tls"]

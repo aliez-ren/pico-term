@@ -3210,7 +3210,7 @@ pub mod tests {
         assert!(peak <= PANE_HEAP_BUDGET, "{PANE_HEAP_BUDGET} bytes of heap allowed: {peak}");
     }
 
-    /// Most of the firmware's 412 KiB heap that a pane may take. Each server connection needs
+    /// Most of the firmware's 408 KiB heap that a pane may take. Each server connection needs
     /// about 24 KiB of the rest.
     const PANE_HEAP_BUDGET: usize = 192 * 1024;
 

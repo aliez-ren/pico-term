@@ -49,7 +49,7 @@ use embassy_net::{Config as NetConfig, Stack, StackResources};
 use embassy_rp::block::ImageDef;
 use embassy_rp::gpio::{Level, Output};
 use embassy_rp::i2c::I2c;
-use embassy_rp::peripherals::{DMA_CH0, I2C1, PIO0, PIO1, TRNG};
+use embassy_rp::peripherals::{DMA_CH0, DMA_CH2, I2C1, PIO0, PIO1, TRNG};
 use embassy_rp::pio::{InterruptHandler as PioInterruptHandler, Pio};
 use embassy_rp::{bind_interrupts, dma};
 use embassy_futures::select::{Either, Either3, select, select3};
@@ -144,7 +144,7 @@ bind_interrupts!(struct Irqs {
     PIO0_IRQ_0 => PioInterruptHandler<PIO0>;
     PIO1_IRQ_0 => PioInterruptHandler<PIO1>;
     I2C1_IRQ => embassy_rp::i2c::InterruptHandler<I2C1>;
-    DMA_IRQ_0 => dma::InterruptHandler<DMA_CH0>;
+    DMA_IRQ_0 => dma::InterruptHandler<DMA_CH0>, dma::InterruptHandler<DMA_CH2>;
     TRNG_IRQ => embassy_rp::trng::InterruptHandler<TRNG>;
 });
 
@@ -299,14 +299,14 @@ impl HwCtx {
                 Ok(Err(cyw43::JoinError::JoinFailure(_))) => {
                     Some((text::join_refused(&ssid), true))
                 }
-                Err(_) => {
-                    let _ = with_timeout(Duration::from_secs(2), self.wifi_ctrl.leave()).await;
-                    Some((text::join_timeout(&ssid), true))
-                }
+                Err(_) => Some((text::join_timeout(&ssid), true)),
             };
             if problem.is_none() {
                 break;
             }
+            // The chip may still be in the network, and then takes the next attempt badly: it refuses
+            // some settings, and TCP is slow and stalls.
+            let _ = with_timeout(Duration::from_secs(2), self.wifi_ctrl.leave()).await;
             Timer::after(Duration::from_millis(300)).await;
         }
         if let Some(problem) = problem {
@@ -1223,6 +1223,7 @@ async fn main(spawner: Spawner) {
         p.PIN_24,
         p.PIN_29,
         dma::Channel::new(p.DMA_CH0, Irqs),
+        dma::Channel::new(p.DMA_CH2, Irqs),
     );
 
     let mut hop = |ms| app.draw_splash_logos(&mut display, ms);

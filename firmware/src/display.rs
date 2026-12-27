@@ -44,7 +44,7 @@ const SR_TNF: u32 = 1 << 1;
 const SR_RNE: u32 = 1 << 2;
 const SR_BSY: u32 = 1 << 4;
 
-/// DMA channel 1, only for the display. Channel 0 is that of the Wi-Fi.
+/// DMA channel 1, only for the display. Channels 0 and 2 are those of the Wi-Fi.
 const DMA_CH1_BASE: usize = 0x5000_0040;
 const DMA_READ_ADDR: *mut u32 = DMA_CH1_BASE as *mut u32;
 const DMA_WRITE_ADDR: *mut u32 = (DMA_CH1_BASE + 0x04) as *mut u32;

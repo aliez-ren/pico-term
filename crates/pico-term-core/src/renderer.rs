@@ -1433,20 +1433,23 @@ impl StripRenderer {
         // Phones want four light modules on each side.
         let modules = qr.size + 8;
         let area = lines * line_h;
-        let scale = area / modules;
-        let left = (SCREEN_W - modules * scale) / 2;
-        let above = (area - modules * scale) / 2;
+        // Like `▀` and `▄`, a cell has two modules, one above the other. Only the code of a very long
+        // link needs smaller ones.
+        let cell_w = self.font.cell_w();
+        let scale = cell_w.min(area / modules);
+        // The light area is made of whole cells.
+        let width = (modules * scale).next_multiple_of(cell_w);
+        let height = (modules * scale).next_multiple_of(line_h);
+        let left = (SCREEN_W - width) / 2 / cell_w * cell_w;
+        let above = (area - height) / 2 / line_h * line_h;
         for line in 0..lines {
             self.fill_strip(p.bg);
             for y in 0..line_h {
-                let Some(module_y) = (line * line_h + y).checked_sub(above).map(|y| y / scale) else {
+                let Some(code_y) = (line * line_h + y).checked_sub(above).filter(|&y| y < height) else {
                     continue;
                 };
-                if module_y >= modules {
-                    break;
-                }
-                for x in 0..modules * scale {
-                    let dark = qr.dark((x / scale).wrapping_sub(4), module_y.wrapping_sub(4));
+                for x in 0..width {
+                    let dark = qr.dark((x / scale).wrapping_sub(4), (code_y / scale).wrapping_sub(4));
                     self.set_px(left + x, y, if dark { 0x0000 } else { 0xFFFF });
                 }
             }
@@ -1486,6 +1489,7 @@ pub mod tests {
         theme_mode_switches_picker_and_status_bar_palette,
         message_breaks_at_newlines_and_the_edge,
         views_keep_to_the_grid,
+        qr_code_is_on_the_grid,
         bars_show_who_waits,
         fields_scroll_to_the_cursor,
     ];
@@ -1804,6 +1808,44 @@ pub mod tests {
             info: "".into(),
             info_tone: Tone::Dim,
             hints: &[],
+        }
+    }
+
+    fn qr_code_is_on_the_grid() {
+        const LIGHT: u16 = 0xFFFF;
+        for font in FontSize::ALL {
+            let (cell_w, line_h) = (font.cell_w(), font.line_h());
+            let draw = |link: &str| {
+                let qr = Qr::new(link).unwrap();
+                let mut screen = Screen(alloc::vec![0; SCREEN_W * SCREEN_H]);
+                renderer(font).draw_qr(&mut screen, ("T", ""), (&qr, ""), &[]);
+                (qr, screen)
+            };
+            let first_light = |screen: &Screen| {
+                let at = screen.0[SCREEN_W * line_h..].iter().position(|&pixel| pixel == LIGHT).unwrap();
+                (at % SCREEN_W, at / SCREEN_W + line_h)
+            };
+
+            let (qr, screen) = draw("https://login.tailscale.com/a/0123456789ab");
+            let (left, top) = first_light(&screen);
+            assert_eq!((left % cell_w, top % line_h), (0, 0));
+            // Each half of a cell is one module, also in the light area around the code.
+            let modules = qr.size + 8;
+            for row in 0..modules.next_multiple_of(2) {
+                for col in 0..modules {
+                    let dark = qr.dark(col.wrapping_sub(4), row.wrapping_sub(4));
+                    let expected = if dark { 0x0000 } else { LIGHT };
+                    for y in 0..cell_w {
+                        let start = (top + row * cell_w + y) * SCREEN_W + left + col * cell_w;
+                        assert!(screen.0[start..start + cell_w].iter().all(|&pixel| pixel == expected));
+                    }
+                }
+            }
+
+            // The largest code fits, too, and starts at a cell.
+            let (_, screen) = draw(&"x".repeat(271));
+            let (left, top) = first_light(&screen);
+            assert_eq!((left % cell_w, top % line_h), (0, 0));
         }
     }
 

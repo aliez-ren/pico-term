@@ -1,3 +1,0 @@
-#!/bin/sh
-# OSC 9, a desktop notification
-( sleep 3; printf '\033]9;%s\007' "${*:-Build finished}" ) &

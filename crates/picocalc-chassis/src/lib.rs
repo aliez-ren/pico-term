@@ -668,12 +668,6 @@ impl Face {
             };
             Font::from_bytes(bytes, settings).ok()
         });
-        // A web page has no system fonts, so its build names one to carry along.
-        #[cfg(target_arch = "wasm32")]
-        let font = font.or_else(|| {
-            let bytes: &[u8] = include_bytes!(env!("PICOCALC_CHASSIS_FONT"));
-            Font::from_bytes(bytes, FontSettings::default()).ok()
-        });
         Self { font, spread }
     }
 

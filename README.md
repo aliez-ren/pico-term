@@ -92,16 +92,7 @@ Controls (`?` in the list of panes shows them on the device; the last line of ea
 - **All other pages**: `↑` `↓` move, `Enter` opens, goes to the next field or saves, `←` `→` change a value, `Ctrl+U` clears a field, `Esc` goes back
 - **Chinese IME (reuses bottom status bar)**: `a–z` / `'` type pinyin, `Space` / `1–5` commit candidate, `-`/`=` or `,`/`.` or `↑`/`↓` flip pages, `←`/`→` move highlight, `Enter` commit raw pinyin, `Esc` cancel
 
-### 2a. Run the Firmware on a Web Page
-
-```sh
-nix develop -c ./scripts/build-web.sh      # x86_64 Linux only; makes dist/
-python3 -m http.server -d dist 8000
-```
-
-`dist/` is static files, for any web server and any folder on it. The emulator runs in a Web Worker, and so does the server that the firmware connects to: `web/demo-server.js` speaks the Rex protocol for the shells of a small Linux (`web/linux/`) on the PC emulator [v86](https://github.com/copy/v86). Nothing leaves the browser, and that Linux has no network.
-
-### 2b. Full Rime `rime-ice` Dictionary on 32 GB TF Card (Optional)
+### 2a. Full Rime `rime-ice` Dictionary on 32 GB TF Card (Optional)
 
 The firmware embeds a 967 KiB built-in dictionary (~31k words, works with no TF card). To unlock the complete 888,253-word `rime-ice` dictionary + persistent user frequency learning on PicoCalc:
 
@@ -202,4 +193,4 @@ Nix sees only files that Git tracks, so `git add` a new patch before building.
 
 ## License
 
-GPL-3.0-only (`LICENSE`), as the built-in Pinyin dictionary is made from [rime-ice](https://github.com/iDvel/rime-ice), which is GPL-3.0. The files in `firmware/vendor/`, the fonts in `crates/pico-term-core/assets/` and the CYW43439 firmware have licenses of their own; `web/licenses.txt` lists what the demo page is made of.
+GPL-3.0-only (`LICENSE`), as the built-in Pinyin dictionary is made from [rime-ice](https://github.com/iDvel/rime-ice), which is GPL-3.0. The files in `firmware/vendor/`, the fonts in `crates/pico-term-core/assets/` and the CYW43439 firmware have licenses of their own.

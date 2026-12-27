@@ -1,9 +1,0 @@
-#!/bin/lua
--- A donut, turning. donut.lua in pico-term's web/linux works its frames out.
-local scene = dofile("/lib/scene.lua")
-local frames = dofile("/lib/donut-frames.lua")
-local n = -1
-scene.run(function()
-  n = n + 1
-  return n == 0 and frames.first or frames[(n - 1) % #frames + 1]
-end)

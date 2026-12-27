@@ -1,4 +1,4 @@
-//! PicoCalc SPI0 microSD (TF card) FAT32 driver using `embedded-sdmmc 0.10`.
+//! PicoCalc SPI0 microSD card FAT32 driver using `embedded-sdmmc 0.10`.
 //!
 //! Hardware pinout (ClockworkPi PicoCalc v2.0):
 //! - MISO (DAT0): GP16 (SPI0 RX)
@@ -58,7 +58,7 @@ pub struct SdCardStorage {
 }
 
 impl SdCardStorage {
-    /// Attempts to mount FAT32 Partition 0 on PicoCalc's SPI0 TF card slot.
+    /// Attempts to mount FAT32 Partition 0 on PicoCalc's SPI0 SD card slot.
     /// Returns `None` cleanly if no card is inserted or mounting fails.
     pub fn try_mount(
         spi0: Peri<'static, SPI0>,

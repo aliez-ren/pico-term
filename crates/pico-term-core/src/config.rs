@@ -1,4 +1,4 @@
-//! What the user set: Wi-Fi, servers, and how things look and sound. It is kept as JSON on the TF
+//! What the user set: Wi-Fi, servers, and how things look and sound. It is kept as JSON on the SD
 //! card at `/PICOTERM/CONFIG.JSN`. The pages that change it are in [`pages`](crate::pages).
 
 use alloc::format;
@@ -209,7 +209,7 @@ pub struct PaneTag {
     pub block: String,
 }
 
-/// Everything that is kept, in the JSON file on the TF card.
+/// Everything that is kept, in the JSON file on the SD card.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PicoConfig {

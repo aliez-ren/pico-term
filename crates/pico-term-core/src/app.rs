@@ -188,15 +188,15 @@ pub trait PlatformHal {
         Err(text::NOT_CONNECTED.into())
     }
 
-    /// Persists updated `UserDb` binary bytes to TF card / host storage.
+    /// Persists updated `UserDb` binary bytes to SD card / host storage.
     fn save_userdb(&mut self, bytes: &[u8]) -> bool;
 
-    /// Loads saved Wi-Fi & Rex connection configuration from TF card / host disk.
+    /// Loads saved Wi-Fi & Rex connection configuration from SD card / host disk.
     fn load_config(&mut self) -> PicoConfig {
         PicoConfig::default()
     }
 
-    /// Saves Wi-Fi & Rex connection configuration to TF card / host disk.
+    /// Saves Wi-Fi & Rex connection configuration to SD card / host disk.
     fn save_config(&mut self, _cfg: &PicoConfig) -> bool {
         false
     }
@@ -280,7 +280,7 @@ impl AppConfig {
 ///   herdr-core, the upper half takes turns with the area for `PsramScrollback`
 /// - `0x200000 .. 0x300000` (1 MiB): live terminal output that arrives while an RPC is pending
 /// - `0x300000 .. 0x400000` (1 MiB): `PsramScrollback` (992 KiB server history text + 32 KiB line index)
-/// - `0x400000 .. 0x800000` (4 MiB): `PsramCachedDict` (TF-card Rime dictionary cache)
+/// - `0x400000 .. 0x800000` (4 MiB): `PsramCachedDict` (SD-card Rime dictionary cache)
 const SNAPSHOT_PSRAM_AREA: core::ops::Range<usize> = 0..2 * 1024 * 1024;
 /// Queue area for [`PlatformHal`] implementations (see the layout above).
 pub const LIVE_DATA_PSRAM_AREA: core::ops::Range<usize> = 2 * 1024 * 1024..3 * 1024 * 1024;
@@ -1227,7 +1227,7 @@ impl<D: DictSource> PicoTermApp<D> {
         let next = self.theme.toggle();
         self.set_theme(next);
 
-        // Persist theme preference to TF card / host config.
+        // Persist theme preference to SD card / host config.
         let mut cfg = hal.load_config();
         cfg.theme = next;
         let _ = hal.save_config(&cfg);
@@ -2334,7 +2334,7 @@ impl<D: DictSource> PicoTermApp<D> {
                     .await;
                 match drawn {
                     Ok(rows) => redrew_bar = full || rows > 0,
-                    Err(e) => draw_error = Some(format!("Draw: {e:?}")),
+                    Err(e) => draw_error = Some(text::cannot_show(&format!("{e:?}"))),
                 }
             }
         }

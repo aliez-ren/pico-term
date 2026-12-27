@@ -114,9 +114,9 @@ texts! {
     SOUND_INFO: "For bells and notifications", "用于响铃和通知", "用於響鈴和通知", "ベルと通知の音です";
     VERSION: "Version", "版本", "版本", "バージョン";
     ADDRESS: "Address", "地址", "位址", "アドレス";
-    TF_CARD: "TF card", "TF 卡", "TF 卡", "TF カード";
-    TF_CARD_YES: "yes", "有", "有", "あり";
-    TF_CARD_NONE: "none: settings are lost", "无：设置不会保留", "無：設定不會保留", "なし：設定は保存されません";
+    SD_CARD: "SD card", "SD 卡", "SD 卡", "SD カード";
+    SD_CARD_YES: "yes", "有", "有", "あり";
+    SD_CARD_NONE: "none: settings are lost", "无：设置不会保留", "無：設定不會保留", "なし：設定は保存されません";
 
     // Wi-Fi.
     NETWORK: "Network", "网络", "網路", "ネットワーク";
@@ -149,9 +149,9 @@ texts! {
     OPTIONAL: "optional", "可选", "選填", "省略可";
     UNNAMED: "(unnamed)", "（未命名）", "（未命名）", "（名前なし）";
     SAVE_AND_CONNECT: "Save and connect", "保存并连接", "儲存並連線", "保存して接続";
-    HOST_INFO: "IP or IP:port for SSH, ws://IP:port for Rex without it", "SSH 填 IP 或 IP:端口，不用 SSH 的 Rex 填 ws://IP:端口", "SSH 填 IP 或 IP:連接埠，不用 SSH 的 Rex 填 ws://IP:埠", "SSH は IP か IP:ポート、SSH なしの Rex は ws://IP:ポート";
+    HOST_INFO: "IP or IP:port for SSH, ws://IP:port for Rex without it", "SSH 填 IP 或 IP:端口，不用 SSH 的 Rex 填 ws://IP:端口", "SSH 填 IP 或 IP:連接埠，不用 SSH 的 Rex 填 ws://IP:連接埠", "SSH は IP か IP:ポート、SSH なしの Rex は ws://IP:ポート";
     USER_INFO: "Your name on the server, for SSH", "您在服务器上的用户名，用于 SSH", "您在伺服器上的使用者名稱，用於 SSH", "サーバーでのユーザー名（SSH 用）";
-    PASS_INFO: "Leave it empty to use /PICOTERM/SSH.KEY on the card", "留空则使用 TF 卡上的 /PICOTERM/SSH.KEY", "留空則使用 TF 卡上的 /PICOTERM/SSH.KEY", "空ならカードの /PICOTERM/SSH.KEY を使います";
+    PASS_INFO: "Leave it empty to use /PICOTERM/SSH.KEY on the card", "留空则使用 SD 卡上的 /PICOTERM/SSH.KEY", "留空則使用 SD 卡上的 /PICOTERM/SSH.KEY", "空ならカードの /PICOTERM/SSH.KEY を使います";
     NAME_INFO: "What to call it in the list", "在列表中显示的名称", "在清單中顯示的名稱", "一覧に表示する名前";
     KIND_INFO: "Which program has the sessions", "由哪个程序管理会话", "由哪個程式管理工作階段", "セッションを管理するプログラム";
     LEAVE_WITHOUT_SAVING: "Leave without saving?", "不保存就离开吗？", "不儲存就離開嗎？", "保存せずに戻りますか？";
@@ -162,7 +162,7 @@ texts! {
 
     // List of panes.
     AGENTS: "Agents", "Agent", "Agent", "エージェント";
-    AGENTS_WAITING: "Waiting for you", "等你处理", "等你處理", "対応待ち";
+    AGENTS_WAITING: "Waiting for you", "等您处理", "等您處理", "対応待ち";
     AGENTS_WORKING: "Working", "工作中", "工作中", "作業中";
     AGENTS_IDLE: "Idle", "空闲", "閒置", "アイドル";
     AGENTS_SILENT: "Unknown", "状态未知", "狀態不明", "状態不明";
@@ -178,7 +178,7 @@ texts! {
     SELECT_TO_CLOSE: "Select a pane or a session to close", "请选择要关闭的窗格或会话", "請選擇要關閉的窗格或工作階段", "閉じるペインかセッションを選んでください";
     SELECT_TO_TAG: "Select a pane to give it this key", "请选择要打标签的窗格", "請選擇要加上標籤的窗格", "このキーを割り当てるペインを選んでください";
     STILL_CONNECTING: "Still connecting…", "仍在连接…", "仍在連線…", "まだ接続中です…";
-    LOST_WITHOUT_CARD: "Without a TF card, this is lost when turned off", "没有 TF 卡，关机后此设置会丢失", "沒有 TF 卡，關機後此設定會遺失", "TF カードがないため、電源を切ると失われます";
+    LOST_WITHOUT_CARD: "Without an SD card, this is lost when turned off", "没有 SD 卡，关机后此设置会丢失", "沒有 SD 卡，關機後此設定會遺失", "SD カードがないため、電源を切ると失われます";
 
     // Panes.
     NOTICE_PERMISSION: "Permission", "需要授权", "需要授權", "許可待ち";
@@ -190,7 +190,7 @@ texts! {
     BAR_GO: "F5 Go", "F5 前往", "F5 前往", "F5 移動";
     HISTORY: "History", "历史", "歷史", "履歴";
     HISTORY_KEYS: "↑↓ PgUp PgDn  Esc Live", "↑↓ PgUp PgDn  Esc 实时", "↑↓ PgUp PgDn  Esc 即時", "↑↓ PgUp PgDn  Esc 最新";
-    HISTORY_LOADING: "Loading...", "正在加载...", "正在載入...", "読み込み中...";
+    HISTORY_LOADING: "Loading…", "正在加载…", "正在載入…", "読み込み中…";
     LOST_CONNECTION: "Lost the connection", "连接已断开", "連線已中斷", "接続が切れました";
     CLOSED: "Closed", "已关闭", "已關閉", "閉じられました";
     NO_ANSWER: "No answer", "没有响应", "沒有回應", "応答がありません";
@@ -241,10 +241,10 @@ texts! {
     TS_LOG_IN_FIRST: "log in first (S, Tailscale)", "请先登录（S，Tailscale）", "請先登入（S，Tailscale）", "先にログインしてください（S、Tailscale）";
     TS_NOT_APPROVED: "not approved yet", "尚未获得批准", "尚未獲得核准", "まだ承認されていません";
     TS_NO_CONTROL: "cannot reach its server", "无法连接到它的服务器", "無法連線到它的伺服器", "Tailscale のサーバーに接続できません";
-    TS_WAITING_FOR_WIFI: "Waiting for Wi-Fi...", "正在等待 Wi-Fi...", "正在等待 Wi-Fi...", "Wi-Fi を待っています...";
-    TS_SETTING_CLOCK: "Setting the clock...", "正在校准时钟...", "正在校正時鐘...", "時計を合わせています...";
-    TS_CONNECTING: "Connecting...", "正在连接...", "正在連線...", "接続中...";
-    TS_READING_DEVICES: "Reading the devices...", "正在读取设备列表...", "正在讀取裝置清單...", "デバイスを読み込んでいます...";
+    TS_WAITING_FOR_WIFI: "Waiting for Wi-Fi…", "正在等待 Wi-Fi…", "正在等待 Wi-Fi…", "Wi-Fi を待っています…";
+    TS_SETTING_CLOCK: "Setting the clock…", "正在校准时钟…", "正在校正時鐘…", "時計を合わせています…";
+    TS_CONNECTING: "Connecting…", "正在连接…", "正在連線…", "接続中…";
+    TS_READING_DEVICES: "Reading the devices…", "正在读取设备列表…", "正在讀取裝置清單…", "デバイスを読み込んでいます…";
     TS_LOGIN_DAMAGED: "the saved login is damaged, log in as a new device", "保存的登录信息已损坏，请作为新设备登录", "儲存的登入資訊已損壞，請以新裝置登入", "ログイン情報が破損。新デバイスとしてログインを";
     TS_STOPPED: "stopped", "已停止", "已停止", "停止しました";
     TS_NO_CARD: "No SD card: power off forgets this login", "没有 SD 卡：关机后需要重新登录", "沒有 SD 卡：關機後需要重新登入", "SD カードなし：電源を切るとログインが消えます";
@@ -260,9 +260,9 @@ texts! {
     SERVER_NO_ADDRESS: "This server has no address", "此服务器没有地址", "此伺服器沒有位址", "このサーバーにはアドレスがありません";
     TCP_TIMEOUT: "No answer. Is it on, and is this its address?", "没有响应。它开机了吗？地址对吗？", "沒有回應。它開機了嗎？位址對嗎？", "応答なし。電源とアドレスを確認してください";
     TCP_REFUSED: "It does not take SSH connections", "它不接受 SSH 连接", "它不接受 SSH 連線", "SSH 接続を受け付けていません";
-    KEY_UNREADABLE: "SSH.KEY on the TF card is not an OpenSSH key", "TF 卡上的 SSH.KEY 不是 OpenSSH 密钥", "TF 卡上的 SSH.KEY 不是 OpenSSH 金鑰", "TF カードの SSH.KEY は OpenSSH の鍵ではありません";
-    NO_CREDENTIALS: "Needs a password, or SSH.KEY on the TF card", "需要密码，或 TF 卡上的 SSH.KEY", "需要密碼，或 TF 卡上的 SSH.KEY", "パスワードか TF カードの SSH.KEY が必要です";
-    NO_CREDENTIALS_NO_CARD: "Needs a password: there is no TF card with a key", "需要密码：没有存有密钥的 TF 卡", "需要密碼：沒有存有金鑰的 TF 卡", "パスワードが必要です（鍵の入った TF カードなし）";
+    KEY_UNREADABLE: "SSH.KEY on the SD card is not an OpenSSH key", "SD 卡上的 SSH.KEY 不是 OpenSSH 密钥", "SD 卡上的 SSH.KEY 不是 OpenSSH 金鑰", "SD カードの SSH.KEY は OpenSSH の鍵ではありません";
+    NO_CREDENTIALS: "Needs a password, or SSH.KEY on the SD card", "需要密码，或 SD 卡上的 SSH.KEY", "需要密碼，或 SD 卡上的 SSH.KEY", "パスワードか SD カードの SSH.KEY が必要です";
+    NO_CREDENTIALS_NO_CARD: "Needs a password: there is no SD card with a key", "需要密码：没有存有密钥的 SD 卡", "需要密碼：沒有存有金鑰的 SD 卡", "パスワードが必要です（鍵の入った SD カードなし）";
     AUTH_REJECTED: "SSH did not take the user, password or key", "SSH 不接受此用户名、密码或密钥", "SSH 不接受此使用者名稱、密碼或金鑰", "SSH のユーザー名、パスワード、鍵のどれかが違います";
     CHANNEL_TIMEOUT: "SSH works, but nothing starts there", "SSH 正常，但那边没有程序启动", "SSH 正常，但那邊沒有程式啟動", "SSH は接続できましたが、何も起動しません";
     CHANNEL_FAILED: "SSH works, but rex cannot be started there", "SSH 正常，但无法在那边启动 rex", "SSH 正常，但無法在那邊啟動 rex", "SSH は接続できましたが、rex を起動できません";
@@ -371,6 +371,7 @@ formats! {
 
     ssh_too_long(stage: &str): "SSH took too long ({stage})", "SSH 超时（{stage}）", "SSH 逾時（{stage}）", "SSH がタイムアウトしました（{stage}）";
     machine_login(machine: &str): "Run on the server: hc machine login {machine}", "请在服务器上运行：hc machine login {machine}", "請在伺服器上執行：hc machine login {machine}", "サーバーで実行：hc machine login {machine}";
+    ts_failed(error: &str): "Cannot connect: {error}", "无法连接：{error}", "無法連線：{error}", "接続できません：{error}";
     ts_cannot_refresh(error: &str): "Cannot refresh: {error}", "无法刷新：{error}", "無法重新整理：{error}", "更新できません：{error}";
     ts_trying_again(error: &str): "Trying again: {error}", "正在重试：{error}", "正在重試：{error}", "再試行中：{error}";
 }

@@ -6,7 +6,7 @@ Downloads Rime `rime-ice` (雾凇拼音) dictionaries and compiles them into com
   1. Built-in RP2350 Flash dictionary (`crates/pico-term-core/assets/ime_builtin.bin`):
      - All common single chars from `8105.dict.yaml` that the 8 px font has
      - Top ~30,000 high-frequency words from `base.dict.yaml` (~750 KB total)
-  2. Full TF-card dictionary (`poc/rime-ice/rime.bin` -> copy to `/PICOTERM/RIME.BIN`):
+  2. Full SD-card dictionary (`poc/rime-ice/rime.bin` -> copy to `/PICOTERM/RIME.BIN`):
      - Complete `8105.dict.yaml` + `base.dict.yaml` + `ext.dict.yaml` (+ optional `--extra`)
 
 PRDB v1 binary layout (little-endian):
@@ -276,7 +276,7 @@ def compile_builtin(paths: dict[str, str], font_cps: set[int], out_path: str):
 
 
 def compile_full(paths: dict[str, str], extra_yamls: list[str], out_path: str):
-    """Full TF-card dictionary: all of 8105 + base + ext (+ any user custom .dict.yaml)."""
+    """Full SD-card dictionary: all of 8105 + base + ext (+ any user custom .dict.yaml)."""
     full_map: dict[str, list[tuple[str, int]]] = defaultdict(list)
     abbr_map: dict[str, list[tuple[str, int]]] = defaultdict(list)
 
@@ -295,7 +295,7 @@ def compile_full(paths: dict[str, str], extra_yamls: list[str], out_path: str):
                 abbr_map[abbr].append((word, wt))
             total += 1
 
-    print(f"[rime] full TF-card entries parsed: {total}")
+    print(f"[rime] full SD-card entries parsed: {total}")
     build_prdb(full_map, abbr_map, out_path)
 
 

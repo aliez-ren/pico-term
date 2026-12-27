@@ -308,7 +308,7 @@ async fn session(
     let mut node: Box<Node> = runtime::restore(&config, &network, &identity)
         .map_err(|error| match error {
             DAMAGED => text::TS_LOGIN_DAMAGED.into(),
-            error => error.to_string(),
+            error => text::ts_failed(error),
         })?;
     let runtime = try_boxed(|| Runtime::new(config, &mut node, &network, &identity));
     let runtime = runtime.ok_or(text::TS_NO_MEMORY.get())?;
@@ -316,11 +316,12 @@ async fn session(
         .as_ref()
         .get_ref()
         .as_ref()
-        .map_err(alloc::string::ToString::to_string)?;
+        .map_err(|error| text::ts_failed(error))?;
     let mut buffers = try_boxed(LinkBuffers::new).ok_or(text::TS_NO_MEMORY.get())?;
     let run = try_boxed(|| runtime.run(this.tcp, &mut buffers)).ok_or(text::TS_NO_MEMORY.get())?;
     match select(run, follow(this, stack, runtime, card.is_some())).await {
-        Either::First(result) => Err(result.err().unwrap_or(text::TS_STOPPED.get()).to_string()),
+        Either::First(Err(error)) => Err(text::ts_failed(error)),
+        Either::First(Ok(())) => Err(text::TS_STOPPED.into()),
         Either::Second(result) => result,
     }
 }
@@ -345,7 +346,9 @@ async fn follow(
             let refusal = runtime.refusal.borrow();
             let error = if refusal.is_empty() { error } else { refusal.as_str() };
             if own.is_none() || !refusal.is_empty() {
-                return Err(error.to_string());
+                // What the library says is in English.
+                let is_ours = error == text::TS_NO_MEMORY.get();
+                return Err(if is_ours { error.to_string() } else { text::ts_failed(error) });
             }
             this.note(&text::ts_cannot_refresh(error));
         } else {

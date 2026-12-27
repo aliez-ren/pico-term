@@ -3,7 +3,7 @@
 //!
 //! Supports:
 //! - Tier A (zero-hardware built-in Flash dict: `BUILTIN_DICT_BYTES`, ~967 KiB)
-//! - Tier B (32 GB TF-card full `rime.bin` + 4 MB PIO PSRAM 4 KiB page cache)
+//! - Tier B (32 GB SD-card full `rime.bin` + 4 MB PIO PSRAM 4 KiB page cache)
 //! - Full pinyin exact match, prefix completion, initial abbreviation (简拼),
 //!   and greedy multi-syllable sentence composition with partial-commit support
 //! - Persistent user frequency / self-learned phrase DB (`PRUD` v1)
@@ -67,7 +67,7 @@ impl DictSource for SliceDictSource {
 }
 
 /// Two-way set-associative 4 KiB page cache over a `PsramStore` (upper 4 MB of PicoCalc's
-/// 8 MB PIO PSRAM) accelerating random lookups into a large TF-card `RIME.BIN`.
+/// 8 MB PIO PSRAM) accelerating random lookups into a large SD-card `RIME.BIN`.
 pub struct PsramCachedDict<B, P> {
     backing: B,
     psram: P,
@@ -550,7 +550,7 @@ impl UserDb {
         hits
     }
 
-    /// Serializes `UserDb` into compact `PRUD` v1 binary bytes for TF card / host disk.
+    /// Serializes `UserDb` into compact `PRUD` v1 binary bytes for SD card / host disk.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(12 + self.entries.len() * 24);
@@ -1361,7 +1361,7 @@ pub mod tests {
         assert!(reloaded.lookup("woshizhongguoren").iter().any(|e| e.word == "我是中国人"));
     }
 
-    /// Counts reads from the backing store (the TF card).
+    /// Counts reads from the backing store (the SD card).
     struct CountingSource(SliceDictSource, usize);
     impl DictSource for CountingSource {
         fn len(&self) -> usize {

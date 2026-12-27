@@ -3,7 +3,7 @@
 //! Zero compile-time credentials: Wi-Fi SSID/password and Rex SSH/WS servers are
 //! configured interactively on the PicoCalc (press `S` in the list of panes, or
 //! automatically on first boot) and persisted to `/PICOTERM/CONFIG.JSN` on the SPI0
-//! TF card (with optional OpenSSH Ed25519 key at `/PICOTERM/SSH.KEY`).
+//! SD card (with optional OpenSSH Ed25519 key at `/PICOTERM/SSH.KEY`).
 //!
 //! Keeps up to 5 Rex servers simultaneously connected via independent Embassy SSH/WS
 //! worker tasks so their trees expand together and `F2..F10` switches panes across
@@ -118,7 +118,7 @@ impl PsramStore for SharedPsram {
     }
 }
 
-/// Tier B (TF-card `RIME.BIN` + upper 4 MB PSRAM page cache) with Tier A Flash fallback.
+/// Tier B (SD-card `RIME.BIN` + upper 4 MB PSRAM page cache) with Tier A Flash fallback.
 enum FirmwareDictSource {
     SdCached(PsramCachedDict<SdRimeSource, SharedPsram>),
     Builtin(SliceDictSource),
@@ -242,7 +242,7 @@ impl HwCtx {
         let psram_mb = self.psram.capacity() / (1024 * 1024);
         alloc::vec![
             (text::VERSION, String::from(update::VERSION)),
-            (text::TF_CARD, if self.sd.is_some() { text::TF_CARD_YES } else { text::TF_CARD_NONE }.into()),
+            (text::SD_CARD, if self.sd.is_some() { text::SD_CARD_YES } else { text::SD_CARD_NONE }.into()),
             (text::PSRAM, format!("{psram_mb} MB")),
         ]
     }
@@ -1112,7 +1112,7 @@ fn init_tailscale() -> &'static Tailscale {
     TAILSCALE.init_with(Tailscale::new)
 }
 
-/// Initializes the IME dictionary (TF-card + PSRAM cache or built-in ROM) and constructs
+/// Initializes the IME dictionary (SD-card + PSRAM cache or built-in ROM) and constructs
 /// `PicoTermApp` in-place inside a static slot so its ~7.2 KiB struct never sits on `main`'s
 /// async stack frame during terminal snapshot decoding.
 #[inline(never)]
@@ -1135,7 +1135,7 @@ fn init_ime_and_app(
     );
 
     // Upper PSRAM (4 MB..8 MB): 4 KiB page cache (1024 slots, 2 KiB of SRAM for their tags).
-    // With half the slots, familiar words need about twice as many TF card reads.
+    // With half the slots, familiar words need about twice as many SD card reads.
     let ime = if let Some(sd_src) =
         sd_storage.and_then(|sd| SdRimeSource::new(Rc::clone(sd)))
     {
@@ -1190,7 +1190,7 @@ async fn main(spawner: Spawner) {
     let psram_raw = PioPsram::init(pio1, p.PIN_21, p.PIN_2, p.PIN_3, p.PIN_20);
     let psram = SharedPsram(Rc::new(RefCell::new(psram_raw)));
 
-    // 3b. Mount optional SPI0 TF card (GP16-GP19, GP22) + load runtime config & IME
+    // 3b. Mount optional SPI0 SD card (GP16-GP19, GP22) + load runtime config & IME
     let sd_storage = SdCardStorage::try_mount(
         p.SPI0, p.PIN_16, p.PIN_17, p.PIN_18, p.PIN_19, p.PIN_22,
     )

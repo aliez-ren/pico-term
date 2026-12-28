@@ -129,6 +129,8 @@ ghash = { opt-level = 3 }
 polyval = { opt-level = 3 }
 salsa20 = { opt-level = 3 }
 crypto_box = { opt-level = 3 }
+# The generic code of chacha20 and poly1305 is compiled here, for each packet of the tunnel.
+wirefeather = { opt-level = 3 }
 # Drawing the screen.
-pico-term-core = { opt-level = 2 }
-pico-term-vt = { opt-level = 2 }
+pico-term-core = { opt-level = 3 }
+pico-term-vt = { opt-level = 3 }

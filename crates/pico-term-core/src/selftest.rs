@@ -39,7 +39,11 @@ pub const BOARD_TESTS: &[&[BoardTest]] = &[
     crate::psram::tests::BOARD_TESTS,
     crate::ime::tests::BOARD_TESTS,
     crate::snapshot_stream::tests::BOARD_TESTS,
-    crate::app::tests::BOARD_TESTS,
+    crate::app::tests::history::BOARD_TESTS,
+    crate::app::tests::terminal::BOARD_TESTS,
+    crate::app::tests::pages::BOARD_TESTS,
+    crate::app::tests::lists::BOARD_TESTS,
+    crate::app::tests::herdr::BOARD_TESTS,
     crate::update::tests::BOARD_TESTS,
 ];
 

@@ -1,0 +1,500 @@
+//! The list of panes and that of agents.
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use pico_term_vt::{Test, test_list};
+
+use crate::agents::pane_tone;
+use crate::app::{AppMode, HalServerInfo, NOTICE_US};
+use crate::config::RexServerProfile;
+use crate::font::FontSize;
+use crate::ime::InputMethod;
+use crate::key::Key;
+use crate::protocol::{
+    PaneEntry, PickerRowKind, ProgramStatus, RexNotification, ServerConnState, StatusChange,
+};
+use crate::selftest::Board;
+use crate::text;
+use crate::ui::{Row, Tone};
+
+use super::fakes::{REX, blob, herdr_line, test_hal};
+use super::herdr::history_top;
+use super::{
+    TestApp, block_on, herdr_pane, open_block, open_from_list, press, row_text, settle, test_app,
+};
+
+pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
+    panes_are_opened_closed_and_found,
+    function_keys_tag_and_switch_panes,
+    sessions_are_closed_after_a_question,
+    panes_show_what_programs_do,
+    agents_are_listed_by_what_they_do,
+    homepage_switches_the_font,
+];
+
+fn function_keys_tag_and_switch_panes(board: &Board) {
+    let mut app = test_app();
+    let mut hal = test_hal(blob(board, [""]));
+    hal.saved.servers.push(RexServerProfile::default());
+    hal.rex.tabs = alloc::vec![String::from("one"), String::from("two"), String::from("three")];
+    hal.servers = alloc::vec![HalServerInfo {
+        server_id: String::from(REX),
+        label: String::from("Mac"),
+        config_idx: Some(0),
+        state: ServerConnState::Connected,
+    }];
+    app.init(&mut hal);
+    settle(&mut app, &mut hal);
+    let toast = |app: &TestApp| app.toast.as_ref().unwrap().0.clone();
+    let badge = |app: &TestApp| app.tree.selected_row().unwrap().badge.clone();
+
+    // In the list, they only tag, and only panes.
+    press(&mut app, &mut hal, [Key::Home, Key::F(6)]);
+    assert_eq!((toast(&app), hal.saved.tags.len()), (text::SELECT_TO_TAG.into(), 0));
+    for (block, key) in [("three", 6), ("one", 10)] {
+        let pane = app.tree.find_pane(REX, block).unwrap().clone();
+        app.tree.select_pane(&pane);
+        press(&mut app, &mut hal, [Key::F(key)]);
+        assert_eq!(
+            (toast(&app), badge(&app)),
+            (format!("F{key} is now {block}"), format!("F{key}"))
+        );
+    }
+    press(&mut app, &mut hal, [3, 4, 5].map(Key::F));
+    assert_eq!((open_block(&app), badge(&app).as_str()), (None, "F10"));
+
+    // In a pane, they switch to what has the tag.
+    open_from_list(&mut app, &mut hal, "two");
+    for (key, block) in [(6, "three"), (10, "one"), (7, "one")] {
+        press(&mut app, &mut hal, [Key::F(key)]);
+        assert_eq!(open_block(&app), Some(block));
+    }
+    assert_eq!(toast(&app), "There is no pane for F7");
+
+    // The ones before and after, all around.
+    for (key, block) in [(3, "three"), (3, "two"), (4, "three"), (4, "one")] {
+        press(&mut app, &mut hal, [Key::F(key)]);
+        assert_eq!(open_block(&app), Some(block));
+    }
+    // `F5` goes to the one before, and the program does not get it.
+    press(&mut app, &mut hal, [Key::F(5)]);
+    assert_eq!(open_block(&app), Some("three"));
+    assert_eq!(hal.typed, "");
+
+    // Tags are still there after a start. The same key again takes one away.
+    press(&mut app, &mut hal, [Key::F(1)]);
+    app = test_app();
+    app.init(&mut hal);
+    settle(&mut app, &mut hal);
+    assert_eq!(app.tree.pane_for_hotkey(6).unwrap().block_id, "three");
+    let pane = app.tree.find_pane(REX, "one").unwrap().clone();
+    app.tree.select_pane(&pane);
+    press(&mut app, &mut hal, [Key::F(10)]);
+    assert_eq!((toast(&app).as_str(), badge(&app).as_str()), ("F10 is free again", ""));
+    assert_eq!(hal.saved.tags.len(), 1);
+
+    // Alone, there is none before or after.
+    hal.rex.tabs = alloc::vec![String::from("one")];
+    press(&mut app, &mut hal, [Key::Char('r')]);
+    settle(&mut app, &mut hal);
+    open_from_list(&mut app, &mut hal, "one");
+    press(&mut app, &mut hal, [Key::F(4)]);
+    assert_eq!((open_block(&app), toast(&app)), (Some("one"), text::NO_OTHER_PANE.into()));
+}
+
+#[expect(clippy::too_many_lines, reason = "one story, from the first pane to the last")]
+fn panes_are_opened_closed_and_found(board: &Board) {
+    let mut app = test_app();
+    let mut hal = test_hal(blob(board, [""]));
+    hal.saved.servers.push(RexServerProfile::default());
+    hal.rex.tabs = alloc::vec![String::from("one"), String::from("two"), String::from("three")];
+    hal.servers = alloc::vec![HalServerInfo {
+        server_id: String::from(REX),
+        label: String::from("Mac"),
+        config_idx: Some(0),
+        state: ServerConnState::Connecting,
+    }];
+    app.init(&mut hal);
+    settle(&mut app, &mut hal);
+    assert_eq!(app.tree.rows.len(), 1);
+    hal.servers[0].state = ServerConnState::Connected;
+    settle(&mut app, &mut hal);
+    assert_eq!(app.tree.ordered_panes.len(), 3);
+
+    // `F1` goes back and forth between the list and the last pane.
+    open_from_list(&mut app, &mut hal, "two");
+    press(&mut app, &mut hal, [Key::F(1)]);
+    assert_eq!(app.tree.selected_row().unwrap().label, "two");
+    press(&mut app, &mut hal, [Key::F(1)]);
+    assert_eq!(open_block(&app), Some("two"));
+    // `F5` does between two panes, unless there is something new.
+    press(&mut app, &mut hal, [Key::F(4)]);
+    for block in ["two", "three", "two"] {
+        press(&mut app, &mut hal, [Key::F(5)]);
+        assert_eq!(open_block(&app), Some(block));
+    }
+    let news = |block: &str| RexNotification {
+        server_id: String::from(REX),
+        session_id: String::from("s"),
+        block_id: String::from(block),
+        summary: String::from("Done"),
+    };
+    hal.news = alloc::vec![news("one"), news("two"), news("one")];
+    press(&mut app, &mut hal, []);
+    assert_eq!((app.notice.as_ref().unwrap().0.block_id.as_str(), hal.chimes), ("one", 1));
+    press(&mut app, &mut hal, [Key::F(5)]);
+    assert_eq!((open_block(&app), &app.notice), (Some("one"), &None));
+    // It is only said for a while.
+    hal.news = alloc::vec![news("two")];
+    press(&mut app, &mut hal, []);
+    assert!(app.notice.is_some());
+    hal.display.clock_us += NOTICE_US;
+    press(&mut app, &mut hal, []);
+    assert_eq!(app.notice, None);
+
+    // Finding shows only what matches, and the keys are letters.
+    press(&mut app, &mut hal, [Key::F(1)]);
+    press(&mut app, &mut hal, "/ThR".chars().map(Key::Char));
+    assert_eq!(app.tree.rows.len(), 1);
+    press(&mut app, &mut hal, [Key::Enter]);
+    assert_eq!((open_block(&app), &app.tree.filter), (Some("three"), &None));
+
+    // The input methods work there, too, and draw only the last line.
+    app.ime.set_methods(alloc::vec![InputMethod::Japanese]);
+    press(&mut app, &mut hal, [Key::F(1), Key::Char('/'), Key::Ctrl(' ')]);
+    // The list is read again after a pane was open.
+    settle(&mut app, &mut hal);
+    for key in "neko ".chars().map(Key::Char) {
+        let before = hal.display.strips;
+        press(&mut app, &mut hal, [key]);
+        assert_eq!(hal.display.strips - before, 1);
+    }
+    assert_eq!((app.tree.filter.as_deref(), app.tree.rows.len()), (Some(""), 3));
+    press(&mut app, &mut hal, [Key::Enter]);
+    assert_eq!((app.tree.filter.as_deref(), app.tree.rows.len()), (Some("猫"), 0));
+    // `Esc` drops what is being written first, then what to find.
+    press(&mut app, &mut hal, [Key::Char('a'), Key::Esc]);
+    assert_eq!((app.tree.filter.as_deref(), app.ime.is_composing()), (Some("猫"), false));
+    press(&mut app, &mut hal, [Key::Esc]);
+    assert_eq!(app.tree.filter, None);
+    // Elsewhere in the list, keys are commands.
+    press(&mut app, &mut hal, "/one".chars().map(Key::Char));
+    assert!(app.ime.is_composing());
+    press(&mut app, &mut hal, [Key::Esc, Key::Esc, Key::Char('/'), Key::Ctrl(' ')]);
+    assert_eq!(app.ime.method(), None);
+    press(&mut app, &mut hal, [Key::Esc]);
+    open_from_list(&mut app, &mut hal, "three");
+
+    // Closing needs an answer.
+    press(&mut app, &mut hal, [Key::F(1), Key::Char('x'), Key::Esc]);
+    assert_eq!(hal.rex.tabs.len(), 3);
+    press(&mut app, &mut hal, [Key::Char('x'), Key::Enter]);
+    assert_eq!(hal.rex.tabs, ["one", "two"]);
+    assert_eq!(app.tree.selected_row().unwrap().label, "two");
+
+    // A new pane comes into the tab of the selected one.
+    press(&mut app, &mut hal, [Key::Char('n')]);
+    assert_eq!(open_block(&app), Some("split"));
+    press(&mut app, &mut hal, [Key::F(1)]);
+    for _ in 0..2 {
+        assert_eq!(app.tree.find_pane(REX, "split").unwrap().window_id, "w-two");
+        assert_eq!(app.tree.selected_row().unwrap().label, "split");
+        settle(&mut app, &mut hal);
+    }
+    press(&mut app, &mut hal, [Key::Char('x'), Key::Enter]);
+    assert_eq!((hal.rex.splits.len(), hal.rex.tabs.len()), (0, 2));
+
+    // A new tab comes into the session of the selected one.
+    press(&mut app, &mut hal, [Key::Left]);
+    assert_eq!(app.tree.selected_row().unwrap().kind, PickerRowKind::Session);
+    press(&mut app, &mut hal, [Key::Char('n')]);
+    assert_eq!(open_block(&app), Some("new"));
+    press(&mut app, &mut hal, [Key::F(1)]);
+    settle(&mut app, &mut hal);
+    assert_eq!(app.tree.ordered_panes.len(), 3);
+
+    // A pane comes back by itself after the network does.
+    open_from_list(&mut app, &mut hal, "one");
+    hal.network_lost = true;
+    assert!(!block_on(app.step(&mut hal)));
+    block_on(app.shutdown(&mut hal));
+    hal.network_lost = false;
+    app.init(&mut hal);
+    settle(&mut app, &mut hal);
+    assert_eq!(open_block(&app), Some("one"));
+
+    hal.servers[0].state = ServerConnState::Error(String::from("refused"));
+    press(&mut app, &mut hal, [Key::F(1)]);
+    assert_eq!(app.toast.as_ref().unwrap().0, "Mac: refused");
+    assert_eq!(app.tree.rows.len(), 1);
+
+    // Nothing new can be made on it, and `C` does nothing.
+    press(&mut app, &mut hal, [Key::Home, Key::Char('c')]);
+    assert!(matches!(app.mode, AppMode::Picker));
+    press(&mut app, &mut hal, [Key::Char('n')]);
+    assert!(matches!(app.mode, AppMode::Picker));
+    assert_eq!(app.toast.as_ref().unwrap().0, "Not connected");
+    assert_eq!(app.tree.selected, 0);
+}
+
+fn sessions_are_closed_after_a_question(board: &Board) {
+    let mut app = test_app();
+    let mut hal = test_hal(blob(board, [""]));
+    hal.saved.servers.push(RexServerProfile::default());
+    hal.rex.tabs = alloc::vec![String::from("one"), String::from("two")];
+    hal.rex.others = alloc::vec!["empty", "last"];
+    hal.servers = alloc::vec![HalServerInfo {
+        server_id: String::from(REX),
+        label: String::from("Mac"),
+        config_idx: Some(0),
+        state: ServerConnState::Connected,
+    }];
+    app.init(&mut hal);
+    settle(&mut app, &mut hal);
+    let selected = |app: &TestApp| app.tree.selected_row().unwrap().label.clone();
+
+    // A server is nothing to close.
+    press(&mut app, &mut hal, [Key::Home, Key::Char('x')]);
+    assert!(app.closing.is_none());
+
+    press(&mut app, &mut hal, [Key::Down, Key::Char('x'), Key::Esc]);
+    assert_eq!(hal.rex.closed, [""; 0]);
+    press(&mut app, &mut hal, [Key::Char('x'), Key::Enter]);
+    assert_eq!(hal.rex.closed, ["s"]);
+    assert_eq!(app.tree.ordered_panes.len(), 0);
+    // The next one takes its place, then the one above, then the server.
+    assert_eq!(selected(&app), "empty");
+    press(&mut app, &mut hal, [Key::End, Key::Char('x'), Key::Enter]);
+    assert_eq!(hal.rex.closed, ["s", "last"]);
+    assert_eq!(selected(&app), "empty");
+    // `N` makes the first one in what is empty. This server refuses.
+    press(&mut app, &mut hal, [Key::Char('n')]);
+    assert_eq!(app.toast.as_ref().unwrap().0, "Could not start a new tab");
+    press(&mut app, &mut hal, [Key::Char('x'), Key::Enter]);
+    assert_eq!(selected(&app), "Mac");
+    press(&mut app, &mut hal, [Key::Char('n')]);
+    assert_eq!(app.toast.as_ref().unwrap().0, "Could not start a new session");
+    settle(&mut app, &mut hal);
+    assert_eq!((app.tree.rows.len(), app.tree.rows[0].badge.as_str()), (1, "No sessions"));
+}
+
+/// Whether there is an agent, and the color of the title.
+type Look = (bool, Tone);
+
+pub(super) const SHELL: Look = (false, Tone::Group);
+
+pub(super) fn look(pane: &PaneEntry) -> Look {
+    (pane.agent.is_some(), pane_tone(pane))
+}
+
+pub(super) fn looks(app: &TestApp) -> Vec<Look> {
+    app.tree.ordered_panes.iter().map(look).collect()
+}
+
+fn panes_show_what_programs_do(board: &Board) {
+    const WORKING: Look = (true, Tone::Good);
+    const WAITING: Look = (true, Tone::Warn);
+    const RESTING: Look = (true, Tone::Text);
+    let mut hal = test_hal(blob(board, [""]));
+    hal.saved.servers.push(RexServerProfile::default());
+    hal.rex.tabs = ["one", "two", "three"].map(String::from).into();
+    hal.rex.agents = alloc::vec![("one", "blocked"), ("two", "working")];
+    hal.servers = alloc::vec![HalServerInfo {
+        server_id: String::from(REX),
+        label: String::from("Mac"),
+        config_idx: Some(0),
+        state: ServerConnState::Connected,
+    }];
+    let mut app = test_app();
+    app.init(&mut hal);
+    settle(&mut app, &mut hal);
+    assert_eq!(looks(&app), [WAITING, WORKING, SHELL]);
+    assert_eq!(hal.rex.asked, 3);
+
+    // Events keep it up to date, also in the rows and when the list is read again.
+    let change = |block: &str, status| StatusChange {
+        server_id: String::from(REX),
+        block_id: String::from(block),
+        status,
+    };
+    hal.statuses = alloc::vec![
+        change("one", ProgramStatus::Error),
+        change("two", ProgramStatus::Done),
+        // Not an agent.
+        change("three", ProgramStatus::Working),
+        // Not a pane.
+        change("gone", ProgramStatus::Working),
+    ];
+    press(&mut app, &mut hal, []);
+    let want = [(true, Tone::Bad), (true, Tone::Session), (false, Tone::Good)];
+    assert_eq!(looks(&app), want);
+    let in_rows = app.tree.rows.iter().filter_map(|row| match &row.kind {
+        PickerRowKind::Pane(pane) => Some(look(pane)),
+        _ => None,
+    });
+    assert!(in_rows.eq(want));
+    press(&mut app, &mut hal, [Key::Char('r')]);
+    settle(&mut app, &mut hal);
+    assert_eq!((looks(&app), hal.rex.asked), (want.to_vec(), 3));
+
+    // A new pane is asked, and all of them are after the server was away.
+    hal.rex.tabs.push(String::from("four"));
+    hal.rex.agents.push(("four", "working"));
+    press(&mut app, &mut hal, [Key::Char('r')]);
+    settle(&mut app, &mut hal);
+    assert_eq!((looks(&app)[3], hal.rex.asked), (WORKING, 4));
+    hal.servers[0].state = ServerConnState::Disconnected;
+    settle(&mut app, &mut hal);
+    hal.servers[0].state = ServerConnState::Connected;
+    settle(&mut app, &mut hal);
+    assert_eq!(looks(&app), [WAITING, WORKING, SHELL, WORKING]);
+    assert_eq!(hal.rex.asked, 8);
+
+    // `F5` goes round those that wait, and only then to the pane before.
+    hal.statuses =
+        alloc::vec![change("two", ProgramStatus::Idle), change("four", ProgramStatus::Blocked)];
+    press(&mut app, &mut hal, []);
+    assert_eq!(looks(&app), [WAITING, RESTING, SHELL, WAITING]);
+    open_from_list(&mut app, &mut hal, "two");
+    for block in ["four", "one", "four"] {
+        press(&mut app, &mut hal, [Key::F(5)]);
+        assert_eq!(open_block(&app), Some(block));
+    }
+    hal.statuses = alloc::vec![change("one", ProgramStatus::Silent)];
+    press(&mut app, &mut hal, [Key::F(1)]);
+    assert_eq!(looks(&app)[0], (true, Tone::Group));
+    open_from_list(&mut app, &mut hal, "two");
+    for block in ["four", "two"] {
+        press(&mut app, &mut hal, [Key::F(5)]);
+        assert_eq!(open_block(&app), Some(block));
+    }
+}
+
+/// The color, label and badge.
+type AgentRow = (Tone, String, String);
+
+/// The rows without the second lines, and which one is selected.
+fn agent_rows(app: &TestApp) -> (Vec<AgentRow>, Option<usize>) {
+    let (rows, selected) = app.agents.rows(&app.tree);
+    let selected = selected.map(|at| rows[..at].iter().filter(|row| !row.continues).count());
+    let rows = rows.iter().filter(|row| !row.continues);
+    let row = |row: &Row<'_>| (row.tone, row.label.to_string(), row.badge.to_string());
+    (rows.map(row).collect(), selected)
+}
+
+fn agents_are_listed_by_what_they_do(board: &Board) {
+    let mut hal = test_hal(blob(board, [""]));
+    hal.saved.servers.push(RexServerProfile::default());
+    hal.rex.tabs = ["one", "two", "three", "four"].map(String::from).into();
+    hal.servers = alloc::vec![HalServerInfo {
+        server_id: String::from(REX),
+        label: String::from("Mac · 10.0.0.6"),
+        config_idx: Some(0),
+        state: ServerConnState::Connected,
+    }];
+    let mut app = test_app();
+    app.init(&mut hal);
+    settle(&mut app, &mut hal);
+    press(&mut app, &mut hal, [Key::F(2), Key::Down, Key::Enter, Key::Char('x'), Key::F(6)]);
+    assert_eq!(
+        agent_rows(&app),
+        (alloc::vec![(Tone::Dim, "No agent is running".into(), String::new())], None)
+    );
+    assert_eq!(app.toast.as_ref().unwrap().0, text::SELECT_TO_TAG.get());
+
+    let change = |block: &str, status| StatusChange {
+        server_id: String::from(REX),
+        block_id: String::from(block),
+        status,
+    };
+    hal.rex.agents = alloc::vec![("one", "working"), ("two", "blocked"), ("four", "working")];
+    hal.statuses = alloc::vec![
+        change("one", ProgramStatus::Working),
+        change("two", ProgramStatus::Blocked),
+        change("four", ProgramStatus::Working),
+    ];
+    press(&mut app, &mut hal, [Key::Char('r')]);
+    settle(&mut app, &mut hal);
+    let row = |tone, label: &str, badge: &str| (tone, label.into(), badge.into());
+    let want = alloc::vec![
+        row(Tone::Warn, "Waiting for you", "1"),
+        row(Tone::Warn, "two", ""),
+        row(Tone::Good, "Working", "2"),
+        row(Tone::Good, "one", ""),
+        row(Tone::Good, "four", ""),
+    ];
+    assert_eq!(agent_rows(&app), (want, Some(1)));
+    let (rows, _) = app.agents.rows(&app.tree);
+    assert_eq!((rows[2].continues, rows[2].label.trim()), (true, "Mac · work · two"));
+
+    // The selection goes along into another group.
+    press(&mut app, &mut hal, [Key::Down, Key::F(8)]);
+    hal.statuses =
+        alloc::vec![change("one", ProgramStatus::Idle), change("two", ProgramStatus::Silent)];
+    press(&mut app, &mut hal, []);
+    let want = alloc::vec![
+        row(Tone::Good, "Working", "1"),
+        row(Tone::Good, "four", ""),
+        row(Tone::Text, "Idle", "1"),
+        row(Tone::Text, "one", "F8"),
+        row(Tone::Group, "Unknown", "1"),
+        row(Tone::Group, "two", ""),
+    ];
+    assert_eq!(agent_rows(&app), (want, Some(3)));
+    assert_eq!(app.tree.pane_for_hotkey(8).unwrap().block_id, "one");
+
+    // The first one comes after the last. `F2` goes back and forth, as `F1` does.
+    press(&mut app, &mut hal, [Key::Down, Key::Down, Key::Enter]);
+    assert_eq!(open_block(&app), Some("four"));
+    press(&mut app, &mut hal, [Key::F(2)]);
+    assert_eq!((open_block(&app), agent_rows(&app).1, hal.typed.as_str()), (None, Some(1), ""));
+    press(&mut app, &mut hal, [Key::F(2)]);
+    assert_eq!(open_block(&app), Some("four"));
+    press(&mut app, &mut hal, [Key::F(1)]);
+    assert!(!app.shows_agents && app.tree.selected_row().unwrap().label == "four");
+
+    // What is closed is the agent, not what is selected in the tree.
+    press(&mut app, &mut hal, [Key::Home, Key::F(2), Key::End, Key::Char('x'), Key::Enter]);
+    assert_eq!(hal.rex.tabs, ["one", "three", "four"]);
+    assert_eq!(agent_rows(&app).1, Some(3));
+    press(&mut app, &mut hal, [Key::Esc]);
+    assert!(!app.shows_agents);
+}
+
+fn homepage_switches_the_font(board: &Board) {
+    let mut app = test_app();
+    let mut hal = test_hal(blob(board, [""]));
+    for (font, size, cell) in
+        [(FontSize::Px10, (64_u16, 31_u16), [5, 10]), (FontSize::Px8, (80, 39), [4, 8])]
+    {
+        app.mode = AppMode::Picker;
+        hal.keys.push_back(Key::Char('f'));
+        let before = hal.display.strips;
+        assert!(block_on(app.step(&mut hal)));
+        assert_eq!(app.renderer.font(), font);
+        assert_eq!(hal.saved.font, font);
+        assert_eq!(hal.display.strips - before, font.screen_rows());
+
+        block_on(app.open_pane(&mut hal, herdr_pane())).unwrap();
+        let attached = hal.herdr.attached.pop().unwrap();
+        assert_eq!((&attached["cols"], &attached["rows"]), (&size.0.into(), &size.1.into()));
+        assert_eq!(attached["display"]["cell"], serde_json::json!(cell));
+        hal.output.push_back(b"\x1b[999;999Hx\x1b[?9001l".to_vec());
+        assert!(block_on(app.step(&mut hal)));
+        assert_eq!(row_text(&app, size.1 - 1).len(), usize::from(size.0));
+
+        // History pages are as long as the screen.
+        for i in 0..100 {
+            hal.output.push_back(format!("\r\n{}", herdr_line(i)).into_bytes());
+            assert!(block_on(app.step(&mut hal)));
+        }
+        hal.keys.push_back(Key::PageUp);
+        let before = hal.display.strips;
+        assert!(block_on(app.step(&mut hal)));
+        assert_eq!(hal.display.strips - before, font.screen_rows());
+        let above_live = usize::from(size.1) + font.page_step();
+        assert_eq!(history_top(&app, &mut hal), format!("line {}", 100 - above_live));
+    }
+}

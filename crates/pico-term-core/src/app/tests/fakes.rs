@@ -1,0 +1,549 @@
+//! A device with servers that are made up.
+
+use alloc::collections::VecDeque;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::fmt::Write;
+
+use serde_json::Value;
+
+use crate::app::{DataPoll, HalServerInfo, PlatformHal};
+use crate::config::PicoConfig;
+use crate::key::Key;
+use crate::protocol::{RexNotification, SizeChange, StatusChange};
+use crate::psram::{PICOCALC_PSRAM_BYTES, PsramStore};
+use crate::renderer::DisplaySink;
+use crate::scrollback::{SCROLLBACK_MAX_LINES, SCROLLBACK_PSRAM_CAP};
+use crate::selftest::{Board, BoardPsram};
+
+use super::ROWS;
+
+fn to_usize(n: u64) -> usize {
+    n.try_into().unwrap()
+}
+
+/// Keeps a hash of each strip's pixels, at its `y`. Each strip takes 1 ms.
+pub(super) struct TestDisplay {
+    pub(super) clock_us: u64,
+    pub(super) strips: usize,
+    pub(super) pixels: Vec<u64>,
+}
+
+impl DisplaySink for TestDisplay {
+    fn push_strip(&mut self, y: u16, _height: u16, rgb565: &[u16]) {
+        self.pixels[y as usize] = rgb565
+            .iter()
+            .fold(0, |hash, &pixel| (hash ^ u64::from(pixel)).wrapping_mul(0x100_0000_01B3));
+        self.strips += 1;
+        self.clock_us += 1000;
+    }
+}
+
+/// Text too large for the heap, in PSRAM that the app uses only for the dictionary, which
+/// these tests have in flash.
+#[derive(Clone)]
+pub(super) struct Blob {
+    pub(super) psram: BoardPsram,
+    pub(super) len: usize,
+}
+
+impl Blob {
+    const BASE: usize = 5 * 1024 * 1024;
+
+    pub(super) fn read(&self, offset: usize, len: usize) -> Vec<u8> {
+        let mut out = alloc::vec![0; len.min(self.len - offset)];
+        assert!(self.psram.clone().read(Self::BASE + offset, &mut out));
+        out
+    }
+
+    fn is_char_boundary(&self, offset: usize) -> bool {
+        self.read(offset, 1).first().is_none_or(|byte| byte & 0xC0 != 0x80)
+    }
+
+    /// Start and length of the lines that scrollback must hold once loaded.
+    pub(super) fn newest_lines(&self) -> VecDeque<(usize, usize)> {
+        let window = self.len.saturating_sub(SCROLLBACK_PSRAM_CAP);
+        let mut lines = VecDeque::new();
+        let (mut start, mut last) = (0, 0);
+        // Lines at the end without text do not count.
+        let (mut newest_text, mut skipped) = (0, 0);
+        let mut end_line = |start: usize, end: usize, last: u8| {
+            if start < window {
+                return;
+            }
+            let len = end - start - usize::from(end > start && last == b'\r');
+            lines.push_back((start, len));
+            if len > 0 {
+                newest_text = skipped + lines.len();
+            }
+            // Enough for the empty lines that these tests have at the end.
+            if lines.len() > SCROLLBACK_MAX_LINES + 8 {
+                lines.pop_front();
+                skipped += 1;
+            }
+        };
+        for offset in (0..self.len).step_by(4096) {
+            for (i, byte) in self.read(offset, 4096).into_iter().enumerate() {
+                if byte == b'\n' {
+                    end_line(start, offset + i, last);
+                    start = offset + i + 1;
+                }
+                last = byte;
+            }
+        }
+        end_line(start, self.len, last);
+        lines.truncate(newest_text - skipped);
+        lines.split_off(lines.len().saturating_sub(SCROLLBACK_MAX_LINES))
+    }
+}
+
+impl Write for Blob {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        let at = Self::BASE + self.len;
+        self.len += text.len();
+        self.psram.write(at, text.as_bytes()).then_some(()).ok_or(core::fmt::Error)
+    }
+}
+
+pub(super) fn blob<T: core::fmt::Display>(
+    board: &Board,
+    parts: impl IntoIterator<Item = T>,
+) -> Blob {
+    let mut blob = Blob { psram: board.psram(PICOCALC_PSRAM_BYTES), len: 0 };
+    let mut buf = String::new();
+    for part in parts {
+        write!(buf, "{part}").unwrap();
+        if buf.len() >= 4096 {
+            blob.write_str(&buf).unwrap();
+            buf.clear();
+        }
+    }
+    blob.write_str(&buf).unwrap();
+    blob
+}
+
+/// Serves `blob` like Rex server: reads end on a character boundary, but each stray
+/// continuation byte at the start of a read is replaced with U+FFFD.
+#[expect(clippy::struct_excessive_bools, reason = "each is something else that may go wrong")]
+pub(super) struct BlobHal {
+    pub(super) blob: Blob,
+    pub(super) psram: BoardPsram,
+    pub(super) display: TestDisplay,
+    pub(super) output: VecDeque<Vec<u8>>,
+    /// Report `DataPoll::Lost` until the stream is opened, which then sends this.
+    pub(super) snapshot_after_loss: Option<Vec<u8>>,
+    /// `(requested offset, starts on a character boundary)` per `blob_read`.
+    pub(super) reads: Vec<(usize, bool)>,
+    pub(super) keys: VecDeque<Key>,
+    pub(super) idles: usize,
+    pub(super) saved: PicoConfig,
+    pub(super) herdr: FakeHerdr,
+    pub(super) servers: Vec<HalServerInfo>,
+    pub(super) rex: FakeRex,
+    pub(super) news: Vec<RexNotification>,
+    pub(super) statuses: Vec<StatusChange>,
+    pub(super) sizes: Vec<SizeChange>,
+    pub(super) chimes: usize,
+    pub(super) standby: bool,
+    pub(super) network_lost: bool,
+    /// What the pane got on Rex.
+    pub(super) typed: String,
+    pub(super) beeps: usize,
+    /// The next chunk of output is lost.
+    pub(super) loses_output: bool,
+    /// The program has ended.
+    pub(super) ended: bool,
+    /// No request is answered.
+    pub(super) unreachable: bool,
+}
+
+/// Id of a Rex server.
+pub(super) const REX: &str = "10.0.0.6|me|";
+
+/// Has the session `s`, with a pane in each tab, and the empty ones in `others`. Splits are in
+/// the tab of the block that they name.
+#[derive(Default)]
+pub(super) struct FakeRex {
+    pub(super) tabs: Vec<String>,
+    pub(super) splits: Vec<(String, &'static str)>,
+    pub(super) others: Vec<&'static str>,
+    /// The panes that Claude runs in, what it says there, and how often it was asked.
+    pub(super) agents: Vec<(&'static str, &'static str)>,
+    pub(super) asked: usize,
+    /// Sessions that were closed.
+    pub(super) closed: Vec<String>,
+    /// What a stream starts with, and how many were opened.
+    pub(super) snapshot: Vec<u8>,
+    pub(super) opened: usize,
+    /// The sizes that were set after taking the pane over.
+    pub(super) sizes: Vec<(u64, u64)>,
+    pub(super) owned: bool,
+    /// Whether the program has the whole screen.
+    pub(super) on_alternate: bool,
+}
+
+impl FakeRex {
+    fn view(&self) -> Value {
+        let windows = self.tabs.iter().map(|tab| {
+            let creator = crate::protocol::TERMINAL_CREATOR;
+            let splits = self.splits.iter().filter(|(of, _)| of == tab).map(|(_, block)| *block);
+            let blocks: Vec<Value> = core::iter::once(tab.as_str())
+                .chain(splits)
+                .map(|id| serde_json::json!({"block_id": id, "title": id, "creator_name": creator}))
+                .collect();
+            let layer = serde_json::json!({"kind": "tiled", "blocks": blocks});
+            serde_json::json!({"window_id": format!("w-{tab}"), "label": tab, "layers": [layer]})
+        });
+        let windows: Vec<Value> = windows.collect();
+        serde_json::json!({"view": {"session_id": "s", "label": "work", "windows": windows}})
+    }
+}
+
+/// Id of a herdr-core server.
+pub(super) const HERDR: &str = "herdr-core|10.0.0.5|me|";
+
+/// Line `i` of what the program on a herdr-core server wrote.
+pub(super) fn herdr_line(i: usize) -> String {
+    format!("\x1b[38;5;{}mline {i}\x1b[0m", i % 256)
+}
+
+#[derive(Default)]
+pub(super) struct FakeHerdr {
+    pub(super) terminals: &'static str,
+    /// The spaces of the Herdr app on each machine.
+    pub(super) documents: Vec<(&'static str, &'static str)>,
+    /// Terminals that were started, and the addresses of those that were killed.
+    pub(super) started: Vec<Value>,
+    pub(super) killed: Vec<String>,
+    /// Parameters of the streams opened.
+    pub(super) attached: Vec<Value>,
+    pub(super) input: Vec<u8>,
+    /// Lines of the history and the screen together. The first paint of a stream has them,
+    /// unless there are none.
+    pub(super) lines: usize,
+}
+
+impl FakeHerdr {
+    /// What herdr-core sends first.
+    pub(super) fn paint(&self, history: usize) -> String {
+        let screen = self.lines.saturating_sub(ROWS);
+        let first = screen.saturating_sub(history);
+        let mut paint = String::from("\x18\x1b[!p\x1b[H\x1b[2J");
+        for i in first..self.lines {
+            if i == screen && first < screen {
+                paint += "\x1b[0m\r";
+                paint += &"\n".repeat(ROWS + 1);
+                paint += "\x1b[H\x1b[2J";
+            } else if i > first {
+                paint += "\r\n";
+            }
+            paint += &herdr_line(i);
+        }
+        paint + "\x1b[39;9H\x1b[?9001l"
+    }
+
+    fn answer(&mut self, method: &str, params: &Value) -> Result<Value, ()> {
+        let terminal = params["terminal"].as_str().unwrap_or("");
+        Ok(match method {
+            "terminal.list" => {
+                let mut list: Value = serde_json::from_str(self.terminals).unwrap();
+                let terminals = list["terminals"].as_array_mut().unwrap();
+                terminals.extend(self.started.iter().map(|started| {
+                    let cwd = started["cwd"].as_str().unwrap_or("/home/me");
+                    serde_json::json!({"address": started["address"], "cwd": cwd, "labels": started["labels"]})
+                }));
+                terminals
+                    .retain(|t| !self.killed.iter().any(|killed| t["address"] == killed.as_str()));
+                list
+            }
+            "doc.get" => {
+                assert_eq!(params["name"], "herdr-app");
+                let machine = params["on"].as_str().unwrap_or("");
+                let (_, document) =
+                    self.documents.iter().find(|(on, _)| *on == machine).ok_or(())?;
+                let document: Value = serde_json::from_str(document).unwrap();
+                serde_json::json!({"value": document, "version": 3})
+            }
+            "terminal.get" => {
+                serde_json::json!({"address": terminal, "cwd": format!("/of/{terminal}")})
+            }
+            "terminal.run" if params["cwd"] == "/of/gone" => return Err(()),
+            "terminal.run" => {
+                let id = format!("t{}", 90 + self.started.len());
+                let on = params["on"].as_str().map_or(String::new(), |on| format!("{on}/"));
+                let mut terminal = params.clone();
+                terminal["address"] = format!("{on}{id}").into();
+                self.started.push(terminal.clone());
+                terminal
+            }
+            "terminal.label" => {
+                let started = self.started.iter_mut().find(|t| t["address"] == terminal).unwrap();
+                for (key, value) in params["labels"].as_object().unwrap() {
+                    started["labels"][key] = value.clone();
+                }
+                started.clone()
+            }
+            "terminal.kill" => {
+                self.killed.push(String::from(terminal));
+                serde_json::json!({"address": terminal, "state": "finished"})
+            }
+            _ => panic!("{method}"),
+        })
+    }
+}
+
+impl BlobHal {
+    fn read(&self, offset: usize, max_bytes: usize) -> (String, bool) {
+        let mut end = (offset + max_bytes).min(self.blob.len);
+        while !self.blob.is_char_boundary(end) {
+            end -= 1;
+        }
+        let data = self.blob.read(offset, end - offset);
+        (String::from_utf8_lossy(&data).into_owned(), end == self.blob.len)
+    }
+}
+
+#[expect(clippy::unused_async_trait_impl, reason = "the trait is async for those that do wait")]
+impl PlatformHal for BlobHal {
+    type Display = TestDisplay;
+    type Psram = BoardPsram;
+
+    fn display_mut(&mut self) -> &mut TestDisplay {
+        &mut self.display
+    }
+    fn psram_mut(&mut self) -> &mut BoardPsram {
+        &mut self.psram
+    }
+    fn servers(&self) -> Vec<HalServerInfo> {
+        self.servers.clone()
+    }
+    fn is_network_lost(&mut self) -> bool {
+        self.network_lost
+    }
+    fn poll_notifications(&mut self) -> Vec<RexNotification> {
+        core::mem::take(&mut self.news)
+    }
+    fn poll_statuses(&mut self) -> Vec<StatusChange> {
+        core::mem::take(&mut self.statuses)
+    }
+    fn notify_sound(&mut self) {
+        self.chimes += 1;
+    }
+    fn beep(&mut self) {
+        self.beeps += 1;
+    }
+    fn is_standby(&self) -> bool {
+        self.standby
+    }
+    fn now_us(&self) -> u64 {
+        self.display.clock_us
+    }
+    fn load_config(&mut self) -> PicoConfig {
+        self.saved.clone()
+    }
+    fn save_config(&mut self, cfg: &PicoConfig) -> bool {
+        self.saved = cfg.clone();
+        true
+    }
+    async fn poll_key(&mut self) -> Option<Key> {
+        self.keys.pop_front()
+    }
+    async fn idle(&mut self) {
+        self.idles += 1;
+    }
+    async fn json_rpc(
+        &mut self,
+        _server_id: &str,
+        method: &str,
+        params: &Value,
+    ) -> Result<Vec<u8>, ()> {
+        if self.unreachable {
+            return Err(());
+        }
+        let result = self.herdr.answer(method, params)?;
+        Ok(serde_json::json!({"id": 1, "result": result}).to_string().into_bytes())
+    }
+    fn poll_sizes(&mut self) -> Vec<SizeChange> {
+        core::mem::take(&mut self.sizes)
+    }
+    async fn write_data_stream(&mut self, input: &[u8]) -> Result<(), ()> {
+        if self.unreachable {
+            return Err(());
+        }
+        self.herdr.input.extend_from_slice(input);
+        Ok(())
+    }
+    async fn control_rpc_raw(
+        &mut self,
+        _server_id: &str,
+        method: &str,
+        payload: &Value,
+    ) -> Result<Value, ()> {
+        if self.unreachable {
+            return Err(());
+        }
+        let max_bytes = payload["args"]["max_bytes"].as_u64().map_or(0, to_usize);
+        match method {
+            "com.superlogical.terminal.modes" => {
+                let screen = if self.rex.on_alternate { "alternate" } else { "primary" };
+                Ok(serde_json::json!({"screen": screen}))
+            }
+            "com.superlogical.terminal.format" => {
+                let (content, _) = self.read(0, max_bytes);
+                let total = self.blob.len;
+                Ok(serde_json::json!({"id": 1, "content": content, "total": total}))
+            }
+            "com.superlogical.terminal.blob_read" => {
+                let offset = to_usize(payload["args"]["offset"].as_u64().unwrap());
+                self.reads.push((offset, self.blob.is_char_boundary(offset)));
+                let (data, eof) = self.read(offset, max_bytes);
+                Ok(serde_json::json!({"data": data, "eof": eof}))
+            }
+            "com.superlogical.terminal.write" => {
+                self.typed.push_str(payload["args"]["data"].as_str().unwrap());
+                Ok(Value::Null)
+            }
+            "com.superlogical.terminal.process" => {
+                let agent = self.rex.agents.iter().find(|(block, _)| payload["block_id"] == *block);
+                let name = if agent.is_some() { "claude" } else { "zsh" };
+                Ok(serde_json::json!({"foreground": {"pid": 1, "name": name}}))
+            }
+            "com.superlogical.terminal.program_status" => {
+                self.rex.asked += 1;
+                let agent = self.rex.agents.iter().find(|(block, _)| payload["block_id"] == *block);
+                let Some((_, state)) = agent else {
+                    return Ok(serde_json::json!({"records": []}));
+                };
+                Ok(
+                    serde_json::json!({"records": [{"id": "sub", "state": "done"}, {"state": state}]}),
+                )
+            }
+            "session.own_block" => {
+                self.rex.owned = payload["mode"] == "take";
+                Ok(Value::Null)
+            }
+            "com.superlogical.terminal.resize" => {
+                assert!(core::mem::take(&mut self.rex.owned));
+                let number = |name| payload["args"][name].as_u64().unwrap();
+                self.rex.sizes.push((number("columns"), number("rows")));
+                Ok(Value::Null)
+            }
+            "session.bootstrap" => Ok(Value::Null),
+            "session.list" => {
+                let ids = core::iter::once("s").chain(self.rex.others.iter().copied());
+                let open = ids.filter(|id| !self.rex.closed.iter().any(|closed| closed == id));
+                let sessions: Vec<Value> =
+                    open.map(|id| serde_json::json!({"session_id": id, "label": id})).collect();
+                Ok(serde_json::json!({"sessions": sessions}))
+            }
+            "session.attach" if payload["session_id"] == "s" => Ok(self.rex.view()),
+            "session.attach" => {
+                let id = &payload["session_id"];
+                Ok(serde_json::json!({"view": {"session_id": id, "label": id, "windows": []}}))
+            }
+            "session.destroy" => {
+                self.rex.closed.push(String::from(payload["session_id"].as_str().unwrap()));
+                Ok(Value::Null)
+            }
+            "session.new_split" => {
+                assert_eq!(
+                    (&payload["session_id"], &payload["side"]),
+                    (&"s".into(), &"after".into())
+                );
+                self.rex
+                    .splits
+                    .push((String::from(payload["anchor_id"].as_str().unwrap()), "split"));
+                Ok(serde_json::json!({"block_ids": ["split"]}))
+            }
+            "session.new_window" if payload["session_id"] != "s" => Err(()),
+            "session.new_window" => {
+                self.rex.tabs.push(String::from("new"));
+                Ok(serde_json::json!({"window_id": "w-new"}))
+            }
+            "block.close" => {
+                self.rex.tabs.retain(|tab| payload["block_id"] != tab.as_str());
+                self.rex.splits.retain(|(_, block)| payload["block_id"] != *block);
+                Ok(Value::Null)
+            }
+            "data.connect" => Ok(serde_json::json!({"ticket": "t", "expires_in_ms": 1000})),
+            _ => Err(()),
+        }
+    }
+    async fn poll_control_events(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+    async fn open_data_stream(&mut self, server_id: &str, request: &str) -> Result<(), ()> {
+        if self.unreachable {
+            return Err(());
+        }
+        if server_id == HERDR {
+            let request: Value = serde_json::from_str(request).unwrap();
+            self.output.clear();
+            if self.herdr.lines > 0 {
+                let paint = self.herdr.paint(to_usize(request["history"].as_u64().unwrap()));
+                self.output.extend(paint.as_bytes().chunks(1000).map(<[u8]>::to_vec));
+            }
+            self.herdr.attached.push(request);
+            return Ok(());
+        }
+        if server_id == REX {
+            self.rex.opened += 1;
+            self.output = [self.rex.snapshot.clone()].into();
+            self.output.retain(|snapshot| !snapshot.is_empty());
+            return Ok(());
+        }
+        self.output = [self.snapshot_after_loss.take().ok_or(())?].into();
+        Ok(())
+    }
+    async fn close_data_stream(&mut self) {}
+    /// A chunk arrives per millisecond, so only one is there at a time.
+    async fn poll_data_chunk(&mut self, wait: bool) -> Result<DataPoll, ()> {
+        if !wait {
+            return Ok(DataPoll::None);
+        }
+        self.display.clock_us += if self.output.is_empty() { 3000 } else { 1000 };
+        if self.snapshot_after_loss.is_some() || core::mem::take(&mut self.loses_output) {
+            return Ok(DataPoll::Lost);
+        }
+        if self.ended {
+            return Ok(DataPoll::Closed);
+        }
+        Ok(self.output.pop_front().map_or(DataPoll::None, DataPoll::Chunk))
+    }
+    fn save_userdb(&mut self, _bytes: &[u8]) -> bool {
+        false
+    }
+}
+
+pub(super) fn test_hal(blob: Blob) -> BlobHal {
+    BlobHal {
+        psram: blob.psram.clone(),
+        blob,
+        display: TestDisplay {
+            clock_us: 0,
+            strips: 0,
+            pixels: alloc::vec![0; crate::renderer::SCREEN_H],
+        },
+        output: VecDeque::new(),
+        snapshot_after_loss: None,
+        reads: Vec::new(),
+        keys: VecDeque::new(),
+        idles: 0,
+        saved: PicoConfig::default(),
+        herdr: FakeHerdr::default(),
+        servers: Vec::new(),
+        rex: FakeRex::default(),
+        news: Vec::new(),
+        statuses: Vec::new(),
+        sizes: Vec::new(),
+        chimes: 0,
+        standby: false,
+        network_lost: false,
+        typed: String::new(),
+        beeps: 0,
+        loses_output: false,
+        ended: false,
+        unreachable: false,
+    }
+}

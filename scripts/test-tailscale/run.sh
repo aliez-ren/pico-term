@@ -219,7 +219,7 @@ bad() { printf 'BAD  %s: %s\n' "$SCENARIO" "$*"; result=1; }
 start() { # CARD
   rm -f "$TMP/keys"; mkfifo "$TMP/keys"
   started=$(now)
-  background "$EMULATOR" --headless --board pico2_w --flash none --card "$1" --console --script "$TMP/keys" -t 900 fw.elf >>sim.log 2>&1
+  background "$EMULATOR" --headless --protection --board pico2_w --flash none --card "$1" --console --script "$TMP/keys" -t 900 fw.elf >>sim.log 2>&1
   sim_pid=$!
   exec 3>"$TMP/keys"
   # What is in SRAM when nothing has run yet.
@@ -295,7 +295,7 @@ memory() { # WHAT: prints how much of the stacks and the heap was in use at most
     "debug dump stack.txt 0x20000000 $size" "debug stops" "debug run" "debug dump done.txt $peak 16"
   for _ in $(seq 60); do [[ -s done.txt ]] && break; sleep 0.1; done
   python3 -I "$HERE/memory.py" "$1" peak.txt heap.txt memory.txt stack0.txt stack.txt
-  # From 0x20082000 down. The board faults below its end, but the emulator does not know that.
+  # From 0x20082000 down.
   core1="$(grep -oE 'core 1 has been [0-9]+' sim.log | tail -1)" core1="${core1##* }"
   if ((${core1:-0} > 10240)); then bad "$1: Core 1 used $core1 bytes of stack, but has 10240"
   else echo "     $1: stack of Core 1 at most ${core1:-0} of 10240 bytes"; fi

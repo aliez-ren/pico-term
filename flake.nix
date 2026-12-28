@@ -130,8 +130,8 @@
             src = pkgs.fetchFromGitHub {
               owner = "sg";
               repo = "picocalc-sim";
-              rev = "b26629637dfaec89d1bad9722d6c4df8c0d1e89e";
-              hash = "sha256-mTd1O61bNRz24BXyf8qIkyE78tzGepcOxwmExjjPFlg=";
+              rev = "a5066fa5e3f9a442a24816af53dbab3831555077";
+              hash = "sha256-CTm6LVLgxSJW4oKItHZ9A3gYz3YG1LJAwiVkuxkLEGU=";
             };
             patches = patchesIn ./patches/picocalc-sim;
 

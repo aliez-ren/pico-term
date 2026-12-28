@@ -15,10 +15,10 @@ index abdb7b6..c0f4d6f 100644
  
  bool picocalc_sim_keys_chord(const char *spec, unsigned hold_ms)
 diff --git a/frontend/script.c b/frontend/script.c
-index 9de7d01..a78f796 100644
+index e6e81d4..caeb0ed 100644
 --- a/frontend/script.c
 +++ b/frontend/script.c
-@@ -27,7 +27,7 @@
+@@ -30,7 +30,7 @@
  //                        backtrace, stops, and events, symbols, profile or history with no file,
  //                        write to the log)
  // type, usb send and uart0/uart1 send take the rest of the line with C escapes (\n \r \t \e \b \\);
@@ -28,19 +28,20 @@ index 9de7d01..a78f796 100644
  #define KEY_HOLD_MS 30
  #define KEY_GAP_MS 40
 diff --git a/sim/devices/southbridge.c b/sim/devices/southbridge.c
-index 11adf51..46fc29f 100644
+index d09e362..fc51d1b 100644
 --- a/sim/devices/southbridge.c
 +++ b/sim/devices/southbridge.c
-@@ -31,6 +31,8 @@ enum {
- #define REG_WRITE 0x80
- #define FIFO_SIZE 31
- #define HOLD_MS 300
+@@ -60,6 +60,9 @@ static const struct {
+ static const uint16_t jcs_lcd_steps[] = {10, 20, 40, 60, 80, 110, 150, 200, 256, 440};
+ static const uint16_t jcs_kbd_steps[] = {0, 40, 110, 260};
+ 
 +// How long the on/off key has to be down to switch off.
 +#define POWER_LONG_MS 1500
- 
++
  typedef struct {
      uint8_t state;
-@@ -61,6 +63,8 @@ struct southbridge {
+     uint8_t key;
+@@ -92,6 +95,8 @@ struct southbridge {
      uint64_t battery_at_us;
      double battery_per_us;
      bool charging;
@@ -49,7 +50,7 @@ index 11adf51..46fc29f 100644
      uint64_t power_off_at_us;
      uint64_t reset_at_us;
      uint32_t generation;
-@@ -144,6 +148,19 @@ static uint8_t translate(const southbridge_t *sb, uint8_t key)
+@@ -175,6 +180,19 @@ static uint8_t translate(const southbridge_t *sb, uint8_t key)
  void southbridge_key(southbridge_t *sb, uint8_t key, bool pressed)
  {
      pthread_mutex_lock(&sb->lock);
@@ -69,7 +70,7 @@ index 11adf51..46fc29f 100644
      if (key == PC_KEY_LSHIFT)
          sb->lshift = pressed;
      else if (key == PC_KEY_RSHIFT)
-@@ -187,8 +204,11 @@ void southbridge_tick(southbridge_t *sb)
+@@ -230,8 +248,11 @@ void southbridge_tick(southbridge_t *sb)
      }
      bool power_off = sb->power_off_at_us && now >= sb->power_off_at_us;
      bool reset = sb->reset_at_us && now >= sb->reset_at_us;
@@ -81,7 +82,7 @@ index 11adf51..46fc29f 100644
      if (reset)
          sb->reset_at_us = 0;
      pthread_mutex_unlock(&sb->lock);
-@@ -197,6 +217,8 @@ void southbridge_tick(southbridge_t *sb)
+@@ -240,6 +261,8 @@ void southbridge_tick(southbridge_t *sb)
          picocalc_sim_reboot("southbridge reset");
      if (power_off)
          southbridge_power_off(sb, "powered off by the southbridge");

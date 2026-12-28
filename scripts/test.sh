@@ -31,10 +31,10 @@ trap '[[ -z "$sim_pid" ]] || kill "$sim_pid" 2>/dev/null || true; rm -rf "$out"'
     --family rp2350-arm-s
 )
 echo "Running the tests ..."
-# The most that Core 1 uses of its stack, from 0x20082000 down. The board faults if that is too much,
-# but the emulator does not know the limit.
+# The most that Core 1 uses of its stack, from 0x20082000 down. With --protection the emulator faults
+# if that is too much, as the board does.
 mkfifo "$out/script"
-"$SIM" --board pico2_w --flash none --no-card --no-wifi --headless --unthrottled --fast --console \
+"$SIM" --board pico2_w --flash none --no-card --no-wifi --headless --unthrottled --fast --protection --console \
   --script "$out/script" -t 300 "$out/selftest.uf2" >"$out/log" 2>&1 &
 sim_pid=$!
 exec 3>"$out/script"

@@ -24,6 +24,17 @@ pub(crate) const TAG_FINISH: u16 = 6;
 /// PAGE payloads up to this size are decoded from SRAM as they are.
 const SPILL_MIN_BYTES: usize = 16 * 1024;
 
+/// The most cells that a screen or the kept part of a page may have. With 8 bytes each, more are
+/// larger than the whole heap.
+const MAX_CELLS: usize = 64 * 1024;
+
+/// Refuses what the server says is larger than anything we could show, before `libghostty-vt`
+/// reckons with it.
+pub(crate) fn check_size(columns: u16, rows: u16) -> Result<(), SnapshotError> {
+    let is_too_large = usize::from(columns) * usize::from(rows) > MAX_CELLS;
+    if is_too_large { Err(SnapshotError::TooLarge) } else { Ok(()) }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapshotError {
     InvalidEnvelope,
@@ -308,8 +319,15 @@ impl SnapshotAssembler {
                 return Ok(None);
             }
             *scan = end;
-            if tag == TAG_TERMINAL && len >= 4 {
-                *rows = u16::from_le_bytes([buf[body + 2], buf[body + 3]]);
+            // Both begin with their columns and rows.
+            if matches!(tag, TAG_TERMINAL | TAG_PAGE) && len >= 4 {
+                let columns = u16::from_le_bytes([buf[body], buf[body + 1]]);
+                let its_rows = u16::from_le_bytes([buf[body + 2], buf[body + 3]]);
+                if tag == TAG_TERMINAL {
+                    *rows = its_rows;
+                }
+                // Only the rows of a page that are on the screen are kept.
+                check_size(columns, its_rows.min(*rows))?;
             }
 
             if viewport_only && tag == TAG_READY {
@@ -424,6 +442,7 @@ pub mod tests {
     pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
         oversized_active_page_restores_the_same_screen,
         damaged_oversized_page_is_rejected,
+        impossible_sizes_are_refused,
         skip_to_finish_handles_huge_history_with_zero_buffering,
     ];
 
@@ -541,6 +560,37 @@ pub mod tests {
             asm.push(&mut psram, &chunk).transpose()
         });
         assert!(matches!(result, Some(Err(SnapshotError::InvalidEnvelope))));
+    }
+
+    /// The sizes are not what the checksums are for: whoever sends a snapshot makes those, too.
+    fn impossible_sizes_are_refused(board: &Board) {
+        let small = write_lines(20, false).encode_snapshot(64 * 1024).unwrap();
+        for (tag, snapshot) in
+            [(TAG_TERMINAL, &small[..]), (TAG_PAGE, &small[..]), (TAG_PAGE, PAGE_60_ROWS)]
+        {
+            let mut snapshot = snapshot.to_vec();
+            let mut at = ENVELOPE.len();
+            while u16::from_le_bytes([snapshot[at], snapshot[at + 1]]) != tag {
+                let len = snapshot[at + 2..at + 6].try_into().unwrap();
+                at += RECORD_HEADER_LEN + u32::from_le_bytes(len) as usize;
+            }
+            let body = at + RECORD_HEADER_LEN;
+            snapshot[body..body + 4].fill(0xFF);
+            let mut psram = board.psram(4 * 1024 * 1024);
+            let mut asm = SnapshotAssembler::new(160 * 1024, Some(0), 0..4 * 1024 * 1024);
+            let result =
+                snapshot.chunks(4096).find_map(|chunk| asm.push(&mut psram, chunk).transpose());
+            let error = result.unwrap().err();
+            // A page that goes through the PSRAM has its checksum looked at first.
+            let expected = if snapshot.len() == small.len() {
+                SnapshotError::TooLarge
+            } else {
+                SnapshotError::InvalidEnvelope
+            };
+            assert_eq!(error, Some(expected), "record {tag}");
+        }
+        assert_eq!(check_size(640, 100), Ok(()));
+        assert_eq!(check_size(u16::MAX, u16::MAX), Err(SnapshotError::TooLarge));
     }
 
     fn skip_to_finish_handles_huge_history_with_zero_buffering(board: &Board) {

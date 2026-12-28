@@ -12,7 +12,7 @@ use pico_term_vt::VtError;
 use pico_term_vt::num::to_u32;
 
 use crate::psram::PsramStore;
-use crate::snapshot_stream::{RECORD_HEADER_LEN, SnapshotError, TAG_PAGE};
+use crate::snapshot_stream::{RECORD_HEADER_LEN, SnapshotError, TAG_PAGE, check_size};
 
 const PAGE_HEADER_LEN: usize = 20;
 /// Encoded style ID (`u16`) + style entry.
@@ -220,6 +220,7 @@ impl PageSpill {
         let style_count = u16_at(&header, 4);
         let skipped = rows.saturating_sub(keep_rows);
         let kept = rows - skipped;
+        check_size(u16_at(&header, 0), kept)?;
 
         let styles_end = PAGE_HEADER_LEN + style_count as usize * STYLE_LEN;
         let rows_start = self.skip_hyperlinks(psram, styles_end, u16_at(&header, 6))?;

@@ -264,6 +264,22 @@ const scenarios = {
     await page.shot("typed-refused");
     await layout(page);
   },
+  // The page has the dictionaries, without Tailscale, and starts the PicoCalc again with one on its card.
+  async dictionary() {
+    const page = await open();
+    const starts = () => log.filter((line) => line.includes("wifi: joined")).length;
+    await keys(page, "Escape");
+    await keys(page, "KeyS");
+    await keys(page, ...Array(6).fill("ArrowDown"), "Enter");
+    await page.shot("dictionary-missing");
+    await page.key("Enter");
+    await wait("starts again", 40, () => starts() > 1);
+    await keys(page, "Escape");
+    await keys(page, "KeyS");
+    await keys(page, ...Array(6).fill("ArrowDown"), "Enter");
+    await page.shot("dictionary-there");
+    if (await page.eval(visible("dialog"))) bad("asks for Tailscale");
+  },
   // Tailscale is turned on on the PicoCalc, which then lists the devices.
   async rex() {
     const page = await open();

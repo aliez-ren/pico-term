@@ -30,6 +30,36 @@ function save() {
   } catch (e) { console.log(`cannot save: ${e.message}`); }
 }
 
+// What the input methods need. They are large, but the browser has them in its cache.
+const DICTIONARIES = "pico-term.dictionaries"; // In localStorage: their names
+const dictionaries = {};
+
+async function getDictionary(name, progress) {
+  const answer = await fetch(`dictionaries/${name}.gz`);
+  if (!answer.ok) throw new Error(`HTTP ${answer.status}`);
+  const total = Number(answer.headers.get("content-length"));
+  let done = 0;
+  const count = new TransformStream({
+    transform(bytes, to) {
+      done += bytes.length;
+      if (total) progress(Math.min(100, Math.round(done / total * 100)));
+      to.enqueue(bytes);
+    },
+  });
+  const file = answer.body.pipeThrough(count).pipeThrough(new DecompressionStream("gzip"));
+  dictionaries[name] = new Uint8Array(await new Response(file).arrayBuffer());
+}
+function saveDictionaries() {
+  const names = Object.keys(dictionaries);
+  if (remember && names.length) localStorage.setItem(DICTIONARIES, JSON.stringify(names));
+}
+async function loadDictionaries() {
+  let names = [];
+  try { names = JSON.parse(localStorage.getItem(DICTIONARIES)) ?? []; } catch { /* None */ }
+  // Without one, the PicoCalc says that it is missing.
+  await Promise.allSettled(names.map((name) => getDictionary(name, () => {})));
+}
+
 const parse = (bytes) => { try { return JSON.parse(new TextDecoder().decode(bytes)); } catch { return null; } };
 function config() {
   return parse(files["CONFIG.JSN"]) ?? {
@@ -45,7 +75,7 @@ function boot() {
   // `web` tells the firmware that Tailscale is here.
   setConfig({ ...config(), web: true });
   readers.clear();
-  start({ ...files }, (worker) => carry(worker, dial), (name, bytes) => {
+  start({ ...files, ...dictionaries }, (worker) => carry(worker, dial), (name, bytes) => {
     if (name === "CONFIG.JSN" && !parse(bytes)) return; // Not written completely
     files[name] = bytes;
     save();
@@ -114,6 +144,34 @@ function serveDevices(callbacks) {
   };
 }
 
+// What the firmware asks for in place of GitHub, from which a page may not read. See
+// firmware/src/update.rs. Writing it to the small card in there would take minutes. So this puts it on the
+// card, and starts the PicoCalc again.
+const DICTIONARIES_PORT = 81;
+function serveDictionaries(callbacks) {
+  callbacks.open();
+  return {
+    async send(bytes) {
+      const name = /^GET \/([A-Z]+\.DIC)\.gz /.exec(new TextDecoder().decode(bytes))?.[1];
+      if (!name) return;
+      // It has just written that the input method is on, which the worker sees soon.
+      await new Promise((go) => setTimeout(go, 1500));
+      pause(true);
+      const progress = (percent) => { $("status").textContent = `Getting the dictionary: ${percent}%`; };
+      try {
+        await getDictionary(name, progress);
+        saveDictionaries();
+        boot();
+      } catch (error) {
+        console.log(`${name}: ${error.message}`);
+        pause(false);
+        callbacks.data(new TextEncoder().encode("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"));
+      }
+    },
+    close() {},
+  };
+}
+
 function loginAgain() {
   leave();
   isJoined = joining = false;
@@ -134,6 +192,7 @@ let declinedAt = -1;
 async function dial(ip, port, callbacks) {
   // What Emscripten makes up for names. Only updates use one, and GitHub cannot be reached.
   if (ip.startsWith("172.29.")) throw new Error("no names here");
+  if (ip === DEVICES && port === DICTIONARIES_PORT) return serveDictionaries(callbacks);
   // After an earlier visit it needs no login, unless that is over.
   if (joining) await settled;
   if (!isJoined) {
@@ -177,6 +236,7 @@ $("join").addEventListener("submit", (e) => {
   remember = $("remember").checked;
   $("forget").hidden = !remember;
   save();
+  saveDictionaries();
   $("join-button").disabled = true;
   $("network").textContent = "Connecting to Tailscale";
   // Browsers let a page open a tab only right after a click, and the address comes later.
@@ -196,6 +256,7 @@ $("forget-button").addEventListener("click", () => {
   remember = false;
   leave();
   localStorage.removeItem(FILES);
+  localStorage.removeItem(DICTIONARIES);
   location.reload();
 });
 // Without "Stay signed in", nothing is to be left behind.
@@ -212,7 +273,10 @@ navigator.locks.request("pico-term", { ifAvailable: true }, async (lock) => {
   load();
   $("remember").checked = remember;
   $("forget").hidden = !remember;
-  if (remember) join(null);
+  if (remember) {
+    join(null);
+    await loadDictionaries();
+  }
   boot();
   document.body.dataset.ready = "true";
   await new Promise(() => {});

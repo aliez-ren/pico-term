@@ -46,6 +46,8 @@ nix build --impure --no-link --print-out-paths --expr '
 cp -rL --no-preserve=mode "$web" site
 cp -L --no-preserve=mode "$tailnet"/* site/tailnet/
 gzip -1c "$FIRMWARE" >site/firmware.uf2.gz
+mkdir site/dictionaries
+gzip -1c "$ROOT_DIR/crates/pico-term-core/assets/selftest/PINYIN.DIC" >site/dictionaries/PINYIN.DIC.gz
 python3 -I - site/tailnet/tailfeather_web_bg.wasm "$control" <<'PY'
 import sys
 data = open(sys.argv[1], "rb").read()
@@ -121,9 +123,9 @@ wait_for "$TMP/rex.sock"
 export TMP PAGE="http://127.0.0.1:$page/" CONFIG="$DIR/config.yaml" OUT="$DIR"
 touch "$TMP/logins"
 result=0 runs=()
-for scenario in loading typed rex herdr-core; do
+for scenario in loading typed dictionary rex herdr-core; do
   timeout 100 node "$HERE/browser.mjs" "$scenario" >"test-$scenario.log" 2>&1 & runs+=($!)
 done
 for run in "${runs[@]}"; do wait "$run" || result=1; done
-cat test-{loading,typed,rex,herdr-core}.log
+cat test-{loading,typed,dictionary,rex,herdr-core}.log
 exit $result

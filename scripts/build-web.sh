@@ -40,4 +40,12 @@ page="$(nix build "$ROOT_DIR#web" --no-link --print-out-paths)"
 rm -rf "$OUT"
 cp -rL --no-preserve=mode "$page" "$OUT"
 gzip -9nc "$ROOT_DIR/pico-term.uf2" >"$OUT/firmware.uf2.gz"
+mkdir "$OUT/dictionaries"
+for dictionary in "$ROOT_DIR"/poc/dicts/*.DIC.gz; do
+  if [[ -f "$dictionary" ]]; then
+    cp "$dictionary" "$OUT/dictionaries/"
+  else
+    echo "Without dictionaries for the input methods: scripts/build-ime-dicts.py makes them" >&2
+  fi
+done
 echo "Built the page in $OUT ($(du -sh "$OUT" | cut -f1))"

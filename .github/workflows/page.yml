@@ -52,6 +52,11 @@ jobs:
         run: gh release download --pattern pico-term.uf2
         env:
           GH_TOKEN: ${{ github.token }}
+      # Of the format that the firmware knows, see firmware/src/update.rs.
+      - name: Dictionaries
+        run: gh release download dict-1 --pattern '*.DIC.gz' --dir poc/dicts
+        env:
+          GH_TOKEN: ${{ github.token }}
       - uses: nixbuild/nix-quick-install-action@e0ea8f6061c766e5c1d927cea8be769a1c5108a9 # v36
 
       # 2 MB: the emulator, Tailscale and the shell of the PicoCalc as WebAssembly, without what built them.

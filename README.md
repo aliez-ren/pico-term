@@ -115,11 +115,11 @@ nix develop -c ./scripts/build-web.sh      # makes dist/
 python3 -m http.server -b 127.0.0.1 -d dist 8000
 ```
 
-`dist/` is static files, for any web server with HTTPS and any folder on it. The page runs the emulator in a Web Worker, and is a device of its own in your Tailscale network: sign in, choose a computer, and use its Rex or herdr-core. Nothing is installed but Tailscale and SSH on that computer, and Tailscale's rules have to let the page reach its port 22.
+`dist/` is static files, for any web server with HTTPS and any folder on it. The page runs the emulator in a Web Worker, and the PicoCalc is on at once. When it first wants to connect to a server, or you turn on *Tailscale* in its settings, a dialog asks you to sign in. The time stands still for the PicoCalc until then, so its connection goes on afterwards. The page is a device of its own in your Tailscale network, and *Add a server* below the PicoCalc, which is *Connect Tailscale* before you sign in, chooses a computer from there, to use its Rex or herdr-core. Nothing is installed but Tailscale and SSH on that computer, and Tailscale's rules have to let the page reach its port 22.
 
 - **Network**: a browser has neither TCP nor UDP, so the page speaks to Tailscale's servers and relays over WebSockets ([tailfeather](https://github.com/no-std-rs/tailfeather)'s client for browsers, with `patches/tailfeather-web/`). All of it goes over a relay, encrypted from the page to the computer. `web/tailnet.js` hands it the TCP connections of the firmware, whose own Tailscale stays off.
 - **What it keeps**: nothing, unless you choose *Stay signed in*. Then the Tailscale login, the servers with their passwords and the SSH key are in the browser's `localStorage`, unencrypted. *Sign out and forget everything* deletes them, but the device `pico-term-web` stays in Tailscale's list until you remove it there. Other pages of the same origin can read `localStorage`, so do not put the page next to some that you do not trust.
-- **What does not work there**: *Update*, *Tailscale* in the settings, and servers outside of your Tailscale network.
+- **What does not work there**: *Update*, the PicoCalc's own Tailscale, which that of the page replaces, and servers outside of your Tailscale network.
 
 `./scripts/test-web/run.sh` runs the page in Chromium against Headscale, with a Rex server and a herdr-core of its own, on this computer.
 

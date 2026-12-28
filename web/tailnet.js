@@ -48,51 +48,57 @@ export class Tailnet {
     else this.client.stop();
   }
 
-  // Carries the TCP connections of the emulator in the worker, and gives what handles its messages.
-  serve(worker) {
-    const connections = new Map();
-    const end = (id, type) => {
-      const c = connections.get(id);
-      if (!c) return;
-      c.go?.();
-      worker.postMessage({ type, id });
-    };
-    return (m) => {
-      if (m.type === "open") {
-        const c = { sent: 0, taken: 0, go: null, tcp: null, open: false };
-        connections.set(m.id, c);
-        try {
-          c.tcp = this.client.dial(m.ip, m.port, {
-            open() { c.open = true; worker.postMessage({ type: "opened", id: m.id }); },
-            data(bytes) {
-              c.sent += bytes.length;
-              worker.postMessage({ type: "data", id: m.id, bytes }, [bytes.buffer]);
-              if (c.sent - c.taken >= HIGH_WATER) return new Promise((go) => { c.go = go; });
-            },
-            closed(reason) {
-              if (reason) console.log(`tailscale: ${m.ip}:${m.port}: ${reason}`);
-              end(m.id, c.open ? "end" : "failed");
-            },
-          });
-        } catch (e) {
-          console.log(`tailscale: ${m.ip}:${m.port}: ${e.message}`);
-          end(m.id, "failed");
-        }
-        return;
-      }
-      const c = connections.get(m.id);
-      if (!c) return;
-      if (m.type === "data") c.tcp?.send(m.bytes);
-      else if (m.type === "taken") {
-        c.taken = m.total;
-        if (c.sent - c.taken < HIGH_WATER / 2) { c.go?.(); c.go = null; }
-      } else if (m.type === "close") {
-        connections.delete(m.id);
+  // Throws if no device has the address. For `callbacks` see tcp.rs in patches/tailfeather-web.
+  dial(ip, port, callbacks) { return this.client.dial(ip, port, callbacks); }
+}
+
+// Carries the TCP connections of the emulator in the worker, and gives what handles its messages.
+// `dial` is as above, but gives a promise.
+export function carry(worker, dial) {
+  const connections = new Map();
+  return async (m) => {
+    if (m.type === "open") {
+      const c = { sent: 0, taken: 0, go: null, tcp: null, open: false };
+      const end = (type) => {
         c.go?.();
-        c.tcp?.close();
+        worker.postMessage({ type, id: m.id });
+      };
+      connections.set(m.id, c);
+      try {
+        const tcp = await dial(m.ip, m.port, {
+          open() { c.open = true; worker.postMessage({ type: "opened", id: m.id }); },
+          data(bytes) {
+            c.sent += bytes.length;
+            worker.postMessage({ type: "data", id: m.id, bytes }, [bytes.buffer]);
+            if (c.sent - c.taken >= HIGH_WATER) return new Promise((go) => { c.go = go; });
+          },
+          closed(reason) {
+            if (reason) console.log(`tailscale: ${m.ip}:${m.port}: ${reason}`);
+            end(c.open ? "end" : "failed");
+          },
+        });
+        // The firmware may have given up meanwhile.
+        if (connections.has(m.id)) c.tcp = tcp;
+        else tcp.close();
+      } catch (e) {
+        console.log(`tailscale: ${m.ip}:${m.port}: ${e.message}`);
+        end("failed");
       }
-    };
-  }
+      return;
+    }
+    const c = connections.get(m.id);
+    if (!c) return;
+    // It sends nothing before the connection is open.
+    if (m.type === "data") c.tcp?.send(m.bytes);
+    else if (m.type === "taken") {
+      c.taken = m.total;
+      if (c.sent - c.taken < HIGH_WATER / 2) { c.go?.(); c.go = null; }
+    } else if (m.type === "close") {
+      connections.delete(m.id);
+      c.go?.();
+      c.tcp?.close();
+    }
+  };
 }
 
 export { forgetNode };

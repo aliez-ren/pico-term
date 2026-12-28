@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs the web page in Chromium against Headscale and an official Tailscale client with an SSH
 # server, and a Rex server and a herdr-core of their own behind it, all on this computer. Takes about a minute.
+# Both scenarios, rex and herdr-core, run at the same time.
 # FIRMWARE=UF2: another firmware than the last pico-term.uf2.
 set -euo pipefail
 
@@ -84,8 +85,8 @@ hc() { env -i PATH="$PATH" HOME="$TMP/home" XDG_RUNTIME_DIR="$TMP/run" HC_SESSIO
 cat >"$TMP/dial" <<S
 #!/bin/sh
 case "\$SSH_ORIGINAL_COMMAND" in
-  *"hc connect"*) exec env -i PATH="$PATH" HOME="$TMP/home" XDG_RUNTIME_DIR="$TMP/run" HC_SESSION=test "$HC" connect 2>/dev/null ;;
-  *) REX_SERVER="unix://$TMP/rex.sock" exec "$REX" __internal dial-stdio 2>/dev/null ;;
+  *"hc connect"*) echo herdr-core >>"$TMP/logins"; exec env -i PATH="$PATH" HOME="$TMP/home" XDG_RUNTIME_DIR="$TMP/run" HC_SESSION=test "$HC" connect 2>/dev/null ;;
+  *) echo rex >>"$TMP/logins"; REX_SERVER="unix://$TMP/rex.sock" exec "$REX" __internal dial-stdio 2>/dev/null ;;
 esac
 S
 chmod 700 "$TMP/dial"
@@ -107,4 +108,11 @@ wait_for "$TMP/rex.sock"
 
 (cd "$TMP/home" && hc run --bg /bin/sh) >hc.json
 export TMP PAGE="http://127.0.0.1:$page/" CONFIG="$DIR/config.yaml" OUT="$DIR"
-timeout 100 node "$HERE/browser.mjs"
+touch "$TMP/logins"
+result=0 runs=()
+for scenario in rex herdr-core; do
+  timeout 100 node "$HERE/browser.mjs" "$scenario" >"test-$scenario.log" 2>&1 & runs+=($!)
+done
+for run in "${runs[@]}"; do wait "$run" || result=1; done
+cat test-rex.log test-herdr-core.log
+exit $result

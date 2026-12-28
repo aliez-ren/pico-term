@@ -55,8 +55,19 @@ async function main(files) {
   sim.FS.writeFile("/firmware.uf2", await load("firmware.uf2.gz"));
   if (!sim._web_start()) throw new Error("the emulator did not start");
 
+  // While it is paused, no time goes by for the firmware, so nothing in it times out.
+  let paused = false;
+  let host0 = performance.now(), emu0 = 0, now = 0;
+  // A zero setTimeout waits 4 ms once nested; a message does not, and still lets keys in.
+  const again = new MessageChannel();
+  again.port1.onmessage = step;
   self.onmessage = ({ data: m }) => {
     if (m.type === "key") return sim._web_key(m.key, m.down);
+    if (m.type === "pause") {
+      paused = m.on;
+      if (!paused) { host0 = performance.now(); emu0 = now; again.port2.postMessage(0); }
+      return;
+    }
     const c = byId.get(m.id);
     if (!c) return;
     if (m.type === "opened") sim._web_net_opened(c.fd);
@@ -74,6 +85,8 @@ async function main(files) {
   const seen = {};
   setInterval(() => {
     for (const name of KEPT) {
+      // It may have been paused while it writes. The page can tell for the settings alone.
+      if (paused && name !== "CONFIG.JSN") continue;
       const read = withBytes(text(IMAGE), (image) => withBytes(text(`/${FOLDER}/${name}`), (from) =>
         withBytes(text("/read"), (to) => sim._web_card_read(image, from, to))));
       const now = read ? sim.FS.readFile("/read") : null;
@@ -83,14 +96,11 @@ async function main(files) {
       }
       seen[name] = now;
     }
-  }, 1000);
+  }, 500);
 
-  // A zero setTimeout waits 4 ms once nested; a message does not, and still lets keys in.
-  const again = new MessageChannel();
-  again.port1.onmessage = step;
-  let host0 = performance.now(), emu0 = 0, now = 0;
   let frameAt = 0, speedAt = host0, speedEmu = 0;
   function step() {
+    if (paused) return;
     let host = performance.now();
     now = sim._web_run(emu0 + (host - host0) * 1000, 12);
     host = performance.now();
@@ -121,4 +131,5 @@ async function main(files) {
   step();
 }
 
-self.onmessage = ({ data }) => main(data.files).catch((e) => postMessage({ type: "error", message: String(e.message || e) }));
+// Keys that are pressed before it runs are lost.
+self.onmessage = ({ data }) => data.files && main(data.files).catch((e) => postMessage({ type: "error", message: String(e.message || e) }));

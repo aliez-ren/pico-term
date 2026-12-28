@@ -50,19 +50,26 @@ function drawShell() {
 }
 drawShell();
 
-let worker = null;
+let worker = null, paused = false;
 const show = (text) => { $("status").textContent = text; };
 
 // Starts the PicoCalc, or starts it again, with these files on its SD card. `serve` gets the worker
 // and gives what handles the messages about connections; `keep` gets each file that changed.
 export function start(files, serve, keep) {
-  worker?.terminate();
+  if (worker) {
+    worker.onmessage = null;
+    worker.terminate();
+  }
+  paused = false;
   worker = new Worker("sim-worker.js");
   const network = serve(worker);
   worker.onerror = (e) => show(`Error: ${e.message}`);
   worker.onmessage = ({ data }) => {
     if (data.type === "frame") lcdCtx.putImageData(new ImageData(new Uint8ClampedArray(data.pixels), 320, 320), 0, 0);
-    else if (data.type === "ready") show("Starting up");
+    else if (data.type === "ready") {
+      show("Starting up");
+      if (paused) pause(true);
+    }
     else if (data.type === "error") show(`Error: ${data.message}`);
     else if (data.type === "file") keep(data.name, data.bytes);
     else if (data.type === "speed") {
@@ -74,11 +81,21 @@ export function start(files, serve, keep) {
   worker.postMessage({ files });
 }
 
+// Stops the time for the PicoCalc, and its keyboard.
+export function pause(on) {
+  if (on) releaseAll();
+  paused = on;
+  worker?.postMessage({ type: "pause", on });
+}
+
+// When a key was pressed last.
+export let pressedAt = 0;
+
 // A tap can be shorter than the keyboard controller's 16 ms or so between scans.
 const MIN_DOWN_MS = 40;
 const downAt = new Map();
 function send(key, down) {
-  if (down) downAt.set(key, performance.now());
+  if (down) downAt.set(key, pressedAt = performance.now());
   const wait = down ? 0 : Math.max(0, MIN_DOWN_MS - (performance.now() - (downAt.get(key) ?? 0)));
   setTimeout(() => worker?.postMessage({ type: "key", key, down }), wait);
   x.picocalc_chassis_show_key(chassis, key, down);
@@ -101,8 +118,7 @@ for (const t of ["pointerup", "pointercancel"]) shell.addEventListener(t, (e) =>
 const held = new Map();
 addEventListener("keydown", (e) => {
   const map = CODES[e.code] || (e.code === "CapsLock" ? [K.caps] : null);
-  // The form has fields to type in.
-  if (!map || e.metaKey || !worker || e.target.closest?.("form")) return;
+  if (!map || e.metaKey || !worker || paused) return;
   e.preventDefault();
   if (e.repeat || held.has(e.code)) return;
   const [key, shift] = map;
@@ -127,7 +143,8 @@ addEventListener("keyup", (e) => {
   // macOS sends no keyup for keys let go while Cmd is down.
   if (e.key === "Meta") for (const code of [...held.keys()]) release(code);
 });
-addEventListener("blur", () => {
+function releaseAll() {
   for (const code of [...held.keys()]) release(code);
   emit((out) => x.picocalc_chassis_release_all(chassis, out));
-});
+}
+addEventListener("blur", releaseAll);

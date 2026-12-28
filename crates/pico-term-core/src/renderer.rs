@@ -1689,7 +1689,7 @@ pub mod tests {
     fn only_symbols_without_a_narrow_glyph_take_a_blank() {
         for font in FontSize::ALL {
             let second_cell = |output: &str| cell_pixels(&draw_line(font, output).0, font, 1);
-            for symbol in "─½①".chars() {
+            for symbol in "½①".chars() {
                 let output = |next| alloc::format!("{symbol}{next}");
                 // The font's glyph takes the blank. Without one, it keeps to its cell.
                 assert_ne!(second_cell(&output(" ")), second_cell("  "), "{symbol:?}");
@@ -1699,7 +1699,7 @@ pub mod tests {
                 }
             }
             // Those that we draw for one cell keep to it.
-            for symbol in "●○→—\u{F07B}".chars() {
+            for symbol in "─╮●○→—\u{F07B}".chars() {
                 for next in [" ", "a"] {
                     let output = |symbol| alloc::format!("{symbol}{next}");
                     assert_eq!(second_cell(&output(symbol)), second_cell(&output(' ')), "{symbol:?}");

@@ -8,8 +8,12 @@
 //! drawing, blocks, arrows and other symbols only two cells wide, but programs give them one in a
 //! terminal. There a symbol is one that is drawn here, as is what the font does not have. Without
 //! one it is the font's glyph if a blank follows (see [`CharGlyph::spread`]), and a box otherwise.
-//! Box drawing is the left half of the font's glyph, and all of it before a blank. Outside of a
-//! terminal, [`ui_glyph`] is as wide as the font has it.
+//! Box drawing is the middle of the font's glyph. Outside of a terminal, [`ui_glyph`] is as wide as
+//! the font has it.
+//!
+//! All that connects to other cells has the same middle, [`FontSize::middle`]: lines are in the
+//! first column of `▐` and the first row of `▄`. So a scroll bar covers the border that it is on,
+//! and box drawing, blocks, git graphs and trees fit together.
 
 // Glyphs that look the same stay on lines of their own, in the order of their code points.
 #![allow(clippy::match_same_arms)]
@@ -65,6 +69,11 @@ impl FontSize {
     #[must_use]
     pub const fn cell_w(self) -> usize {
         self.line_h() / 2
+    }
+
+    /// Column and row of the lines through a cell, where its right and lower halves start.
+    const fn middle(self) -> (usize, usize) {
+        (self.cell_w() / 2, self.line_h() / 2)
     }
 
     /// Cells that the character takes outside of a terminal: as many as the font says.
@@ -169,9 +178,8 @@ pub fn glyph(ch: char, is_wide: bool, size: FontSize) -> CharGlyph {
         return CharGlyph { rows, spread: None };
     }
     // Borders are common, and `drawn_glyph` looks through all of its symbols first.
-    let half = font.and_then(|(full, _)| left_half(ch, full, size));
-    let drawn = if half.is_none() { drawn_glyph(ch, size) } else { None };
-    let rows = half.or(drawn).unwrap_or_else(|| missing_glyph(is_wide, size));
+    let drawn = font.and_then(|(full, _)| box_drawing(ch, full, size)).or_else(|| drawn_glyph(ch, size));
+    let rows = drawn.unwrap_or_else(|| missing_glyph(is_wide, size));
     let spread = match font {
         // The blanks between blocks are part of what they draw, such as a logo or a progress bar.
         _ if is_block_element(ch) => None,
@@ -205,22 +213,13 @@ const fn is_block_element(ch: char) -> bool {
     matches!(ch, '\u{2580}'..='\u{259F}')
 }
 
-/// Box drawing and shades for one cell: the left half of the font's glyph, so that they meet those
-/// that are drawn in full. Vertical lines are at the right edge of the cell.
-fn left_half(ch: char, full: Glyph, size: FontSize) -> Option<Glyph> {
-    if !matches!(ch, '\u{2500}'..='\u{2570}' | '\u{2574}'..='\u{257F}' | '░' | '▒' | '▓') {
-        return None;
-    }
-    let mut rows = full.map(|row| row & !(0xFFFF >> size.cell_w()));
-    // The curve is in the right half. Without it the vertical line goes up to the horizontal one.
-    let middle = size.cell_w();
-    let vertical = 1 << (16 - size.cell_w());
-    match ch {
-        '╭' => rows[middle + 1..size.line_h()].fill(vertical),
-        '╰' => rows[..middle].fill(vertical),
-        _ => {}
-    }
-    Some(rows)
+/// Box drawing and shades for one cell: the columns of the font's glyph that have its vertical line
+/// in the middle. Corners curve alike on both sides.
+fn box_drawing(ch: char, full: Glyph, size: FontSize) -> Option<Glyph> {
+    let is_box = matches!(ch, '\u{2500}'..='\u{2570}' | '\u{2574}'..='\u{257F}' | '░' | '▒' | '▓');
+    // The font has the line in the last column of the left half.
+    let left = size.cell_w() - 1 - size.middle().0;
+    is_box.then(|| full.map(|row| row << left & !(0xFFFF >> size.cell_w())))
 }
 
 const ASCII_FIRST: usize = 0x20;
@@ -327,11 +326,10 @@ fn from_4x8(rows: [u8; 8]) -> Glyph {
     glyph
 }
 
-/// Morphologically scales a 4x8 grid graphic to 5x10:
-/// - Horizontal `(b3, b3&b2, b2, b1, b0)` centers the 1px vertical stem at col 2 of 5
-///   while preserving 1px thickness, left/right edges, and continuous box junctions.
-/// - Vertical `[r0, r0&r1, r1, r2, r3, r4, r4&r5, r5, r6, r7]` centers horizontal bars
-///   at row 4, keeps `━` 2px thick (rows 4..=5), `▀`/`▄` exact 5/10 halves, and `⎿` at baseline row 7.
+/// Scales a graphic so that its middle, column 2 and row 4, becomes column 2 and row 5. The new
+/// column and row are lit where both of their neighbors are, so that lines stay 1 px thick:
+/// - Columns `(b3, b2, b1, b1&b0, b0)`: `▌` has 2 of them and `▐` 3
+/// - Rows `[r0, r0&r1, r1, r2, r3, r4, r4&r5, r5, r6, r7]`: `▀` and `▄` have 5 each
 fn scale_4x8_to_5x10(rows: [u8; 8]) -> Glyph {
     #[inline]
     fn h5(b: u8) -> u16 {
@@ -339,7 +337,7 @@ fn scale_4x8_to_5x10(rows: [u8; 8]) -> Glyph {
         let b2 = u16::from((b >> 6) & 1);
         let b1 = u16::from((b >> 5) & 1);
         let b0 = u16::from((b >> 4) & 1);
-        (b3 << 15) | ((b3 & b2) << 14) | (b2 << 13) | (b1 << 12) | (b0 << 11)
+        (b3 << 15) | (b2 << 14) | (b1 << 13) | ((b1 & b0) << 12) | (b0 << 11)
     }
     let r = [
         h5(rows[0]),
@@ -375,23 +373,22 @@ fn scale_4x8_to_5x10(rows: [u8; 8]) -> Glyph {
 /// - Symbols for Legacy Computing (`U+1FB00..=U+1FB3B`, `U+1FB70..=U+1FB92`, `U+1FB94..=U+1FBAF`)
 fn grid_graphic(ch: char, size: FontSize) -> Option<Glyph> {
     let cp = ch as u32;
-    if size == FontSize::Px10 {
-        match cp {
-            0xE0B0..=0xE0C8 | 0xE0CA | 0xE0CC..=0xE0D2 | 0xE0D4 | 0xE0D6..=0xE0D7 => {
-                return Some(render_powerline_5x10(cp));
-            }
-            0xF5D0..=0xF60D => return Some(render_git_branch_5x10(cp)),
-            _ => {}
-        }
-    }
+    let powerline = |cp| match size {
+        FontSize::Px8 => from_4x8(render_powerline_4x8(cp)),
+        FontSize::Px10 => render_powerline_5x10(cp),
+    };
     let rows = match cp {
         0xE0B0..=0xE0C8 | 0xE0CA | 0xE0CC..=0xE0D2 | 0xE0D4 | 0xE0D6..=0xE0D7 => {
-            render_powerline_4x8(cp)
+            return Some(powerline(cp));
         }
-        0xF5D0..=0xF60D => render_git_branch_4x8(cp),
-        0x2571 => [0x10, 0x10, 0x20, 0x20, 0x40, 0x40, 0x80, 0x80], // ╱
-        0x2572 => [0x80, 0x80, 0x40, 0x40, 0x20, 0x20, 0x10, 0x10], // ╲
-        0x2573 => [0x90, 0x90, 0x60, 0x60, 0x60, 0x60, 0x90, 0x90], // ╳
+        0xF5D0..=0xF60D => return Some(render_git_branch(cp, size)),
+        0x2571 => return Some(powerline(0xE0BB)), // ╱
+        0x2572 => return Some(powerline(0xE0B9)), // ╲
+        0x2573 => {
+            // ╳
+            let (up, down) = (powerline(0xE0BB), powerline(0xE0B9));
+            return Some(core::array::from_fn(|y| up[y] | down[y]));
+        }
         0x2580..=0x2590 | 0x2594..=0x259F => render_block_element_4x8(cp),
         0x2308..=0x2310
         | 0x2319
@@ -509,7 +506,7 @@ fn render_powerline_4x8(cp: u32) -> [u8; 8] {
     }
 }
 
-/// Bitmasks shared by `4x8` and `5x10` Git Branch Drawing renderers (`U+F5D0..=U+F60D`).
+/// Parts of the Git Branch Drawing symbols (`U+F5D0..=U+F60D`).
 /// Spec: Kitty / Ghostty / rbong/flog-symbols / lazygit `commitGraphStyle: detailed`.
 const GB_HLINE: u8 = 0x01;
 const GB_VLINE: u8 = 0x02;
@@ -567,164 +564,56 @@ const GB_NODE_ARMS: [u8; 16] = [
     0b1111, // F60C/F60D: U R D L
 ];
 
-/// Renders Git Branch Drawing symbols (`U+F5D0..=U+F60D`) pixel-exact for `5x10`
-/// (center `cx = 2` = `0x2000`, `cy = 4`, full 5x5 commit circles).
-fn render_git_branch_5x10(cp: u32) -> [u16; 10] {
-    let mut r = [0u16; 10];
-    match cp {
-        0xF5D0 => r[4] = 0xF800,
-        0xF5D1 => r.fill(0x2000),
-        0xF5D2 => r[4] = 0xD000, // fade right: ##.#.
-        0xF5D3 => r[4] = 0x5800, // fade left:  .#.##
-        0xF5D4 => {
-            for y in [0, 1, 2, 3, 4, 6, 8] {
-                r[y] = 0x2000;
+/// Renders Git Branch Drawing symbols (`U+F5D0..=U+F60D`), whose lines meet `─` and `│`.
+fn render_git_branch(cp: u32, size: FontSize) -> Glyph {
+    /// First row of the circles, which are as wide as the cell: the same as that of `○`.
+    const TOP: usize = 3;
+    let width = size.cell_w();
+    let (cx, cy) = size.middle();
+    let is_lit = |x: usize, y: usize| {
+        let (on_row, on_column) = (y == cy, x == cx);
+        let (left, right) = (on_row && x < cx, on_row && x > cx);
+        let (up, down) = (on_column && y < cy, on_column && y > cy);
+        // Every other pixel, for lines that fade.
+        let is_odd = (x.abs_diff(cx) + y.abs_diff(cy)) % 2 == 1;
+        match cp {
+            0xF5D0 => on_row,
+            0xF5D1 => on_column,
+            0xF5D2 => left || right && is_odd,
+            0xF5D3 => right || left && is_odd,
+            0xF5D4 => up || down && is_odd,
+            0xF5D5 => down || up && is_odd,
+            0xF5D6..=0xF5ED => {
+                let parts = GB_LINE_ARCS[(cp - 0xF5D6) as usize];
+                let has = |part| parts & part != 0;
+                has(GB_HLINE) && on_row
+                    || has(GB_VLINE) && on_column
+                    || has(GB_ARC_BR) && (down || right)
+                    || has(GB_ARC_BL) && (down || left)
+                    || has(GB_ARC_TR) && (up || right)
+                    || has(GB_ARC_TL) && (up || left)
+            }
+            _ => {
+                let node = (cp - 0xF5EE) as usize;
+                let (is_filled, arms) = (node % 2 == 0, GB_NODE_ARMS[node / 2]);
+                // The circle touches the cells on the left and right: it has no arms there.
+                if y < TOP {
+                    return on_column && arms & 0b0001 != 0;
+                }
+                if y >= TOP + width {
+                    return on_column && arms & 0b0100 != 0;
+                }
+                let at_side = x == 0 || x == width - 1;
+                let at_end = y == TOP || y == TOP + width - 1;
+                if is_filled { !(at_side && at_end) } else { at_side != at_end }
             }
         }
-        0xF5D5 => {
-            for y in [1, 3, 5, 6, 7, 8, 9] {
-                r[y] = 0x2000;
-            }
-        }
-        0xF5D6..=0xF5ED => {
-            let m = GB_LINE_ARCS[(cp - 0xF5D6) as usize];
-            if (m & GB_HLINE) != 0 {
-                r[4] |= 0xF800;
-            }
-            if (m & GB_VLINE) != 0 {
-                for row in &mut r {
-                    *row |= 0x2000;
-                }
-            }
-            if (m & GB_ARC_BR) != 0 {
-                r[4] |= 0x1800;
-                for row in &mut r[5..] {
-                    *row |= 0x2000;
-                }
-            }
-            if (m & GB_ARC_BL) != 0 {
-                r[4] |= 0xC000;
-                for row in &mut r[5..] {
-                    *row |= 0x2000;
-                }
-            }
-            if (m & GB_ARC_TR) != 0 {
-                for row in &mut r[..4] {
-                    *row |= 0x2000;
-                }
-                r[4] |= 0x1800;
-            }
-            if (m & GB_ARC_TL) != 0 {
-                for row in &mut r[..4] {
-                    *row |= 0x2000;
-                }
-                r[4] |= 0xC000;
-            }
-        }
-        0xF5EE..=0xF60D => {
-            let off = (cp - 0xF5EE) as usize;
-            let filled = (off & 1) == 0;
-            let arms = GB_NODE_ARMS[off >> 1];
-            // Vertical stems aligned seamlessly with `│` at col 2 (`0x2000`)
-            if (arms & 0b0001) != 0 {
-                r[0] |= 0x2000;
-                r[1] |= 0x2000;
-            }
-            if (arms & 0b0100) != 0 {
-                r[7] |= 0x2000;
-                r[8] |= 0x2000;
-                r[9] |= 0x2000;
-            }
-            // Symmetric 5x5 circle centered at (cx=2, cy=4), touching left/right cell edges
-            let mid = if filled { 0xF800 } else { 0x8800 };
-            r[2] |= 0x7000;
-            r[3] |= mid;
-            r[4] |= mid;
-            r[5] |= mid;
-            r[6] |= 0x7000;
-        }
-        _ => {}
+    };
+    let mut glyph = [0; MAX_LINE_H];
+    for (y, row) in glyph[..size.line_h()].iter_mut().enumerate() {
+        *row = (0..width).filter(|&x| is_lit(x, y)).map(|x| 0x8000 >> x).sum();
     }
-    r
-}
-
-/// Renders Git Branch Drawing symbols (`U+F5D0..=U+F60D`) pixel-exact for `4x8`
-/// (center `cx = 1` = `0x40`, `cy = 3`, 4x4 commit circles).
-fn render_git_branch_4x8(cp: u32) -> [u8; 8] {
-    let mut r = [0u8; 8];
-    match cp {
-        0xF5D0 => r[3] = 0xF0,
-        0xF5D1 => r.fill(0x40),
-        0xF5D2 => r[3] = 0xA0, // fade right: #.#.
-        0xF5D3 => r[3] = 0x50, // fade left:  .#.#
-        0xF5D4 => {
-            for y in [0, 1, 2, 3, 5, 7] {
-                r[y] = 0x40;
-            }
-        }
-        0xF5D5 => {
-            for y in [0, 2, 4, 5, 6, 7] {
-                r[y] = 0x40;
-            }
-        }
-        0xF5D6..=0xF5ED => {
-            let m = GB_LINE_ARCS[(cp - 0xF5D6) as usize];
-            if (m & GB_HLINE) != 0 {
-                r[3] |= 0xF0;
-            }
-            if (m & GB_VLINE) != 0 {
-                for row in &mut r {
-                    *row |= 0x40;
-                }
-            }
-            if (m & GB_ARC_BR) != 0 {
-                r[3] |= 0x30;
-                for row in &mut r[4..] {
-                    *row |= 0x40;
-                }
-            }
-            if (m & GB_ARC_BL) != 0 {
-                r[3] |= 0x80;
-                for row in &mut r[4..] {
-                    *row |= 0x40;
-                }
-            }
-            if (m & GB_ARC_TR) != 0 {
-                for row in &mut r[..3] {
-                    *row |= 0x40;
-                }
-                r[3] |= 0x30;
-            }
-            if (m & GB_ARC_TL) != 0 {
-                for row in &mut r[..3] {
-                    *row |= 0x40;
-                }
-                r[3] |= 0x80;
-            }
-        }
-        0xF5EE..=0xF60D => {
-            let off = (cp - 0xF5EE) as usize;
-            let filled = (off & 1) == 0;
-            let arms = GB_NODE_ARMS[off >> 1];
-            // Vertical stems aligned seamlessly with `│` at col 1 (`0x40`)
-            if (arms & 0b0001) != 0 {
-                r[0] |= 0x40;
-                r[1] |= 0x40;
-            }
-            if (arms & 0b0100) != 0 {
-                r[6] |= 0x40;
-                r[7] |= 0x40;
-            }
-            // Round 4x4 circle spanning cols 0..3, rows 2..5
-            let mid = if filled { 0xF0 } else { 0x90 };
-            r[2] |= 0x60;
-            r[3] |= mid;
-            r[4] |= mid;
-            r[5] |= 0x60;
-        }
-        _ => {}
-    }
-    r
+    glyph
 }
 
 /// Renders the Unicode Block Elements (`U+2580..=U+259F`), but for the shades `░▒▓`, pixel-exact
@@ -796,7 +685,7 @@ fn render_block_element_4x8(cp: u32) -> [u8; 8] {
 
 /// Renders extended box-drawing, line-drawing, dentistry (`⎾⎿...⏌`), horizontal scan lines
 /// (`⎺⎻⎼⎽`), multi-line bracket pieces (`⎛⎜⎝...⎹`), ceiling/floor/crop/quine corners, and
-/// vertical bars (`❘❙❚￨`) seamlessly aligned to `4x8` (vertical stem at `cx = 1`).
+/// vertical bars (`❘❙❚￨`). Those that connect to `─` and `│` have their lines in column 2 and row 4.
 fn render_ext_box_4x8(cp: u32) -> [u8; 8] {
     match cp {
         // Ceilings, Floors, Crops (U+2308..=U+230F) & Not corners
@@ -840,7 +729,7 @@ fn render_ext_box_4x8(cp: u32) -> [u8; 8] {
         0x23AC => [0x20, 0x20, 0x20, 0x10, 0x10, 0x20, 0x20, 0x20], // ⎬
         0x23AD => [0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x40, 0x80], // ⎭
         0x23AE => [0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40], // ⎮ INTEGRAL EXTENSION
-        0x23AF => [0x00, 0x00, 0x00, 0xF0, 0x00, 0x00, 0x00, 0x00], // ⎯ HORIZONTAL LINE EXTENSION
+        0x23AF => [0x00, 0x00, 0x00, 0x00, 0xF0, 0x00, 0x00, 0x00], // ⎯ HORIZONTAL LINE EXTENSION
         0x23B0 => [0x10, 0x20, 0x20, 0x40, 0x40, 0x40, 0x80, 0x80], // ⎰
         0x23B1 => [0x80, 0x40, 0x40, 0x20, 0x20, 0x20, 0x10, 0x10], // ⎱
         0x23B2 => [0xF0, 0x80, 0x40, 0x40, 0x20, 0x20, 0x10, 0x10], // ⎲
@@ -852,38 +741,38 @@ fn render_ext_box_4x8(cp: u32) -> [u8; 8] {
         0x23B8 => [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80], // ⎸ LEFT VERTICAL BOX LINE
         0x23B9 => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10], // ⎹ RIGHT VERTICAL BOX LINE
 
-        // DEC VT100 Horizontal Scan Lines (U+23BA..=U+23BD; scan line 5 is ─ at row 3)
+        // DEC VT100 Horizontal Scan Lines (U+23BA..=U+23BD; scan line 5 is ─ at row 4)
         0x23BA => [0xF0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // ⎺ SCAN LINE-1
         0x23BB => [0x00, 0x00, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x00], // ⎻ SCAN LINE-3
         0x23BC => [0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0x00, 0x00], // ⎼ SCAN LINE-7
         0x23BD => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0], // ⎽ SCAN LINE-9
 
         // Dentistry Box-Drawing Symbols (U+23BE..=U+23CC):
-        // Vertical stem at col 1 (0x40) connects cleanly with │; top bar at row 1 (cap height),
+        // Vertical stem at col 2 (0x20) connects cleanly with │; top bar at row 1 (cap height),
         // bottom bar at row 5 for crisp CLI trees like `⎿`.
-        0x23BE => [0x00, 0x70, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40], // ⎾ LIGHT VERTICAL AND TOP RIGHT
-        0x23BF => [0x40, 0x40, 0x40, 0x40, 0x40, 0x70, 0x00, 0x00], // ⎿ LIGHT VERTICAL AND BOTTOM RIGHT
-        0x23C0 => [0x40, 0x40, 0xE0, 0xA0, 0xE0, 0x40, 0x40, 0x40], // ⏀ LIGHT VERTICAL WITH CIRCLE
-        0x23C1 => [0x00, 0xF0, 0x40, 0x40, 0xE0, 0xA0, 0xE0, 0x40], // ⏁ LIGHT DOWN & HORIZ WITH CIRCLE
-        0x23C2 => [0x40, 0xE0, 0xA0, 0xE0, 0x40, 0xF0, 0x00, 0x00], // ⏂ LIGHT UP & HORIZ WITH CIRCLE
-        0x23C3 => [0x40, 0x40, 0xC0, 0xE0, 0xC0, 0x40, 0x40, 0x40], // ⏃ LIGHT VERTICAL WITH TRIANGLE
-        0x23C4 => [0x00, 0xF0, 0x40, 0x40, 0xE0, 0xC0, 0x40, 0x40], // ⏄ LIGHT DOWN & HORIZ WITH TRIANGLE
-        0x23C5 => [0x40, 0x40, 0xC0, 0xE0, 0x40, 0xF0, 0x00, 0x00], // ⏅ LIGHT UP & HORIZ WITH TRIANGLE
-        0x23C6 => [0x40, 0x40, 0x20, 0x40, 0x80, 0x40, 0x40, 0x40], // ⏆ LIGHT VERTICAL AND WAVE
-        0x23C7 => [0x00, 0xF0, 0x40, 0x20, 0x40, 0x80, 0x40, 0x40], // ⏇ LIGHT DOWN & HORIZ WITH WAVE
-        0x23C8 => [0x40, 0x20, 0x40, 0x80, 0x40, 0xF0, 0x00, 0x00], // ⏈ LIGHT UP & HORIZ WITH WAVE
-        0x23C9 => [0x00, 0xF0, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40], // ⏉ LIGHT DOWN AND HORIZONTAL
-        0x23CA => [0x40, 0x40, 0x40, 0x40, 0x40, 0xF0, 0x00, 0x00], // ⏊ LIGHT UP AND HORIZONTAL
-        0x23CB => [0x00, 0xC0, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40], // ⏋ LIGHT VERTICAL AND TOP LEFT
-        0x23CC => [0x40, 0x40, 0x40, 0x40, 0x40, 0xC0, 0x00, 0x00], // ⏌ LIGHT VERTICAL AND BOTTOM LEFT
+        0x23BE => [0x00, 0x30, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20], // ⎾ LIGHT VERTICAL AND TOP RIGHT
+        0x23BF => [0x20, 0x20, 0x20, 0x20, 0x20, 0x30, 0x00, 0x00], // ⎿ LIGHT VERTICAL AND BOTTOM RIGHT
+        0x23C0 => [0x20, 0x20, 0x70, 0x50, 0x70, 0x20, 0x20, 0x20], // ⏀ LIGHT VERTICAL WITH CIRCLE
+        0x23C1 => [0x00, 0xF0, 0x20, 0x20, 0x70, 0x50, 0x70, 0x20], // ⏁ LIGHT DOWN & HORIZ WITH CIRCLE
+        0x23C2 => [0x20, 0x70, 0x50, 0x70, 0x20, 0xF0, 0x00, 0x00], // ⏂ LIGHT UP & HORIZ WITH CIRCLE
+        0x23C3 => [0x20, 0x20, 0x60, 0x70, 0x60, 0x20, 0x20, 0x20], // ⏃ LIGHT VERTICAL WITH TRIANGLE
+        0x23C4 => [0x00, 0xF0, 0x20, 0x20, 0x70, 0x60, 0x20, 0x20], // ⏄ LIGHT DOWN & HORIZ WITH TRIANGLE
+        0x23C5 => [0x20, 0x20, 0x60, 0x70, 0x20, 0xF0, 0x00, 0x00], // ⏅ LIGHT UP & HORIZ WITH TRIANGLE
+        0x23C6 => [0x20, 0x20, 0x10, 0x20, 0x40, 0x20, 0x20, 0x20], // ⏆ LIGHT VERTICAL AND WAVE
+        0x23C7 => [0x00, 0xF0, 0x20, 0x10, 0x20, 0x40, 0x20, 0x20], // ⏇ LIGHT DOWN & HORIZ WITH WAVE
+        0x23C8 => [0x20, 0x10, 0x20, 0x40, 0x20, 0xF0, 0x00, 0x00], // ⏈ LIGHT UP & HORIZ WITH WAVE
+        0x23C9 => [0x00, 0xF0, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20], // ⏉ LIGHT DOWN AND HORIZONTAL
+        0x23CA => [0x20, 0x20, 0x20, 0x20, 0x20, 0xF0, 0x00, 0x00], // ⏊ LIGHT UP AND HORIZONTAL
+        0x23CB => [0x00, 0xE0, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20], // ⏋ LIGHT VERTICAL AND TOP LEFT
+        0x23CC => [0x20, 0x20, 0x20, 0x20, 0x20, 0xE0, 0x00, 0x00], // ⏌ LIGHT VERTICAL AND BOTTOM LEFT
 
         // Line extensions & Dingbat / Halfwidth Vertical Bars
-        0x23D0 => [0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40], // ⏐ VERTICAL LINE EXTENSION
-        0x23E4 => [0x00, 0x00, 0x00, 0xF0, 0x00, 0x00, 0x00, 0x00], // ⏤ STRAIGHTNESS
-        0x2758 => [0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40], // ❘ LIGHT VERTICAL BAR
+        0x23D0 => [0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20], // ⏐ VERTICAL LINE EXTENSION
+        0x23E4 => [0x00, 0x00, 0x00, 0x00, 0xF0, 0x00, 0x00, 0x00], // ⏤ STRAIGHTNESS
+        0x2758 => [0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20], // ❘ LIGHT VERTICAL BAR
         0x2759 => [0x60, 0x60, 0x60, 0x60, 0x60, 0x60, 0x60, 0x60], // ❙ MEDIUM VERTICAL BAR
-        0x275A => [0xE0, 0xE0, 0xE0, 0xE0, 0xE0, 0xE0, 0xE0, 0xE0], // ❚ HEAVY VERTICAL BAR
-        0xFFE8 => [0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40], // ￨ HALFWIDTH FORMS LIGHT VERTICAL
+        0x275A => [0x70, 0x70, 0x70, 0x70, 0x70, 0x70, 0x70, 0x70], // ❚ HEAVY VERTICAL BAR
+        0xFFE8 => [0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20], // ￨ HALFWIDTH FORMS LIGHT VERTICAL
 
         _ => [0; 8],
     }
@@ -990,7 +879,7 @@ fn render_legacy_computing_4x8(cp: u32) -> [u8; 8] {
             if (m & 0b0100) != 0 { r[4] |= 0x80; r[5] |= 0x80; r[6] |= 0x40; r[7] |= 0x40; }
             if (m & 0b1000) != 0 { r[4] |= 0x10; r[5] |= 0x10; r[6] |= 0x20; r[7] |= 0x20; }
         }
-        0x1FBAF => r = [0x00, 0x00, 0x40, 0xF0, 0x40, 0x00, 0x00, 0x00], // 🮯 LIGHT HORIZ WITH VERT STROKE
+        0x1FBAF => r = [0x00, 0x00, 0x00, 0x20, 0xF0, 0x20, 0x00, 0x00], // 🮯 LIGHT HORIZ WITH VERT STROKE
         _ => {}
     }
     r
@@ -1486,7 +1375,7 @@ pub mod tests {
                     assert_ne!(drawn, [0; MAX_LINE_H], "U+{:04X}", ch as u32);
                     let keeps_to_cell = drawn.iter().all(|row| row << size.cell_w() == 0);
                     assert!(keeps_to_cell || fits(size) || STATUS_ICONS.contains(ch), "U+{:04X}", ch as u32);
-                    assert_eq!(left_half(ch, drawn, size), None, "U+{:04X}", ch as u32);
+                    assert_eq!(box_drawing(ch, drawn, size), None, "U+{:04X}", ch as u32);
                     assert!(!FontSize::ALL.into_iter().all(fits), "{ch:?} U+{:04X}", ch as u32);
                 }
             }
@@ -1535,8 +1424,8 @@ pub mod tests {
                 let g = glyph(ch, false, size);
                 let (font, _) = font_glyph(ch, size).unwrap();
                 assert!(g.rows.iter().any(|row| row & cell != 0) || font == [0; MAX_LINE_H], "{ch:?}");
-                let is_symbol = left_half(ch, font, size).is_none() && drawn_glyph(ch, size).is_some();
-                let spreads = !is_symbol && !is_block_element(ch);
+                let is_drawn = box_drawing(ch, font, size).is_some() || drawn_glyph(ch, size).is_some();
+                let spreads = !is_drawn && !is_block_element(ch);
                 assert_eq!(g.spread, spreads.then_some(font), "{ch:?}");
                 assert_eq!(ui_glyph(ch, size), CharGlyph { rows: font, spread: None }, "{ch:?}");
                 assert_eq!(size.char_cells(ch), 2, "{ch:?}");
@@ -1546,11 +1435,6 @@ pub mod tests {
             for ch in "①©½℃".chars().filter(|&ch| font_glyph(ch, size).is_some()) {
                 assert_eq!(glyph(ch, false, size).rows, missing_glyph(false, size), "{ch:?}");
             }
-            // Box drawing meets itself, whether it is drawn in full or not.
-            for ch in "│║┃┤╣┐╗╮╯".chars() {
-                let g = glyph(ch, false, size);
-                assert_eq!(g.rows, g.spread.unwrap().map(|row| row & cell), "{ch:?}");
-            }
             // Lines and blocks go on in the next cell.
             let lines = size.line_h();
             let rows = |ch| glyph(ch, false, size).rows;
@@ -1558,11 +1442,47 @@ pub mod tests {
             let [left, right] = ['▌', '▐'].map(rows);
             assert!(left[..lines].iter().all(|row| row & 0x8000 != 0));
             assert!(right[..lines].iter().all(|row| row & 0x8000 == 0 && *row != 0));
+            // Corners are the same on both sides of the vertical line, as far as the cell goes.
+            let (middle, line_row) = size.middle();
+            for (left, right) in "╭╰┌└├╔╚".chars().zip("╮╯┐┘┤╗╝".chars()) {
+                for (l, r) in rows(left).into_iter().zip(rows(right)) {
+                    for x in 0..size.cell_w() - middle {
+                        let has = |row: u16, x: usize| row & 0x8000 >> x != 0;
+                        assert_eq!(has(l, middle + x), has(r, middle - x), "{left:?} {right:?}");
+                    }
+                }
+            }
             let [line, bar, cross] = ['─', '│', '┼'].map(rows);
             assert_eq!(line.iter().filter(|&&row| row == cell).count(), 1);
             assert!(bar[..lines].iter().all(|&row| row != 0 && row == bar[0]));
             for y in 0..lines {
                 assert_eq!(cross[y], line[y] | bar[y]);
+            }
+            // Lines are in the first column and row of the right and lower halves, which are what the
+            // other halves leave.
+            let (column, row) = (0x8000 >> middle, line_row);
+            assert_eq!((bar[0], line[row]), (column, cell));
+            let [upper, lower] = ['▀', '▄'].map(rows);
+            for y in 0..lines {
+                assert_eq!((left[y] ^ right[y], left[y] & right[y]), (cell, 0));
+                assert_eq!((upper[y], lower[y]), if y < row { (cell, 0) } else { (0, cell) });
+            }
+            assert_eq!(right[0].leading_zeros(), bar[0].leading_zeros());
+            // So are those of all else that connects.
+            for ch in "⎯⏤\u{F5D0}".chars() {
+                assert_eq!(rows(ch), line, "{ch:?}");
+            }
+            for ch in "⏐❘\u{F5D1}".chars() {
+                assert_eq!(rows(ch), bar, "{ch:?}");
+            }
+            for ch in chars(0x23BE..=0x23CC).chain(chars(0xF5D4..=0xF60D)) {
+                let g = rows(ch);
+                assert!(g[0] & !column == 0 && g[lines - 1] & !column == 0, "U+{:04X}", ch as u32);
+            }
+            for ch in chars(0xF5D0..=0xF5ED) {
+                let sides = 0x8000 | 0x8000 >> (size.cell_w() - 1);
+                let g = rows(ch);
+                assert!((0..lines).all(|y| y == row || g[y] & sides == 0), "U+{:04X}", ch as u32);
             }
         }
     }

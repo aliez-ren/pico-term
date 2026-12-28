@@ -2,7 +2,7 @@
 //!
 //! Each worker task independently maintains one encrypted SSH (`sunset`) or plain TCP
 //! WebSocket tunnel + `/api/control` heartbeat & event stream, while sharing a single
-//! active `/api/data` terminal stream across the device. State and I/O buffers (~24 KiB per
+//! active `/api/data` terminal stream across the device. State and I/O buffers (~21 KiB per
 //! SSH server) are allocated fallibly on the heap only while a slot is active.
 
 use alloc::collections::VecDeque;
@@ -27,15 +27,14 @@ use pico_term_core::protocol::{
     decode_control_incoming, decode_data_welcome, encode_control_hello, encode_control_request,
     encode_data_hello, parse_rex_notification, parse_rex_size, parse_rex_status,
 };
-use pico_term_core::rex_output::Inflater;
 use pico_term_core::text;
 use pico_term_core::tree::ServerConnState;
 use pico_term_core::ws::WsMessage;
 use pico_term_vt::num::to_u32;
 
-use crate::heap;
 use crate::herdr_client::serve_herdr_slot;
 use crate::net::{Dialer, alloc_zeroed_box, try_boxed};
+use crate::room;
 use crate::ssh::{
     DEFAULT_DIAL_STDIO_CMD, HC_CONNECT_CMD, SshConfig, SshFailReason, SshTunnel, run_ssh_tunnel,
 };
@@ -51,6 +50,11 @@ const DATA_READ_BUF: usize = 2048;
 /// TCP receive buffer of connections that carry terminal output: the most that can arrive per
 /// round trip.
 const STREAM_TCP_RX_BUF: usize = 8 * 1024;
+
+/// The longest SSH packet: 4 KiB of data, as sunset allows, with what is around it. Others, such as the
+/// lists of algorithms and a banner, have to fit as well.
+const SSH_IN: usize = 5 * 1024;
+const SSH_OUT: usize = 1536;
 
 /// Terminal output held in SRAM during an RPC. Little builds up until the app's queue in PSRAM is
 /// full: the app empties `data_ch` into it faster than output arrives.
@@ -348,16 +352,6 @@ impl ServerPool {
     }
 }
 
-/// Heap that has to stay free for a pane and what else may need some while it is open, besides the
-/// memory of its terminal.
-const PANE_HEAP: usize = 120 * 1024;
-
-/// For a compressed terminal stream, or `None` if the memory is needed for more important things.
-fn new_inflater() -> Option<Inflater> {
-    let free = heap::SIZE - heap::usage().0;
-    if free < Inflater::BYTES + PANE_HEAP { None } else { Inflater::new() }
-}
-
 /// Takes what has arrived on the control stream, up to the next response: its ID, and the
 /// message unless the server refused. Fails with the reason if the stream is of no more use.
 async fn next_response(
@@ -410,7 +404,7 @@ impl<'c> DataOpener<'_, 'c, '_> {
             96 * 1024,
             DATA_READ_BUF,
             mask_seed() ^ 0x1357_9BDF,
-            new_inflater(),
+            room::inflater(),
         )
         .await
     }
@@ -786,7 +780,8 @@ async fn run_server(
         Either::First(result) => result?,
         Either::Second(interrupt) => return Ok(Some(interrupt)),
     };
-    let (Some(mut ssh_in), Some(mut ssh_out)) = (alloc_zeroed_box(8192), alloc_zeroed_box(1536))
+    let (Some(mut ssh_in), Some(mut ssh_out)) =
+        (alloc_zeroed_box(SSH_IN), alloc_zeroed_box(SSH_OUT))
     else {
         return Err(SshFailReason::Detail(text::SSH_NO_MEMORY.into()));
     };

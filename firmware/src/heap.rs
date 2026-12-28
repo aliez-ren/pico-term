@@ -1,4 +1,5 @@
-//! The heap: most of the on-chip SRAM, for connections, Tailscale and the IME.
+//! The heap: most of the on-chip SRAM, for connections, Tailscale and the IME. What takes turns is in
+//! `room.rs`.
 
 #![expect(unsafe_code, reason = "that is what an allocator is")]
 
@@ -8,7 +9,8 @@ use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use embedded_alloc::LlffHeap;
 
-pub const SIZE: usize = 296 * 1024;
+/// The tests have no room, but several terminals at once, and servers.
+pub const SIZE: usize = if cfg!(feature = "selftest") { 296 * 1024 } else { 218 * 1024 };
 /// Only for the heap, and for the stack of a fault, after which nothing uses the heap.
 pub static mut MEMORY: [MaybeUninit<u8>; SIZE] = [MaybeUninit::uninit(); SIZE];
 

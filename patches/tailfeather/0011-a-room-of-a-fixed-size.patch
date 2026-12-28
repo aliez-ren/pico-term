@@ -1,0 +1,216 @@
+Let the relays and the sync take turns with memory of a fixed size.
+
+Runtime::run_in and Runtime::sync_in work in a Room, which the application has, instead of on the heap. It
+is as large as two relays, which is also what a sync needs: that takes a few seconds, during which the relays
+are closed. So the memory for both is there from the start, and a sync never fails for want of it.
+
+diff --git a/crates/tailfeather-reactor/src/runtime/derp.rs b/crates/tailfeather-reactor/src/runtime/derp.rs
+index 14b6031..a9ffdb4 100644
+--- a/crates/tailfeather-reactor/src/runtime/derp.rs
++++ b/crates/tailfeather-reactor/src/runtime/derp.rs
+@@ -178,6 +178,37 @@ pub(super) async fn occasional_worker<
+     }
+ }
+ 
++/// Serves a relay in the room, and makes way there for each sync.
++pub(super) async fn room_worker<
++    P: Network,
++    S: State,
++    R: Room,
++    const PEERS: usize,
++    const A: usize,
++>(
++    runtime: &Runtime<'_, P, S, PEERS, A>,
++    reactor: &Reactor<&P>,
++    room: &R,
++    which: usize,
++) -> Result<(), Error> {
++    let slot = &runtime.slots[which];
++    loop {
++        let (region, endpoint) = slot.requested().await;
++        let serve = async {
++            let space = room.relay(which).await;
++            let mut buffers = space.place(LinkBuffers::new)?;
++            let link =
++                space.place(|| connection(runtime, reactor, slot, region, &endpoint, &mut buffers))?;
++            let _ = select(link, room.wanted()).await;
++            Some(())
++        };
++        if !slot.stop.get() {
++            let _ = select(serve, slot.stop_requested()).await;
++        }
++        disconnected(runtime, reactor, slot, region).await;
++    }
++}
++
+ async fn disconnected<P: Network, S: State, const PEERS: usize, const A: usize>(
+     runtime: &Runtime<'_, P, S, PEERS, A>,
+     reactor: &Reactor<&P>,
+diff --git a/crates/tailfeather-reactor/src/runtime/mod.rs b/crates/tailfeather-reactor/src/runtime/mod.rs
+index 93554d8..c7b044b 100644
+--- a/crates/tailfeather-reactor/src/runtime/mod.rs
++++ b/crates/tailfeather-reactor/src/runtime/mod.rs
+@@ -36,6 +36,8 @@ const SEND_BURST: usize = if cfg!(feature = "std") { 32 } else { 1 };
+ mod control;
+ mod derp;
+ mod read_ahead;
++mod room;
++pub use room::{Room, Space};
+ 
+ pub type Error = &'static str;
+ 
+@@ -238,6 +240,16 @@ pub struct H2State<const PEERS: usize> {
+     pub connection: tailfeather::control::transport::Connection,
+ }
+ 
++impl<const PEERS: usize> H2State<PEERS> {
++    fn new() -> Self {
++        Self {
++            buffer: [0; tailfeather::control::transport::H2_BUFFER],
++            connection: tailfeather::control::transport::Connection::new(),
++            maps: tailfeather::control::transport::MapStream::new(),
++        }
++    }
++}
++
+ /// What [`Runtime::sync`] works with, needed only while it runs.
+ pub struct ControlBuffers<const PEERS: usize> {
+     h2: Box<H2State<PEERS>>,
+@@ -253,11 +265,7 @@ fn boxed<T>(new: fn() -> T) -> Box<T> {
+ impl<const PEERS: usize> ControlBuffers<PEERS> {
+     pub fn new() -> Self {
+         Self {
+-            h2: boxed(|| H2State {
+-                buffer: [0; tailfeather::control::transport::H2_BUFFER],
+-                connection: tailfeather::control::transport::Connection::new(),
+-                maps: tailfeather::control::transport::MapStream::new(),
+-            }),
++            h2: boxed(H2State::new),
+             control: boxed(LinkBuffers::new),
+             staging: boxed(tailfeather::netmap::Netmap::new),
+             map_working: boxed(tailfeather::netmap::Netmap::new),
+@@ -558,6 +566,21 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+             .map_err(|_| "tailnet TCP listener unavailable")
+     }
+ 
++    /// [`Self::sync`] in a room that it shares with [`Self::run_in`].
++    pub async fn sync_in<R: Room>(&self, room: &R) -> Result<(), Error> {
++        const FULL: Error = "the room is too small";
++        let space = room.sync().await;
++        let mut control = space.place(LinkBuffers::new).ok_or(FULL)?;
++        let mut h2 = space.place(H2State::new).ok_or(FULL)?;
++        let mut staging = space.place(tailfeather::netmap::Netmap::new).ok_or(FULL)?;
++        let mut working = space.place(tailfeather::netmap::Netmap::new).ok_or(FULL)?;
++        let reactor = Reactor::with_clock(self.network);
++        let run = space.place(|| {
++            control::run(self, &reactor, &mut control, &mut h2, &mut staging, &mut working)
++        });
++        run.ok_or(FULL)?.await
++    }
++
+     /// Name the peers that must have a place in the peer table after the next [`Self::sync`].
+     pub fn set_wanted(&self, peers: &[Ipv4Addr]) {
+         self.node.borrow_mut().set_wanted(peers);
+@@ -613,6 +636,36 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+         &self,
+         device: &D,
+         buffers: &mut LinkBuffers,
++    ) -> Result<(), Error> {
++        let reactor = Reactor::with_clock(self.network);
++        let relays = embassy_futures::select::select(
++            derp::worker(self, &reactor, &self.slots[0], buffers),
++            derp::occasional_worker(self, &reactor, &self.slots[1]),
++        );
++        self.run_with(device, &reactor, relays).await
++    }
++
++    /// [`Self::run`] with the relays in a room, which [`Self::sync_in`] shares.
++    pub async fn run_in<const N: usize, const Q: usize, B: PacketQueue<Q>, R: Room>(
++        &self,
++        tcp: &Tcp<'_, N, Q, B>,
++        room: &R,
++    ) -> Result<(), Error> {
++        let reactor = Reactor::with_clock(self.network);
++        let relays = embassy_futures::select::select(
++            derp::room_worker(self, &reactor, room, 0),
++            derp::room_worker(self, &reactor, room, 1),
++        );
++        self.run_with(tcp, &reactor, relays).await
++    }
++
++    async fn run_with<D: Device>(
++        &self,
++        device: &D,
++        reactor: &Reactor<&P>,
++        relays: impl Future<
++            Output = embassy_futures::select::Either<Result<(), Error>, Result<(), Error>>,
++        >,
+     ) -> Result<(), Error> {
+         if self.status().error.is_some() {
+             return Err("client stopped; restore before restarting");
+@@ -639,20 +692,17 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+             }
+         }
+         let _guard = Guard(self, device);
+-        let reactor = Reactor::with_clock(self.network);
+-        use embassy_futures::select::{Either4, select4};
+-        let result = match select4(
+-            self.packets(device, &reactor),
+-            derp::worker(self, &reactor, &self.slots[0], buffers),
+-            derp::occasional_worker(self, &reactor, &self.slots[1]),
+-            device.run(&reactor, self),
++        use embassy_futures::select::{Either, Either3, select3};
++        let result = match select3(
++            self.packets(device, reactor),
++            relays,
++            device.run(reactor, self),
+         )
+         .await
+         {
+-            Either4::First(result)
+-            | Either4::Second(result)
+-            | Either4::Third(result)
+-            | Either4::Fourth(result) => result,
++            Either3::First(result)
++            | Either3::Second(Either::First(result) | Either::Second(result))
++            | Either3::Third(result) => result,
+         };
+         self.publish_status(Status {
+             address: None,
+diff --git a/crates/tailfeather-reactor/src/runtime/room.rs b/crates/tailfeather-reactor/src/runtime/room.rs
+new file mode 100644
+index 0000000..34c76b1
+--- /dev/null
++++ b/crates/tailfeather-reactor/src/runtime/room.rs
+@@ -0,0 +1,31 @@
++//! Memory of a fixed size for what is large, in place of the heap.
++
++use core::ops::DerefMut;
++use core::pin::Pin;
++
++/// Has room for two relays, or for one [`Runtime::sync_in`](super::Runtime::sync_in). That only takes a few
++/// seconds, so the relays make way for it.
++pub trait Room {
++    type Space<'r>: Space
++    where
++        Self: 'r;
++
++    /// The space of a relay, the first (0) or the second one (1). Waits while a sync has it.
++    async fn relay(&self, which: usize) -> Self::Space<'_>;
++
++    /// Waits until a sync needs the space of the relays.
++    async fn wanted(&self);
++
++    /// All of it, as soon as the relays gave it back.
++    async fn sync(&self) -> Self::Space<'_>;
++}
++
++/// A part of a [`Room`], which has it back when this is dropped.
++pub trait Space {
++    type Placed<'s, T: 's>: DerefMut<Target = T>
++    where
++        Self: 's;
++
++    /// Makes a value there, next to the others. `None` if it does not fit.
++    fn place<T>(&self, make: impl FnOnce() -> T) -> Option<Pin<Self::Placed<'_, T>>>;
++}

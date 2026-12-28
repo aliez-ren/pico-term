@@ -264,17 +264,16 @@ pub struct Unpacker {
 }
 
 impl Unpacker {
-    /// Returns `None` if there is not enough memory.
     #[must_use]
-    pub fn new() -> Option<Self> {
-        Some(Self {
+    pub fn new(inflater: Inflater) -> Self {
+        Self {
             header: Vec::with_capacity(GZIP_HEADER),
-            inflater: Inflater::new()?,
+            inflater,
             trailer: Vec::with_capacity(GZIP_TRAILER),
             crc: CRC_START,
             len: 0,
             receiver: Receiver::default(),
-        })
+        }
     }
 
     /// Whether there is nothing more to come.
@@ -337,6 +336,7 @@ fn fill<'a>(part: &mut Vec<u8>, len: usize, bytes: &'a [u8]) -> &'a [u8] {
 #[cfg(feature = "selftest")]
 pub mod tests {
     use super::*;
+    use crate::rex_output::tests::inflater;
     use crate::selftest::Board;
     use pico_term_vt::{Test, test_list};
 
@@ -414,7 +414,7 @@ pub mod tests {
     fn packed_files_are_unpacked(board: &Board) {
         let unpack = |file: &[u8], step: usize| {
             let mut psram = board.psram(FLASH_BYTES);
-            let mut unpacker = Unpacker::new().unwrap();
+            let mut unpacker = Unpacker::new(inflater());
             for bytes in file.chunks(step) {
                 unpacker.push(&mut psram, bytes)?;
             }

@@ -27,6 +27,7 @@ pub const TESTS: &[&[Test]] = &[
     crate::protocol::tests::TESTS,
     crate::renderer::tests::TESTS,
     crate::rex_output::tests::TESTS,
+    crate::room::tests::TESTS,
     crate::snapshot_fit::tests::TESTS,
     crate::splash::tests::TESTS,
     crate::tailscale::tests::TESTS,

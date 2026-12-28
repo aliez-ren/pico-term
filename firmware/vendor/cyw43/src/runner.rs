@@ -129,7 +129,7 @@ where
 
     pub(crate) async fn init(
         &mut self,
-        wifi_fw: &Aligned<A4, [u8]>,
+        wifi_fw: &mut impl crate::FirmwareSource,
         nvram: &Aligned<A4, [u8]>,
         bt_fw: Option<&[u8]>,
     ) -> Result<(), ()> {
@@ -260,7 +260,11 @@ where
         let ram_addr = CHIP.atcm_ram_base_address;
 
         debug!("loading fw");
-        self.bus.bp_write(ram_addr, wifi_fw).await;
+        let mut addr = ram_addr;
+        while let Some(piece) = wifi_fw.next() {
+            self.bus.bp_write(addr, piece).await;
+            addr += piece.len() as u32;
+        }
 
         debug!("loading nvram");
         // Round up to 4 bytes.

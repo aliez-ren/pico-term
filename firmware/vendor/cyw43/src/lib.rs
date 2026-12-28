@@ -229,6 +229,21 @@ impl PowerManagementMode {
     }
 }
 
+/// The firmware of the chip in pieces, as all of it needs much memory.
+pub trait FirmwareSource {
+    /// The next piece. All but the last have to be a multiple of 4 long.
+    fn next(&mut self) -> Option<&[u8]>;
+}
+
+/// All of it at once.
+struct Whole<'a>(Option<&'a [u8]>);
+
+impl FirmwareSource for Whole<'_> {
+    fn next(&mut self) -> Option<&[u8]> {
+        self.0.take()
+    }
+}
+
 /// Embassy-net driver.
 pub type NetDriver<'a> = ch::Device<'a, MTU>;
 
@@ -240,7 +255,7 @@ pub async fn new<'a, PWR, SPI>(
     state: &'a mut State,
     pwr: PWR,
     spi: SPI,
-    firmware: &Aligned<A4, [u8]>,
+    firmware: &mut impl FirmwareSource,
     nvram: &Aligned<A4, [u8]>,
 ) -> (NetDriver<'a>, Control<'a>, Runner<'a, SpiBus<PWR, SPI>>)
 where
@@ -297,7 +312,7 @@ where
         None,
     );
 
-    runner.init(firmware, nvram, None).await.unwrap();
+    runner.init(&mut Whole(Some(firmware)), nvram, None).await.unwrap();
     let control = Control::new(
         state_ch,
         &state.net.events,
@@ -345,7 +360,7 @@ where
     );
 
     runner
-        .init(wifi_firmware, nvram, Some(bluetooth_firmware))
+        .init(&mut Whole(Some(wifi_firmware)), nvram, Some(bluetooth_firmware))
         .await
         .unwrap();
     let control = Control::new(

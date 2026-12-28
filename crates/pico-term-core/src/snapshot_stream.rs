@@ -201,7 +201,7 @@ impl SnapshotAssembler {
 pub mod tests {
     use super::*;
     use crate::psram::{PICOCALC_PSRAM_BYTES, SNAPSHOT_PSRAM_AREA};
-    use crate::rex_output::Inflater;
+    use crate::rex_output::tests::inflater;
     use crate::selftest::{Board, BoardPsram};
     use crate::snapshot_fit::{TAG_PAGE, TAG_SCREEN, TAG_TERMINAL};
     use alloc::format;
@@ -241,7 +241,7 @@ pub mod tests {
 
         fn unpack(board: &Board, mut packed: &[u8]) -> Self {
             let mut sample = Self::new(board, b"");
-            let mut inflater = Inflater::new().unwrap();
+            let mut inflater = inflater();
             while !inflater.is_done() {
                 let (read, made) = inflater.inflate(packed).unwrap();
                 packed = &packed[read..];

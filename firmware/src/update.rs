@@ -41,6 +41,7 @@ use crate::display::PicoCalcDisplay;
 use crate::net::{DialError, Dialer, alloc_zeroed_box, try_boxed};
 use crate::psram::{READ_CHUNK, ram_psram_read};
 use crate::random::Rng;
+use crate::room;
 use crate::tailscale::{self, WallClock};
 use crate::{core1, keyboard};
 
@@ -188,7 +189,10 @@ async fn get<P: PsramStore>(
             let Some((head, rest)) = answer else { continue };
             match (head.status, head.location) {
                 (200, _) => {
-                    unpacker = Some(Unpacker::new().ok_or(text::NOT_ENOUGH_MEMORY.get())?);
+                    unpacker = {
+                        let inflater = room::inflater().ok_or(text::NOT_ENOUGH_MEMORY.get())?;
+                        Some(Unpacker::new(inflater))
+                    };
                     total = head.length.ok_or(text::GITHUB_UNEXPECTED.get())?;
                 }
                 (301 | 302 | 303 | 307 | 308, Some(to)) => return Ok(Answer::Moved(to)),

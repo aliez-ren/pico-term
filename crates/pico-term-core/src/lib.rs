@@ -25,6 +25,7 @@ pub mod psram;
 pub mod renderer;
 mod rex;
 pub mod rex_output;
+pub mod room;
 mod scrollback;
 #[cfg(feature = "selftest")]
 pub mod selftest;

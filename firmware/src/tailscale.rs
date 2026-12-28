@@ -1,9 +1,9 @@
 //! Tailscale: servers at its addresses (100.64.0.0/10) are reached through WireGuard, directly or
 //! over one of Tailscale's relays.
 //!
-//! All of it is on the heap, about 85 KiB, and only while Tailscale is on. A device whose relay
-//! is not ours takes about 25 KiB more. Logging in and reading the list of devices takes 75 KiB more
-//! for a few seconds. After that the control server is not needed to reach a device, so the
+//! It takes about 50 KiB of the heap, and only while it is on. The connections to relays are in the
+//! room (`room.rs`), as is logging in and reading the list of devices: for the few seconds that this
+//! takes there is no relay. After that the control server is not needed to reach a device, so the
 //! connection to it ends, and this device looks offline to others.
 
 mod web;
@@ -33,7 +33,7 @@ use tailfeather::node::PersistState;
 use tailfeather::state::{SLOT_SIZE, SlotStorage, TwoSlot};
 use tailfeather_reactor::embassy::EmbassyNetwork;
 use tailfeather_reactor::exec::{Clock, Reactor};
-use tailfeather_reactor::runtime::{self, Config, ControlBuffers, LinkBuffers, Phase, State};
+use tailfeather_reactor::runtime::{self, Config, Phase, State};
 use tailfeather_reactor::tcp::{MTU, NetStack, Packet};
 use tailfeather_reactor::tcp_async::{self, Tcp};
 
@@ -47,6 +47,7 @@ use pico_term_core::text;
 use crate::core1;
 use crate::net::{KEEP_ALIVE, TIMEOUT, try_boxed};
 use crate::random::Rng;
+use crate::room;
 use crate::sdcard::SdCardStorage;
 
 /// Devices that can be reached: those of the saved servers, and some more while there is room.
@@ -62,8 +63,8 @@ const TCP_TX_BUF: usize = 1024;
 const DATAGRAM: usize = tailfeather::tunnel::MAX_DATAGRAM_LEN;
 
 /// In one piece each, so that what else is on the heap is not left without any.
-const ROOM_TO_RUN: usize = 48 * 1024;
-const ROOM_TO_SYNC: usize = 32 * 1024;
+const ROOM_TO_RUN: usize = 40 * 1024;
+const ROOM_TO_SYNC: usize = 12 * 1024;
 
 const CONTROL_URL: &str = match option_env!("CONTROL") {
     Some(url) => url,
@@ -133,6 +134,14 @@ impl Tailscale {
         if self.on.replace(cfg.tailscale) != cfg.tailscale {
             self.changed.signal(());
         }
+    }
+
+    /// Gives its memory to an update, until it is configured again.
+    pub async fn stop(&self) {
+        if self.on.replace(false) {
+            self.changed.signal(());
+        }
+        room::without_tailscale().await;
     }
 
     pub fn request(&self, request: TailscaleRequest) {
@@ -252,6 +261,7 @@ pub async fn tailscale_task(
     card: Option<Rc<RefCell<SdCardStorage>>>,
 ) -> ! {
     loop {
+        room::give_to_tailscale(this.on.get() && !this.on_web.get());
         if !this.on.get() {
             this.change(|view| *view = TailscaleView::default());
             this.changed.wait().await;
@@ -332,8 +342,8 @@ async fn session(
     let runtime = try_boxed(|| Runtime::new(config, &mut node, &network, &identity));
     let runtime = runtime.ok_or(text::TS_NO_MEMORY.get())?;
     let runtime = runtime.as_ref().get_ref().as_ref().map_err(|error| text::ts_failed(error))?;
-    let mut buffers = try_boxed(LinkBuffers::new).ok_or(text::TS_NO_MEMORY.get())?;
-    let run = try_boxed(|| runtime.run(this.tcp, &mut buffers)).ok_or(text::TS_NO_MEMORY.get())?;
+    let run =
+        try_boxed(|| runtime.run_in(this.tcp, &room::Shared)).ok_or(text::TS_NO_MEMORY.get())?;
     match select(run, follow(this, stack, runtime, card.is_some())).await {
         Either::First(Err(error)) => Err(text::ts_failed(error)),
         Either::First(Ok(())) => Err(text::TS_STOPPED.into()),
@@ -436,8 +446,7 @@ async fn show_progress(this: &Tailscale, runtime: &Runtime<'_>) -> Infallible {
 }
 
 async fn sync(runtime: &Runtime<'_>) -> Result<(), &'static str> {
-    let mut buffers = ControlBuffers::new();
-    try_boxed(|| runtime.sync(&mut buffers)).ok_or(text::TS_NO_MEMORY.get())?.await
+    runtime.sync_in(&room::Shared).await
 }
 
 fn config() -> Config<'static> {

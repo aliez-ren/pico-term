@@ -20,6 +20,7 @@ mod crash;
 mod display;
 mod flash;
 mod hal;
+#[expect(dead_code, reason = "the tests measure how much is in use")]
 mod heap;
 mod herdr_client;
 mod hw;
@@ -27,6 +28,7 @@ mod keyboard;
 mod net;
 mod psram;
 mod random;
+mod room;
 mod screens;
 mod sdcard;
 mod server_pool;
@@ -74,6 +76,7 @@ use crate::screens::{
 use crate::sdcard::{SdCardStorage, SdRimeSource};
 use crate::server_pool::{MAX_CONCURRENT_SERVERS, ServerPool, server_worker_task};
 use crate::tailscale::{Tailscale, tailscale_task};
+use crate::wifi_firmware::WifiFirmware;
 
 #[expect(unsafe_code, reason = "the linker has to put it there")]
 #[unsafe(link_section = ".start_block")]
@@ -212,7 +215,7 @@ async fn main(spawner: Spawner) {
     app.draw_status_bar(&mut display, "", "");
 
     // 4. Initialize CYW43439 Wi-Fi on PIO0
-    let fw = wifi_firmware::unpack();
+    let mut fw = WifiFirmware::new();
     let clm = aligned_bytes!("../vendor/cyw43-firmware/43439A0_clm.bin");
     let nvram = aligned_bytes!(concat!(env!("OUT_DIR"), "/nvram_rp2040.bin"));
 
@@ -232,14 +235,10 @@ async fn main(spawner: Spawner) {
     );
 
     let mut wave = |ms| app.draw_splash_name(&mut display, ms);
-    let (net_device, mut control, runner) = while_waving(
-        pin!(cyw43::new(init_cyw43_state(), pwr, spi, fw.as_aligned(), nvram)),
-        &mut wave,
-    )
-    .await;
+    let (net_device, mut control, runner) =
+        while_waving(pin!(cyw43::new(init_cyw43_state(), pwr, spi, &mut fw, nvram)), &mut wave)
+            .await;
     drop(fw);
-    // That was the most for a while, but says nothing about what comes now.
-    heap::reset_peak();
     spawner.spawn(cyw43_task(runner).unwrap());
 
     let set_up = async {
@@ -325,7 +324,9 @@ async fn main(spawner: Spawner) {
         if core::mem::take(&mut hw.update) {
             // The servers take a moment to give their memory back.
             Timer::after(Duration::from_secs(1)).await;
+            tailscale.stop().await;
             Box::pin(run_update(app, &mut hw, dialer)).await;
+            tailscale.configure(&hw.cfg);
         }
     }
 }

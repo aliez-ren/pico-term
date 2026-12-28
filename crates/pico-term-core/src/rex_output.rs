@@ -10,6 +10,7 @@ use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::inflate_flags::TINFL_FLAG_HAS_MORE_INPUT;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress};
 
+use crate::room::{Held, Space};
 use crate::snapshot_fit::{TAG_FINISH, TAG_READY};
 use crate::snapshot_stream::{ENVELOPE, RECORD_HEADER_LEN};
 
@@ -25,30 +26,24 @@ const MESSAGE_TAIL: [u8; 4] = [0, 0, 0xFF, 0xFF];
 pub struct Damaged;
 
 pub struct Inflater {
-    /// Only one, but a box could not be made without a panic when there is no memory.
-    state: Vec<DecompressorOxide>,
-    window: Vec<u8>,
-    /// Where in `window` the next output goes.
+    /// With the window.
+    memory: Held<'static, DecompressorOxide, [u8; WINDOW]>,
+    /// Where in the window the next output goes.
     at: usize,
     /// The last block of the message is over.
     done: bool,
 }
 
 impl Inflater {
-    /// The heap it takes.
-    pub const BYTES: usize = WINDOW + size_of::<DecompressorOxide>();
+    /// The space it takes.
+    pub const BYTES: usize = size_of::<DecompressorOxide>().next_multiple_of(16) + WINDOW;
 
-    /// Returns `None` if there is not enough memory.
+    /// Returns `None` if the space is too small.
     #[must_use]
-    pub fn new() -> Option<Self> {
-        let mut window = Vec::new();
-        window.try_reserve_exact(WINDOW).ok()?;
-        window.resize(WINDOW, 0);
-        let mut state = Vec::new();
-        state.try_reserve_exact(1).ok()?;
-        // Right there, as it is too large for the stack.
-        state.resize_with(1, DecompressorOxide::new);
-        Some(Self { state, window, at: 0, done: false })
+    #[expect(clippy::large_stack_arrays, reason = "`hold` makes it in the space")]
+    pub fn new(space: Space<'static>) -> Option<Self> {
+        let memory = space.hold(DecompressorOxide::new, || [0; WINDOW])?;
+        Some(Self { memory, at: 0, done: false })
     }
 
     /// Whether that was all, and what comes next is not compressed.
@@ -60,7 +55,7 @@ impl Inflater {
     /// What [`Self::inflate`] made, until it is called again.
     #[must_use]
     pub fn output(&self, range: Range<usize>) -> &[u8] {
-        &self.window[range]
+        &self.memory.second()[range]
     }
 
     /// Decompresses some of `input`. Returns how much of it, and where in `window` the output is.
@@ -72,13 +67,9 @@ impl Inflater {
             return Ok((input.len(), 0..0));
         }
         let start = self.at;
-        let (status, read, written) = decompress(
-            &mut self.state[0],
-            input,
-            &mut self.window,
-            start,
-            TINFL_FLAG_HAS_MORE_INPUT,
-        );
+        let (state, window) = self.memory.both();
+        let (status, read, written) =
+            decompress(state, input, window, start, TINFL_FLAG_HAS_MORE_INPUT);
         match status {
             TINFLStatus::Done => self.done = true,
             TINFLStatus::NeedsMoreInput | TINFLStatus::HasMoreOutput => {}
@@ -89,7 +80,7 @@ impl Inflater {
     }
 
     fn end_message(&mut self) {
-        self.state[0].init();
+        self.memory.both().0.init();
         self.done = false;
     }
 }
@@ -270,7 +261,7 @@ impl RexOutput {
                     return Err(Damaged);
                 };
                 self.inflated.start +=
-                    self.filter.pass(&inflater.window[self.inflated.clone()], out)?;
+                    self.filter.pass(inflater.output(self.inflated.clone()), out)?;
                 continue;
             }
             let input = &self.input[self.input_at..];
@@ -316,6 +307,7 @@ impl RexOutput {
 #[cfg(feature = "selftest")]
 pub mod tests {
     use super::*;
+    use crate::room::Room;
     use crate::ws::{WsDecoder, WsError, WsMessage};
     use pico_term_vt::num::{to_u8, to_u32};
     use pico_term_vt::{Test, test_list};
@@ -368,6 +360,15 @@ pub mod tests {
                 return at;
             }
         }
+    }
+
+    /// One for all tests, one after another.
+    ///
+    /// # Panics
+    /// If there is still another one.
+    pub fn inflater() -> Inflater {
+        static ROOM: Room<{ Inflater::BYTES }> = Room::new();
+        Inflater::new(ROOM.all().unwrap()).unwrap()
     }
 
     /// Feeds a decoder `step` bytes at a time, and `check`s each byte of its output. Returns the
@@ -439,7 +440,7 @@ pub mod tests {
         let end = LIVE_AT + LIVE.len() + b"morehello!".len();
         for step in [2048, 1500, 17] {
             let frames = [COMPRESSED, &more].into_iter();
-            let got = receive(frames, step, Inflater::new(), expected(b"morehello!")).unwrap();
+            let got = receive(frames, step, Some(inflater()), expected(b"morehello!")).unwrap();
             assert_eq!(got, (end - dropped(), dropped()), "{step}");
         }
     }
@@ -447,7 +448,7 @@ pub mod tests {
     fn damaged_messages_end_the_stream() {
         // A block of a type that does not exist.
         let damaged = [0xC2, 4, 0xFF, 0xFF, 0xFF, 0xFF];
-        let got = receive([damaged].iter(), 2048, Inflater::new(), |_| 0);
+        let got = receive([damaged].iter(), 2048, Some(inflater()), |_| 0);
         assert_eq!(got, Err(WsError::Protocol));
         // Compressed although we did not offer that.
         let got = receive([COMPRESSED].iter(), 2048, None, |_| 0);

@@ -1,9 +1,22 @@
 Work without a heap.
 
-Without the feature `alloc` nothing here allocates. The buffers of the control connection are in its protocol
-state, the directory of peers has a fixed size, and the queues are part of the runtime. The application makes
-the node and the runtime where they stay (`fresh`, `restore_into`, `Runtime::unprepared`), and gives the
-relays and a sync a space each, in which they are when they run (`Room`, `Space`).
+Without the feature `alloc` nothing here allocates.
+
+- transport: the buffers of the control connection are in its protocol state.
+- runtime: the directory of peers has a fixed size, and the queues are part of the runtime. The application makes
+  the node and the runtime where they stay (`fresh`, `restore_into`, `Runtime::unprepared`), as they are too large
+  for the stack.
+- runtime: `run_in` and `sync_in` work in a `Room` of the application. Each relay and the sync have a `Space` there,
+  in which they are when they run. In between, others may have the memory.
+- tcp: a stack made with `NetStack::with_lender` asks the application for the buffers of a connection when it opens,
+  and gives them back when it is gone. So there can be a fixed number of them for all its connections, also those
+  without Tailscale. One that is still closing makes way for a new one.
+- tcp_async: keep-alive and timeout of a stream.
+- derp: one buffer writes all packets for a relay.
+- Without system calls, packets are sent one by one instead of being collected first.
+- node: a registration, of about 700 bytes, does not make each queued action 2 KiB large.
+
+With `alloc`, the queue of packets gives its memory back, and drops packets when there is none.
 
 diff --git a/crates/tailfeather-reactor/Cargo.toml b/crates/tailfeather-reactor/Cargo.toml
 index b71f433..dec39e7 100644
@@ -18,6 +31,19 @@ index b71f433..dec39e7 100644
  pin-project-lite = "0.2"
  embassy-futures = "0.1"
  
+diff --git a/crates/tailfeather-reactor/probe/src/lib.rs b/crates/tailfeather-reactor/probe/src/lib.rs
+index bfd2f83..d401831 100644
+--- a/crates/tailfeather-reactor/probe/src/lib.rs
++++ b/crates/tailfeather-reactor/probe/src/lib.rs
+@@ -83,7 +83,7 @@ async fn client(stack: Stack<'static>) {
+         peer_api_port: None,
+         peer_api_ipv6: false,
+     };
+-    let node = NODE.init_with(|| runtime::restore(&config, &network, &FixtureState).unwrap());
++    let node = NODE.init_with(|| *runtime::restore(&config, &network, &FixtureState).unwrap());
+     let runtime = Runtime::<_, _, 3, 4>::new(config, node, &network, &FixtureState).unwrap();
+     let tcp = Tcp::new(NetStack::<4, 2>::with_storage(1, TCP.init(Storage::new())));
+     let buffers = BUFFERS.init_with(Buffers::new);
 diff --git a/crates/tailfeather-reactor/src/embassy.rs b/crates/tailfeather-reactor/src/embassy.rs
 index 9f3582f..19bb039 100644
 --- a/crates/tailfeather-reactor/src/embassy.rs
@@ -210,47 +236,30 @@ index 1e07450..0fc827b 100644
      result
  }
 diff --git a/crates/tailfeather-reactor/src/runtime/derp.rs b/crates/tailfeather-reactor/src/runtime/derp.rs
-index a9ffdb4..6e2bea0 100644
+index f9ab019..6e2bea0 100644
 --- a/crates/tailfeather-reactor/src/runtime/derp.rs
 +++ b/crates/tailfeather-reactor/src/runtime/derp.rs
-@@ -10,10 +10,15 @@ const FRAME: usize = 4096;
- /// Enough for the longest packet, and for each message of the handshake.
- const OUTPUT: usize = 2048;
- 
+@@ -7,10 +7,18 @@ use tailfeather::derp::{
+ };
+ use tailfeather::{DerpEvent, Endpoint};
+ const FRAME: usize = 4096;
++/// Enough for the longest packet, and for each message of the handshake.
++const OUTPUT: usize = 2048;
++
 +/// Packets that wait until the one before is sent. They take memory.
 +#[cfg(feature = "alloc")]
 +type Waiting<const A: usize> = Deque<DerpCommand, A>;
 +#[cfg(not(feature = "alloc"))]
 +type Waiting<const A: usize> = Deque<DerpCommand, 2>;
-+
+ 
  pub(super) struct Slot<const A: usize> {
      region: Cell<Option<u16>>,
--    /// Boxed, as there are seldom any, and never in a relay that is not used.
--    queue: RefCell<Deque<Box<DerpCommand>, A>>,
+-    queue: RefCell<Deque<DerpCommand, A>>,
 +    queue: RefCell<Waiting<A>>,
      stop: Cell<bool>,
      ready: Signal<NoopRawMutex, ()>,
      stopped: Signal<NoopRawMutex, ()>,
-@@ -21,7 +26,7 @@ pub(super) struct Slot<const A: usize> {
- impl<const A: usize> Slot<A> {
-     #[cfg(all(test, feature = "std"))]
-     pub(super) fn pop_for_test(&self) -> Option<DerpCommand> {
--        self.queue.borrow_mut().pop_front().map(|command| *command)
-+        self.queue.borrow_mut().pop_front()
-     }
-     pub const fn new() -> Self {
-         Self {
-@@ -35,8 +40,7 @@ impl<const A: usize> Slot<A> {
-     async fn requested(&self) -> (u16, Endpoint) {
-         loop {
-             let command = self.queue.borrow_mut().pop_front();
--            if let Some(DerpCommand::Connect { region, endpoint }) = command.map(|command| *command)
--            {
-+            if let Some(DerpCommand::Connect { region, endpoint }) = command {
-                 return (region, endpoint);
-             }
-             self.ready.wait().await;
-@@ -82,7 +86,7 @@ pub(super) fn dispatch<P: Network, S: State, const PEERS: usize, const A: usize>
+@@ -78,7 +86,7 @@ pub(super) fn dispatch<P: Network, S: State, const PEERS: usize, const A: usize>
              if matches!(command, DerpCommand::Connect { .. }) {
                  // The first slot has buffers of its own, so our home, which
                  // is always connected, takes it when it can.
@@ -259,28 +268,39 @@ index a9ffdb4..6e2bea0 100644
                  let home = runtime.node.borrow().netmap().home_derp;
                  let slots = if home == 0 || home == region {
                      [first, second]
-@@ -96,7 +100,6 @@ pub(super) fn dispatch<P: Network, S: State, const PEERS: usize, const A: usize>
+@@ -92,16 +100,26 @@ pub(super) fn dispatch<P: Network, S: State, const PEERS: usize, const A: usize>
                  None
              }
          });
--    let packet = matches!(command, DerpCommand::Send { .. });
-     let queued = if let Some(slot) = slot {
-         let mut queue = slot.queue.borrow_mut();
-         let queued = if matches!(command, DerpCommand::Disconnect { .. }) {
-@@ -105,11 +108,8 @@ pub(super) fn dispatch<P: Network, S: State, const PEERS: usize, const A: usize>
-             true
-         } else if queue.is_full() {
+-    if let Some(slot) = slot {
+-        slot.region.set(Some(region));
+-        if matches!(command, DerpCommand::Disconnect { .. }) {
++    let queued = if let Some(slot) = slot {
++        let mut queue = slot.queue.borrow_mut();
++        let queued = if matches!(command, DerpCommand::Disconnect { .. }) {
+             slot.stop.set(true);
+             slot.stopped.signal(());
+-        } else if let Err(command) = slot.queue.borrow_mut().push_back(command) {
++            true
++        } else if queue.is_full() {
              return Some(command);
--        } else if let Some(command) = try_boxed(|| command) {
--            queue.push_back(command).is_ok()
-         } else {
--            // Without memory, a packet is lost as on any other way.
--            packet
++        } else {
 +            queue.push_back(command).is_ok()
-         };
-         if queued {
-             slot.region.set(Some(region));
-@@ -137,6 +137,7 @@ pub(super) fn dispatch<P: Network, S: State, const PEERS: usize, const A: usize>
++        };
++        if queued {
++            slot.region.set(Some(region));
++            slot.ready.signal(());
+         }
+-        slot.ready.signal(());
++        queued
+     } else {
++        false
++    };
++    if !queued {
+         runtime.enqueue(
+             runtime
+                 .node
+@@ -119,6 +137,7 @@ pub(super) fn dispatch<P: Network, S: State, const PEERS: usize, const A: usize>
  }
  
  /// Serves our home relay, whose buffers are always there.
@@ -288,7 +308,7 @@ index a9ffdb4..6e2bea0 100644
  pub(super) async fn worker<P: Network, S: State, const PEERS: usize, const A: usize>(
      runtime: &Runtime<'_, P, S, PEERS, A>,
      reactor: &Reactor<&P>,
-@@ -155,6 +156,7 @@ pub(super) async fn worker<P: Network, S: State, const PEERS: usize, const A: us
+@@ -137,6 +156,7 @@ pub(super) async fn worker<P: Network, S: State, const PEERS: usize, const A: us
  
  /// Serves a relay elsewhere, which borrows its memory from the heap for as long
  /// as it is in use.
@@ -296,39 +316,42 @@ index a9ffdb4..6e2bea0 100644
  pub(super) async fn occasional_worker<
      P: Network,
      S: State,
-@@ -178,7 +180,7 @@ pub(super) async fn occasional_worker<
+@@ -160,6 +180,34 @@ pub(super) async fn occasional_worker<
      }
  }
  
--/// Serves a relay in the room, and makes way there for each sync.
 +/// Serves a relay in the room.
- pub(super) async fn room_worker<
-     P: Network,
-     S: State,
-@@ -194,16 +196,13 @@ pub(super) async fn room_worker<
-     let slot = &runtime.slots[which];
-     loop {
-         let (region, endpoint) = slot.requested().await;
--        let serve = async {
--            let space = room.relay(which).await;
--            let mut buffers = space.place(LinkBuffers::new)?;
++pub(super) async fn room_worker<
++    P: Network,
++    S: State,
++    R: Room,
++    const PEERS: usize,
++    const A: usize,
++>(
++    runtime: &Runtime<'_, P, S, PEERS, A>,
++    reactor: &Reactor<&P>,
++    room: &R,
++    which: usize,
++) -> Result<(), Error> {
++    let slot = &runtime.slots[which];
++    loop {
++        let (region, endpoint) = slot.requested().await;
 +        if !slot.stop.get()
 +            && let Some(space) = room.relay(which)
 +            && let Some(buffers) = space.place(LinkBuffers::new)
 +        {
-             let link =
--                space.place(|| connection(runtime, reactor, slot, region, &endpoint, &mut buffers))?;
--            let _ = select(link, room.wanted()).await;
--            Some(())
--        };
--        if !slot.stop.get() {
--            let _ = select(serve, slot.stop_requested()).await;
++            let link =
 +                space.run(|| connection(runtime, reactor, slot, region, &endpoint, buffers));
 +            let _ = select(link, slot.stop_requested()).await;
-         }
-         disconnected(runtime, reactor, slot, region).await;
-     }
-@@ -311,6 +310,7 @@ impl<'a> Frames<'a> {
++        }
++        disconnected(runtime, reactor, slot, region).await;
++    }
++}
++
+ async fn disconnected<P: Network, S: State, const PEERS: usize, const A: usize>(
+     runtime: &Runtime<'_, P, S, PEERS, A>,
+     reactor: &Reactor<&P>,
+@@ -262,6 +310,7 @@ impl<'a> Frames<'a> {
  }
  
  /// `Box::new` that reports a full heap.
@@ -336,31 +359,76 @@ index a9ffdb4..6e2bea0 100644
  #[inline(never)]
  fn try_boxed<T>(new: impl FnOnce() -> T) -> Option<Box<T>> {
      let mut room = alloc::vec::Vec::<T>::new();
-@@ -568,7 +568,7 @@ async fn transfer<
+@@ -308,7 +357,7 @@ async fn connection<P: Network, S: State, const PEERS: usize, const A: usize>(
+         )
+         .await
+         .map_err(|_| "relay connection deadline")??;
+-    let mut output = [0; FRAME];
++    let mut output = [0; OUTPUT];
+     let activity = Cell::new(reactor.clock_millis());
+     let mut frames = Frames::new(&activity);
+     let client = reactor
+@@ -441,7 +490,7 @@ async fn connection<P: Network, S: State, const PEERS: usize, const A: usize>(
+     let transfer = transfer(
+         reactor,
+         slot,
+-        (&mut frames, &mut reader, &mut writer),
++        (&mut frames, &mut reader, &mut writer, &mut output),
+         || runtime.wait_for_space(),
+         || runtime.ready.signal(()),
+         encode,
+@@ -473,13 +522,13 @@ async fn transfer<
+ >(
+     reactor: &Reactor<C>,
+     slot: &Slot<A>,
+-    io: (&mut Frames<'_>, &mut R, &mut W),
++    io: (&mut Frames<'_>, &mut R, &mut W, &mut [u8]),
+     mut wait_space: impl FnMut() -> F,
+     mut notify_space: impl FnMut(),
+     mut encode: impl FnMut(DerpCommand, &mut [u8]) -> Result<usize, Error>,
+     mut receive: impl FnMut(Frame, &[u8]) -> Result<bool, Error>,
+ ) -> Result<(), Error> {
+-    let (frames, reader, writer) = io;
++    let (frames, reader, writer, bytes) = io;
+     const PONG: usize = frame::HEADER_LEN + frame::PING_LEN;
+     let pongs = RefCell::new(Deque::<[u8; PONG], 8>::new());
+     let pong_space = Signal::<NoopRawMutex, ()>::new();
+@@ -509,7 +558,6 @@ async fn transfer<
+         }
+     };
+     let output = async {
+-        let mut bytes = [0; FRAME];
+         loop {
+             let pong = pongs.borrow_mut().pop_front();
+             if let Some(pong) = pong {
+@@ -520,7 +568,7 @@ async fn transfer<
              let next = slot.queue.borrow_mut().pop_front();
              if let Some(command) = next {
                  notify_space();
--                let len = encode(*command, bytes)?;
+-                let len = encode(command, &mut bytes)?;
 +                let len = encode(command, bytes)?;
                  send(writer, reactor, &bytes[..len]).await?;
                  continue;
              }
-@@ -666,11 +666,11 @@ mod tests {
-                 reactor.sleep(1).await;
-                 slot.queue
-                     .borrow_mut()
--                    .push_back(Box::new(DerpCommand::Send {
-+                    .push_back(DerpCommand::Send {
-                         region: 7,
-                         peer: tailfeather::keys::NodePublic::from_bytes([7; 32]),
-                         packet: tailfeather::SecretBuffer::try_from_slice(&[byte, 0, 255]).unwrap(),
--                    }))
-+                    })
-                     .unwrap();
-                 slot.ready.signal(());
-             }
+@@ -605,6 +653,7 @@ mod tests {
+         };
+         let written = RefCell::new(std::vec::Vec::new());
+         let mut output = Output(&written);
++        let mut bytes = [0; OUTPUT];
+         let encode = |command: DerpCommand, output: &mut [u8]| {
+             let DerpCommand::Send { packet, .. } = command else {
+                 return Err("test command");
+@@ -629,7 +678,7 @@ mod tests {
+         let io = transfer(
+             &reactor,
+             &slot,
+-            (&mut frames, &mut input, &mut output),
++            (&mut frames, &mut input, &mut output, &mut bytes),
+             || core::future::ready(()),
+             || {},
+             encode,
 diff --git a/crates/tailfeather-reactor/src/runtime/mod.rs b/crates/tailfeather-reactor/src/runtime/mod.rs
-index c7b044b..51cfdcb 100644
+index 3b7a612..51cfdcb 100644
 --- a/crates/tailfeather-reactor/src/runtime/mod.rs
 +++ b/crates/tailfeather-reactor/src/runtime/mod.rs
 @@ -11,6 +11,7 @@ use crate::{
@@ -371,7 +439,27 @@ index c7b044b..51cfdcb 100644
  use alloc::boxed::Box;
  use core::{
      cell::{Cell, RefCell},
-@@ -187,6 +188,8 @@ pub trait State {
+@@ -25,9 +26,19 @@ use tailfeather::control::authority::Authority;
+ use tailfeather::keys::{Identity, Rng};
+ use tailfeather::{ControlCommand, ControlEvent, DerpCommand, Node, NodeAction, PersistState};
+ 
++type Datagram = (
++    tailfeather::node::SecretBuffer<{ tailfeather::node::MAX_ACTION_PACKET }>,
++    SocketAddrV4,
++);
++/// Datagrams that wait to be sent together. Without system calls that gains
++/// nothing, and they take memory.
++const SEND_BURST: usize = if cfg!(feature = "std") { 32 } else { 1 };
++
+ mod control;
+ mod derp;
+ mod read_ahead;
++mod room;
++pub use room::{Room, Space};
+ 
+ pub type Error = &'static str;
+ 
+@@ -177,6 +188,8 @@ pub trait State {
      fn save(&self, bytes: &[u8]) -> Result<(), Error>;
      fn load_timestamp(&self, output: &mut [u8; 12]) -> Result<bool, Error>;
      fn save_timestamp(&self, bytes: &[u8; 12]) -> Result<(), Error>;
@@ -380,7 +468,7 @@ index c7b044b..51cfdcb 100644
  }
  
  pub struct Config<'a> {
-@@ -209,11 +212,9 @@ pub struct Config<'a> {
+@@ -199,11 +212,9 @@ pub struct Config<'a> {
      pub peer_api_ipv6: bool,
  }
  
@@ -393,7 +481,7 @@ index c7b044b..51cfdcb 100644
      pub tls_rx: [u8; tailfeather::control::tls::TLS_READ_BUFFER],
      pub tls_tx: [u8; tailfeather::control::tls::TLS_WRITE_BUFFER],
  }
-@@ -221,8 +222,6 @@ impl LinkBuffers {
+@@ -211,8 +222,6 @@ impl LinkBuffers {
      pub const fn new() -> Self {
          Self {
              rsa: tailfeather::control::tls::RsaWorkspace::new(),
@@ -402,15 +490,25 @@ index c7b044b..51cfdcb 100644
              tls_rx: [0; tailfeather::control::tls::TLS_READ_BUFFER],
              tls_tx: [0; tailfeather::control::tls::TLS_WRITE_BUFFER],
          }
-@@ -250,6 +249,7 @@ impl<const PEERS: usize> H2State<PEERS> {
-     }
+@@ -230,6 +239,17 @@ pub struct H2State<const PEERS: usize> {
+     pub connection: tailfeather::control::transport::Connection,
  }
  
++impl<const PEERS: usize> H2State<PEERS> {
++    fn new() -> Self {
++        Self {
++            buffer: [0; tailfeather::control::transport::H2_BUFFER],
++            connection: tailfeather::control::transport::Connection::new(),
++            maps: tailfeather::control::transport::MapStream::new(),
++        }
++    }
++}
++
 +#[cfg(feature = "alloc")]
  /// What [`Runtime::sync`] works with, needed only while it runs.
  pub struct ControlBuffers<const PEERS: usize> {
      h2: Box<H2State<PEERS>>,
-@@ -258,10 +258,12 @@ pub struct ControlBuffers<const PEERS: usize> {
+@@ -238,18 +258,16 @@ pub struct ControlBuffers<const PEERS: usize> {
      /// Private accumulation for one in-flight map document.
      map_working: Box<tailfeather::netmap::Netmap<PEERS>>,
  }
@@ -424,7 +522,16 @@ index c7b044b..51cfdcb 100644
  impl<const PEERS: usize> ControlBuffers<PEERS> {
      pub fn new() -> Self {
          Self {
-@@ -273,11 +275,13 @@ impl<const PEERS: usize> ControlBuffers<PEERS> {
+-            h2: boxed(|| H2State {
+-                buffer: [0; tailfeather::control::transport::H2_BUFFER],
+-                connection: tailfeather::control::transport::Connection::new(),
+-                maps: tailfeather::control::transport::MapStream::new(),
+-            }),
++            h2: boxed(H2State::new),
+             control: boxed(LinkBuffers::new),
+             staging: boxed(tailfeather::netmap::Netmap::new),
+             map_working: boxed(tailfeather::netmap::Netmap::new),
+@@ -257,11 +275,13 @@ impl<const PEERS: usize> ControlBuffers<PEERS> {
      }
  }
  
@@ -438,7 +545,7 @@ index c7b044b..51cfdcb 100644
  impl<const PEERS: usize> Buffers<PEERS> {
      pub fn new() -> Self {
          Self {
-@@ -286,6 +290,7 @@ impl<const PEERS: usize> Buffers<PEERS> {
+@@ -270,6 +290,7 @@ impl<const PEERS: usize> Buffers<PEERS> {
          }
      }
  }
@@ -446,7 +553,7 @@ index c7b044b..51cfdcb 100644
  impl<const PEERS: usize> Default for Buffers<PEERS> {
      fn default() -> Self {
          Self::new()
-@@ -308,18 +313,21 @@ struct Probe {
+@@ -292,18 +313,21 @@ struct Probe {
      received: Option<SocketAddrV4>,
  }
  
@@ -471,7 +578,7 @@ index c7b044b..51cfdcb 100644
      candidates: RefCell<Vec<SocketAddrV4, 8>>,
      candidate_generation: Cell<u64>,
      probes: RefCell<Probes>,
-@@ -343,8 +351,6 @@ pub struct Runtime<'a, P: Network, S: State, const PEERS: usize, const A: usize
+@@ -327,8 +351,6 @@ pub struct Runtime<'a, P: Network, S: State, const PEERS: usize, const A: usize
      pub login_url: RefCell<heapless::String<256>>,
      /// What the control server said when it refused to register this node.
      pub refusal: RefCell<heapless::String<128>>,
@@ -480,16 +587,19 @@ index c7b044b..51cfdcb 100644
  }
  
  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-@@ -362,13 +368,34 @@ pub enum Phase {
+@@ -344,28 +366,44 @@ pub enum Phase {
+ }
+ 
  /// Restore an authority-bound identity. Corrupt/mismatched state fails closed.
- ///
- /// A node is large, so it is built once, in its final place.
++///
++/// A node is large, so it is built once, in its final place.
 +#[cfg(feature = "alloc")]
  pub fn restore<P: Network, S: State, const PEERS: usize>(
      config: &Config<'_>,
      network: &P,
      state: &S,
- ) -> Result<Box<Node<PEERS>>, Error> {
+-) -> Result<Node<PEERS>, Error> {
++) -> Result<Box<Node<PEERS>>, Error> {
 +    let mut node = boxed(|| fresh(config, network));
 +    restore_into(&mut node, config, state)?;
 +    Ok(node)
@@ -512,25 +622,33 @@ index c7b044b..51cfdcb 100644
 +    state: &S,
 +) -> Result<(), Error> {
      let authority = Authority::parse(config.control_url, false).map_err(|_| "HTTPS authority")?;
--    let mut node = fresh(network, authority.digest());
      let mut saved = zeroize::Zeroizing::new([0; PersistState::BLOB_LEN]);
-     if let Some(len) = state.load(&mut saved[..])? {
-         let saved = saved.get(..len).ok_or("identity state length")?;
-@@ -376,12 +403,7 @@ pub fn restore<P: Network, S: State, const PEERS: usize>(
-         node.restore_in_place(&state, authority.digest())
-             .map_err(|_| "identity authority mismatch")?;
-     }
--    Ok(node)
--}
--#[inline(never)]
--fn fresh<P: Network, const PEERS: usize>(network: &P, authority: [u8; 16]) -> Box<Node<PEERS>> {
--    let identity = Identity::generate(&mut network.rng());
--    Box::new(Node::factory_reset_for_authority(identity, 1, authority))
+-    let result = match state.load(&mut saved[..])? {
+-        Some(len) => {
+-            let saved = saved.get(..len).ok_or("identity state length")?;
+-            let state = PersistState::from_bytes(saved).map_err(|_| "corrupt identity")?;
+-            Node::restore_for_authority(&state, authority.digest())
+-                .map_err(|_| "identity authority mismatch")
+-        }
+-        None => Ok(Node::factory_reset_for_authority(
+-            Identity::generate(&mut network.rng()),
+-            1,
+-            authority.digest(),
+-        )),
+-    };
+-    saved.fill(0);
+-    result
++    if let Some(len) = state.load(&mut saved[..])? {
++        let saved = saved.get(..len).ok_or("identity state length")?;
++        let state = PersistState::from_bytes(saved).map_err(|_| "corrupt identity")?;
++        node.restore_in_place(&state, authority.digest())
++            .map_err(|_| "identity authority mismatch")?;
++    }
 +    Ok(())
  }
  
  impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P, S, PEERS, A> {
-@@ -391,6 +413,51 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+@@ -375,6 +413,51 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
          network: &'a P,
          state: &'a S,
      ) -> Result<Self, Error> {
@@ -582,7 +700,7 @@ index c7b044b..51cfdcb 100644
          if config.hostname.is_empty()
              || config.hostname.len() > 63
              || config.auth_key.len() > 1024
-@@ -420,37 +487,11 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+@@ -404,37 +487,11 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
                  return Err("invalid timestamp state");
              }
          }
@@ -625,7 +743,7 @@ index c7b044b..51cfdcb 100644
              .node
              .borrow()
              .netmap()
-@@ -461,13 +502,13 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+@@ -445,13 +502,13 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
                  _ => None,
              })
          {
@@ -642,31 +760,27 @@ index c7b044b..51cfdcb 100644
      }
  
      fn publish_status(&self, status: Status) {
-@@ -569,16 +610,14 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
-     /// [`Self::sync`] in a room that it shares with [`Self::run_in`].
-     pub async fn sync_in<R: Room>(&self, room: &R) -> Result<(), Error> {
-         const FULL: Error = "the room is too small";
--        let space = room.sync().await;
--        let mut control = space.place(LinkBuffers::new).ok_or(FULL)?;
--        let mut h2 = space.place(H2State::new).ok_or(FULL)?;
--        let mut staging = space.place(tailfeather::netmap::Netmap::new).ok_or(FULL)?;
--        let mut working = space.place(tailfeather::netmap::Netmap::new).ok_or(FULL)?;
+@@ -550,6 +607,19 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+             .map_err(|_| "tailnet TCP listener unavailable")
+     }
+ 
++    /// [`Self::sync`] in a room that it shares with [`Self::run_in`].
++    pub async fn sync_in<R: Room>(&self, room: &R) -> Result<(), Error> {
++        const FULL: Error = "the room is too small";
 +        let space = room.sync().ok_or(FULL)?;
 +        let control = space.place(LinkBuffers::new).ok_or(FULL)?;
 +        let h2 = space.place(H2State::new).ok_or(FULL)?;
 +        let staging = space.place(tailfeather::netmap::Netmap::new).ok_or(FULL)?;
 +        let working = space.place(tailfeather::netmap::Netmap::new).ok_or(FULL)?;
-         let reactor = Reactor::with_clock(self.network);
--        let run = space.place(|| {
--            control::run(self, &reactor, &mut control, &mut h2, &mut staging, &mut working)
--        });
--        run.ok_or(FULL)?.await
++        let reactor = Reactor::with_clock(self.network);
 +        let run = space.run(|| control::run(self, &reactor, control, h2, staging, working));
 +        run.await.ok_or(FULL)?
-     }
- 
++    }
++
      /// Name the peers that must have a place in the peer table after the next [`Self::sync`].
-@@ -591,6 +630,7 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+     pub fn set_wanted(&self, peers: &[Ipv4Addr]) {
+         self.node.borrow_mut().set_wanted(peers);
+@@ -560,6 +630,7 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
          self.node.borrow().is_direct(address)
      }
  
@@ -674,7 +788,7 @@ index c7b044b..51cfdcb 100644
      /// Log in if necessary, fetch the netmap, publish our endpoints and home relay, then
      /// disconnect from the control server. Tunnels need [`Self::run`], too, but not this.
      pub async fn sync(&self, buffers: &mut ControlBuffers<PEERS>) -> Result<(), Error> {
-@@ -598,6 +638,7 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+@@ -567,6 +638,7 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
          control::run(self, &reactor, &mut buffers.control, &mut buffers.h2, &mut buffers.staging, &mut buffers.map_working).await
      }
  
@@ -682,7 +796,7 @@ index c7b044b..51cfdcb 100644
      /// [`Self::run`], with a [`Self::sync`] at the start and every few seconds, for those that do not
      /// decide themselves when to ask for the netmap.
      pub async fn run_synced<const N: usize, const Q: usize, B: PacketQueue<Q>>(
-@@ -622,6 +663,7 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+@@ -591,6 +663,7 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
          }
      }
  
@@ -690,7 +804,7 @@ index c7b044b..51cfdcb 100644
      pub async fn run<const N: usize, const Q: usize, B: PacketQueue<Q>>(
          &self,
          tcp: &Tcp<'_, N, Q, B>,
-@@ -630,6 +672,7 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+@@ -599,12 +672,46 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
          self.run_device(tcp, buffers).await
      }
  
@@ -698,86 +812,458 @@ index c7b044b..51cfdcb 100644
      /// Run the same control, relay, discovery and WireGuard actor with a local
      /// packet device. Dropping this future clears its assigned address.
      pub async fn run_device<D: Device>(
-@@ -642,7 +685,7 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
-             derp::worker(self, &reactor, &self.slots[0], buffers),
-             derp::occasional_worker(self, &reactor, &self.slots[1]),
-         );
--        self.run_with(device, &reactor, relays).await
-+        self.run_with(device, &reactor, core::pin::pin!(relays)).await
-     }
- 
-     /// [`Self::run`] with the relays in a room, which [`Self::sync_in`] shares.
-@@ -656,15 +699,18 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
-             derp::room_worker(self, &reactor, room, 0),
-             derp::room_worker(self, &reactor, room, 1),
-         );
--        self.run_with(tcp, &reactor, relays).await
-+        self.run_with(tcp, &reactor, core::pin::pin!(relays)).await
-     }
- 
-     async fn run_with<D: Device>(
          &self,
          device: &D,
-         reactor: &Reactor<&P>,
--        relays: impl Future<
--            Output = embassy_futures::select::Either<Result<(), Error>, Result<(), Error>>,
+         buffers: &mut LinkBuffers,
++    ) -> Result<(), Error> {
++        let reactor = Reactor::with_clock(self.network);
++        let relays = embassy_futures::select::select(
++            derp::worker(self, &reactor, &self.slots[0], buffers),
++            derp::occasional_worker(self, &reactor, &self.slots[1]),
++        );
++        self.run_with(device, &reactor, core::pin::pin!(relays)).await
++    }
++
++    /// [`Self::run`] with the relays in a room, which [`Self::sync_in`] shares.
++    pub async fn run_in<const N: usize, const Q: usize, B: PacketQueue<Q>, R: Room>(
++        &self,
++        tcp: &Tcp<'_, N, Q, B>,
++        room: &R,
++    ) -> Result<(), Error> {
++        let reactor = Reactor::with_clock(self.network);
++        let relays = embassy_futures::select::select(
++            derp::room_worker(self, &reactor, room, 0),
++            derp::room_worker(self, &reactor, room, 1),
++        );
++        self.run_with(tcp, &reactor, core::pin::pin!(relays)).await
++    }
++
++    async fn run_with<D: Device>(
++        &self,
++        device: &D,
++        reactor: &Reactor<&P>,
 +        // By reference, as what a future is given has a place in it besides the one it is used at.
 +        relays: core::pin::Pin<
 +            &mut impl Future<
 +                Output = embassy_futures::select::Either<Result<(), Error>, Result<(), Error>>,
 +            >,
-         >,
++        >,
      ) -> Result<(), Error> {
          if self.status().error.is_some() {
+             return Err("client stopped; restore before restarting");
+@@ -631,20 +738,17 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+             }
+         }
+         let _guard = Guard(self, device);
+-        let reactor = Reactor::with_clock(self.network);
+-        use embassy_futures::select::{Either4, select4};
+-        let result = match select4(
+-            self.packets(device, &reactor),
+-            derp::worker(self, &reactor, &self.slots[0], buffers),
+-            derp::occasional_worker(self, &reactor, &self.slots[1]),
+-            device.run(&reactor, self),
++        use embassy_futures::select::{Either, Either3, select3};
++        let result = match select3(
++            self.packets(device, reactor),
++            relays,
++            device.run(reactor, self),
+         )
+         .await
+         {
+-            Either4::First(result)
+-            | Either4::Second(result)
+-            | Either4::Third(result)
+-            | Either4::Fourth(result) => result,
++            Either3::First(result)
++            | Either3::Second(Either::First(result) | Either::Second(result))
++            | Either3::Third(result) => result,
+         };
+         self.publish_status(Status {
+             address: None,
+@@ -764,15 +868,16 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+                 .set(self.candidate_generation.get().wrapping_add(1));
+         }
+     }
++    async fn send_all(&self, transmit: &mut Vec<Datagram, SEND_BURST>) {
++        let _ = self
++            .network
++            .send_batch(transmit.iter().map(|(packet, to)| (packet.as_slice(), *to)))
++            .await;
++        transmit.clear();
++    }
+     async fn packets<D: Device>(&self, device: &D, reactor: &Reactor<&P>) -> Result<(), Error> {
+         let mut datagram = [0; tailfeather::tunnel::MAX_DATAGRAM_LEN];
+-        let mut transmit: Vec<
+-            (
+-                tailfeather::node::SecretBuffer<{ tailfeather::node::MAX_ACTION_PACKET }>,
+-                SocketAddrV4,
+-            ),
+-            A,
+-        > = Vec::new();
++        let mut transmit: Vec<Datagram, SEND_BURST> = Vec::new();
+         let mut punches: Vec<(tailfeather::keys::NodePublic, u64, u8), PEERS> = Vec::new();
+         let mut discovery_cursor = 0;
+         let mut generation = self.candidate_generation.get();
+@@ -814,8 +919,10 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+                         packet,
+                         ..
+                     } => {
+-                        // At most A actions are consumed before flushing this burst.
+                         let _ = transmit.push((packet, to));
++                        if transmit.is_full() {
++                            self.send_all(&mut transmit).await;
++                        }
+                     }
+                     NodeAction::DeliveredIpv4 { peer, packet } => {
+                         let allowed =
+@@ -870,11 +977,7 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+                 }
+             }
+             if !transmit.is_empty() {
+-                let _ = self
+-                    .network
+-                    .send_batch(transmit.iter().map(|(packet, to)| (packet.as_slice(), *to)))
+-                    .await;
+-                transmit.clear();
++                self.send_all(&mut transmit).await;
+             }
+             let now = reactor.clock_millis();
+             if now >= next_maintenance {
 diff --git a/crates/tailfeather-reactor/src/runtime/room.rs b/crates/tailfeather-reactor/src/runtime/room.rs
-index 34c76b1..5eb8919 100644
---- a/crates/tailfeather-reactor/src/runtime/room.rs
+new file mode 100644
+index 0000000..5eb8919
+--- /dev/null
 +++ b/crates/tailfeather-reactor/src/runtime/room.rs
-@@ -1,31 +1,26 @@
- //! Memory of a fixed size for what is large, in place of the heap.
- 
--use core::ops::DerefMut;
--use core::pin::Pin;
--
--/// Has room for two relays, or for one [`Runtime::sync_in`](super::Runtime::sync_in). That only takes a few
--/// seconds, so the relays make way for it.
+@@ -0,0 +1,26 @@
++//! Memory of a fixed size for what is large, in place of the heap.
++
 +/// Has room for two relays and a [`Runtime::sync_in`](super::Runtime::sync_in).
- pub trait Room {
-     type Space<'r>: Space
-     where
-         Self: 'r;
- 
--    /// The space of a relay, the first (0) or the second one (1). Waits while a sync has it.
--    async fn relay(&self, which: usize) -> Self::Space<'_>;
--
--    /// Waits until a sync needs the space of the relays.
--    async fn wanted(&self);
++pub trait Room {
++    type Space<'r>: Space
++    where
++        Self: 'r;
++
 +    /// The space of a relay, the first (0) or the second one (1). `None` if it is in use.
 +    fn relay(&self, which: usize) -> Option<Self::Space<'_>>;
- 
--    /// All of it, as soon as the relays gave it back.
--    async fn sync(&self) -> Self::Space<'_>;
++
 +    /// That of a sync.
 +    fn sync(&self) -> Option<Self::Space<'_>>;
- }
- 
--/// A part of a [`Room`], which has it back when this is dropped.
++}
++
 +/// A part of a [`Room`], which has it back when this is dropped. Others may have the memory while nothing
 +/// runs in it, as long as everything is there again when it goes on.
- pub trait Space {
--    type Placed<'s, T: 's>: DerefMut<Target = T>
--    where
--        Self: 's;
++pub trait Space {
 +    /// Makes a value there, next to the others, for what [runs](Self::run) there. Nobody else may use it.
 +    /// `None` if it does not fit. It is not dropped.
 +    #[allow(clippy::mut_from_ref)]
 +    fn place<T>(&self, make: impl FnOnce() -> T) -> Option<&mut T>;
- 
--    /// Makes a value there, next to the others. `None` if it does not fit.
--    fn place<T>(&self, make: impl FnOnce() -> T) -> Option<Pin<Self::Placed<'_, T>>>;
++
 +    /// Runs a future there. `None` if it does not fit.
 +    async fn run<F: Future>(&self, make: impl FnOnce() -> F) -> Option<F::Output>;
++}
+diff --git a/crates/tailfeather-reactor/src/tcp.rs b/crates/tailfeather-reactor/src/tcp.rs
+index dadbc47..59204e6 100644
+--- a/crates/tailfeather-reactor/src/tcp.rs
++++ b/crates/tailfeather-reactor/src/tcp.rs
+@@ -3,13 +3,12 @@
+ //! encapsulate for the owning peer; packets the node decrypts are queued for
+ //! smoltcp to receive.
+ 
+-#[cfg(feature = "alloc")]
+-use alloc::vec;
+ #[cfg(feature = "ipv6")]
+ use core::net::Ipv6Addr;
+ use core::net::{IpAddr, Ipv4Addr, SocketAddr};
+-use heapless::{Deque, Vec};
+-use smoltcp::iface::SocketStorage;
++use heapless::Vec;
++pub use heapless::Deque;
++pub use smoltcp::iface::SocketStorage;
+ 
+ use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+ use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+@@ -89,15 +88,20 @@ impl<const Q: usize> PacketQueue<Q> for alloc::collections::VecDeque<Packet> {
+         Self::len(self)
+     }
+     fn pop_front(&mut self) -> Option<Packet> {
+-        Self::pop_front(self)
++        let packet = Self::pop_front(self);
++        if self.is_empty() {
++            *self = Self::new();
++        }
++        packet
+     }
++    /// Drops the packet, too, when there is no memory for it.
+     fn push_back(&mut self, packet: Packet) {
+-        if self.len() < Q {
++        if self.len() < Q && self.try_reserve_exact(1).is_ok() {
+             Self::push_back(self, packet);
+         }
+     }
+     fn clear(&mut self) {
+-        Self::clear(self);
++        *self = Self::new();
+     }
+     fn iter(&self) -> impl Iterator<Item = &Packet> {
+         Self::iter(self)
+@@ -313,11 +317,38 @@ impl<const N: usize, const BUFFER: usize> Default for Storage<'_, N, BUFFER> {
+     }
  }
+ 
++#[cfg(feature = "alloc")]
++fn zeroed(len: usize) -> Result<alloc::vec::Vec<u8>, &'static str> {
++    let mut bytes = alloc::vec::Vec::new();
++    bytes
++        .try_reserve_exact(len)
++        .map_err(|_| "no memory for TCP buffers")?;
++    bytes.resize(len, 0);
++    Ok(bytes)
++}
++
++/// The buffers of one connection, and what [`Lender::give_back`] knows them by.
++pub struct Lent {
++    pub receive: &'static mut [u8],
++    pub send: &'static mut [u8],
++    pub which: usize,
++}
++
++/// Has the buffers of connections, which others may use in turn.
++#[derive(Clone, Copy)]
++pub struct Lender {
++    pub lend: fn() -> Option<Lent>,
++    /// Called once for each, when nothing refers to them any more.
++    pub give_back: fn(usize),
++}
++
+ enum Pool<'a, const N: usize> {
+     Borrowed(Vec<tcp::Socket<'a>, N>),
++    /// Sockets that have borrowed their buffers, and which.
++    Lent(Lender, Vec<(SocketHandle, usize), N>),
+     /// Receive and send buffer bytes allocated per connection.
+     #[cfg(feature = "alloc")]
+-    Owned(usize),
++    Owned { receive: usize, send: usize },
+ }
+ 
+ /// Default per-connection receive and send buffer of the heap-backed stack.
+@@ -337,11 +368,16 @@ impl<const N: usize, const Q: usize> NetStack<'static, N, Q, alloc::collections:
+     /// Allocate `bytes` of receive and of send buffer per connection. Above
+     /// 64 KiB the stack negotiates TCP window scaling.
+     pub fn with_buffer_size(id: u64, bytes: usize) -> Self {
+-        assert!(bytes > 0, "TCP buffers must be nonzero");
++        Self::with_buffer_sizes(id, bytes, bytes)
++    }
++
++    /// The same with a receive and a send buffer of different sizes.
++    pub fn with_buffer_sizes(id: u64, receive: usize, send: usize) -> Self {
++        assert!(receive > 0 && send > 0, "TCP buffers must be nonzero");
+         Self::build(
+             id,
+             SocketSet::new(alloc::vec::Vec::new()),
+-            Pool::Owned(bytes),
++            Pool::Owned { receive, send },
+         )
+     }
+ }
+@@ -369,6 +405,11 @@ impl<'a, const N: usize, const Q: usize, B: PacketQueue<Q>> NetStack<'a, N, Q, B
+         )
+     }
+ 
++    /// Connections get their buffers from `lender` while they are open.
++    pub fn with_lender(id: u64, sockets: &'a mut [SocketStorage<'a>; N], lender: Lender) -> Self {
++        Self::build(id, SocketSet::new(&mut sockets[..]), Pool::Lent(lender, Vec::new()))
++    }
++
+     fn build(id: u64, sockets: SocketSet<'a>, pool: Pool<'a, N>) -> Self {
+         assert!(N > 0 && Q > 0, "TCP capacities must be nonzero");
+         Self {
+@@ -389,36 +430,53 @@ impl<'a, const N: usize, const Q: usize, B: PacketQueue<Q>> NetStack<'a, N, Q, B
+         }
+     }
+ 
+-    fn socket(&mut self) -> Result<tcp::Socket<'a>, &'static str> {
++    /// With what its buffers are known by, if they are lent.
++    fn socket(&mut self) -> Result<(tcp::Socket<'a>, usize), &'static str> {
+         if self.live.len() >= N {
+             return Err("TCP session capacity reached");
+         }
++        let mut which = 0;
+         let mut socket = match &mut self.pool {
+             Pool::Borrowed(free) => free.pop().ok_or("TCP session capacity reached")?,
++            Pool::Lent(lender, _) => {
++                let lent = (lender.lend)().ok_or("no buffers for TCP")?;
++                which = lent.which;
++                tcp::Socket::new(
++                    tcp::SocketBuffer::new(lent.receive),
++                    tcp::SocketBuffer::new(lent.send),
++                )
++            }
+             #[cfg(feature = "alloc")]
+-            Pool::Owned(bytes) => tcp::Socket::new(
+-                tcp::SocketBuffer::new(vec![0; *bytes]),
+-                tcp::SocketBuffer::new(vec![0; *bytes]),
++            Pool::Owned { receive, send } => tcp::Socket::new(
++                tcp::SocketBuffer::new(zeroed(*receive)?),
++                tcp::SocketBuffer::new(zeroed(*send)?),
+             ),
+         };
+         socket.set_nagle_enabled(false);
+-        Ok(socket)
++        Ok((socket, which))
+     }
+ 
+-    fn recycle(&mut self, mut socket: tcp::Socket<'a>) {
++    fn recycle(&mut self, mut socket: tcp::Socket<'a>, which: usize) {
+         socket.abort();
+         match &mut self.pool {
+             Pool::Borrowed(free) => {
+                 let _ = free.push(socket);
+             }
++            Pool::Lent(lender, _) => {
++                drop(socket);
++                (lender.give_back)(which);
++            }
+             #[cfg(feature = "alloc")]
+-            Pool::Owned(_) => {}
++            Pool::Owned { .. } => {}
+         }
+     }
+ 
+-    fn insert(&mut self, socket: tcp::Socket<'a>) -> TcpHandle {
++    fn insert(&mut self, socket: tcp::Socket<'a>, which: usize) -> TcpHandle {
+         self.generation = self.generation.wrapping_add(1);
+         let socket = self.sockets.add(socket);
++        if let Pool::Lent(_, lent) = &mut self.pool {
++            let _ = lent.push((socket, which));
++        }
+         let _ = self.live.push((socket, self.generation));
+         TcpHandle {
+             stack: self.id,
+@@ -708,14 +766,14 @@ impl<'a, const N: usize, const Q: usize, B: PacketQueue<Q>> NetStack<'a, N, Q, B
+             IpAddress::Ipv6(_) => self.address6.map(IpAddress::Ipv6),
+         }
+         .ok_or("this node has no tailnet address of that family")?;
+-        let mut socket = self.socket()?;
++        let (mut socket, which) = self.socket()?;
+         let iface = self.iface.as_mut().unwrap();
+         socket.set_keep_alive(Some(smoltcp::time::Duration::from_secs(25)));
+         if socket
+             .connect(iface.context(), (remote, port), (source, local_port))
+             .is_err()
+         {
+-            self.recycle(socket);
++            self.recycle(socket, which);
+             return Err("invalid TCP connection endpoint");
+         }
+         self.next_port = if local_port == u16::MAX {
+@@ -723,7 +781,7 @@ impl<'a, const N: usize, const Q: usize, B: PacketQueue<Q>> NetStack<'a, N, Q, B
+         } else {
+             local_port + 1
+         };
+-        Ok(self.insert(socket))
++        Ok(self.insert(socket, which))
+     }
+ 
+     pub fn close_outcome(&mut self, handle: TcpHandle) -> Option<bool> {
+@@ -769,12 +827,12 @@ impl<'a, const N: usize, const Q: usize, B: PacketQueue<Q>> NetStack<'a, N, Q, B
+         if self.live.len() >= N {
+             return Err("TCP session capacity reached");
+         }
+-        let mut socket = self.socket()?;
++        let (mut socket, which) = self.socket()?;
+         if socket.listen(port).is_err() {
+-            self.recycle(socket);
++            self.recycle(socket, which);
+             return Err("invalid TCP listener port");
+         }
+-        Ok(self.insert(socket))
++        Ok(self.insert(socket, which))
+     }
+     /// smoltcp consumes a listening socket as soon as a SYN arrives. Reserve
+     /// several sockets before polling packets, otherwise simultaneous SYNs
+@@ -930,7 +988,13 @@ impl<'a, const N: usize, const Q: usize, B: PacketQueue<Q>> NetStack<'a, N, Q, B
+                 #[allow(unreachable_patterns)]
+                 _ => unreachable!("TCP-only stack"),
+             };
+-            self.recycle(socket);
++            let mut which = 0;
++            if let Pool::Lent(_, lent) = &mut self.pool
++                && let Some(at) = lent.iter().position(|(key, _)| *key == handle.socket)
++            {
++                which = lent.swap_remove(at).1;
++            }
++            self.recycle(socket, which);
+             self.fins.retain(|fin| fin.socket != handle.socket);
+             self.received_fins
+                 .retain(|(key, _, _)| *key != handle.socket);
+diff --git a/crates/tailfeather-reactor/src/tcp_async.rs b/crates/tailfeather-reactor/src/tcp_async.rs
+index 7bbeea2..ff83c1e 100644
+--- a/crates/tailfeather-reactor/src/tcp_async.rs
++++ b/crates/tailfeather-reactor/src/tcp_async.rs
+@@ -25,6 +25,9 @@ use crate::{
+ /// yielding: one burst becomes one batched send, so a larger burst means
+ /// fewer system calls, while the bound keeps other actors responsive.
+ const BURST: usize = 4;
++/// Packets that wait to be sent together. Without system calls that gains
++/// nothing, and they take memory.
++const SEND_BURST: usize = if cfg!(feature = "std") { BURST } else { 1 };
+ 
+ pub trait PacketIo {
+     type Error;
+@@ -150,12 +153,12 @@ impl<'a, const N: usize, const Q: usize, B: PacketQueue<Q>> Tcp<'a, N, Q, B> {
+         }
+         let _guard = Guard(self);
+         let transmit = async {
+-            let mut burst = heapless::Vec::<crate::tcp::Packet, BURST>::new();
++            let mut burst = heapless::Vec::<crate::tcp::Packet, SEND_BURST>::new();
+             loop {
+                 let now = reactor.clock_millis();
+                 self.now.set(now);
+                 self.stack.borrow_mut().poll_stack(now);
+-                for _ in 0..BURST {
++                for _ in 0..SEND_BURST {
+                     let Some(packet) = self.stack.borrow_mut().take_transmit() else {
+                         break;
+                     };
+@@ -243,11 +246,16 @@ impl<'a, const N: usize, const Q: usize, B: PacketQueue<Q>> Tcp<'a, N, Q, B> {
+         port: u16,
+         local_port: u16,
+     ) -> Result<Stream<'_, 'a, N, Q, B>, Error> {
+-        let handle = self
+-            .stack
+-            .borrow_mut()
+-            .connect(address, port, local_port)
+-            .map_err(|_| Error::Unavailable)?;
++        let address = address.into();
++        let connect = || self.stack.borrow_mut().connect(address, port, local_port);
++        let mut connected = connect();
++        // One that is still closing makes way.
++        while connected.is_err() && !self.closing.borrow().is_empty() {
++            let (oldest, _) = self.closing.borrow_mut().remove(0);
++            self.stack.borrow_mut().remove(oldest);
++            connected = connect();
++        }
++        let handle = connected.map_err(|_| Error::Unavailable)?;
+         let stream = Stream { tcp: self, handle };
+         self.changed.signal(());
+         reactor
+@@ -380,6 +388,16 @@ impl<const N: usize, const Q: usize, B: PacketQueue<Q>> Stream<'_, '_, N, Q, B>
+         self.tcp.stack.borrow().remote_endpoint(self.handle)
+     }
+ 
++    /// Send a probe whenever nothing was heard for `keep_alive`, and reset the
++    /// connection once the peer is silent for `timeout`.
++    pub fn set_liveness(&self, keep_alive: core::time::Duration, timeout: core::time::Duration) {
++        if let Some(socket) = self.tcp.stack.borrow_mut().tcp(self.handle) {
++            socket.set_keep_alive(Some(keep_alive.into()));
++            socket.set_timeout(Some(timeout.into()));
++        }
++        self.tcp.changed.signal(());
++    }
++
+     /// Close only the write direction, preserving responses from the peer.
+     pub fn shutdown(&self) -> Result<(), Error> {
+         self.tcp
 diff --git a/crates/tailfeather/src/control/transport.rs b/crates/tailfeather/src/control/transport.rs
 index c17ed82..b9ac460 100644
 --- a/crates/tailfeather/src/control/transport.rs
@@ -1444,3 +1930,18 @@ index 597a6b2..27fdb7e 100644
          parser.finish(&mut netmap).unwrap();
          let mut kept: std::vec::Vec<_> = netmap.peers.iter().map(|peer| peer.id).collect();
          kept.sort();
+diff --git a/crates/tailfeather/src/node.rs b/crates/tailfeather/src/node.rs
+index edbac9f..a550b25 100644
+--- a/crates/tailfeather/src/node.rs
++++ b/crates/tailfeather/src/node.rs
+@@ -16,7 +16,9 @@ use crate::tunnel::{self, Action as TunnelAction, Device, Instant, PeerId, Tai64
+ /// Largest packet carried by a node action.
+ pub const MAX_ACTION_PACKET: usize = tunnel::MAX_DATAGRAM_LEN;
+ /// Largest bounded control request body.
+-pub const MAX_CONTROL_BODY: usize = 2048;
++/// No more than a packet, or it would make each queued action larger. A
++/// registration takes about 700 bytes.
++pub const MAX_CONTROL_BODY: usize = MAX_ACTION_PACKET;
+ 
+ /// A DNS name and TCP port. DNS resolution belongs to the transport adapter.
+ #[derive(Debug, Clone, PartialEq, Eq)]

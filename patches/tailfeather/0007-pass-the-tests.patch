@@ -75,7 +75,7 @@ index bef446b..566314d 100644
          _ = ready => {},
          _ = receive => {},
 diff --git a/crates/tailfeather-reactor/probe/src/lib.rs b/crates/tailfeather-reactor/probe/src/lib.rs
-index 03f6d12..d401831 100644
+index f4f3059..bfd2f83 100644
 --- a/crates/tailfeather-reactor/probe/src/lib.rs
 +++ b/crates/tailfeather-reactor/probe/src/lib.rs
 @@ -87,7 +87,7 @@ async fn client(stack: Stack<'static>) {
@@ -88,10 +88,10 @@ index 03f6d12..d401831 100644
  
  pub fn start(stack: Stack<'static>) -> ! {
 diff --git a/crates/tailfeather-reactor/src/runtime/mod.rs b/crates/tailfeather-reactor/src/runtime/mod.rs
-index 8bc9036..93554d8 100644
+index 0dd97dc..3b7a612 100644
 --- a/crates/tailfeather-reactor/src/runtime/mod.rs
 +++ b/crates/tailfeather-reactor/src/runtime/mod.rs
-@@ -265,6 +265,25 @@ impl<const PEERS: usize> ControlBuffers<PEERS> {
+@@ -257,6 +257,25 @@ impl<const PEERS: usize> ControlBuffers<PEERS> {
      }
  }
  
@@ -117,7 +117,7 @@ index 8bc9036..93554d8 100644
  #[derive(Clone, Copy, Debug, Default)]
  pub struct Status {
      pub address: Option<Ipv4Addr>,
-@@ -556,6 +575,30 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+@@ -548,6 +567,30 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
          control::run(self, &reactor, &mut buffers.control, &mut buffers.h2, &mut buffers.staging, &mut buffers.map_working).await
      }
  

@@ -5,10 +5,10 @@ the answer is lost, and the next attempt was 5 seconds later: connecting to a se
 start or the login took 7 seconds.
 
 diff --git a/crates/tailfeather/src/node.rs b/crates/tailfeather/src/node.rs
-index 959e037..a550b25 100644
+index 797c300..edbac9f 100644
 --- a/crates/tailfeather/src/node.rs
 +++ b/crates/tailfeather/src/node.rs
-@@ -1627,6 +1627,10 @@ impl<const PEERS: usize> Node<PEERS> {
+@@ -1625,6 +1625,10 @@ impl<const PEERS: usize> Node<PEERS> {
                      self.connected_derp
                          .push(region)
                          .map_err(|_| NodeError::Capacity)?;
@@ -19,7 +19,7 @@ index 959e037..a550b25 100644
                  }
                  if self
                      .pending_derp
-@@ -2578,6 +2582,78 @@ mod tests {
+@@ -2576,6 +2580,78 @@ mod tests {
          ));
      }
  

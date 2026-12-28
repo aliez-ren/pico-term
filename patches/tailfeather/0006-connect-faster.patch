@@ -439,10 +439,10 @@ index edaeae2..1e07450 100644
  
      #[test]
 diff --git a/crates/tailfeather-reactor/src/runtime/mod.rs b/crates/tailfeather-reactor/src/runtime/mod.rs
-index 3eece5d..8bc9036 100644
+index 1ed3bef..0dd97dc 100644
 --- a/crates/tailfeather-reactor/src/runtime/mod.rs
 +++ b/crates/tailfeather-reactor/src/runtime/mod.rs
-@@ -271,6 +271,10 @@ pub struct Status {
+@@ -263,6 +263,10 @@ pub struct Status {
      pub error: Option<Error>,
  }
  
@@ -453,7 +453,7 @@ index 3eece5d..8bc9036 100644
  struct Probe {
      transaction: [u8; 12],
      server: SocketAddrV4,
-@@ -291,8 +295,12 @@ pub struct Runtime<'a, P: Network, S: State, const PEERS: usize, const A: usize
+@@ -283,8 +287,12 @@ pub struct Runtime<'a, P: Network, S: State, const PEERS: usize, const A: usize
      slots: Box<[derp::Slot<A>; 2]>,
      candidates: RefCell<Vec<SocketAddrV4, 8>>,
      candidate_generation: Cell<u64>,
@@ -468,7 +468,7 @@ index 3eece5d..8bc9036 100644
      /// A direct peer fell back to DERP, so our public mapping may have
      /// moved: the control session should re-sweep STUN early.
      restun_requested: Cell<bool>,
-@@ -399,8 +407,10 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+@@ -391,8 +399,10 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
              slots: boxed(|| [derp::Slot::new(), derp::Slot::new()]),
              candidates: RefCell::new(Vec::new()),
              candidate_generation: Cell::new(0),
@@ -481,7 +481,7 @@ index 3eece5d..8bc9036 100644
              restun_requested: Cell::new(false),
              restun: Signal::new(),
              last_timestamp: Cell::new(floor),
-@@ -637,6 +647,61 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+@@ -629,6 +639,61 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
              space.changed().await;
          }
      }
@@ -543,7 +543,7 @@ index 3eece5d..8bc9036 100644
      fn timestamp(&self) -> Result<[u8; 12], Error> {
          let mut last = self.last_timestamp.get();
          Ok(crate::routing::next_tai64n(
-@@ -704,6 +769,7 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+@@ -695,6 +760,7 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
                      address6 = current;
                  }
              }
@@ -551,7 +551,7 @@ index 3eece5d..8bc9036 100644
              for _ in 0..A {
                  let Some(action) = self.pop() else {
                      break;
-@@ -890,16 +956,20 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+@@ -883,16 +949,20 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
              if let Either::First(received) = received {
                  let (len, from) = received?;
                  let packet = datagram.get(..len).ok_or("UDP receive length")?;
@@ -581,7 +581,7 @@ index 3eece5d..8bc9036 100644
                  } else {
                      self.enqueue(
                          self.node
-@@ -950,7 +1020,10 @@ impl<P: Network, S: State, const PEERS: usize, const A: usize> PacketIo
+@@ -943,7 +1013,10 @@ impl<P: Network, S: State, const PEERS: usize, const A: usize> PacketIo
                  node.encapsulate_ipv4(&peer, packet, now)
              };
              drop(node);

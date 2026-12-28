@@ -1,7 +1,7 @@
 //! The full Chinese dictionary, a `PRDB` file of the SD card, and its cache in the PSRAM.
 
 use heapless::{String, Vec};
-use pico_term_vt::num::to_u16;
+use pico_term_vt::num::to_u8;
 
 use crate::fixed::whole;
 use crate::psram::{DICTIONARY_PSRAM_AREA, PsramStore};
@@ -42,28 +42,30 @@ impl DictSource for SliceDictSource {
     }
 }
 
-/// Two-way set-associative 4 KiB page cache over a `PsramStore` ([`DICTIONARY_PSRAM_AREA`]
+/// Two-way set-associative 1 KiB page cache over a `PsramStore` ([`DICTIONARY_PSRAM_AREA`]
 /// of the PIO PSRAM) accelerating random lookups into a large SD-card `RIME.BIN`.
 pub struct PsramCachedDict<B, P, const SLOTS: usize = CACHE_SLOTS> {
     backing: B,
     psram: P,
     base_addr: usize,
-    /// File page held by each slot. A page goes to one of two neighbouring slots, and the first
-    /// one's [`NEWER_WAY`] bit tells which was used last. With one slot per page, a word whose
+    /// Which page of the file each slot has. A page goes to one of two neighbouring slots, so its number
+    /// divided by that of those pairs says which it is. The first one's [`NEWER_WAY`] bit tells which was
+    /// used last. With one slot per page, a word whose
     /// lookup needs two pages of the same slot would read the card every time.
-    tags: [u16; SLOTS],
+    tags: [u8; SLOTS],
 }
 
-const NEWER_WAY: u16 = 1 << 15;
-const INVALID_PAGE_TAG: u16 = NEWER_WAY - 1;
-pub(super) const CACHE_PAGE_SIZE: usize = 4096;
+const NEWER_WAY: u8 = 1 << 7;
+const NO_PAGE: u8 = NEWER_WAY - 1;
+/// A search jumps between pages and needs little of each. Larger ones take longer to read, and fewer fit.
+pub(super) const CACHE_PAGE_SIZE: usize = 1024;
 const CACHE_SLOTS: usize =
     (DICTIONARY_PSRAM_AREA.end - DICTIONARY_PSRAM_AREA.start) / CACHE_PAGE_SIZE;
 
 impl<B: DictSource, P: PsramStore, const SLOTS: usize> PsramCachedDict<B, P, SLOTS> {
     pub fn new(backing: B, psram: P, base_addr: usize) -> Self {
         const { assert!(SLOTS >= 2 && SLOTS.is_multiple_of(2)) };
-        Self { backing, psram, base_addr, tags: [INVALID_PAGE_TAG; SLOTS] }
+        Self { backing, psram, base_addr, tags: [NO_PAGE; SLOTS] }
     }
 
     pub fn psram_mut(&mut self) -> &mut P {
@@ -85,7 +87,7 @@ impl<B: DictSource, P: PsramStore, const SLOTS: usize> DictSource for PsramCache
             return false;
         }
         if self.psram.capacity() < self.base_addr + self.tags.len() * CACHE_PAGE_SIZE
-            || total_len > INVALID_PAGE_TAG as usize * CACHE_PAGE_SIZE
+            || total_len > NO_PAGE as usize * (SLOTS / 2) * CACHE_PAGE_SIZE
         {
             return self.backing.read_at(offset, out);
         }
@@ -93,29 +95,30 @@ impl<B: DictSource, P: PsramStore, const SLOTS: usize> DictSource for PsramCache
         let mut pos = offset;
         let mut written = 0usize;
         while written < out.len() {
-            let page_idx = to_u16(pos / CACHE_PAGE_SIZE);
+            let page = pos / CACHE_PAGE_SIZE;
             let in_page = pos % CACHE_PAGE_SIZE;
             let chunk = (CACHE_PAGE_SIZE - in_page).min(out.len() - written);
-            let first = (page_idx as usize) % (self.tags.len() / 2) * 2;
-            let hit = (0..2).find(|way| self.tags[first + way] & !NEWER_WAY == page_idx);
+            let first = page % (SLOTS / 2) * 2;
+            let tag = to_u8(page / (SLOTS / 2));
+            let hit = (0..2).find(|way| self.tags[first + way] & !NEWER_WAY == tag);
             let way = hit.unwrap_or(usize::from(self.tags[first] & NEWER_WAY == 0));
             let slot = first + way;
             let psram_page_addr = self.base_addr + slot * CACHE_PAGE_SIZE;
 
             if hit.is_none() {
-                let page_off = (page_idx as usize) * CACHE_PAGE_SIZE;
+                let page_off = page * CACHE_PAGE_SIZE;
                 let avail = (total_len - page_off).min(CACHE_PAGE_SIZE);
                 let Some(mut space) = WORK.any() else {
                     return false;
                 };
-                let (mut page, _) = space.place(|| [0; CACHE_PAGE_SIZE]);
-                if !self.backing.read_at(page_off, &mut page[..avail]) {
+                let (mut bytes, _) = space.place(|| [0; CACHE_PAGE_SIZE]);
+                if !self.backing.read_at(page_off, &mut bytes[..avail]) {
                     return false;
                 }
-                self.psram.write(psram_page_addr, &page[..]);
-                self.tags[slot] = page_idx;
+                self.psram.write(psram_page_addr, &bytes[..]);
+                self.tags[slot] = tag;
             }
-            self.tags[first] = self.tags[first] & !NEWER_WAY | (to_u16(way) * NEWER_WAY);
+            self.tags[first] = self.tags[first] & !NEWER_WAY | (to_u8(way) * NEWER_WAY);
 
             self.psram.read(psram_page_addr + in_page, &mut out[written..written + chunk]);
             pos += chunk;
@@ -476,8 +479,8 @@ pub mod tests {
     }
 
     fn psram_cached_dict_matches_slice_dict(board: &Board) {
-        // The dictionary has ~55 pages: small caches keep evicting them.
-        matches_slice_dict(&mut cached_dict::<2>(board));
+        // The dictionary has ~220 pages: small caches keep evicting them.
+        matches_slice_dict(&mut cached_dict::<4>(board));
         matches_slice_dict(&mut cached_dict::<6>(board));
         matches_slice_dict(&mut cached_dict::<16>(board));
         matches_slice_dict(&mut cached_dict::<1024>(board));

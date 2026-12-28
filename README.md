@@ -212,6 +212,14 @@ Everything else is built only for the RP2350, so `test.sh` builds the tests as f
 
 Runs the firmware in the emulator against [Headscale](https://github.com/juanfont/headscale), two relays and an official Tailscale client with a Rex server behind it, all on this computer. It needs the `rex` command, reads the QR code from the screen, and measures the heap and the stack. Several scenarios run at the same time, so all of them take about as long as the longest, `idle`.
 
+### 6a. Testing Both Kinds of Servers
+
+```sh
+./scripts/test-servers/run.sh                   # results in poc/servers/
+```
+
+Panes should act alike on Rex and on herdr-core. This runs the firmware in the emulator against a server of each, started for the test, and does the same on both: it types, lets another client take the size, scrolls, and runs a program that takes the whole screen. It needs the `rex` and `hc` commands, and does not touch the servers that you use. `panes_are_alike_on_both_kinds_of_servers` in `test.sh` compares more, down to the pixels, but with servers that are made up.
+
 ### 7. Changing the Patches
 
 `nix build .#picocalc-sim`, `.#libghostty-vt`, `.#tailfeather` and, with `patches/tailfeather-web/`, `.#web` build the pinned sources with every patch in `patches/<name>/`, in order. To work on the sources, unpack them in a shell of their own:

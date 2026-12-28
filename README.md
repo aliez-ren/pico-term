@@ -110,7 +110,7 @@ Controls (`?` in the list of panes shows most of them on the device; the first l
 
 ### 2a. Run the Firmware on a Web Page
 
-<https://aliez-ren.github.io/pico-term/> has the firmware of `main`: `.github/workflows/page.yml` puts it there once `firmware.yml` has built it. To make the page here:
+<https://aliez-ren.github.io/pico-term/> has the firmware of the last release. `.github/workflows/page.yml` puts it there with each release, and when the page changes. To make the page here:
 
 ```sh
 nix develop -c ./scripts/build-web.sh      # makes dist/
@@ -234,7 +234,7 @@ Nix sees only files that Git tracks, so `git add` a new patch before building.
 ./scripts/release.sh 0.2.0
 ```
 
-Writes the version into `firmware/Cargo.toml`, commits that and pushes it with the tag `v0.2.0`. `.github/workflows/firmware.yml` then builds it and makes the release, which is what *Update* on the device finds. It also builds each push to `main` and each pull request, and keeps the `pico-term.uf2` of those with the run.
+Writes the version into `firmware/Cargo.toml`, commits that and pushes it with the tag `v0.2.0`. `.github/workflows/firmware.yml` then builds it and makes the release, which is what *Update* on the device finds and what the web page runs. It also builds each push to `main` and each pull request, and keeps the `pico-term.uf2` of those with the run.
 
 The workflow builds in a devShell of its own, `ci`, with only what the firmware needs (2 GB). It has two caches: that shell with libghostty-vt (600 MB, `scripts/ci-shell.sh`), and the compiled crates of others (200 MB). Each is found only by exactly what it was made from, so neither collects old files. What the disk holds in the end is in the summary of each run.
 

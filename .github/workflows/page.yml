@@ -1,15 +1,27 @@
-# Puts the web page on https://aliez-ren.github.io/pico-term/, with the firmware that firmware.yml has
-# built from the same commit of `main`. In the settings of the repository, the source of Pages is
-# GitHub Actions.
+# Puts the web page on https://aliez-ren.github.io/pico-term/, with the firmware of the last release: when
+# the page changes, and when firmware.yml has made a release. The firmware has to be on the page, as
+# browsers may not get the files of a release from another site. So what the page needs of the firmware
+# has to be released before the page uses it.
+#
+# In the settings of the repository, the source of Pages is GitHub Actions.
 #
 # The cache is only found by exactly what it was made from, as in firmware.yml.
 name: Page
 
 on:
-  workflow_run:
-    workflows: [Firmware]
-    types: [completed]
+  push:
     branches: [main]
+    paths:
+      - .github/workflows/page.yml
+      - scripts/build-web.sh
+      - web/**
+      - crates/picocalc-chassis/**
+      - patches/picocalc-sim/**
+      - patches/tailfeather-web/**
+      - Cargo.lock
+      - flake.nix
+      - flake.lock
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -25,12 +37,9 @@ concurrency:
 
 jobs:
   page:
-    # A pull request can come from a branch that is also called `main`.
-    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
-      actions: read
       contents: read
       pages: write
       id-token: write
@@ -39,14 +48,10 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.workflow_run.head_sha }}
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: pico-term.uf2
-          path: .
-          run-id: ${{ github.event.workflow_run.id }}
-          github-token: ${{ github.token }}
+      - name: Firmware
+        run: gh release download --pattern pico-term.uf2
+        env:
+          GH_TOKEN: ${{ github.token }}
       - uses: nixbuild/nix-quick-install-action@e0ea8f6061c766e5c1d927cea8be769a1c5108a9 # v36
 
       # 2 MB: the emulator, Tailscale and the shell of the PicoCalc as WebAssembly, without what built them.

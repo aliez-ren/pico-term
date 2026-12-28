@@ -6,9 +6,10 @@
 //!
 //! `scripts/build-fonts.py` makes the font data and describes its format. The font has box
 //! drawing, blocks, arrows and other symbols only two cells wide, but programs give them one in a
-//! terminal. There the font's glyph is drawn if a blank follows (see [`CharGlyph::spread`]).
-//! Otherwise it is one that is drawn here, or a box if there is none. The same goes for what the
-//! font does not have. Outside of a terminal, [`ui_glyph`] is as wide as the font has it.
+//! terminal. There a symbol is one that is drawn here, as is what the font does not have. Without
+//! one it is the font's glyph if a blank follows (see [`CharGlyph::spread`]), and a box otherwise.
+//! Box drawing is the left half of the font's glyph, and all of it before a blank. Outside of a
+//! terminal, [`ui_glyph`] is as wide as the font has it.
 
 // Glyphs that look the same stay on lines of their own, in the order of their code points.
 #![allow(clippy::match_same_arms)]
@@ -150,7 +151,8 @@ const fn glyphs_start(data: &[u8]) -> usize {
 pub struct CharGlyph {
     pub rows: Glyph,
     /// What to draw instead when there is a blank after the character, over that, too: the font's
-    /// glyph if that is wider than the terminal gives it, or one of our icons of two cells.
+    /// glyph if that is wider than the terminal gives it and we have none for one cell, or one of
+    /// our icons of two cells.
     pub spread: Option<Glyph>,
 }
 
@@ -167,14 +169,14 @@ pub fn glyph(ch: char, is_wide: bool, size: FontSize) -> CharGlyph {
         return CharGlyph { rows, spread: None };
     }
     // Borders are common, and `drawn_glyph` looks through all of its symbols first.
-    let rows = font
-        .and_then(|(full, _)| left_half(ch, full, size))
-        .or_else(|| drawn_glyph(ch, size))
-        .unwrap_or_else(|| missing_glyph(is_wide, size));
+    let half = font.and_then(|(full, _)| left_half(ch, full, size));
+    let drawn = if half.is_none() { drawn_glyph(ch, size) } else { None };
+    let rows = half.or(drawn).unwrap_or_else(|| missing_glyph(is_wide, size));
     let spread = match font {
         // The blanks between blocks are part of what they draw, such as a logo or a progress bar.
         _ if is_block_element(ch) => None,
-        Some((full, _)) => Some(full),
+        // A symbol looks the same whatever follows, as in other terminals.
+        Some((full, _)) => drawn.is_none().then_some(full),
         None => (!is_wide && rows.iter().any(|row| row << size.cell_w() != 0)).then_some(rows),
     };
     CharGlyph { rows, spread }
@@ -1533,7 +1535,9 @@ pub mod tests {
                 let g = glyph(ch, false, size);
                 let (font, _) = font_glyph(ch, size).unwrap();
                 assert!(g.rows.iter().any(|row| row & cell != 0) || font == [0; MAX_LINE_H], "{ch:?}");
-                assert_eq!(g.spread, (!is_block_element(ch)).then_some(font), "{ch:?}");
+                let is_symbol = left_half(ch, font, size).is_none() && drawn_glyph(ch, size).is_some();
+                let spreads = !is_symbol && !is_block_element(ch);
+                assert_eq!(g.spread, spreads.then_some(font), "{ch:?}");
                 assert_eq!(ui_glyph(ch, size), CharGlyph { rows: font, spread: None }, "{ch:?}");
                 assert_eq!(size.char_cells(ch), 2, "{ch:?}");
                 count += 1;

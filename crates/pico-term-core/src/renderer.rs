@@ -1464,7 +1464,7 @@ pub mod tests {
         scrollback_shows_cursor_moves_as_blank_cells,
         escape_sequences_end_where_they_should,
         text_and_backgrounds_keep_to_the_grid,
-        symbols_are_full_width_before_a_blank,
+        only_symbols_without_a_narrow_glyph_take_a_blank,
         blocks_keep_to_their_cells,
         widths_are_those_of_the_terminal,
         theme_mode_switches_picker_and_status_bar_palette,
@@ -1686,10 +1686,10 @@ pub mod tests {
         row.chunks(SCREEN_W).flat_map(|line| &line[x * cell_w..][..cell_w]).copied().collect()
     }
 
-    fn symbols_are_full_width_before_a_blank() {
+    fn only_symbols_without_a_narrow_glyph_take_a_blank() {
         for font in FontSize::ALL {
             let second_cell = |output: &str| cell_pixels(&draw_line(font, output).0, font, 1);
-            for symbol in "●→─—½".chars() {
+            for symbol in "─½①".chars() {
                 let output = |next| alloc::format!("{symbol}{next}");
                 // The font's glyph takes the blank. Without one, it keeps to its cell.
                 assert_ne!(second_cell(&output(" ")), second_cell("  "), "{symbol:?}");
@@ -1698,10 +1698,12 @@ pub mod tests {
                     assert_eq!(second_cell(&output(next)), second_cell(&blank), "{symbol:?}");
                 }
             }
-            // Our own symbols keep to their cell, too.
-            for next in [" ", "a"] {
-                let output = |symbol| alloc::format!("{symbol}{next}");
-                assert_eq!(second_cell(&output("\u{F07B}")), second_cell(&output(" ")));
+            // Those that we draw for one cell keep to it.
+            for symbol in "●○→—\u{F07B}".chars() {
+                for next in [" ", "a"] {
+                    let output = |symbol| alloc::format!("{symbol}{next}");
+                    assert_eq!(second_cell(&output(symbol)), second_cell(&output(' ')), "{symbol:?}");
+                }
             }
         }
     }

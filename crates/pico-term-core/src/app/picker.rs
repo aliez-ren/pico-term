@@ -445,8 +445,8 @@ impl<D: DictSource> PicoTermApp<D> {
         self.say(hal, text, Tone::Dim);
     }
 
-    pub(super) fn draw_picker<H: PlatformHal>(&mut self, hal: &mut H, joined: Option<String>) {
-        let mut status = match (joined, self.wifi_icon) {
+    pub(super) fn draw_picker<H: PlatformHal>(&mut self, hal: &mut H) {
+        let mut status = match (hal.joined_wifi(), self.wifi_icon) {
             (Some(joined), Some(icon)) => format!("{icon}  {joined}"),
             (joined, _) => joined.unwrap_or_default(),
         };

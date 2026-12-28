@@ -36,6 +36,11 @@ pub struct PaneEntry {
 }
 
 impl PaneEntry {
+    #[must_use]
+    pub fn is(&self, server_id: &str, block_id: &str) -> bool {
+        self.server_id == server_id && self.block_id == block_id
+    }
+
     /// The title in two parts, either of which can be empty.
     #[must_use]
     pub fn name_and_folder(&self) -> (&str, &str) {
@@ -611,6 +616,10 @@ impl TreePickerState {
         }
     }
 
+    fn server_mut(&mut self, server_id: &str) -> Option<&mut ServerNode> {
+        self.servers.iter_mut().find(|s| s.server_id == server_id)
+    }
+
     /// Synchronizes the ordered list of servers & their connection states while preserving
     /// already-fetched `sessions` for servers that remain `Connected`.
     pub fn sync_servers(
@@ -648,7 +657,7 @@ impl TreePickerState {
         prefer_pane: Option<(&str, &str)>,
     ) {
         let had_panes = !self.ordered_panes.is_empty();
-        if let Some(srv) = self.servers.iter_mut().find(|s| s.server_id == server_id) {
+        if let Some(srv) = self.server_mut(server_id) {
             srv.sessions = sessions;
             srv.loaded = true;
         }
@@ -663,7 +672,7 @@ impl TreePickerState {
 
     /// Sets the other machines of a server. The rows show it after [`Self::set_server_sessions`].
     pub fn set_server_machines(&mut self, server_id: &str, machines: Vec<MachineNode>) {
-        if let Some(srv) = self.servers.iter_mut().find(|s| s.server_id == server_id) {
+        if let Some(srv) = self.server_mut(server_id) {
             srv.machines = machines;
         }
     }
@@ -728,7 +737,7 @@ impl TreePickerState {
     /// The pane before or after this one, if there is another. The first one comes after the last.
     #[must_use]
     pub fn pane_beside(&self, server_id: &str, block_id: &str, after: bool) -> Option<&PaneEntry> {
-        let is_it = |p: &PaneEntry| p.server_id == server_id && p.block_id == block_id;
+        let is_it = |p: &PaneEntry| p.is(server_id, block_id);
         let panes = &self.ordered_panes;
         let beside = match panes.iter().position(is_it) {
             Some(at) => panes.get(row_after(at, panes.len(), after)),
@@ -743,9 +752,8 @@ impl TreePickerState {
     /// come those before this one.
     #[must_use]
     pub fn next_waiting(&self, open: Option<&PaneEntry>) -> Option<&PaneEntry> {
-        let is_open = |p: &PaneEntry| {
-            open.is_some_and(|open| p.server_id == open.server_id && p.block_id == open.block_id)
-        };
+        let is_open =
+            |p: &PaneEntry| open.is_some_and(|open| p.is(&open.server_id, &open.block_id));
         let at = self.ordered_panes.iter().position(is_open).map_or(0, |at| at + 1);
         let (before, after) = self.ordered_panes.split_at(at);
         let waits =
@@ -755,7 +763,7 @@ impl TreePickerState {
 
     #[must_use]
     pub fn find_pane(&self, server_id: &str, block_id: &str) -> Option<&PaneEntry> {
-        self.ordered_panes.iter().find(|p| p.server_id == server_id && p.block_id == block_id)
+        self.ordered_panes.iter().find(|p| p.is(server_id, block_id))
     }
 
     /// Returns whether that is news about a pane in the list.
@@ -776,7 +784,7 @@ impl TreePickerState {
             _ => None,
         });
         for pane in self.ordered_panes.iter_mut().chain(in_rows) {
-            if pane.server_id == change.server_id && pane.block_id == change.block_id {
+            if pane.is(&change.server_id, &change.block_id) {
                 pane.status = status;
             }
         }
@@ -821,7 +829,7 @@ impl TreePickerState {
 
     /// Adds a pane that was just made, before the server sends a new list.
     pub fn insert_pane(&mut self, pane: &PaneEntry) {
-        let Some(srv) = self.servers.iter_mut().find(|s| s.server_id == pane.server_id) else {
+        let Some(srv) = self.server_mut(&pane.server_id) else {
             return;
         };
         let known = srv.sessions.iter().position(|s| s.session_id == pane.session_id);
@@ -877,7 +885,7 @@ impl TreePickerState {
 
     /// Takes a pane that is gone off the list, before the server sends a new one.
     pub fn remove_pane(&mut self, server_id: &str, block_id: &str) {
-        let Some(srv) = self.servers.iter_mut().find(|s| s.server_id == server_id) else {
+        let Some(srv) = self.server_mut(server_id) else {
             return;
         };
         for session in &mut srv.sessions {
@@ -901,7 +909,7 @@ impl TreePickerState {
     }
 
     pub fn remove_session(&mut self, server_id: &str, session_id: &str) {
-        let Some(srv) = self.servers.iter_mut().find(|s| s.server_id == server_id) else {
+        let Some(srv) = self.server_mut(server_id) else {
             return;
         };
         srv.sessions.retain(|session| session.session_id != session_id);

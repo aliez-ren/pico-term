@@ -2,7 +2,8 @@
 //!
 //! The RP2350 firmware (`firmware/`) is a thin HAL adapter implementing [`PlatformHal`] over
 //! this application core, which keeps the features, keybindings, tree picker, input methods,
-//! status bar, and terminal lifecycle testable on the host.
+//! status bar, and terminal lifecycle testable without the PicoCalc: `scripts/test.sh` runs the
+//! tests in an emulator, with servers that are made up.
 
 mod hal;
 mod pages;
@@ -13,7 +14,6 @@ mod terminal;
 #[cfg(feature = "selftest")]
 pub mod tests;
 
-use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
@@ -31,7 +31,7 @@ use crate::prediction::Prediction;
 use crate::renderer::{DisplaySink, StripRenderer};
 use crate::tailscale::TailscalePage;
 use crate::tree::TreePickerState;
-use crate::ui::{Battery, Hint, Tone, wifi_icon};
+use crate::ui::{Battery, Tone, wifi_icon};
 use crate::{backend, i18n, text};
 
 use pages::Page;
@@ -282,14 +282,25 @@ impl<D: DictSource> PicoTermApp<D> {
     /// Says what was done, for a while.
     fn say<H: PlatformHal>(&mut self, hal: &H, text: impl Into<String>, tone: Tone) {
         self.toast = Some((text.into(), tone, hal.now_us() + TOAST_US));
-        self.need_full_redraw |= !matches!(self.mode, AppMode::Terminal(_));
-        self.ime_bar_dirty = true;
+        self.redraw_toast();
     }
 
     /// Says at once what is being done, before something that takes a while.
     fn say_now<H: PlatformHal>(&mut self, hal: &mut H, text: impl Into<String>) {
         self.say(hal, text, Tone::Dim);
         self.draw_list(hal);
+    }
+
+    /// Has the list of panes or the last line of the terminal drawn again, which show how things are.
+    fn redraw_status(&mut self) {
+        self.need_full_redraw |= matches!(self.mode, AppMode::Picker);
+        self.ime_bar_dirty = true;
+    }
+
+    /// Has all but the terminal drawn again, and its last line: a toast changed.
+    fn redraw_toast(&mut self) {
+        self.need_full_redraw |= !matches!(self.mode, AppMode::Terminal(_));
+        self.ime_bar_dirty = true;
     }
 
     fn ingest_notifications<H: PlatformHal>(&mut self, hal: &mut H, new: Vec<RexNotification>) {
@@ -308,54 +319,16 @@ impl<D: DictSource> PicoTermApp<D> {
         if let Some(notice) = new.into_iter().rfind(is_news) {
             self.notice = Some((notice, hal.now_us() + NOTICE_US));
         }
-        self.need_full_redraw |= matches!(self.mode, AppMode::Picker);
-        self.ime_bar_dirty = true;
+        self.redraw_status();
     }
 
     /// Draws the list of panes, or the page that is open.
     fn draw_list<H: PlatformHal>(&mut self, hal: &mut H) {
         self.need_full_redraw = false;
-        let toast = self.toast.as_ref().map(|(text, tone, _)| (text.as_str(), *tone));
-        let joined = hal.joined_wifi();
-        let page = match &mut self.mode {
-            AppMode::Pages(pages) => pages.last_mut(),
-            _ => None,
-        };
-        let Some(page) = page else {
-            self.draw_picker(hal, joined);
-            return;
-        };
-        if let Page::Tailscale(page) = page
-            && let Some((qr, url)) = page.login()
-        {
-            let header = (text::TAILSCALE.get(), text::TS_SCAN_THIS.get());
-            let hints: &[Hint<'_>] = &[("X", text::TURN_OFF), ("Esc", text::BACK_WHILE_IT_GOES_ON)];
-            self.renderer.draw_qr(hal.display_mut(), header, (qr, url), hints);
-            return;
+        match self.mode {
+            AppMode::Pages(_) => self.draw_page(hal),
+            _ => self.draw_picker(hal),
         }
-        let mut top = *page.top();
-        let servers = &self.tree.servers;
-        let state =
-            |idx| servers.iter().find(|s| s.config_idx == Some(idx)).map(|s| s.state.clone());
-        let mut view = match &*page {
-            Page::Language(page) => page.view(),
-            Page::Settings(page) => page.view(),
-            Page::Wifi(page) => page.view(joined.as_deref()),
-            Page::Servers(page) => page.view(state),
-            Page::Server(page) => page.view(),
-            Page::Tailscale(page) => page.view(),
-            Page::HostKey(page) => page.view(),
-            Page::Help(page) => page.view(),
-        };
-        // Questions and mistakes are more important.
-        if let Some((text, tone)) = toast
-            && view.info_tone != Tone::Warn
-        {
-            (view.info, view.info_tone) = (Cow::Borrowed(text), tone);
-        }
-        self.renderer.draw_view(hal.display_mut(), &view, &mut top);
-        drop(view);
-        *page.top() = top;
     }
 
     fn toggle_font<H: PlatformHal>(&mut self, hal: &mut H) {
@@ -425,9 +398,9 @@ impl<D: DictSource> PicoTermApp<D> {
         let notices = hal.poll_notifications();
         self.ingest_notifications(hal, notices);
         for change in hal.poll_statuses() {
-            let is_news = self.tree.set_status(&change);
-            self.need_full_redraw |= is_news && matches!(self.mode, AppMode::Picker);
-            self.ime_bar_dirty |= is_news;
+            if self.tree.set_status(&change) {
+                self.redraw_status();
+            }
         }
         for change in hal.poll_sizes() {
             if let AppMode::Terminal(open) = &mut self.mode {
@@ -448,8 +421,7 @@ impl<D: DictSource> PicoTermApp<D> {
         if battery != self.last_battery {
             let was_fine = self.last_battery.is_none_or(|b| !b.is_low());
             self.last_battery = battery;
-            self.need_full_redraw |= matches!(self.mode, AppMode::Picker);
-            self.ime_bar_dirty = true;
+            self.redraw_status();
             if let Some(battery) = battery.filter(|b| b.is_low() && was_fine) {
                 self.say(hal, text::battery_low(battery.percent), Tone::Warn);
                 if self.sound {
@@ -460,8 +432,7 @@ impl<D: DictSource> PicoTermApp<D> {
         let wifi_icon = hal.wifi_rssi().await.map(wifi_icon);
         if wifi_icon != self.wifi_icon {
             self.wifi_icon = wifi_icon;
-            self.need_full_redraw |= matches!(self.mode, AppMode::Picker);
-            self.ime_bar_dirty = true;
+            self.redraw_status();
         }
         let caps_lock = hal.caps_lock();
         if caps_lock != self.caps_lock {
@@ -470,18 +441,16 @@ impl<D: DictSource> PicoTermApp<D> {
         }
         if self.toast.as_ref().is_some_and(|toast| now >= toast.2) {
             self.toast = None;
-            self.need_full_redraw |= !matches!(self.mode, AppMode::Terminal(_));
-            self.ime_bar_dirty = true;
+            self.redraw_toast();
         }
         if !standby && self.notice.as_ref().is_some_and(|notice| now >= notice.1) {
             self.notice = None;
-            self.need_full_redraw |= matches!(self.mode, AppMode::Picker);
-            self.ime_bar_dirty = true;
+            self.redraw_status();
         }
         match &self.mode {
             AppMode::Picker => self.step_picker(hal).await,
             AppMode::Pages(_) => return self.step_pages(hal).await,
-            AppMode::Terminal(_) => return self.step_terminal(hal).await,
+            AppMode::Terminal(_) => self.step_terminal(hal).await,
         }
         true
     }

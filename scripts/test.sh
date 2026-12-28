@@ -10,12 +10,7 @@ if [[ $# -gt 0 ]]; then
   exit
 fi
 
-# As in sim.sh.
-if [[ -n "${PICOCALC_SIM_BUILD:-}" ]]; then
-  SIM="$PICOCALC_SIM_BUILD/picocalc-sim"
-else
-  SIM="$(nix build "$ROOT_DIR#picocalc-sim" --no-link --print-out-paths)/bin/picocalc-sim"
-fi
+source "$ROOT_DIR/scripts/find-sim.sh"
 
 "$ROOT_DIR/scripts/link-tailfeather.sh"
 
@@ -45,7 +40,7 @@ run_part() {
   exec 3>"$script"
   echo "debug on stack-overflow 0x20082000 core 1 log" >&3
   wait_for '^Which part'
-  echo "uart0 send $part/$parts\n" >&3
+  printf 'uart0 send %s\\n\n' "$part/$parts" >&3
   # The firmware cannot quit picocalc-sim, which gives up by itself after 300 seconds.
   wait_for '^(All [0-9]+ tests passed|Tests stopped)'
   if kill -0 "$sim_pid" 2>/dev/null; then

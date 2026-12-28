@@ -63,7 +63,7 @@ pub struct RexNotification {
 impl RexNotification {
     #[must_use]
     pub fn is_about(&self, pane: &PaneEntry) -> bool {
-        self.server_id == pane.server_id && self.block_id == pane.block_id
+        pane.is(&self.server_id, &self.block_id)
     }
 }
 

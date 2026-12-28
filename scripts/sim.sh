@@ -30,15 +30,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# PICOCALC_SIM_BUILD: a build folder of your own picocalc-sim to use instead.
-if [[ -n "${PICOCALC_SIM_BUILD:-}" ]]; then
-  SIM="$PICOCALC_SIM_BUILD/picocalc-sim"
-  MKCARD="$PICOCALC_SIM_BUILD/tools/mkcard/picocalc-sim-mkcard"
-else
-  sim_package="$(nix build "$ROOT_DIR#picocalc-sim" --no-link --print-out-paths)"
-  SIM="$sim_package/bin/picocalc-sim"
-  MKCARD="$sim_package/bin/picocalc-sim-mkcard"
-fi
+source "$ROOT_DIR/scripts/find-sim.sh"
 if [[ $BUILD == 1 ]]; then
   "$ROOT_DIR/scripts/build-uf2.sh"
 fi

@@ -1,5 +1,6 @@
 //! The pages that open over the list: settings, forms and questions, which are in [`crate::pages`].
 
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 
 use crate::config::{PicoConfig, RexServerProfile};
@@ -11,8 +12,8 @@ use crate::pages::{
 };
 use crate::tailscale::{TailscaleAction, TailscalePage};
 use crate::text;
-use crate::tree::New;
-use crate::ui::{Tone, view_rows};
+use crate::tree::{New, ServerNode};
+use crate::ui::{Hint, Tone, View, view_rows};
 
 use super::{AppMode, PicoTermApp, PlatformHal};
 
@@ -29,7 +30,7 @@ pub(super) enum Page {
 
 impl Page {
     /// The first visible row.
-    pub(super) fn top(&mut self) -> &mut usize {
+    fn top(&mut self) -> &mut usize {
         match self {
             Self::Language(page) => &mut page.selection.top,
             Self::Settings(page) => &mut page.selection.top,
@@ -41,9 +42,62 @@ impl Page {
             Self::Help(page) => &mut page.top,
         }
     }
+
+    /// `joined` is the Wi-Fi network that we are in.
+    fn view<'a>(&'a self, joined: Option<&'a str>, servers: &[ServerNode]) -> View<'a> {
+        match self {
+            Self::Language(page) => page.view(),
+            Self::Settings(page) => page.view(),
+            Self::Wifi(page) => page.view(joined),
+            Self::Servers(page) => page.view(|idx| {
+                servers.iter().find(|s| s.config_idx == Some(idx)).map(|s| s.state.clone())
+            }),
+            Self::Server(page) => page.view(),
+            Self::Tailscale(page) => page.view(),
+            Self::HostKey(page) => page.view(),
+            Self::Help(page) => page.view(),
+        }
+    }
 }
 
 impl<D: DictSource> PicoTermApp<D> {
+    /// The one that is visible, if any.
+    pub(super) fn page(&mut self) -> Option<&mut Page> {
+        match &mut self.mode {
+            AppMode::Pages(pages) => pages.last_mut(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn draw_page<H: PlatformHal>(&mut self, hal: &mut H) {
+        let joined = hal.joined_wifi();
+        let AppMode::Pages(pages) = &mut self.mode else {
+            return;
+        };
+        let Some(page) = pages.last_mut() else {
+            return;
+        };
+        if let Page::Tailscale(page) = page
+            && let Some((qr, url)) = page.login()
+        {
+            let header = (text::TAILSCALE.get(), text::TS_SCAN_THIS.get());
+            let hints: &[Hint<'_>] = &[("X", text::TURN_OFF), ("Esc", text::BACK_WHILE_IT_GOES_ON)];
+            self.renderer.draw_qr(hal.display_mut(), header, (qr, url), hints);
+            return;
+        }
+        let mut top = *page.top();
+        let mut view = page.view(joined.as_deref(), &self.tree.servers);
+        // Questions and mistakes are more important.
+        if let Some((text, tone, _)) = &self.toast
+            && view.info_tone != Tone::Warn
+        {
+            (view.info, view.info_tone) = (Cow::Borrowed(text.as_str()), *tone);
+        }
+        self.renderer.draw_view(hal.display_mut(), &view, &mut top);
+        drop(view);
+        *page.top() = top;
+    }
+
     /// Shows the page on top of the current one.
     pub(super) fn open_page(&mut self, page: Page) {
         match &mut self.mode {
@@ -90,10 +144,7 @@ impl<D: DictSource> PicoTermApp<D> {
                 return true;
             }
         }
-        let AppMode::Pages(pages) = &mut self.mode else {
-            return true;
-        };
-        match pages.last_mut() {
+        match self.page() {
             Some(Page::Tailscale(page)) => {
                 let revision = hal.tailscale_revision();
                 if page.revision != Some(revision) {
@@ -104,9 +155,7 @@ impl<D: DictSource> PicoTermApp<D> {
             Some(Page::Wifi(page)) if page.scanning => {
                 self.draw_list(hal);
                 let networks = hal.scan_wifi().await;
-                if let AppMode::Pages(pages) = &mut self.mode
-                    && let Some(Page::Wifi(page)) = pages.last_mut()
-                {
+                if let Some(Page::Wifi(page)) = self.page() {
                     page.set_networks(networks);
                 }
                 self.need_full_redraw = true;
@@ -227,9 +276,7 @@ impl<D: DictSource> PicoTermApp<D> {
                 } else {
                     self.toggle_font(hal);
                 }
-                if let AppMode::Pages(pages) = &mut self.mode
-                    && let Some(Page::Settings(page)) = pages.last_mut()
-                {
+                if let Some(Page::Settings(page)) = self.page() {
                     page.cfg = hal.load_config();
                 }
             }
@@ -237,9 +284,7 @@ impl<D: DictSource> PicoTermApp<D> {
                 let cfg = hal.load_config();
                 self.change_language(cfg.language.unwrap_or_default());
                 self.ime.set_methods(cfg.input_methods());
-                if let AppMode::Pages(pages) = &mut self.mode
-                    && let Some(Page::Settings(page)) = pages.last_mut()
-                {
+                if let Some(Page::Settings(page)) = self.page() {
                     page.about = hal.about();
                 }
             }
@@ -279,9 +324,7 @@ impl<D: DictSource> PicoTermApp<D> {
                 hal.save_config(&cfg);
                 self.tree.set_tags(cfg.tags.clone());
                 self.sync_servers(hal);
-                if let AppMode::Pages(pages) = &mut self.mode
-                    && let Some(Page::Servers(page)) = pages.last_mut()
-                {
+                if let Some(Page::Servers(page)) = self.page() {
                     page.cfg = cfg;
                 }
                 self.say(hal, text, Tone::Dim);

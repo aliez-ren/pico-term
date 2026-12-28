@@ -23,15 +23,7 @@ if [[ -z "${SERVERS_TEST_TOOLS:-}" ]]; then
   exec nix shell --inputs-from "$ROOT_DIR" nixpkgs#openssh nixpkgs#python3 --command "$0" "$@"
 fi
 
-# As in sim.sh.
-if [[ -n "${PICOCALC_SIM_BUILD:-}" ]]; then
-  SIM="$PICOCALC_SIM_BUILD/picocalc-sim"
-  MKCARD="$PICOCALC_SIM_BUILD/tools/mkcard/picocalc-sim-mkcard"
-else
-  sim_package="$(nix build "$ROOT_DIR#picocalc-sim" --no-link --print-out-paths)"
-  SIM="$sim_package/bin/picocalc-sim"
-  MKCARD="$sim_package/bin/picocalc-sim-mkcard"
-fi
+source "$ROOT_DIR/scripts/find-sim.sh"
 export SIM MKCARD
 if [[ -z "${FIRMWARE:-}" ]]; then
   "$ROOT_DIR/scripts/build-uf2.sh"

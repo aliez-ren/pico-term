@@ -26,81 +26,63 @@ pub(super) const FRAME_SILENCE_US: u64 = 1_000_000;
 pub(super) const FRAME_MAX_US: u64 = 10_000_000;
 
 impl<D: DictSource> PicoTermApp<D> {
-    #[expect(clippy::too_many_lines, reason = "one step, whose parts all need the open pane")]
-    pub(super) async fn step_terminal<H: PlatformHal>(&mut self, hal: &mut H) -> bool {
-        let pane_clone = match &self.mode {
-            AppMode::Terminal(open) => open.pane().clone(),
-            _ => return true,
+    pub(super) async fn step_terminal<H: PlatformHal>(&mut self, hal: &mut H) {
+        let AppMode::Terminal(open) = &self.mode else {
+            return;
         };
+        let pane = open.pane().clone();
+        if self.terminal_keys(hal, &pane).await
+            && self.terminal_output(hal, &pane).await
+            // What changed is drawn after standby.
+            && !self.standby
+        {
+            self.draw_open_pane(hal, &pane).await;
+        }
+    }
 
+    /// Takes the keys that were pressed. Returns whether the pane is still open, and was not opened
+    /// again.
+    async fn terminal_keys<H: PlatformHal>(&mut self, hal: &mut H, pane: &PaneEntry) -> bool {
         let has_foreign_size =
             matches!(&self.mode, AppMode::Terminal(open) if open.has_foreign_size());
-
-        // 1. Drain keyboard events (F1: picker; F2: agents; F3..F10: switch pane; Ctrl+Space: IME;
-        //    PageUp: scrollback)
         let mut typed = String::new();
         while let Some(key) = hal.poll_key().await {
             self.last_key_us = hal.now_us();
             if matches!(key, Key::F(_) | Key::PageUp)
-                && !self.send_typed(hal, &pane_clone, &mut typed).await
+                && !self.send_typed(hal, pane, &mut typed).await
             {
-                return true;
+                return false;
             }
             match key {
                 Key::F(key @ (1 | 2)) => {
                     self.shows_agents = key == 2;
-                    self.leave_pane(hal, pane_clone, None).await;
-                    return true;
+                    self.leave_pane(hal, pane.clone(), None).await;
+                    return false;
                 }
                 Key::F(key @ (3 | 4)) => {
-                    Box::pin(self.open_beside(hal, &pane_clone, key == 4)).await;
-                    return true;
+                    Box::pin(self.open_beside(hal, pane, key == 4)).await;
+                    return false;
                 }
                 Key::F(5) => {
                     Box::pin(self.open_next(hal)).await;
-                    return true;
+                    return false;
                 }
                 Key::F(key @ 6..=10) => {
                     Box::pin(self.open_hotkey(hal, key)).await;
-                    return true;
+                    return false;
                 }
                 // Programs get it with Alt, as all of them.
                 Key::F(_) => continue,
+                _ if self.history_key(key) => continue,
                 _ => {}
-            }
-
-            // If currently browsing PSRAM scrollback history, handle navigation locally
-            if let AppMode::Terminal(open) = &mut self.mode
-                && open.is_browsing()
-            {
-                self.need_full_redraw = true;
-                let page = self.renderer.font().page_step();
-                let scroll = match key {
-                    Key::PageUp => Some(Scroll::Up(page)),
-                    Key::Up | Key::Char('k') => Some(Scroll::Up(1)),
-                    Key::PageDown => Some(Scroll::Down(page)),
-                    Key::Down | Key::Char('j') => Some(Scroll::Down(1)),
-                    Key::Home | Key::Char('g') => Some(Scroll::ToOldest),
-                    _ => None,
-                };
-                if let Some(scroll) = scroll {
-                    open.scroll(scroll);
-                    continue;
-                }
-                open.leave_history();
-                if matches!(key, Key::End | Key::Esc | Key::Char('q' | 'Q' | 'G')) {
-                    continue;
-                }
-                // The program gets any other key.
             }
 
             // The program does not get the key, as nobody can tell from this screen what it would do.
             if has_foreign_size && typed.is_empty() && !self.ime.is_composing() {
-                Box::pin(self.take_size(hal, pane_clone)).await;
-                return true;
+                Box::pin(self.take_size(hal, pane.clone())).await;
+                return false;
             }
 
-            // PageUp outside IME composition opens the history
             if key == Key::PageUp
                 && !self.ime.is_composing()
                 && let AppMode::Terminal(open) = &mut self.mode
@@ -111,52 +93,83 @@ impl<D: DictSource> PicoTermApp<D> {
                     continue;
                 }
             }
-
-            let to_send: Option<String> = match self.ime.handle_key(key) {
-                ImeAction::PassThrough => {
-                    let mut app_cursor = false;
-                    if let AppMode::Terminal(open) = &self.mode
-                        && let Some(term) = open.term()
-                    {
-                        app_cursor = term.app_cursor_keys();
-                        if let Key::Char(ch) = key {
-                            let cols = self.renderer.font().cols();
-                            self.prediction.type_char(term, cols, ch, hal.now_us());
-                        } else {
-                            self.prediction.reset();
-                        }
-                    }
-                    key.to_vt_string(app_cursor)
-                }
-                ImeAction::Consumed => {
-                    self.ime_bar_dirty = true;
-                    None
-                }
-                ImeAction::Commit(text) => {
-                    self.ime_bar_dirty = true;
-                    self.prediction.reset();
-                    self.save_words(hal);
-                    Some(text)
-                }
-            };
-            typed.extend(to_send);
+            typed.extend(self.text_of_key(hal, key));
         }
         let was_composed = has_foreign_size && !typed.is_empty();
-        if !self.send_typed(hal, &pane_clone, &mut typed).await {
-            return true;
+        if !self.send_typed(hal, pane, &mut typed).await {
+            return false;
         }
         if was_composed {
-            Box::pin(self.take_size(hal, pane_clone)).await;
-            return true;
+            Box::pin(self.take_size(hal, pane.clone())).await;
         }
+        !was_composed
+    }
 
-        // 2. Drain available `/api/data` binary chunks (even while viewing scrollback!)
+    /// Moves in the history if that is on the screen, or leaves it. Returns whether the key was for
+    /// that, and not for the program.
+    fn history_key(&mut self, key: Key) -> bool {
+        let AppMode::Terminal(open) = &mut self.mode else {
+            return false;
+        };
+        if !open.is_browsing() {
+            return false;
+        }
+        self.need_full_redraw = true;
+        let page = self.renderer.font().page_step();
+        open.scroll(match key {
+            Key::PageUp => Scroll::Up(page),
+            Key::Up | Key::Char('k') => Scroll::Up(1),
+            Key::PageDown => Scroll::Down(page),
+            Key::Down | Key::Char('j') => Scroll::Down(1),
+            Key::Home | Key::Char('g') => Scroll::ToOldest,
+            _ => {
+                open.leave_history();
+                return matches!(key, Key::End | Key::Esc | Key::Char('q' | 'Q' | 'G'));
+            }
+        });
+        true
+    }
+
+    /// What the program gets for the key, after the input method.
+    fn text_of_key<H: PlatformHal>(&mut self, hal: &mut H, key: Key) -> Option<String> {
+        match self.ime.handle_key(key) {
+            ImeAction::PassThrough => {
+                let mut app_cursor = false;
+                if let AppMode::Terminal(open) = &self.mode
+                    && let Some(term) = open.term()
+                {
+                    app_cursor = term.app_cursor_keys();
+                    if let Key::Char(ch) = key {
+                        let cols = self.renderer.font().cols();
+                        self.prediction.type_char(term, cols, ch, hal.now_us());
+                    } else {
+                        self.prediction.reset();
+                    }
+                }
+                key.to_vt_string(app_cursor)
+            }
+            ImeAction::Consumed => {
+                self.ime_bar_dirty = true;
+                None
+            }
+            ImeAction::Commit(text) => {
+                self.ime_bar_dirty = true;
+                self.prediction.reset();
+                self.save_words(hal);
+                Some(text)
+            }
+        }
+    }
+
+    /// Takes the output that is there, also while the history is on the screen. Returns whether the
+    /// pane is still open, and was not opened again.
+    async fn terminal_output<H: PlatformHal>(&mut self, hal: &mut H, pane: &PaneEntry) -> bool {
+        let AppMode::Terminal(open) = &mut self.mode else {
+            return false;
+        };
         let mut close_reason: Option<String> = None;
         let mut got_chunk = false;
         let mut bell_rang = false;
-        let AppMode::Terminal(open) = &mut self.mode else {
-            return true;
-        };
         let mut lost = open.is_outdated();
         let max_chunks = if open.is_loading() { 64 } else { 32 };
         for chunk_idx in 0..max_chunks {
@@ -168,7 +181,7 @@ impl<D: DictSource> PicoTermApp<D> {
                 }
                 Ok(DataPoll::Closed) | Err(()) => {
                     close_reason = Some(text::CLOSED.into());
-                    self.tree.remove_pane(&pane_clone.server_id, &pane_clone.block_id);
+                    self.tree.remove_pane(&pane.server_id, &pane.block_id);
                     break;
                 }
                 Ok(DataPoll::Chunk(bytes)) => bytes,
@@ -200,69 +213,74 @@ impl<D: DictSource> PicoTermApp<D> {
             }
             Err(problem) => close_reason = close_reason.or(Some(problem)),
         }
-        let (is_browsing, is_painting) = (open.is_browsing(), open.is_painting());
+        // Not before the user is done with the history.
+        let starts_again = lost && (open.is_painting() || !open.is_browsing());
 
         if bell_rang && self.sound {
             hal.beep();
         }
-
         if let Some(reason) = close_reason {
-            self.leave_pane(hal, pane_clone, Some(&reason)).await;
-            return true;
+            self.leave_pane(hal, pane.clone(), Some(&reason)).await;
+            return false;
         }
-
-        // Start again from what is on the screen, but not before the user is done with the history.
-        if lost && (is_painting || !is_browsing) {
-            if self.restart(hal).await.is_err() {
-                self.leave_pane(hal, pane_clone, Some(text::CLOSED.get())).await;
-            }
-            return true;
+        // From what is on the screen.
+        if starts_again && self.restart(hal).await.is_err() {
+            self.leave_pane(hal, pane.clone(), Some(text::CLOSED.get())).await;
         }
+        !starts_again
+    }
 
-        // What changed is drawn after standby.
-        if self.standby {
-            return true;
-        }
-
-        // 3. Render either the history or the live terminal + status bar
-        if is_browsing {
-            if !self.need_full_redraw {
-                self.load_older_history(hal, &pane_clone).await;
-            } else if let AppMode::Terminal(open) = &mut self.mode {
+    /// Draws what changed: the history if that is on the screen, or else the live terminal.
+    async fn draw_open_pane<H: PlatformHal>(&mut self, hal: &mut H, pane: &PaneEntry) {
+        let AppMode::Terminal(open) = &mut self.mode else {
+            return;
+        };
+        if open.is_browsing() {
+            if self.need_full_redraw {
                 let position = open.draw_history(hal, &mut self.renderer).await;
                 self.draw_history_bar(hal, &position);
                 self.need_full_redraw = false;
+            } else {
+                self.load_older_history(hal, pane).await;
             }
-            return true;
+            return;
+        }
+        if open.is_painting() {
+            if core::mem::take(&mut self.need_full_redraw) {
+                self.draw_opening_bar(hal, pane);
+            }
+            return;
         }
 
-        if is_painting {
-            if self.need_full_redraw {
-                self.draw_opening_bar(hal, &pane_clone);
-                self.need_full_redraw = false;
+        let problem = match open.read_preview(hal).await {
+            Ok(redraw) => {
+                self.need_full_redraw |= redraw;
+                self.draw_live(hal, pane).await.err()
             }
-            return true;
-        }
-
-        let AppMode::Terminal(open) = &mut self.mode else {
-            return true;
+            Err(problem) => Some(problem),
         };
-        match open.read_preview(hal).await {
-            Ok(redraw) => self.need_full_redraw |= redraw,
-            Err(problem) => {
-                self.leave_pane(hal, pane_clone, Some(&problem)).await;
-                return true;
-            }
+        if let Some(problem) = problem {
+            self.leave_pane(hal, pane.clone(), Some(&problem)).await;
         }
+    }
+
+    /// Draws what changed on the live terminal and in the last line, if it is time for that, or says
+    /// why it cannot.
+    async fn draw_live<H: PlatformHal>(
+        &mut self,
+        hal: &mut H,
+        pane: &PaneEntry,
+    ) -> Result<(), String> {
+        let AppMode::Terminal(open) = &mut self.mode else {
+            return Ok(());
+        };
         if let Some(term) = open.term() {
             self.prediction.check(term, hal.now_us());
         }
-
         // Output waits while a frame is drawn, so after each one leave as much time to it: otherwise
         // a burst of output is drawn a few KiB at a time.
-        let mut redrew_bar = false;
+        let mut redrew = false;
         let draw_start = hal.now_us();
-        let mut draw_error = None;
         if let Some((term, is_mid_frame)) = open.live() {
             let full = self.need_full_redraw;
             self.frame_since_us = is_mid_frame.then(|| self.frame_since_us.unwrap_or(draw_start));
@@ -275,33 +293,23 @@ impl<D: DictSource> PicoTermApp<D> {
                     && (term.take_changed() | self.prediction.take_changed()))
             {
                 let (renderer, prediction) = (&mut self.renderer, &self.prediction);
-                let drawn = hal
+                let rows = hal
                     .draw(move |display| renderer.draw_terminal(display, term, prediction, full))
-                    .await;
-                match drawn {
-                    Ok(rows) => redrew_bar = full || rows > 0,
-                    Err(e) => draw_error = Some(text::cannot_show(&format!("{e:?}"))),
-                }
+                    .await
+                    .map_err(|e| text::cannot_show(&format!("{e:?}")))?;
+                redrew = full || rows > 0;
             }
         }
-        if let Some(msg) = draw_error {
-            self.leave_pane(hal, pane_clone, Some(&msg)).await;
-            return true;
+        if redrew || self.ime_bar_dirty {
+            self.draw_term_bar(hal, pane);
+            self.ime_bar_dirty = false;
         }
-        if redrew_bar {
-            self.draw_term_bar(hal, &pane_clone);
+        if redrew {
             self.need_full_redraw = false;
-            self.ime_bar_dirty = false;
             let now = hal.now_us();
-            let pause = (now - draw_start).min(LIVE_DRAW_PAUSE_MAX_US);
-            self.next_live_draw_us = now + pause;
+            self.next_live_draw_us = now + (now - draw_start).min(LIVE_DRAW_PAUSE_MAX_US);
         }
-        if self.ime_bar_dirty && !redrew_bar {
-            self.draw_term_bar(hal, &pane_clone);
-            self.ime_bar_dirty = false;
-        }
-
-        true
+        Ok(())
     }
 
     /// Sends what was typed, and leaves the pane and returns false if that fails. All of it is one

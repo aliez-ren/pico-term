@@ -64,14 +64,7 @@ case "$KIND" in
   *) echo "Unknown scenario '$SCENARIO'" >&2; usage >&2; exit 1 ;;
 esac
 
-if [[ -n "${PICOCALC_SIM_BUILD:-}" ]]; then
-  EMULATOR="$PICOCALC_SIM_BUILD/picocalc-sim"
-  MKCARD="$PICOCALC_SIM_BUILD/tools/mkcard/picocalc-sim-mkcard"
-else
-  sim_package="$(nix build "$ROOT_DIR#picocalc-sim" --no-link --print-out-paths)"
-  EMULATOR="$sim_package/bin/picocalc-sim"
-  MKCARD="$sim_package/bin/picocalc-sim-mkcard"
-fi
+source "$ROOT_DIR/scripts/find-sim.sh"
 REX="$(command -v rex)" || { echo "This needs the rex command" >&2; exit 1; }
 unset REX_BLOCK REX_SERVER REX_SESSION
 
@@ -220,7 +213,7 @@ bad() { printf 'BAD  %s: %s\n' "$SCENARIO" "$*"; result=1; }
 start() { # CARD
   rm -f "$TMP/keys"; mkfifo "$TMP/keys"
   started=$(now)
-  background "$EMULATOR" --headless --protection --board pico2_w --flash none --card "$1" --console --script "$TMP/keys" -t 900 fw.elf >>sim.log 2>&1
+  background "$SIM" --headless --protection --board pico2_w --flash none --card "$1" --console --script "$TMP/keys" -t 900 fw.elf >>sim.log 2>&1
   sim_pid=$!
   exec 3>"$TMP/keys"
   # What is in SRAM when nothing has run yet.

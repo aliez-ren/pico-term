@@ -156,7 +156,7 @@ impl<D: DictSource> PicoTermApp<D> {
             return;
         };
         if let AppMode::Terminal(open) = &mut self.mode
-            && (&open.pane().server_id, &open.pane().block_id) == (&pane.server_id, &pane.block_id)
+            && open.pane().is(&pane.server_id, &pane.block_id)
         {
             // Already there: back to the live screen.
             self.need_full_redraw |= open.leave_history();

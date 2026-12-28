@@ -58,6 +58,7 @@ nix develop   # the first time, this also builds libghostty-vt for the RP2350
 
 - **SD card**: `poc/sd.img`, created on the first run with Wi-Fi configured and, if you built it, the full Rime dictionary. It keeps your settings between runs; `--new-card` starts over.
 - **Network**: the emulated PicoCalc reaches this computer's `127.0.0.1` at **`10.0.2.2`**, and other machines at their usual addresses. To use Rex on this Mac, turn on *System Settings → General → Sharing → Remote Login*, then add a server (`N`) with the address `10.0.2.2`.
+- **Input methods on a Mac**: macOS takes `Ctrl+Space` for itself. Press ``Ctrl+` `` instead, which does the same, here and on the web page. Or click `Ctrl` on the case, and then press `Space`.
 - **`ON/OFF`**: a click on it on the case is a short press of that key, and holding it switches off, after which any key switches on again. In a script it is `key power`.
 - **Changing the emulator**: see [Changing the patches](#7-changing-the-patches).
 - **What it does not show**: radio range and interference, real SD card and Wi-Fi timing, and power problems still need the device.
@@ -95,7 +96,7 @@ Controls (`?` in the list of panes shows most of them on the device; the first l
   | **`F5`** | To the pane that just reported something or whose agent waits for you, or else back and forth between the last two panes |
   | **`F6–F10`** | Switch to the pane with that tag |
   | `PageUp` (`Shift+↑`) | Scroll back: `↑` `↓` `PgUp` `PgDn` `Home` `End`, `Esc` returns. Programs on the alternate screen, such as `vim` and `less`, get the key instead |
-  | **`Ctrl+Space`** | Next input method of those that are on in the settings, and after the last one none: `简` Pinyin, `繁` Pinyin for Traditional Chinese, `注` Zhuyin, `あ` Japanese |
+  | **`Ctrl+Space`**, ``Ctrl+` `` | Next input method of those that are on in the settings, and after the last one none: `简` Pinyin, `繁` Pinyin for Traditional Chinese, `注` Zhuyin, `あ` Japanese |
   | `Alt+F1–F10` | `F1` to `F10` for the program |
   | `Ctrl+Tab` | `Shift+Tab` for the program, as the keyboard has `Home` there |
   | `Shift+Enter`, `Alt+Enter` | New line in programs where `Enter` sends |

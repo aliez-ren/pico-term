@@ -1415,7 +1415,8 @@ impl<S: DictSource> Ime<S> {
 
     /// Handles a key event in Terminal mode.
     pub fn handle_key(&mut self, key: Key) -> ImeAction {
-        if key == Key::Ctrl(' ') && !self.methods.is_empty() {
+        // macOS keeps `Ctrl+Space` from the emulator. Programs get nothing for the other one anyway.
+        if matches!(key, Key::Ctrl(' ' | '`')) && !self.methods.is_empty() {
             let action =
                 if self.is_composing() { self.commit_typed() } else { ImeAction::Consumed };
             self.next_method();
@@ -1827,7 +1828,7 @@ pub mod tests {
         }
         // What was typed stays as it is, and is not for the next one.
         type_keys(&mut ime, "x");
-        ime.handle_key(Key::Ctrl(' '));
+        ime.handle_key(Key::Ctrl('`'));
         type_keys(&mut ime, "ni");
         assert_eq!(ime.handle_key(Key::Ctrl(' ')), ImeAction::Commit(String::from("ni")));
         assert_eq!((ime.method(), ime.is_composing()), (Some(InputMethod::Zhuyin), false));
@@ -1837,6 +1838,8 @@ pub mod tests {
         ime.set_methods(Vec::new());
         assert_eq!(ime.method(), None);
         assert_eq!(ime.handle_key(Key::Ctrl(' ')), ImeAction::PassThrough);
+        // Which is why that one is free to take.
+        assert_eq!(Key::Ctrl('`').to_vt_string(false), None);
         assert_eq!(serde_json::to_string(&InputMethod::PinyinHant).unwrap(), "\"pinyin-hant\"");
         assert_eq!(InputMethod::of_language(Language::Ja), InputMethod::Japanese);
     }

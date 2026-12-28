@@ -434,6 +434,7 @@ impl SnapshotAssembler {
 pub mod tests {
     use super::*;
     use crate::selftest::Board;
+    use alloc::borrow::Cow;
     use alloc::format;
     use alloc::string::String;
     use core::fmt::Write;
@@ -447,8 +448,13 @@ pub mod tests {
     ];
 
     /// `write_lines` to a terminal of a computer, whose pages hold more rows than the board's.
-    const PAGE_60_ROWS: &[u8] = include_bytes!("../assets/selftest/page-60-rows.snap");
     const PAGE_400_ROWS: &[u8] = include_bytes!("../assets/selftest/page-400-rows.snap");
+
+    /// The same with fewer rows. Packed, as there is little room for the tests.
+    fn page_60_rows() -> Vec<u8> {
+        const PACKED: &[u8] = include_bytes!("../assets/selftest/page-60-rows.snap.deflate");
+        miniz_oxide::inflate::decompress_to_vec(PACKED).unwrap()
+    }
 
     /// What a user sees: text and colors of each cell.
     fn assert_same_screen(a: &Terminal, b: &Terminal, case: &str) {
@@ -499,12 +505,15 @@ pub mod tests {
     }
 
     fn oversized_active_page_restores_the_same_screen(board: &Board) {
-        let small = write_lines(20, true).encode_snapshot(64 * 1024).unwrap();
-        for (rows, unique_styles, snapshot, spills) in [
-            (20, true, &small[..], false),
-            (60, false, PAGE_60_ROWS, true),
-            (400, true, PAGE_400_ROWS, true),
-        ] {
+        for (rows, unique_styles, spills) in
+            [(20, true, false), (60, false, true), (400, true, true)]
+        {
+            // One at a time, as the heap has no room for all.
+            let snapshot = match rows {
+                20 => Cow::Owned(write_lines(20, true).encode_snapshot(64 * 1024).unwrap()),
+                60 => Cow::Owned(page_60_rows()),
+                _ => Cow::Borrowed(PAGE_400_ROWS),
+            };
             let expected = write_lines(rows, unique_styles);
             for chunk_len in [137, 1000, 4096] {
                 let mut psram = board.psram(4 * 1024 * 1024);
@@ -566,7 +575,7 @@ pub mod tests {
     fn impossible_sizes_are_refused(board: &Board) {
         let small = write_lines(20, false).encode_snapshot(64 * 1024).unwrap();
         for (tag, snapshot) in
-            [(TAG_TERMINAL, &small[..]), (TAG_PAGE, &small[..]), (TAG_PAGE, PAGE_60_ROWS)]
+            [(TAG_TERMINAL, &small[..]), (TAG_PAGE, &small[..]), (TAG_PAGE, &page_60_rows()[..])]
         {
             let mut snapshot = snapshot.to_vec();
             let mut at = ENVELOPE.len();

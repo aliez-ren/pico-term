@@ -139,6 +139,16 @@ pub fn encode_close(code: u16, mask: [u8; 4]) -> Vec<u8> {
     encode_client_frame(OP_CLOSE, &code.to_be_bytes(), mask)
 }
 
+struct FrameHeader {
+    /// The opcode and the flags.
+    b0: u8,
+    masked: bool,
+    /// Where the mask begins, or the payload if there is none.
+    start: usize,
+    /// Of the payload.
+    len: usize,
+}
+
 /// Streaming RFC 6455 frame & fragmented-message decoder.
 pub struct WsDecoder {
     buf: Vec<u8>,
@@ -198,14 +208,30 @@ impl WsDecoder {
         Ok(())
     }
 
+    /// The header at the start of the buffer, or `None` if some of it is missing.
+    fn frame_header(&self) -> Result<Option<FrameHeader>, WsError> {
+        let Some((&[b0, b1], rest)) = self.buf.split_first_chunk() else {
+            return Ok(None);
+        };
+        let (start, len) = match (b1 & 0x7F, rest.first_chunk(), rest.first_chunk()) {
+            (126, Some(&len), _) => (4, u16::from_be_bytes(len).into()),
+            (127, _, Some(&len)) => {
+                let len = u64::from_be_bytes(len);
+                (10, usize::try_from(len).map_err(|_| WsError::FrameTooLarge)?)
+            }
+            (126.., ..) => return Ok(None),
+            (len, ..) => (2, len.into()),
+        };
+        Ok(Some(FrameHeader { b0, masked: b1 & 0x80 != 0, start, len }))
+    }
+
     /// Total length of the frame at the start of the buffer if [`Self::next_message`] would wait
     /// for all of it, otherwise 0.
     fn buffered_frame_len(&self) -> usize {
-        let len = match self.buf[..] {
-            _ if self.stream_bin_remaining > 0 => 0,
-            [_, len7, a, b, ..] if len7 & 0x7F == 126 => 4 + u16::from_be_bytes([a, b]) as usize,
-            [_, len7, 0, 0, 0, 0, a, b, c, d, ..] if len7 & 0x7F == 127 => {
-                10usize.saturating_add(u32::from_be_bytes([a, b, c, d]) as usize)
+        let len = match self.frame_header() {
+            // Those with a longer header.
+            Ok(Some(frame)) if self.stream_bin_remaining == 0 && frame.start > 2 => {
+                frame.start.saturating_add(frame.len)
             }
             _ => 0,
         };
@@ -256,53 +282,19 @@ impl WsDecoder {
                 return Ok(Some(WsMessage::Binary(chunk)));
             }
 
-            if self.buf.len() < 2 {
+            let Some(FrameHeader { b0, masked, start, len }) = self.frame_header()? else {
                 return Ok(None);
-            }
-            let b0 = self.buf[0];
-            let b1 = self.buf[1];
-            let opcode = b0 & 0x0F;
-            let masked = (b1 & 0x80) != 0;
-            let len7 = (b1 & 0x7F) as usize;
-
-            let mut offset = 2usize;
-            let payload_len = match len7 {
-                0..=125 => len7,
-                126 => {
-                    if self.buf.len() < 4 {
-                        return Ok(None);
-                    }
-                    offset = 4;
-                    u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize
-                }
-                _ => {
-                    if self.buf.len() < 10 {
-                        return Ok(None);
-                    }
-                    offset = 10;
-                    let len64 = u64::from_be_bytes([
-                        self.buf[2],
-                        self.buf[3],
-                        self.buf[4],
-                        self.buf[5],
-                        self.buf[6],
-                        self.buf[7],
-                        self.buf[8],
-                        self.buf[9],
-                    ]);
-                    usize::try_from(len64).map_err(|_| WsError::FrameTooLarge)?
-                }
             };
-
+            let opcode = b0 & 0x0F;
             if !masked && (opcode == OP_BINARY || opcode == OP_CONT) {
-                self.buf.drain(..offset);
+                self.buf.drain(..start);
                 self.maybe_shrink_buf();
-                self.stream_bin_remaining = payload_len;
+                self.stream_bin_remaining = len;
                 self.stream_fin = b0 & 0x80 != 0;
                 if opcode == OP_BINARY {
                     self.stream_compressed = b0 & 0x40 != 0;
                 }
-                if payload_len == 0 && self.stream_compressed {
+                if len == 0 && self.stream_compressed {
                     // It may still end a message.
                     return Ok(Some(WsMessage::Binary(Vec::new())));
                 }
@@ -316,66 +308,32 @@ impl WsDecoder {
     /// Pops the next complete WebSocket message if available in the internal buffer.
     pub fn next_message(&mut self) -> Result<Option<WsMessage>, WsError> {
         loop {
-            if self.buf.len() < 2 {
+            let Some(FrameHeader { b0, masked, start, len }) = self.frame_header()? else {
                 return Ok(None);
-            }
-            let b0 = self.buf[0];
-            let b1 = self.buf[1];
+            };
             let fin = (b0 & 0x80) != 0;
             let opcode = b0 & 0x0F;
-            let masked = (b1 & 0x80) != 0;
-            let len7 = (b1 & 0x7F) as usize;
-
-            let mut offset = 2usize;
-            let payload_len = match len7 {
-                0..=125 => len7,
-                126 => {
-                    if self.buf.len() < 4 {
-                        return Ok(None);
-                    }
-                    offset = 4;
-                    u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize
-                }
-                _ => {
-                    if self.buf.len() < 10 {
-                        return Ok(None);
-                    }
-                    offset = 10;
-                    let len64 = u64::from_be_bytes([
-                        self.buf[2],
-                        self.buf[3],
-                        self.buf[4],
-                        self.buf[5],
-                        self.buf[6],
-                        self.buf[7],
-                        self.buf[8],
-                        self.buf[9],
-                    ]);
-                    usize::try_from(len64).map_err(|_| WsError::FrameTooLarge)?
-                }
-            };
-
-            if payload_len > self.max_frame_bytes {
+            if len > self.max_frame_bytes {
                 return Err(WsError::FrameTooLarge);
             }
 
             let mask_len = if masked { 4 } else { 0 };
-            let total_len = offset + mask_len + payload_len;
+            let total_len = start + mask_len + len;
             if self.buf.len() < total_len {
                 return Ok(None);
             }
 
             let mut payload = Vec::new();
             payload
-                .try_reserve_exact(payload_len)
+                .try_reserve_exact(len)
                 .map_err(|_| WsError::FrameTooLarge)?;
-            payload.extend_from_slice(&self.buf[offset + mask_len..total_len]);
+            payload.extend_from_slice(&self.buf[start + mask_len..total_len]);
             if masked {
                 let mask = [
-                    self.buf[offset],
-                    self.buf[offset + 1],
-                    self.buf[offset + 2],
-                    self.buf[offset + 3],
+                    self.buf[start],
+                    self.buf[start + 1],
+                    self.buf[start + 2],
+                    self.buf[start + 3],
                 ];
                 for (i, b) in payload.iter_mut().enumerate() {
                     *b ^= mask[i & 3];

@@ -937,51 +937,38 @@ fn apply_sgr_params(style: &mut AnsiStyle, params_str: &str, light_theme: bool) 
     }
 }
 
+/// The length of the escape sequence at the start of `text`, or `None` if there is none. Those that
+/// start with `ESC [` also have parameters and a last byte, which is 0 for others.
+fn escape_sequence(text: &str) -> Option<(usize, &str, u8)> {
+    let mut chars = text.strip_prefix('\x1B')?.chars();
+    let kind = chars.next()?;
+    let rest = chars.as_str();
+    let start = text.len() - rest.len();
+    Some(match kind {
+        '[' => match rest.bytes().position(|b| (0x40..=0x7E).contains(&b)) {
+            Some(n) => (start + n + 1, &rest[..n], rest.as_bytes()[n]),
+            None => (text.len(), "", 0),
+        },
+        ']' => {
+            let bell = rest.find('\x07').map(|n| n + 1);
+            let end = rest[..bell.unwrap_or(rest.len())].find("\x1B\\").map(|n| n + 2);
+            (end.or(bell).map_or(text.len(), |n| start + n), "", 0)
+        }
+        _ => (start, "", 0),
+    })
+}
+
 /// Scans a single VT line solely to advance `style` across ANSI SGR sequences.
 fn advance_ansi_style(line: &str, style: &mut AnsiStyle, light_theme: bool) {
-    let bytes = line.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == 0x1B && i + 1 < bytes.len() {
-            match bytes[i + 1] {
-                b'[' => {
-                    let start = i + 2;
-                    let mut j = start;
-                    while j < bytes.len() && !(0x40..=0x7E).contains(&bytes[j]) {
-                        j += 1;
-                    }
-                    if j < bytes.len()
-                        && bytes[j] == b'm'
-                        && let Ok(params) = core::str::from_utf8(&bytes[start..j])
-                    {
-                        apply_sgr_params(style, params, light_theme);
-                    }
-                    i = (j + 1).min(bytes.len());
-                    continue;
-                }
-                b']' => {
-                    let mut j = i + 2;
-                    while j < bytes.len() {
-                        if bytes[j] == 0x07 {
-                            j += 1;
-                            break;
-                        }
-                        if bytes[j] == 0x1B && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
-                            j += 2;
-                            break;
-                        }
-                        j += 1;
-                    }
-                    i = j;
-                    continue;
-                }
-                _ => {
-                    i += 2;
-                    continue;
-                }
-            }
+    let mut rest = line;
+    while let Some(at) = rest.find('\x1B') {
+        let Some((len, params, last)) = escape_sequence(&rest[at..]) else {
+            break;
+        };
+        if last == b'm' {
+            apply_sgr_params(style, params, light_theme);
         }
-        i += 1;
+        rest = &rest[at + len..];
     }
 }
 
@@ -1043,52 +1030,20 @@ impl StripRenderer {
         let mut col: usize = 0;
 
         while i < bytes.len() {
-            if bytes[i] == 0x1B && i + 1 < bytes.len() {
-                match bytes[i + 1] {
-                    b'[' => {
-                        let start = i + 2;
-                        let mut j = start;
-                        while j < bytes.len() && !(0x40..=0x7E).contains(&bytes[j]) {
-                            j += 1;
-                        }
-                        let params = core::str::from_utf8(&bytes[start..j]).unwrap_or("");
-                        match bytes.get(j) {
-                            Some(b'm') => {
-                                apply_sgr_params(style, params, is_light_rgb(default_bg));
-                            }
-                            // The server moves the cursor over cells that were never written
-                            // instead of sending spaces. They have no style.
-                            Some(b'C') => {
-                                let n = params.parse::<usize>().unwrap_or(1).max(1);
-                                let to = col.saturating_add(n);
-                                push_blanks(&mut row_cells, &mut n_cells, &mut col, to, default_fg, default_bg);
-                            }
-                            _ => {}
-                        }
-                        i = (j + 1).min(bytes.len());
-                        continue;
+            if let Some((len, params, last)) = escape_sequence(&line[i..]) {
+                match last {
+                    b'm' => apply_sgr_params(style, params, is_light_rgb(default_bg)),
+                    // The server moves the cursor over cells that were never written
+                    // instead of sending spaces. They have no style.
+                    b'C' => {
+                        let n = params.parse::<usize>().unwrap_or(1).max(1);
+                        let to = col.saturating_add(n);
+                        push_blanks(&mut row_cells, &mut n_cells, &mut col, to, default_fg, default_bg);
                     }
-                    b']' => {
-                        let mut j = i + 2;
-                        while j < bytes.len() {
-                            if bytes[j] == 0x07 {
-                                j += 1;
-                                break;
-                            }
-                            if bytes[j] == 0x1B && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
-                                j += 2;
-                                break;
-                            }
-                            j += 1;
-                        }
-                        i = j;
-                        continue;
-                    }
-                    _ => {
-                        i += 2;
-                        continue;
-                    }
+                    _ => {}
                 }
+                i += len;
+                continue;
             }
 
             let Some(ch) = line[i..].chars().next() else {
@@ -1507,6 +1462,7 @@ pub mod tests {
         input_method_bar_is_on_the_grid,
         scrollback_renders_ansi_truecolor_and_256_colors,
         scrollback_shows_cursor_moves_as_blank_cells,
+        escape_sequences_end_where_they_should,
         text_and_backgrounds_keep_to_the_grid,
         symbols_are_full_width_before_a_blank,
         blocks_keep_to_their_cells,
@@ -1657,6 +1613,24 @@ pub mod tests {
         renderer.draw_scrollback(&mut sink, &[], &lines, 0, 1, default_fg, default_bg, true);
         let expected = Rgb { r: 240, g: 114, b: 54 }.to_rgb565();
         assert_eq!(sink.row0[0], expected);
+    }
+
+    fn escape_sequences_end_where_they_should() {
+        for (text, expected) in [
+            ("\x1B[1;31mred", Some((7, "1;31", b'm'))),
+            ("\x1B[mred", Some((3, "", b'm'))),
+            ("\x1B[1;31", Some((6, "", 0))),
+            ("\x1B]0;title\x07red\x1B\\", Some((10, "", 0))),
+            ("\x1B]0;標題\x1B\\red\x07", Some((12, "", 0))),
+            ("\x1B]0;title", Some((9, "", 0))),
+            ("\x1B7red", Some((2, "", 0))),
+            // The rest has to begin with a whole character.
+            ("\x1B紅red", Some((4, "", 0))),
+            ("\x1B", None),
+            ("red\x1B[m", None),
+        ] {
+            assert_eq!(escape_sequence(text), expected, "{text:?}");
+        }
     }
 
     fn scrollback_shows_cursor_moves_as_blank_cells() {

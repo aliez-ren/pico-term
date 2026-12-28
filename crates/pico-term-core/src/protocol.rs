@@ -159,6 +159,20 @@ pub fn encode_control_request<P: Serialize>(
     Ok((id_str, text))
 }
 
+fn str_at<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key)?.as_str()
+}
+
+fn array_at<'a>(value: &'a Value, key: &str) -> Option<&'a Vec<Value>> {
+    value.get(key)?.as_array()
+}
+
+/// The title of a block, or else its label.
+fn block_title(block: &Value) -> Option<&str> {
+    let given = |key| str_at(block, key).filter(|s| !s.is_empty());
+    given("title").or_else(|| given("label"))
+}
+
 pub fn decode_control_incoming(text: &str) -> Result<ControlIncoming, ProtocolError> {
     serde_json::from_str(text).map_err(|_| ProtocolError::Json)
 }
@@ -483,10 +497,10 @@ struct BlockEvent<'a> {
 
 impl<'a> BlockEvent<'a> {
     fn parse(event_payload: &'a Value) -> Option<Self> {
-        let ev_type = event_payload.get("type").and_then(|v| v.as_str())?;
+        let ev_type = str_at(event_payload, "type")?;
         let (session_id, block_ev) = if ev_type == "session_event" {
             let sp = event_payload.get("payload")?;
-            let sid = sp.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
+            let sid = str_at(sp, "session_id").unwrap_or("");
             (sid, sp.get("event")?)
         } else if ev_type == "block_event" {
             ("", event_payload)
@@ -494,14 +508,14 @@ impl<'a> BlockEvent<'a> {
             return None;
         };
 
-        if block_ev.get("type").and_then(|v| v.as_str()) != Some("block_event") {
+        if str_at(block_ev, "type") != Some("block_event") {
             return None;
         }
         let bp = block_ev.get("payload")?;
         Some(Self {
             session_id,
-            block_id: bp.get("block_id").and_then(|v| v.as_str())?,
-            name: bp.get("name").and_then(|v| v.as_str())?,
+            block_id: str_at(bp, "block_id")?,
+            name: str_at(bp, "name")?,
             payload: bp.get("payload"),
         })
     }
@@ -569,7 +583,7 @@ pub fn parse_rex_notification(server_id: &str, event_payload: &Value) -> Option<
         }
         "program_status_changed" => {
             let inner = inner?;
-            if inner.get("reason").and_then(|v| v.as_str()) == Some("clear") {
+            if str_at(inner, "reason") == Some("clear") {
                 return None;
             }
             let rec = inner.get("record")?;
@@ -592,13 +606,11 @@ pub fn parse_rex_notification(server_id: &str, event_payload: &Value) -> Option<
 #[must_use]
 pub fn parse_other_app_client_ids(val: &Value) -> Vec<String> {
     let mut out = Vec::new();
-    let Some(arr) = val.get("clients").and_then(|v| v.as_array()) else {
+    let Some(arr) = array_at(val, "clients") else {
         return out;
     };
     for client in arr {
-        let state = client
-            .get("connection_state")
-            .and_then(|v| v.as_str())
+        let state = str_at(client, "connection_state")
             .unwrap_or("");
         if state != "connected" {
             continue;
@@ -606,12 +618,12 @@ pub fn parse_other_app_client_ids(val: &Value) -> Vec<String> {
         let Some(info) = client.get("info") else {
             continue;
         };
-        let kind = info.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-        let name = info.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let kind = str_at(info, "kind").unwrap_or("");
+        let name = str_at(info, "name").unwrap_or("");
         if kind != "app" || name == "pico-term" {
             continue;
         }
-        if let Some(id) = client.get("client_id").and_then(|v| v.as_str()) {
+        if let Some(id) = str_at(client, "client_id") {
             out.push(id.to_string());
         }
     }
@@ -670,7 +682,7 @@ impl TerminalBlockMeta {
 }
 
 pub fn parse_terminal_title_resp(val: &Value, meta: &mut TerminalBlockMeta) {
-    if let Some(t) = val.get("title").and_then(|v| v.as_str()) {
+    if let Some(t) = str_at(val, "title") {
         meta.osc_title = t.trim().to_string();
     }
     meta.title_owner_pid = val
@@ -681,7 +693,7 @@ pub fn parse_terminal_title_resp(val: &Value, meta: &mut TerminalBlockMeta) {
 }
 
 pub fn parse_terminal_process_resp(val: &Value, meta: &mut TerminalBlockMeta) {
-    let home = val.get("home").and_then(|v| v.as_str()).unwrap_or("");
+    let home = str_at(val, "home").unwrap_or("");
     if let Some(fg) = val.get("foreground") {
         // The script that an interpreter runs says the most.
         meta.set_program(["script", "argv0", "name"].map(|key| fg.get(key).and_then(Value::as_str)));
@@ -689,7 +701,7 @@ pub fn parse_terminal_process_resp(val: &Value, meta: &mut TerminalBlockMeta) {
             .get("pid")
             .and_then(serde_json::Value::as_u64)
             .map(|p| p as u32);
-        if let Some(cwd) = fg.get("cwd").and_then(|v| v.as_str()) {
+        if let Some(cwd) = str_at(fg, "cwd") {
             meta.cwd = shorten_home(cwd, home);
         }
     }
@@ -778,9 +790,7 @@ fn window_name(window_id: &str, label: &str) -> String {
 /// (e.g. `vim`, `less`, `htop`, full-screen TUI apps).
 #[must_use]
 pub fn is_alternate_screen(modes_resp: &Value) -> bool {
-    modes_resp
-        .get("screen")
-        .and_then(|v| v.as_str())
+    str_at(modes_resp, "screen")
         .is_some_and(|s| s == "alternate")
 }
 
@@ -1086,7 +1096,7 @@ fn short_creator_name(creator: &str) -> String {
 }
 
 fn parse_layout_tree(value: &Value) -> Option<LayoutTree> {
-    if let Some(block_id) = value.get("block_id").and_then(|v| v.as_str()) {
+    if let Some(block_id) = str_at(value, "block_id") {
         return Some(LayoutTree::Leaf {
             block_id: block_id.to_string(),
         });
@@ -1106,76 +1116,51 @@ fn parse_layout_tree(value: &Value) -> Option<LayoutTree> {
 /// a full hierarchical `SessionNode` (Sessions -> Tabs/Windows -> Layers -> Splits -> Blocks/Panes).
 pub fn parse_session_view(value: &Value) -> Option<SessionNode> {
     let view = value.get("view").unwrap_or(value);
-    let session_id = view.get("session_id").and_then(|v| v.as_str())?.to_string();
-    let label = view
-        .get("label")
-        .and_then(|v| v.as_str())
+    let session_id = str_at(view, "session_id")?.to_string();
+    let label = str_at(view, "label")
         .filter(|s| !s.is_empty())
         .unwrap_or(&session_id)
         .to_string();
-    let active_window_id = view
-        .get("active_window_id")
-        .and_then(|v| v.as_str())
+    let active_window_id = str_at(view, "active_window_id")
         .map(ToString::to_string);
 
     let mut windows = Vec::new();
-    if let Some(win_arr) = view.get("windows").and_then(|v| v.as_array()) {
+    if let Some(win_arr) = array_at(view, "windows") {
         for win in win_arr {
-            let Some(window_id) = win.get("window_id").and_then(|v| v.as_str()) else {
+            let Some(window_id) = str_at(win, "window_id") else {
                 continue;
             };
-            let window_label = win
-                .get("label")
-                .and_then(|v| v.as_str())
+            let window_label = str_at(win, "label")
                 .filter(|s| !s.is_empty())
                 .unwrap_or(window_id)
                 .to_string();
-            let focused_block_id = win
-                .get("focused_block_id")
-                .and_then(|v| v.as_str())
+            let focused_block_id = str_at(win, "focused_block_id")
                 .map(ToString::to_string);
 
             let mut layers = Vec::new();
-            if let Some(layer_arr) = win.get("layers").and_then(|v| v.as_array()) {
+            if let Some(layer_arr) = array_at(win, "layers") {
                 for (li, layer) in layer_arr.iter().enumerate() {
-                    let layer_id = layer
-                        .get("layer_id")
-                        .and_then(|v| v.as_str())
+                    let layer_id = str_at(layer, "layer_id")
                         .map_or_else(|| format!("{window_id}:layer:{li}"), ToString::to_string);
-                    let kind = layer
-                        .get("kind")
-                        .and_then(|v| v.as_str())
+                    let kind = str_at(layer, "kind")
                         .unwrap_or("tiled")
                         .to_string();
                     let layout = layer.get("layout").and_then(parse_layout_tree);
 
                     let mut blocks = Vec::new();
-                    if let Some(block_arr) = layer.get("blocks").and_then(|v| v.as_array()) {
+                    if let Some(block_arr) = array_at(layer, "blocks") {
                         for block in block_arr {
-                            let Some(block_id) = block.get("block_id").and_then(|v| v.as_str())
+                            let Some(block_id) = str_at(block, "block_id")
                             else {
                                 continue;
                             };
-                            let creator_name = block
-                                .get("creator_name")
-                                .and_then(|v| v.as_str())
+                            let creator_name = str_at(block, "creator_name")
                                 .unwrap_or_default()
                                 .to_string();
-                            let flavor = block
-                                .get("flavor")
-                                .and_then(|v| v.as_str())
+                            let flavor = str_at(block, "flavor")
                                 .unwrap_or_default()
                                 .to_string();
-                            let title = block
-                                .get("title")
-                                .and_then(|v| v.as_str())
-                                .filter(|s| !s.is_empty())
-                                .or_else(|| {
-                                    block
-                                        .get("label")
-                                        .and_then(|v| v.as_str())
-                                        .filter(|s| !s.is_empty())
-                                })
+                            let title = block_title(block)
                                 .unwrap_or(&window_label)
                                 .to_string();
                             blocks.push(BlockNode {
@@ -1328,17 +1313,19 @@ fn tag_of(tags: &[PaneTag], server_id: &str, block_id: &str) -> Option<u8> {
 /// The row of a block, without its place and its key.
 fn block_row(server_id: &str, session: &SessionNode, win: &WindowNode, block: &BlockNode) -> PickerRow {
     let pane = pane_entry(server_id, session, win, block);
+    if block.is_terminal {
+        return pane_row(pane, PickerRowKind::Pane);
+    }
+    let badge = short_creator_name(&block.creator_name);
+    PickerRow { badge, ..pane_row(pane, PickerRowKind::Block) }
+}
+
+fn pane_row(pane: PaneEntry, kind: fn(PaneEntry) -> PickerRowKind) -> PickerRow {
     let (label, detail) = pane.name_and_folder();
-    let (label, detail) = (String::from(label), String::from(detail));
-    let (badge, kind) = if block.is_terminal {
-        (String::new(), PickerRowKind::Pane(pane))
-    } else {
-        (short_creator_name(&block.creator_name), PickerRowKind::Block(pane))
-    };
     PickerRow {
-        id: scoped_row_id(server_id, &block.block_id),
-        server_id: server_id.to_string(),
-        session_id: Some(session.session_id.clone()),
+        id: scoped_row_id(&pane.server_id, &pane.block_id),
+        server_id: pane.server_id.clone(),
+        session_id: Some(pane.session_id.clone()),
         parent_idx: None,
         ancestor_cont: Vec::new(),
         depth: 0,
@@ -1346,10 +1333,10 @@ fn block_row(server_id: &str, session: &SessionNode, win: &WindowNode, block: &B
         has_children: false,
         collapsed: false,
         tab: None,
-        label,
-        detail,
-        badge,
-        kind,
+        label: String::from(label),
+        detail: String::from(detail),
+        badge: String::new(),
+        kind: kind(pane),
     }
 }
 
@@ -1514,24 +1501,10 @@ fn build_filtered_rows(servers: &[ServerNode], query: &str) -> Vec<PickerRow> {
         if !words.iter().all(|word| text.contains(word.as_str())) {
             continue;
         }
-        let (name, folder) = pane.name_and_folder();
+        let (_, folder) = pane.name_and_folder();
         let gap = if folder.is_empty() { "" } else { "  " };
-        out.push(PickerRow {
-            id: scoped_row_id(&pane.server_id, &pane.block_id),
-            server_id: pane.server_id.clone(),
-            session_id: Some(pane.session_id.clone()),
-            parent_idx: None,
-            ancestor_cont: Vec::new(),
-            depth: 0,
-            is_last: false,
-            has_children: false,
-            collapsed: false,
-            tab: None,
-            label: String::from(name),
-            detail: format!("{folder}{gap}{}", pane.session_label),
-            badge: String::new(),
-            kind: PickerRowKind::Pane(pane),
-        });
+        let detail = format!("{folder}{gap}{}", pane.session_label);
+        out.push(PickerRow { detail, ..pane_row(pane, PickerRowKind::Pane) });
     }
     out
 }
@@ -1979,50 +1952,26 @@ impl TreePickerState {
 /// Parses `session.list` response (`{"sessions": [...]}`) into session summaries.
 #[must_use]
 pub fn parse_session_list(value: &Value) -> Vec<SessionSummary> {
-    let mut sessions = Vec::new();
-    if let Some(arr) = value.get("sessions").and_then(|v| v.as_array()) {
-        for s in arr {
-            if let (Some(id), Some(label)) = (
-                s.get("session_id").and_then(|v| v.as_str()),
-                s.get("label").and_then(|v| v.as_str()),
-            ) {
-                sessions.push(SessionSummary {
-                    session_id: id.to_string(),
-                    label: label.to_string(),
-                });
-            }
-        }
-    }
+    let sessions = array_at(value, "sessions").into_iter().flatten();
     sessions
+        .filter_map(|s| {
+            Some(SessionSummary {
+                session_id: str_at(s, "session_id")?.to_string(),
+                label: str_at(s, "label")?.to_string(),
+            })
+        })
+        .collect()
 }
 
 /// Parses `session.bootstrap` response into session summaries and initial terminal panes.
 #[must_use]
 pub fn parse_bootstrap_response(value: &Value) -> (Vec<SessionSummary>, Vec<PaneEntry>) {
-    let mut sessions = Vec::new();
-    if let Some(arr) = value
-        .get("attach_all")
-        .and_then(|v| v.get("sessions"))
-        .and_then(|v| v.as_array())
-    {
-        for s in arr {
-            if let (Some(id), Some(label)) = (
-                s.get("session_id").and_then(|v| v.as_str()),
-                s.get("label").and_then(|v| v.as_str()),
-            ) {
-                sessions.push(SessionSummary {
-                    session_id: id.to_string(),
-                    label: label.to_string(),
-                });
-            }
-        }
-    }
-
+    let sessions = value.get("attach_all").map_or_default(parse_session_list);
     let mut panes = Vec::new();
     if let Some(view) = value.get("selected_session").and_then(|v| v.get("view")) {
         extract_panes_from_view("", view, &mut panes);
     }
-    if let Some(attached) = value.get("attached_sessions").and_then(|v| v.as_array()) {
+    if let Some(attached) = array_at(value, "attached_sessions") {
         for item in attached {
             if let Some(view) = item.get("view") {
                 extract_panes_from_view("", view, &mut panes);
@@ -2036,57 +1985,38 @@ pub fn parse_bootstrap_response(value: &Value) -> (Vec<SessionSummary>, Vec<Pane
 /// Extracts all terminal blocks from a `session.view` or `session.attach` (`{"view": ...}`) JSON object.
 pub fn extract_panes_from_view(server_id: &str, value: &Value, out: &mut Vec<PaneEntry>) {
     let view = value.get("view").unwrap_or(value);
-    let session_id = view
-        .get("session_id")
-        .and_then(|v| v.as_str())
+    let session_id = str_at(view, "session_id")
         .unwrap_or_default();
-    let session_label = view
-        .get("label")
-        .and_then(|v| v.as_str())
+    let session_label = str_at(view, "label")
         .unwrap_or(session_id);
-    let Some(windows) = view.get("windows").and_then(|v| v.as_array()) else {
+    let Some(windows) = array_at(view, "windows") else {
         return;
     };
 
     for win in windows {
-        let window_id = win
-            .get("window_id")
-            .and_then(|v| v.as_str())
+        let window_id = str_at(win, "window_id")
             .unwrap_or_default();
-        let window_label = win
-            .get("label")
-            .and_then(|v| v.as_str())
+        let window_label = str_at(win, "label")
             .unwrap_or(window_id);
-        let focused_block_id = win.get("focused_block_id").and_then(|v| v.as_str());
+        let focused_block_id = str_at(win, "focused_block_id");
 
-        let Some(layers) = win.get("layers").and_then(|v| v.as_array()) else {
+        let Some(layers) = array_at(win, "layers") else {
             continue;
         };
         for layer in layers {
-            let Some(blocks) = layer.get("blocks").and_then(|v| v.as_array()) else {
+            let Some(blocks) = array_at(layer, "blocks") else {
                 continue;
             };
             for block in blocks {
-                let creator_name = block
-                    .get("creator_name")
-                    .and_then(|v| v.as_str())
+                let creator_name = str_at(block, "creator_name")
                     .unwrap_or_default();
                 if creator_name != TERMINAL_CREATOR {
                     continue;
                 }
-                let Some(block_id) = block.get("block_id").and_then(|v| v.as_str()) else {
+                let Some(block_id) = str_at(block, "block_id") else {
                     continue;
                 };
-                let title = block
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        block
-                            .get("label")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                    })
+                let title = block_title(block)
                     .unwrap_or(window_label);
                 out.push(PaneEntry {
                     server_id: server_id.to_string(),

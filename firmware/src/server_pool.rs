@@ -16,12 +16,11 @@ use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::channel::{Channel, TrySendError};
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
-use embedded_io_async::{Read, Write};
 use serde_json::Value;
-use sunset_async::ChanInOut;
 
 use pico_term_core::app::DataPoll;
 use pico_term_core::config::{RexServerProfile, ServerKind};
+use pico_term_core::i18n::Text;
 use pico_term_core::protocol::{
     CONTROL_PATH, CONTROL_SUBPROTOCOL, ControlIncoming, DATA_PATH, DATA_SUBPROTOCOL,
     RexNotification, ServerConnState, StatusChange, decode_control_incoming, decode_data_welcome,
@@ -34,11 +33,11 @@ use pico_term_core::text;
 
 use crate::heap;
 use crate::herdr_client::serve_herdr_slot;
-use crate::net::{Dialer, Socket, alloc_zeroed_box, try_boxed};
+use crate::net::{Dialer, alloc_zeroed_box, try_boxed};
 use crate::ssh::{
     DEFAULT_DIAL_STDIO_CMD, HC_CONNECT_CMD, SshConfig, SshFailReason, SshTunnel, run_ssh_tunnel,
 };
-use crate::ws_client::{NetError, WsClient, parse_ipv4_endpoint_with_default_port};
+use crate::ws_client::{NetError, Stream, WsClient, parse_ipv4_endpoint_with_default_port};
 
 /// Maximum simultaneous Rex server connections kept alive in RP2350 SRAM.
 pub const MAX_CONCURRENT_SERVERS: usize = 5;
@@ -366,37 +365,65 @@ fn new_inflater() -> Option<Inflater> {
 }
 
 /// Like `WsClient::try_pop_stream_event`, and tells the app of history that was dropped.
-fn pop_output<S: Read + Write>(
+fn pop_output(
     slot: &ServerSlot,
-    data_ws: &mut WsClient<S>,
+    data_ws: &mut WsClient<'_>,
 ) -> Result<Option<WsMessage>, NetError> {
     let event = data_ws.try_pop_stream_event();
     slot.dropped_history.set(data_ws.dropped_history());
     event
 }
 
-#[allow(async_fn_in_trait)]
-trait DataOpener {
-    type Stream: Read + Write;
+/// Takes what has arrived on the control stream, up to the next response: its ID, and what it
+/// returned unless the server refused. Fails with the reason if the stream is of no more use.
+async fn next_response(
+    slot: &ServerSlot,
+    ctrl_ws: &mut WsClient<'_>,
+) -> Result<Option<(String, Result<Value, RpcError>)>, Text> {
+    loop {
+        match ctrl_ws.try_pop_message().map_err(|_| text::CONTROL_DAMAGED)? {
+            Some(WsMessage::Ping(p)) => ctrl_ws.send_pong(&p).await,
+            Some(WsMessage::Text(text)) => match decode_control_incoming(&text) {
+                Ok(ControlIncoming::Response { id, payload, error, .. }) => {
+                    let result = match error {
+                        Some(_) => Err(RpcError::Failed),
+                        None => Ok(payload.unwrap_or(Value::Null)),
+                    };
+                    return Ok(Some((id, result)));
+                }
+                Ok(ControlIncoming::Event { payload, .. }) => slot.record_control_event(&payload),
+                _ => {}
+            },
+            Some(WsMessage::Close(_)) => return Err(text::CONTROL_CLOSED),
+            Some(_) => {}
+            None => return Ok(None),
+        }
+    }
+}
+
+/// Opens streams of terminal output, next to a control stream of the same kind.
+enum DataOpener<'t, 'c, 'buf> {
+    Ssh(&'t SshTunnel<'c, 'buf>),
+    Tcp { dialer: Dialer, endpoint: IpEndpoint, host_header: String },
+}
+
+impl<'c> DataOpener<'_, 'c, '_> {
     /// Whether unread terminal output also holds up the control stream.
-    const SHARES_TRANSPORT: bool;
-    async fn open_data_ws(&mut self) -> Result<WsClient<Self::Stream>, NetError>;
-    async fn close_data_ws(&mut self, ws: WsClient<Self::Stream>);
-}
+    const fn shares_transport(&self) -> bool {
+        matches!(self, Self::Ssh(_))
+    }
 
-struct SshDataOpener<'t, 'c, 'buf> {
-    tunnel: &'t SshTunnel<'c, 'buf>,
-}
-
-impl<'c> DataOpener for SshDataOpener<'_, 'c, '_> {
-    type Stream = ChanInOut<'c>;
-    const SHARES_TRANSPORT: bool = true;
-
-    async fn open_data_ws(&mut self) -> Result<WsClient<Self::Stream>, NetError> {
-        let io = self.tunnel.open_dial_stdio().await?;
+    async fn open(&self) -> Result<WsClient<'c>, NetError> {
+        let (stream, host_header) = match self {
+            Self::Ssh(tunnel) => (Stream::Ssh(tunnel.open_dial_stdio().await?), "localhost"),
+            Self::Tcp { dialer, endpoint, host_header } => {
+                let socket = dialer.dial(*endpoint, STREAM_TCP_RX_BUF).await?;
+                (Stream::Tcp(socket), host_header.as_str())
+            }
+        };
         WsClient::connect_stream(
-            io,
-            "localhost",
+            stream,
+            host_header,
             DATA_PATH,
             DATA_SUBPROTOCOL,
             96 * 1024,
@@ -406,39 +433,11 @@ impl<'c> DataOpener for SshDataOpener<'_, 'c, '_> {
         )
         .await
     }
-
-    async fn close_data_ws(&mut self, ws: WsClient<Self::Stream>) {
-        let _ = with_timeout(Duration::from_secs(2), ws.into_inner().close_channel()).await;
-    }
 }
 
-struct TcpDataOpener {
-    dialer: Dialer,
-    endpoint: IpEndpoint,
-    host_header: String,
-}
-
-impl DataOpener for TcpDataOpener {
-    type Stream = Socket;
-    const SHARES_TRANSPORT: bool = false;
-
-    async fn open_data_ws(&mut self) -> Result<WsClient<Self::Stream>, NetError> {
-        let socket = self.dialer.dial(self.endpoint, STREAM_TCP_RX_BUF).await?;
-        WsClient::connect_stream(
-            socket,
-            &self.host_header,
-            DATA_PATH,
-            DATA_SUBPROTOCOL,
-            96 * 1024,
-            DATA_READ_BUF,
-            (Instant::now().as_ticks() as u32) ^ 0x1357_9BDF,
-            new_inflater(),
-        )
-        .await
-    }
-
-    async fn close_data_ws(&mut self, ws: WsClient<Self::Stream>) {
-        drop(ws);
+async fn close_data_ws(ws: WsClient<'_>) {
+    if let Stream::Ssh(channel) = ws.into_inner() {
+        let _ = with_timeout(Duration::from_secs(2), channel.close_channel()).await;
     }
 }
 
@@ -468,9 +467,11 @@ enum RpcError {
     ControlLost,
 }
 
-async fn exec_control_rpc<C: Read + Write, D: DataOpener>(
-    ctrl_ws: &mut WsClient<C>,
-    data_ws: &mut Option<WsClient<D::Stream>>,
+#[expect(clippy::too_many_arguments, reason = "each is a part of the connection or the request")]
+async fn exec_control_rpc(
+    ctrl_ws: &mut WsClient<'_>,
+    data_ws: &mut Option<WsClient<'_>>,
+    shares_transport: bool,
     pending_data: &mut VecDeque<DataPoll>,
     next_id: &mut u64,
     method: &str,
@@ -488,32 +489,11 @@ async fn exec_control_rpc<C: Read + Write, D: DataOpener>(
 
     let deadline = Instant::now() + Duration::from_secs(12);
     loop {
-        loop {
-            match ctrl_ws
-                .try_pop_message()
-                .map_err(|_| RpcError::ControlLost)?
-            {
-                Some(WsMessage::Ping(p)) => ctrl_ws.send_pong(&p).await,
-                Some(WsMessage::Text(text)) => match decode_control_incoming(&text) {
-                    Ok(ControlIncoming::Response {
-                        id: resp_id,
-                        payload,
-                        error,
-                        ..
-                    }) if resp_id == id_str => {
-                        if error.is_some() {
-                            return Err(RpcError::Failed);
-                        }
-                        return Ok(payload.unwrap_or(Value::Null));
-                    }
-                    Ok(ControlIncoming::Event { payload, .. }) => {
-                        slot.record_control_event(&payload);
-                    }
-                    _ => {}
-                },
-                Some(WsMessage::Close(_)) => return Err(RpcError::ControlLost),
-                Some(_) => {}
-                None => break,
+        while let Some((id, result)) =
+            next_response(slot, ctrl_ws).await.map_err(|_| RpcError::ControlLost)?
+        {
+            if id == id_str {
+                return result;
             }
         }
 
@@ -556,7 +536,7 @@ async fn exec_control_rpc<C: Read + Write, D: DataOpener>(
                 Some(dws) if !full => dws.read_raw_into_decoder().await,
                 // Over SSH, output left unread would block the response as well. But first the
                 // app gets a chance to make room.
-                Some(dws) if D::SHARES_TRANSPORT => {
+                Some(dws) if shares_transport => {
                     Timer::after(FULL_WAIT).await;
                     dws.read_raw_into_decoder().await
                 }
@@ -592,52 +572,33 @@ async fn exec_control_rpc<C: Read + Write, D: DataOpener>(
     }
 }
 
-async fn open_data_stream_pumped<C: Read + Write, D: DataOpener>(
-    opener: &mut D,
-    ctrl_ws: &mut WsClient<C>,
+async fn open_data_stream_pumped<'c>(
+    opener: &DataOpener<'_, 'c, '_>,
+    ctrl_ws: &mut WsClient<'_>,
     ticket: &str,
     slot: &ServerSlot,
-) -> Result<WsClient<D::Stream>, ()> {
+) -> Result<WsClient<'c>, ()> {
     let open_fut = async {
-        let mut ws = opener.open_data_ws().await.map_err(|_| ())?;
+        let mut ws = opener.open().await.map_err(|_| ())?;
         let hello = encode_data_hello(ticket).map_err(|_| ())?;
-        if ws.send_binary(&hello).await.is_err() {
-            opener.close_data_ws(ws).await;
-            return Err(());
-        }
-        let ok = matches!(
-            ws.recv().await,
-            Ok(WsMessage::Binary(b)) if decode_data_welcome(&b).is_ok()
-        );
+        let ok = ws.send_binary(&hello).await.is_ok()
+            && matches!(
+                ws.recv().await,
+                Ok(WsMessage::Binary(b)) if decode_data_welcome(&b).is_ok()
+            );
         if !ok {
-            opener.close_data_ws(ws).await;
+            close_data_ws(ws).await;
             return Err(());
         }
         Ok(ws)
     };
 
     let ctrl_pump = async {
-        loop {
-            match ctrl_ws.read_raw_into_decoder().await {
-                Ok(_) => {
-                    while let Ok(Some(msg)) = ctrl_ws.try_pop_message() {
-                        match msg {
-                            WsMessage::Ping(p) => ctrl_ws.send_pong(&p).await,
-                            WsMessage::Text(txt) => {
-                                if let Ok(ControlIncoming::Event { payload, .. }) =
-                                    decode_control_incoming(&txt)
-                                {
-                                    slot.record_control_event(&payload);
-                                }
-                            }
-                            WsMessage::Close(_) => return,
-                            _ => {}
-                        }
-                    }
-                }
-                Err(_) => return,
-            }
+        while ctrl_ws.read_raw_into_decoder().await.is_ok() {
+            // Nobody waits for a response.
+            while let Some(_late) = next_response(slot, ctrl_ws).await.map_err(|_| ())? {}
         }
+        Err::<(), ()>(())
     };
 
     match select(open_fut, ctrl_pump).await {
@@ -649,10 +610,10 @@ async fn open_data_stream_pumped<C: Read + Write, D: DataOpener>(
 /// Runs the connected `/api/control` + optional `/api/data` actor loop for one slot.
 /// Returns `Ok(Some(cmd))` if interrupted by a newer `Connect` command, `Ok(None)` on
 /// explicit `Disconnect`, or `Err(reason)` if the transport dropped.
-async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
+async fn serve_connected_slot(
     slot: &ServerSlot,
-    mut ctrl_ws: WsClient<C>,
-    opener: &mut D,
+    mut ctrl_ws: WsClient<'_>,
+    opener: DataOpener<'_, '_, '_>,
 ) -> Result<Option<WorkerCmd>, SshFailReason> {
     enum Step {
         Cmd(WorkerCmd),
@@ -682,12 +643,10 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
     }
 
     let mut next_id: u64 = 1;
-    let mut data_ws: Option<WsClient<D::Stream>> = None;
+    let mut data_ws: Option<WsClient<'_>> = None;
     let mut pending_data: VecDeque<DataPoll> = VecDeque::new();
 
-    let close_active_data = async |dws: &mut Option<WsClient<D::Stream>>,
-                                   op: &mut D,
-                                   pd: &mut VecDeque<DataPoll>| {
+    let close_active_data = async |dws: &mut Option<WsClient<'_>>, pd: &mut VecDeque<DataPoll>| {
         pd.clear();
         slot.drain_data_channel();
         slot.data_lost.set(false);
@@ -695,7 +654,7 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
         slot.status.borrow_mut().data_open = false;
         if let Some(mut ws) = dws.take() {
             ws.send_close().await;
-            op.close_data_ws(ws).await;
+            close_data_ws(ws).await;
         }
     };
 
@@ -765,60 +724,19 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
 
         match step {
             Step::CtrlRead(Ok(_)) => loop {
-                {
-                    let msg = match ctrl_ws.try_pop_message() {
-                        Ok(Some(msg)) => msg,
-                        Ok(None) => break,
-                        Err(_) => {
-                            close_active_data(&mut data_ws, opener, &mut pending_data).await;
-                            return Err(SshFailReason::Detail(text::CONTROL_DAMAGED.into()));
-                        }
-                    };
-                    match msg {
-                        WsMessage::Ping(p) => ctrl_ws.send_pong(&p).await,
-                        WsMessage::Text(txt) => {
-                            if let Ok(ControlIncoming::Event { payload, .. }) =
-                                decode_control_incoming(&txt)
-                            {
-                                slot.record_control_event(&payload);
-                            }
-                        }
-                        WsMessage::Close(_) => {
-                            close_active_data(&mut data_ws, opener, &mut pending_data).await;
-                            return Err(SshFailReason::Detail(text::CONTROL_CLOSED.into()));
-                        }
-                        _ => {}
+                match next_response(slot, &mut ctrl_ws).await {
+                    // It came too late.
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(reason) => {
+                        close_active_data(&mut data_ws, &mut pending_data).await;
+                        return Err(SshFailReason::Detail(reason.into()));
                     }
                 }
             },
             Step::CtrlRead(Err(_)) => {
-                close_active_data(&mut data_ws, opener, &mut pending_data).await;
+                close_active_data(&mut data_ws, &mut pending_data).await;
                 return Err(SshFailReason::Detail(text::CONNECTION_LOST.into()));
-            }
-            Step::DataRead(Ok(_)) => {
-                if let Some(dws) = data_ws.as_mut() {
-                    while let Ok(Some(msg)) = pop_output(slot, dws) {
-                        match msg {
-                            WsMessage::Ping(p) => dws.send_pong(&p).await,
-                            WsMessage::Binary(_) if slot.data_lost.get() => {}
-                            WsMessage::Binary(bytes) => {
-                                if let Err(TrySendError::Full(ret)) =
-                                    slot.data_ch.try_send(DataPoll::Chunk(bytes))
-                                {
-                                    pending_data.push_back(ret);
-                                    break;
-                                }
-                            }
-                            WsMessage::Close(_) => {
-                                pending_data.push_back(DataPoll::Closed);
-                                data_ws = None;
-                                slot.status.borrow_mut().data_open = false;
-                                break;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
             }
             Step::DataRead(Err(_)) => {
                 pending_data.push_back(DataPoll::Closed);
@@ -826,19 +744,20 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
                 slot.status.borrow_mut().data_open = false;
             }
             Step::Cmd(WorkerCmd::Disconnect) => {
-                close_active_data(&mut data_ws, opener, &mut pending_data).await;
+                close_active_data(&mut data_ws, &mut pending_data).await;
                 ctrl_ws.send_close().await;
                 return Ok(None);
             }
             Step::Cmd(cmd @ WorkerCmd::Connect { .. }) => {
-                close_active_data(&mut data_ws, opener, &mut pending_data).await;
+                close_active_data(&mut data_ws, &mut pending_data).await;
                 ctrl_ws.send_close().await;
                 return Ok(Some(cmd));
             }
             Step::Cmd(WorkerCmd::Rpc { method, payload }) => {
-                let res = exec_control_rpc::<C, D>(
+                let res = exec_control_rpc(
                     &mut ctrl_ws,
                     &mut data_ws,
+                    opener.shares_transport(),
                     &mut pending_data,
                     &mut next_id,
                     &method,
@@ -849,13 +768,13 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
                 let lost = matches!(res, Err(RpcError::ControlLost));
                 slot.rpc_resp.signal(res.map(RpcReply::Value).map_err(|_| ()));
                 if lost {
-                    close_active_data(&mut data_ws, opener, &mut pending_data).await;
+                    close_active_data(&mut data_ws, &mut pending_data).await;
                     return Err(SshFailReason::Detail(text::CONTROL_LOST.into()));
                 }
             }
             Step::Cmd(WorkerCmd::OpenData { request: ticket }) => {
-                close_active_data(&mut data_ws, opener, &mut pending_data).await;
-                let res = open_data_stream_pumped(opener, &mut ctrl_ws, &ticket, slot).await;
+                close_active_data(&mut data_ws, &mut pending_data).await;
+                let res = open_data_stream_pumped(&opener, &mut ctrl_ws, &ticket, slot).await;
                 match res {
                     Ok(mut ws) => {
                         ws.start_rex_output();
@@ -869,10 +788,11 @@ async fn serve_connected_slot<C: Read + Write, D: DataOpener>(
                 }
             }
             Step::Cmd(WorkerCmd::CloseData) => {
-                close_active_data(&mut data_ws, opener, &mut pending_data).await;
+                close_active_data(&mut data_ws, &mut pending_data).await;
                 slot.close_data_done.signal(());
             }
-            Step::DataFlushed | Step::Cmd(WorkerCmd::Write(_)) => {}
+            // The next round passes the output on.
+            Step::DataRead(Ok(_)) | Step::DataFlushed | Step::Cmd(WorkerCmd::Write(_)) => {}
         }
     }
 }
@@ -900,7 +820,7 @@ async fn run_server(
             Ok(endpoint) => {
                 let connect_fut = async {
                     WsClient::connect_stream(
-                        dialer.dial(endpoint, 4096).await?,
+                        Stream::Tcp(dialer.dial(endpoint, 4096).await?),
                         &ws_target,
                         CONTROL_PATH,
                         CONTROL_SUBPROTOCOL,
@@ -913,18 +833,10 @@ async fn run_server(
                 };
                 match select(connect_fut, slot.cmd_ch.receive()).await {
                     Either::First(Ok(ctrl_ws)) => {
-                        let mut opener = TcpDataOpener {
-                            dialer,
-                            endpoint,
-                            host_header: ws_target,
-                        };
-                        match serve_connected_slot(slot, ctrl_ws, &mut opener).await {
-                            Ok(next) => {
-                                next_cmd_slot = next;
-                                Ok(())
-                            }
-                            Err(e) => Err(e),
-                        }
+                        let opener = DataOpener::Tcp { dialer, endpoint, host_header: ws_target };
+                        serve_connected_slot(slot, ctrl_ws, opener)
+                            .await
+                            .map(|next| next_cmd_slot = next)
                     }
                     Either::First(Err(err)) => {
                         Err(SshFailReason::Detail(err.describe().to_string()))
@@ -974,7 +886,7 @@ async fn run_server(
                                     return Ok(());
                                 }
                                 let ctrl_ws = match WsClient::connect_stream(
-                                    ctrl_io,
+                                    Stream::Ssh(ctrl_io),
                                     "localhost",
                                     CONTROL_PATH,
                                     CONTROL_SUBPROTOCOL,
@@ -992,14 +904,9 @@ async fn run_server(
                                     }
                                     Err(_) => return Err(SshFailReason::WsHandshakeFailed),
                                 };
-                                let mut opener = SshDataOpener { tunnel: &tunnel };
-                                match serve_connected_slot(slot, ctrl_ws, &mut opener).await {
-                                    Ok(next) => {
-                                        next_cmd_slot = next;
-                                        Ok(())
-                                    }
-                                    Err(e) => Err(e),
-                                }
+                                let opener = DataOpener::Ssh(&tunnel);
+                                next_cmd_slot = serve_connected_slot(slot, ctrl_ws, opener).await?;
+                                Ok(())
                             },
                         )
                         .await

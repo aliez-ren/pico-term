@@ -458,9 +458,14 @@ impl<S: DictSource> PrdbDict<S> {
             }
             idx += 1;
         }
-        out.sort_by_key(|&(_, weight)| core::cmp::Reverse(weight));
+        sort_by_weight(&mut out);
         out
     }
+}
+
+/// Puts the heaviest first, and those of the same weight in the order of the dictionary.
+fn sort_by_weight(words: &mut [(String, u16)]) {
+    words.sort_by_key(|&(_, weight)| core::cmp::Reverse(weight));
 }
 
 /// Persistent user frequency & learned-phrase database (`PRUD` v1).
@@ -979,7 +984,7 @@ impl<S: DictSource> Ime<S> {
             .take(max_keys)
             .flat_map(|(_, words)| weighed(words, max_per_key))
             .collect();
-        out.sort_by_key(|&(_, weight)| core::cmp::Reverse(weight));
+        sort_by_weight(&mut out);
         out
     }
 
@@ -1077,9 +1082,6 @@ impl<S: DictSource> Ime<S> {
     }
 
     fn current_page_slice(&self) -> &[ImeCandidate] {
-        if self.candidates.is_empty() {
-            return &[];
-        }
         let start = *self.page_starts.get(self.current_page).unwrap_or(&0);
         let end = *self
             .page_starts
@@ -1301,18 +1303,11 @@ impl<S: DictSource> Ime<S> {
     }
 
     fn commit_candidate_at_page_slot(&mut self, slot: usize) -> ImeAction {
-        let start = *self.page_starts.get(self.current_page).unwrap_or(&0);
-        let end = *self
-            .page_starts
-            .get(self.current_page + 1)
-            .unwrap_or(&self.candidates.len());
-        let abs_idx = start + slot;
-        if abs_idx >= end || abs_idx >= self.candidates.len() {
+        let Some(chosen) = self.current_page_slice().get(slot).cloned() else {
             return ImeAction::Consumed;
-        }
-        let chosen = self.candidates[abs_idx].clone();
+        };
         // Japanese sentences that were right at once would fill it in no time.
-        let is_news = self.method != InputMethod::Japanese || abs_idx > 0;
+        let is_news = self.method != InputMethod::Japanese || self.current_page > 0 || slot > 0;
         if is_news || !self.user_words(&chosen.key, 1).is_empty() {
             self.record(&chosen.key, &chosen.text);
         }

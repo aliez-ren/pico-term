@@ -185,7 +185,8 @@ where
         }
     };
 
-    let classify_no_auth = || {
+    // `otherwise` if nothing explains why the server did not let us in.
+    let not_let_in = |otherwise: &str| {
         let st = stage.get();
         if key_parse_failed.get() && !pass_tried.get() {
             SshFailReason::KeyParseFailed
@@ -198,26 +199,23 @@ where
                 SshFailReason::NoCredentialsNoSd
             }
         } else {
-            SshFailReason::Detail(format!("SSH[{st}]: server needs pubkey/kbd-int"))
+            SshFailReason::Detail(format!("SSH[{st}]: {otherwise}"))
         }
     };
 
     let classify_eof = || {
-        let st = stage.get();
         if authenticated.get() {
-            SshFailReason::Detail(format!("SSH[{st}]: closed after auth"))
-        } else if key_parse_failed.get() && !pass_tried.get() {
-            SshFailReason::KeyParseFailed
-        } else if pubkey_tried.get() || pass_tried.get() {
-            SshFailReason::AuthRejected(st)
-        } else if cfg.pass.is_empty() && cfg.key.trim().is_empty() {
-            if cfg.sd_mounted {
-                SshFailReason::NoCredentials
-            } else {
-                SshFailReason::NoCredentialsNoSd
-            }
+            SshFailReason::Detail(format!("SSH[{}]: closed after auth", stage.get()))
         } else {
-            SshFailReason::Detail(format!("SSH[{st}]: TCP EOF / closed"))
+            not_let_in("TCP EOF / closed")
+        }
+    };
+
+    let classify_error = |e: &sunset::Error| {
+        if matches!(e, sunset::Error::NoAuthMethods) {
+            not_let_in("server needs pubkey/kbd-int")
+        } else {
+            SshFailReason::Detail(format_sunset_err(stage.get(), e))
         }
     };
 
@@ -269,11 +267,7 @@ where
                         }
                     }
                     if let Err(e) = r.skip() {
-                        if matches!(e, sunset::Error::NoAuthMethods) {
-                            set_fail(classify_no_auth());
-                        } else {
-                            set_fail(SshFailReason::Detail(format_sunset_err("Pubkey", &e)));
-                        }
+                        set_fail(classify_error(&e));
                         return;
                     }
                 }
@@ -286,11 +280,7 @@ where
                             return;
                         }
                     } else if let Err(e) = r.skip() {
-                        if matches!(e, sunset::Error::NoAuthMethods) {
-                            set_fail(classify_no_auth());
-                        } else {
-                            set_fail(SshFailReason::Detail(format_sunset_err("Pass", &e)));
-                        }
+                        set_fail(classify_error(&e));
                         return;
                     }
                 }
@@ -325,11 +315,7 @@ where
                     return;
                 }
                 Err(e) => {
-                    if matches!(e, sunset::Error::NoAuthMethods) {
-                        set_fail(classify_no_auth());
-                    } else {
-                        set_fail(SshFailReason::Detail(format_sunset_err(stage.get(), &e)));
-                    }
+                    set_fail(classify_error(&e));
                     return;
                 }
                 Ok(_) => {}

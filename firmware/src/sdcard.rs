@@ -55,6 +55,7 @@ pub struct SdCardStorage {
     app_dir: RawDirectory,
     rime_file: Option<RawFile>,
     rime_len: usize,
+    capacity: u64,
 }
 
 impl SdCardStorage {
@@ -78,9 +79,7 @@ impl SdCardStorage {
 
         let sdcard = SdCard::new(spi_dev, Delay);
         // Probe card size (performs CMD0/CMD8/ACMD41/CMD9 initialization).
-        if sdcard.num_bytes().is_err() {
-            return None;
-        }
+        let capacity = sdcard.num_bytes().ok()?;
         // Bump SPI0 clock to 12 MHz for fast 4 KiB page fills into PSRAM.
         sdcard.spi(|dev| {
             dev.bus_mut().set_frequency(12_000_000);
@@ -117,7 +116,13 @@ impl SdCardStorage {
             app_dir,
             rime_file,
             rime_len,
+            capacity,
         })
+    }
+
+    /// The size of the whole card in bytes.
+    pub fn capacity(&self) -> u64 {
+        self.capacity
     }
 
     pub fn has_rime_dict(&self) -> bool {

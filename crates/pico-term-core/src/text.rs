@@ -111,7 +111,6 @@ texts! {
     VERSION: "Version", "版本", "版本", "バージョン";
     ADDRESS: "Address", "地址", "位址", "アドレス";
     SD_CARD: "SD card", "SD 卡", "SD 卡", "SD カード";
-    SD_CARD_YES: "yes", "有", "有", "あり";
     SD_CARD_NONE: "none: settings are lost", "无：设置不会保留", "無：設定不會保留", "なし：設定は保存されません";
 
     // Wi-Fi.

@@ -229,11 +229,22 @@ impl HwCtx {
     }
 
     fn about(&self) -> Vec<(Text, String)> {
-        let psram_mb = self.psram.capacity() / (1024 * 1024);
+        let psram_mib = self.psram.capacity() / (1024 * 1024);
+        let sd_card = self.sd.as_ref().map_or_else(
+            || text::SD_CARD_NONE.into(),
+            |sd| {
+                let mib = sd.borrow().capacity() / (1024 * 1024);
+                if mib < 1024 {
+                    format!("{mib} MiB")
+                } else {
+                    format!("{}.{} GiB", mib / 1024, mib % 1024 * 10 / 1024)
+                }
+            },
+        );
         alloc::vec![
             (text::VERSION, String::from(update::VERSION)),
-            (text::SD_CARD, if self.sd.is_some() { text::SD_CARD_YES } else { text::SD_CARD_NONE }.into()),
-            (text::PSRAM, format!("{psram_mb} MB")),
+            (text::SD_CARD, sd_card),
+            (text::PSRAM, format!("{psram_mib} MiB")),
         ]
     }
 

@@ -26,7 +26,7 @@ use crate::tailscale::Tailscale;
 use crate::update::InstalledFlash;
 use crate::{keyboard, update};
 
-/// Shared handle to PicoCalc's 8 MB PIO PSRAM (see `pico_term_core::app` for its layout).
+/// Shared handle to PicoCalc's 8 MB PIO PSRAM (see `pico_term_core::psram` for its layout).
 #[derive(Clone)]
 pub(crate) struct SharedPsram(pub(crate) Rc<RefCell<PioPsram<'static>>>);
 

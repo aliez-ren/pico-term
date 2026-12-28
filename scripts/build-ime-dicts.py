@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Makes the dictionaries of the input methods (`crates/pico-term-core/src/ime.rs`):
+Makes the dictionaries of the input methods (`crates/pico-term-core/src/ime/`):
 
   1. Those in the firmware (`crates/pico-term-core/assets/`), as tables (see below):
      - `ime_zh.bin`, `ime_zh_abbr.bin`: characters and the most frequent words of Rime `rime-ice`

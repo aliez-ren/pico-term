@@ -127,9 +127,13 @@ pub fn restart() -> ! {
 fn panic(info: &PanicInfo) -> ! {
     match info.location() {
         Some(at) => {
-            // `pico-term-core/src/app.rs` of the whole path.
+            // `pico-term-core/src/app/pages.rs` of the whole path.
             let file = at.file();
-            let file = file.rmatch_indices('/').nth(2).map_or(file, |(i, _)| &file[i + 1..]);
+            let start = file
+                .rfind("/src/")
+                .and_then(|src| file[..src].rfind('/'))
+                .map_or(0, |slash| slash + 1);
+            let file = &file[start..];
             crash(format_args!("{file}:{}\n{}", at.line(), info.message()))
         }
         None => crash(format_args!("{}", info.message())),

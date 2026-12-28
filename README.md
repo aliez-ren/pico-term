@@ -6,23 +6,25 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
 
 - **`crates/pico-term-vt`** (`#![no_std]`): Safe Rust bindings to `libghostty-vt 1.1.0` (`thumb-freestanding-eabihf`), custom Rust allocator bridge with live/peak memory tracking, incremental `GHOSTSNP` viewport-only snapshot restore, and minimal bare-metal math/strlen shims.
 - **`crates/pico-term-core`** (`#![no_std]` + `alloc`):
-  - `rex.control.v1` JSON RPC & `rex.data.terminal.v1` binary handshake codecs
+  - The app (`app.rs`, with a module for each thing that it shows in `app/`): the list of panes, the open pane, and the pages for settings. It knows the hardware and the servers only through the trait `PlatformHal` (`app/hal.rs`), which the firmware and the tests implement
+  - `rex.control.v1` JSON RPC & `rex.data.terminal.v1` binary handshake codecs (`protocol.rs`), the list of servers, sessions and panes (`tree.rs`), and what servers tell about them (`events.rs`)
   - Streaming `GHOSTSNP\x01\x00` snapshot assembler
   - Minimal RFC 6455 WebSocket client framing (`ws.rs`)
   - One interface (`backend.rs`) to two kinds of server: Rex (`rex.rs`) and herdr-core (`herdr.rs`)
-  - 320×320 zero-framebuffer RGB565 strip renderer on a strict half-width / full-width grid, with the monospaced [Fusion Pixel Font](https://github.com/TakWolf/fusion-pixel-font) in two sizes (`F` in the list of panes switches):
+  - 320×320 zero-framebuffer RGB565 strip renderer (`renderer.rs`) on a strict half-width / full-width grid, with the monospaced [Fusion Pixel Font](https://github.com/TakWolf/fusion-pixel-font) in two sizes (`F` in the list of panes switches):
     - **8 px**: 28,348 characters, `4×8` cells, `8×8` CJK, **`80×39`** terminal
     - **10 px**, the default: 25,142 characters, `5×10` cells, `10×10` CJK, **`64×31`** terminal
-    - Both are built into the firmware (576 KB, made by `scripts/build-fonts.py`). The font has box drawing, blocks, arrows and other symbols only two cells wide, but programs give them one in a terminal: there `font.rs` has its own for one cell. Box drawing is the middle of the font's glyph. Symbols that `font.rs` does not have are drawn in full if a blank follows, and are a box otherwise. It also draws what the font lacks, such as Greek letters, Powerline and Nerd Font icons
-  - Input methods (`ime.rs`), which reuse the single bottom status bar and remember what was chosen (`userdb.bin`). Their dictionaries take 953 KiB of the flash, made by `scripts/build-ime-dicts.py`:
+    - Both are built into the firmware (576 KB, made by `scripts/build-fonts.py`). The font has box drawing, blocks, arrows and other symbols only two cells wide, but programs give them one in a terminal: there `font/drawn.rs` has its own for one cell. Box drawing is the middle of the font's glyph. Symbols that it does not have are drawn in full if a blank follows, and are a box otherwise. It also draws what the font lacks, such as Greek letters, Powerline and Nerd Font icons
+  - Input methods (`ime.rs`, with one module for each in `ime/`), which reuse the single bottom status bar and remember what was chosen (`userdb.bin`). Their dictionaries take 953 KiB of the flash, made by `scripts/build-ime-dicts.py`:
     - Chinese by full Pinyin (全拼) with the words of Rime `rime-ice`, 24,000 of them built in, or 888,253 with the optional `rime.bin` on the SD card, cached in the upper 4 MB of the PSRAM
     - Traditional Chinese, as written in Taiwan, from the same dictionaries by Pinyin or Zhuyin (注音). [OpenCC](https://github.com/BYVoid/OpenCC)'s words tell which character it is: 头发 is 頭髮, and 发现 is 發現
     - Japanese by Latin letters (ローマ字), with 45,000 words of [Mozc](https://github.com/google/mozc). It converts whole sentences, by what its words and their sequence cost
   - English, Simplified Chinese, Traditional Chinese and Japanese (`i18n.rs`). All that the app says is in `text.rs`: a text without one of them does not compile, and a test checks that the fonts have its characters and that it fits on a line
-  - 8 MB PIO PSRAM block store abstraction (0–2 MB oversized snapshot pages, 2–3 MB live output held back during requests, 3–4 MB scrollback history, 4–8 MB page cache of the Chinese dictionary)
+  - 8 MB PIO PSRAM block store abstraction (`psram.rs`: 0–1 MB live output held back during requests, 1–1.25 MB the terminal screen that is not visible, 1.25–3 MB the snapshot of a pane that opens, 3–4 MB scrollback history, 4–8 MB page cache of the Chinese dictionary)
 - **`crates/picocalc-chassis`**: The PicoCalc's case and clickable 67-key keyboard and on/off key (sticky modifiers, highlighting of keys that are down), traced from the official product render. A static library with a C API, drawn around the emulator's LCD.
 - **Emulator**: [picocalc-sim](https://github.com/sg/picocalc-sim) (MIT), pinned by `flake.nix` and patched with `patches/picocalc-sim/`. It runs the real `pico-term.uf2` instruction by instruction on an emulated RP2350: both cores, 520 KB SRAM, PIO, DMA, PSRAM, SD card, keyboard controller, LCD, and CYW43439.
 - **`firmware/`**: Standalone RP2350 Embassy firmware (`embassy-rp`, `cyw43`, `embassy-net`, `sunset`, `embedded-sdmmc`):
+  - `main.rs` starts everything, `hal.rs` is the app's `PlatformHal`, `server_pool.rs` keeps the connections to the servers, and `screens.rs` has what is shown outside of the app
   - Core 1 draws the terminal and the history and verifies TLS certificates (`core1.rs`), while Core 0 goes on with Wi-Fi, TCP, SSH, the keyboard and the rest. It has a stack of 10 KiB, too little to feed libghostty-vt
   - SPI1 320×320 ILI9488/ST7365P LCD driver (`GP10–GP15`), sending by DMA
   - STM32F103 I2C1 keyboard & backlight driver (`GP6/GP7`, `0x1F`)
@@ -198,7 +200,7 @@ The report is only in memory, so take a picture of it before you switch the powe
 cargo test          # crates/picocalc-chassis, the only crate for the computer
 ```
 
-Everything else is built only for the RP2350, so `test.sh` builds the tests as firmware (`firmware/src/bin/selftest.rs`) and runs them in the emulator, on the same libghostty-vt, heap and PSRAM driver as the real thing. Each `tests` module lists its tests in `TESTS` or `BOARD_TESTS`; one missing from the list does not compile.
+Everything else is built only for the RP2350, so `test.sh` builds the tests as firmware (`firmware/src/bin/selftest.rs`) and runs them in the emulator, on the same libghostty-vt, heap and PSRAM driver as the real thing. Each `tests` module lists its tests in `TESTS` or `BOARD_TESTS`; one missing from the list does not compile. The tests run in up to 16 emulators at the same time, each with a part of them, and `test.sh` checks that no test was left out.
 
 `./scripts/fmt.sh` formats all crates (`--check` only looks), and `./scripts/clippy.sh` runs clippy on them, with `clippy::pedantic` and no warnings allowed. The devShell sets Git up to run both before each commit that changes Rust (`.githooks/pre-commit`); `git commit --no-verify` skips them. No lint is off for a whole crate: an exception is an `#[expect(..., reason = "...")]` where it is needed, also for `unsafe`.
 

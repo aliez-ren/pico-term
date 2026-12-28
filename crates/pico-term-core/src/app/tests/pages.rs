@@ -207,7 +207,7 @@ fn dictionaries_are_downloaded_on_request(board: &Board) {
     hal.keys.extend([Key::Enter, Key::Down, Key::Enter]);
     assert!((0..9).any(|_| !block_on(app.step(&mut hal))));
     assert_eq!(hal.wanted, Some(DictFile::Pinyin));
-    assert_eq!(hal.saved.input_methods(), [InputMethod::Pinyin, InputMethod::PinyinHant]);
+    assert_eq!(hal.saved.input_methods(), InputMethod::ALL[..2]);
     // Then it is on that page again, but only once.
     block_on(app.shutdown(&mut hal));
     app.init(&mut hal);

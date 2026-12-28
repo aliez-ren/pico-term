@@ -13,6 +13,7 @@ use crate::key::Key;
 
 use super::dict::{SliceDictSource, tests::FILES};
 use super::pinyin::segment_pinyin;
+use super::shuangpin::Scheme;
 use super::userdb::UserDb;
 use super::{DictState, Ime, ImeAction, InputMethod, MAX_PREEDIT};
 
@@ -25,6 +26,7 @@ pub const TESTS: &[Test] = &test_list![
     japanese_takes_what_was_typed_and_marks,
     methods_take_turns,
     methods_need_their_dictionary,
+    shuangpin_finds_the_words_of_pinyin,
 ];
 
 fn segment_pinyin_handles_common_phrases_and_apostrophe() {
@@ -289,4 +291,39 @@ fn methods_need_their_dictionary() {
     ime.handle_key(Key::Ctrl(' '));
     assert_eq!(ime.look_for_dictionaries(), [DictState::Ready]);
     assert_eq!(type_keys(&mut ime, "nihao "), "你好");
+}
+
+fn shuangpin_finds_the_words_of_pinyin() {
+    for (scheme, keys) in
+        [(Scheme::Flypy, "vswf"), (Scheme::Ziranma, "vswf"), (Scheme::Microsoft, "vswf")]
+    {
+        let mut ime = ime(InputMethod::Shuangpin(scheme));
+        assert_eq!(type_keys(&mut ime, keys), "");
+        assert_eq!(ime.bar_view().unwrap().preedit_display, "zhong'wen");
+        assert_eq!(type_keys(&mut ime, " "), "中文");
+        // Only begun, and with keys that are no syllable.
+        type_keys(&mut ime, "vsg");
+        assert_eq!(ime.bar_view().unwrap().preedit_display, "zhong'g");
+        assert_eq!(page(&ime)[0], "中");
+        type_keys(&mut ime, "\u{8}bq");
+        assert_eq!(ime.bar_view().unwrap().preedit_display, "zhong'bq");
+        assert_eq!(type_keys(&mut ime, "\n"), "vsbq");
+    }
+    // One key is a mark, or the end of a syllable.
+    let mut ime = ime(InputMethod::Shuangpin(Scheme::Microsoft));
+    assert_eq!(type_keys(&mut ime, ";"), "；");
+    assert_eq!(type_keys(&mut ime, "y;"), "");
+    assert_eq!(ime.bar_view().unwrap().preedit_display, "ying");
+    // What is chosen is known in Pinyin, too.
+    let mut ime = new_ime();
+    ime.set_methods(methods(&[InputMethod::Pinyin, InputMethod::Shuangpin(Scheme::Flypy)]));
+    ime.handle_key(Key::Ctrl(' '));
+    let second = {
+        type_keys(&mut ime, "shi");
+        String::from(page(&ime)[1])
+    };
+    assert_eq!(type_keys(&mut ime, "2"), second);
+    ime.handle_key(Key::Ctrl(' '));
+    type_keys(&mut ime, "ui");
+    assert_eq!(page(&ime)[0], second);
 }

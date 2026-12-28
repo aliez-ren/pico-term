@@ -1,10 +1,10 @@
-//! The input methods: Chinese by Pinyin (Simplified or Traditional) or Zhuyin, and Japanese by Latin
-//! letters.
+//! The input methods: Chinese by Pinyin (Simplified or Traditional), Shuangpin or Zhuyin, and Japanese by
+//! Latin letters.
 //!
 //! - Dictionaries on the SD card, see [`dict`]. Without its own, a method cannot be used. That for
 //!   Japanese is still in the firmware ([`table`])
 //! - Chinese by syllables, their beginning, or initials (简拼), and sentences of several words. All
-//!   methods for it share one dictionary, see [`zhuyin`]
+//!   methods for it share one dictionary, see [`shuangpin`] and [`zhuyin`]
 //! - Japanese sentences ([`kana`])
 //! - Words that were chosen before come first (`PRUD` file)
 //! - Punctuation (`，。？！：；（）“”‘’《》、……——`)
@@ -13,6 +13,7 @@
 pub mod dict;
 pub mod kana;
 mod pinyin;
+pub mod shuangpin;
 pub mod table;
 #[cfg(feature = "selftest")]
 pub mod tests;
@@ -33,6 +34,7 @@ use crate::words;
 
 use dict::{Dict, FULL, Heaviest, INITIALS, Script};
 use pinyin::MAX_LETTERS;
+use shuangpin::Scheme;
 
 pub use dict::{DictFile, DictSource, DictState, DictWriter, PsramCachedDict, SliceDictSource};
 pub use pinyin::segment_pinyin;
@@ -133,6 +135,8 @@ pub enum InputMethod {
     Pinyin,
     /// Traditional Chinese.
     PinyinHant,
+    /// Simplified Chinese.
+    Shuangpin(Scheme),
     /// Traditional Chinese.
     Zhuyin,
     Japanese,
@@ -145,12 +149,23 @@ impl InputMethod {
         match self {
             Self::Pinyin => "pinyin",
             Self::PinyinHant => "pinyin-hant",
+            Self::Shuangpin(Scheme::Flypy) => "shuangpin-flypy",
+            Self::Shuangpin(Scheme::Ziranma) => "shuangpin-ziranma",
+            Self::Shuangpin(Scheme::Microsoft) => "shuangpin-microsoft",
             Self::Zhuyin => "zhuyin",
             Self::Japanese => "japanese",
         }
     }
 
-    pub const ALL: [Self; 4] = [Self::Pinyin, Self::PinyinHant, Self::Zhuyin, Self::Japanese];
+    pub const ALL: [Self; 7] = [
+        Self::Pinyin,
+        Self::Shuangpin(Scheme::Flypy),
+        Self::Shuangpin(Scheme::Ziranma),
+        Self::Shuangpin(Scheme::Microsoft),
+        Self::PinyinHant,
+        Self::Zhuyin,
+        Self::Japanese,
+    ];
 
     /// The one for users of the app in this language, until they choose others.
     #[must_use]
@@ -168,6 +183,9 @@ impl InputMethod {
         Text::name(match self {
             Self::Pinyin => "拼音（简体）",
             Self::PinyinHant => "拼音（繁體）",
+            Self::Shuangpin(Scheme::Flypy) => "双拼（小鹤）",
+            Self::Shuangpin(Scheme::Ziranma) => "双拼（自然码）",
+            Self::Shuangpin(Scheme::Microsoft) => "双拼（微软）",
             Self::Zhuyin => "注音",
             Self::Japanese => "日本語（ローマ字）",
         })
@@ -179,6 +197,7 @@ impl InputMethod {
         match self {
             Self::Pinyin => "简",
             Self::PinyinHant => "繁",
+            Self::Shuangpin(_) => "双",
             Self::Zhuyin => "注",
             Self::Japanese => "あ",
         }
@@ -188,7 +207,9 @@ impl InputMethod {
     #[must_use]
     pub const fn dictionary(self) -> Option<DictFile> {
         match self {
-            Self::Pinyin | Self::PinyinHant | Self::Zhuyin => Some(DictFile::Pinyin),
+            Self::Pinyin | Self::PinyinHant | Self::Shuangpin(_) | Self::Zhuyin => {
+                Some(DictFile::Pinyin)
+            }
             Self::Japanese => None,
         }
     }
@@ -216,7 +237,7 @@ pub struct Ime<S: DictSource> {
     committed_key: Line,
     /// What the next word has to go with, in Japanese.
     committed_class: u8,
-    /// What is being typed: Pinyin (`a-z` and `'`), Zhuyin, or Hiragana with letters at the end.
+    /// What is being typed: Pinyin (`a-z` and `'`), the keys of Shuangpin, Zhuyin, or Hiragana with letters at the end.
     preedit: Line,
     /// All ranked candidates for current `preedit`.
     candidates: Held<'static, (), Candidates>,
@@ -424,6 +445,11 @@ impl<S: DictSource> Ime<S> {
                 prefix,
             };
         }
+        if let InputMethod::Shuangpin(scheme) = self.method {
+            let all = scheme.syllables(&self.preedit);
+            let prefix = all.iter().map(|(_, pinyin)| pinyin.as_str()).collect();
+            return Syllables { all, initials: None, prefix };
+        }
         let letters: Line = self.preedit.chars().filter(char::is_ascii_lowercase).collect();
         Syllables {
             all: segment_pinyin(&self.preedit)
@@ -451,6 +477,15 @@ impl<S: DictSource> Ime<S> {
                         add("'");
                     }
                     add(&self.preedit[s..e]);
+                }
+            }
+            // The Pinyin, or the keys that are none.
+            InputMethod::Shuangpin(scheme) => {
+                let mut start = 0;
+                for (end, pinyin) in scheme.syllables(&self.preedit) {
+                    add(if start > 0 { "'" } else { "" });
+                    add(if pinyin == "?" { &self.preedit[start..end] } else { &pinyin });
+                    start = end;
                 }
             }
             InputMethod::Japanese if self.preedit.ends_with("nn") => {
@@ -840,6 +875,14 @@ impl<S: DictSource> Ime<S> {
         match self.method {
             InputMethod::Pinyin | InputMethod::PinyinHant => {
                 if !(c.is_ascii_lowercase() || c == '\'' && is_composing) {
+                    return None;
+                }
+                if !is_full {
+                    let _ = self.preedit.push(c);
+                }
+            }
+            InputMethod::Shuangpin(scheme) => {
+                if !scheme.has_key(&self.preedit, c) {
                     return None;
                 }
                 if !is_full {

@@ -17,6 +17,7 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
     - Both are built into the firmware (576 KB, made by `scripts/build-fonts.py`). The font has box drawing, blocks, arrows and other symbols only two cells wide, but programs give them one in a terminal: there `font/drawn.rs` has its own for one cell. Box drawing is the middle of the font's glyph. Symbols that it does not have are drawn in full if a blank follows, and are a box otherwise. It also draws what the font lacks, such as Greek letters, Powerline and Nerd Font icons
   - Input methods (`ime.rs`, with one module for each in `ime/`), which reuse the single bottom status bar and remember what was chosen (`userdb.bin`). Their [dictionaries](#2b-dictionaries) are on the SD card, B+ trees with pages of 1 KiB that are cached in the PSRAM (`ime/dict.rs`). That for Japanese is still in the flash:
     - Chinese by full Pinyin (全拼) with the 888,253 words of Rime `rime-ice`
+    - The same by Shuangpin (双拼), two keys for each syllable, in the schemes 小鹤, 自然码 and 微软
     - Traditional Chinese, as written in Taiwan, from the same dictionary by Pinyin or Zhuyin (注音). [OpenCC](https://github.com/BYVoid/OpenCC)'s words tell which character it is: 头发 is 頭髮, and 发现 is 發現
     - Japanese by Latin letters (ローマ字), with 45,000 words of [Mozc](https://github.com/google/mozc). It converts whole sentences, by what its words and their sequence cost
   - English, Simplified Chinese, Traditional Chinese and Japanese (`i18n.rs`). All that the app says is in `text.rs`: a text without one of them does not compile, and a test checks that the fonts have its characters and that it fits on a line
@@ -99,7 +100,7 @@ Controls (`?` in the list of panes shows most of them on the device; the first l
   | **`F5`** | To the pane that just reported something or whose agent waits for you, or else back and forth between the last two panes |
   | **`F6–F10`** | Switch to the pane with that tag |
   | `PageUp` (`Shift+↑`) | Scroll back: `↑` `↓` `PgUp` `PgDn` `Home` `End`, `Esc` returns. Programs on the alternate screen, such as `vim` and `less`, get the key instead |
-  | **`Ctrl+Space`**, ``Ctrl+` `` | Next input method of those that are on in the settings, and after the last one none: `简` Pinyin, `繁` Pinyin for Traditional Chinese, `注` Zhuyin, `あ` Japanese |
+  | **`Ctrl+Space`**, ``Ctrl+` `` | Next input method of those that are on in the settings, and after the last one none: `简` Pinyin, `双` Shuangpin, `繁` Pinyin for Traditional Chinese, `注` Zhuyin, `あ` Japanese |
   | `Alt+F1–F10` | `F1` to `F10` for the program |
   | `Ctrl+Tab` | `Shift+Tab` for the program, as the keyboard has `Home` there |
   | `Shift+Enter`, `Alt+Enter` | New line in programs where `Enter` sends |
@@ -109,6 +110,7 @@ Controls (`?` in the list of panes shows most of them on the device; the first l
 - **Standby**: press the `ON/OFF` key briefly to turn the screen and the keys dark, and again to go on. The servers stay connected, and the sounds go on. Nothing is drawn meanwhile, the Wi-Fi saves power, which may delay the news a little, and the other keys do nothing. This needs BIOS 1.4 or later on the keyboard; from 1.6 on, that leaves the screen a faint light. A long press still switches off.
 - **Input methods**: *Input methods* in the settings has which ones `Ctrl+Space` goes through, and downloads their [dictionaries](#2b-dictionaries). At first, it is that of the language of the app. If none is on, programs get the key. While something is typed, `←` `→` move to a candidate, `↑` `↓` flip pages, `1–5` choose one, and `Esc` cancels.
   - **Pinyin**: `a–z` and `'` type, `Space` chooses, `-` `=` or `,` `.` flip pages too, and `Enter` takes the letters.
+  - **Shuangpin**: the bottom line shows the Pinyin of the keys. With 微软, `;` is a key, too. Words that were chosen by Pinyin come first here as well.
   - **Zhuyin**: on the usual keyboard (大千), where digits and marks are symbols, too. `Space` is the first tone, and after a whole syllable it chooses, as `Enter` does. `1–5` choose only after an arrow key. The tones may be left out, and do not narrow down the candidates, as the dictionary has none. `<` and `>` are `，` and `。`.
   - **Japanese**: `Space` goes to the candidates and on to the next one, and `Enter` takes the one that is selected, or the Hiragana before that. Typing on takes it, too. If a candidate is only the start of the sentence, the rest comes next.
 
@@ -136,7 +138,7 @@ An input method needs its dictionary on the SD card. Without one, `Enter` on it 
 
 | File | For | From |
 |---|---|---|
-| `PINYIN.DIC` (26 MB, 14 MB to download) | Pinyin, also for Traditional Chinese, and Zhuyin | [rime-ice](https://github.com/iDvel/rime-ice), [OpenCC](https://github.com/BYVoid/OpenCC) |
+| `PINYIN.DIC` (26 MB, 14 MB to download) | Pinyin, also for Traditional Chinese, Shuangpin, and Zhuyin | [rime-ice](https://github.com/iDvel/rime-ice), [OpenCC](https://github.com/BYVoid/OpenCC) |
 
 They come from the release `dict-1` on GitHub, where the number is that of their format (`firmware/src/update.rs`). The first page of a file is written last, so one that is not complete is none, and it is removed. Without Wi-Fi, copy them to `/PICOTERM/` on a FAT32 card. To make them:
 

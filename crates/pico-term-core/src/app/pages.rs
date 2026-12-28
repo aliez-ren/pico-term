@@ -4,8 +4,9 @@ use crate::config::{PicoConfig, RexServerProfile, ServerId};
 use crate::ime::DictSource;
 use crate::key::Key;
 use crate::pages::{
-    FormAction, HelpPage, HostKeyAction, HostKeyPage, LanguageAction, LanguagePage, ServerForm,
-    ServersAction, ServersPage, SettingsAction, SettingsPage, WifiAction, WifiPage,
+    FormAction, HelpPage, HostKeyAction, HostKeyPage, InputsAction, InputsPage, LanguageAction,
+    LanguagePage, ServerForm, ServersAction, ServersPage, SettingsAction, SettingsPage, WifiAction,
+    WifiPage,
 };
 use crate::tailscale::{TailscaleAction, TailscalePage, TailscaleView};
 use crate::text;
@@ -29,6 +30,7 @@ struct Shown<'a> {
 pub(super) enum Page {
     Language(LanguagePage),
     Settings(SettingsPage),
+    Inputs(InputsPage),
     Wifi(WifiPage),
     Servers(ServersPage),
     Server(ServerForm),
@@ -43,6 +45,7 @@ impl Page {
         match self {
             Self::Language(page) => &mut page.selection.top,
             Self::Settings(page) => &mut page.selection.top,
+            Self::Inputs(page) => &mut page.selection.top,
             Self::Wifi(page) => &mut page.selection.top,
             Self::Servers(page) => &mut page.selection.top,
             Self::Server(page) => &mut page.selection.top,
@@ -56,6 +59,7 @@ impl Page {
         match self {
             Self::Language(page) => page.view(rows),
             Self::Settings(page) => page.view(shown.cfg, rows),
+            Self::Inputs(page) => page.view(shown.cfg, rows),
             Self::Wifi(page) => page.view(shown.joined, &shown.cfg.known_wifi, rows),
             Self::Servers(page) => {
                 let servers = shown.servers;
@@ -189,7 +193,7 @@ impl<D: DictSource> PicoTermApp<D> {
         true
     }
 
-    /// Returns whether to go on, or else to join another network or to update.
+    /// Returns whether to go on, or else to join another network or to download something.
     async fn page_key<H: PlatformHal>(&mut self, hal: &mut H, key: Key) -> bool {
         let visible = view_rows(self.renderer.font());
         let AppMode::Pages(pages) = &mut self.mode else {
@@ -219,7 +223,6 @@ impl<D: DictSource> PicoTermApp<D> {
                 if action == SettingsAction::Changed {
                     let cfg = hal.config();
                     self.sound = cfg.sound;
-                    self.ime.set_methods(cfg.input_methods());
                     let (screen, keys) = (cfg.screen_light, cfg.key_light);
                     hal.set_lights(screen, keys);
                     self.need_full_redraw = true;
@@ -234,6 +237,10 @@ impl<D: DictSource> PicoTermApp<D> {
                     return false;
                 }
                 self.settings_action(hal, action).await;
+            }
+            Some(Page::Inputs(page)) => {
+                let action = page.handle_key(key, hal.config_mut());
+                return self.inputs_action(hal, action);
             }
             Some(Page::Wifi(page)) => match page.handle_key(key, &hal.config().known_wifi) {
                 WifiAction::None => {}
@@ -309,6 +316,7 @@ impl<D: DictSource> PicoTermApp<D> {
                     page.about = hal.about();
                 }
             }
+            SettingsAction::Inputs => self.open_inputs(hal),
             SettingsAction::Wifi => {
                 self.open_page(Page::Wifi(WifiPage::new(hal.config(), "", false)));
             }
@@ -320,6 +328,33 @@ impl<D: DictSource> PicoTermApp<D> {
             }
             SettingsAction::Help => self.open_page(Page::Help(HelpPage { top: 0 })),
         }
+    }
+
+    /// Returns whether to go on, or else to download something.
+    fn inputs_action<H: PlatformHal>(&mut self, hal: &mut H, action: InputsAction) -> bool {
+        match action {
+            InputsAction::None => {}
+            InputsAction::Redraw => self.need_full_redraw = true,
+            InputsAction::Back => self.close_page(),
+            InputsAction::Changed => {
+                hal.save_config();
+                self.ime.set_methods(hal.config().input_methods());
+                self.need_full_redraw = true;
+            }
+            InputsAction::Download(file) => {
+                hal.save_config();
+                hal.download_dictionary(file);
+                self.returns_to_inputs = true;
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(super) fn open_inputs<H: PlatformHal>(&mut self, hal: &H) {
+        self.ime.clear();
+        let states = self.ime.look_for_dictionaries();
+        self.open_page(Page::Inputs(InputsPage::new(states, hal.has_card())));
     }
 
     async fn servers_action<H: PlatformHal>(&mut self, hal: &mut H, action: ServersAction) {

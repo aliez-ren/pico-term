@@ -13,7 +13,7 @@ use pico_term_core::config::{MAX_SERVERS, PicoConfig, ServerId, Typed, WifiAp};
 use pico_term_core::events::{RexNotification, SizeChange, StatusChange};
 use pico_term_core::fixed::cut;
 use pico_term_core::i18n::Text;
-use pico_term_core::ime::UserDb;
+use pico_term_core::ime::{DictFile, UserDb};
 use pico_term_core::key::Key;
 use pico_term_core::pages::About;
 use pico_term_core::psram::{LIVE_DATA_PSRAM_AREA, PsramQueue};
@@ -23,7 +23,7 @@ use pico_term_core::tree::ServerConnState;
 use pico_term_core::ui::Battery;
 
 use crate::display::PicoCalcDisplay;
-use crate::hw::{HwCtx, SharedPsram};
+use crate::hw::{Download, HwCtx, SharedPsram};
 use crate::server_pool::{MAX_CONCURRENT_SERVERS, ServerPool, ServerSlot, WorkerCmd};
 use crate::{audio, core1, keyboard};
 
@@ -478,6 +478,14 @@ impl PlatformHal for MultiServerHal<'_> {
     }
 
     fn update_firmware(&mut self) {
-        self.hw.update = true;
+        self.hw.download = Some(Download::Firmware);
+    }
+
+    fn has_card(&self) -> bool {
+        self.hw.sd.is_some()
+    }
+
+    fn download_dictionary(&mut self, file: DictFile) {
+        self.hw.download = Some(Download::Dictionary(file));
     }
 }

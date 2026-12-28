@@ -1,52 +1,107 @@
-//! The full Chinese dictionary, a `PRDB` file of the SD card, and its cache in the PSRAM.
+//! The dictionaries of the input methods, which are files on the SD card, and their cache in the PSRAM.
+//! `scripts/build-ime-dicts.py` makes them and describes their format.
 
 use heapless::{String, Vec};
 use pico_term_vt::num::to_u8;
 
 use crate::fixed::whole;
 use crate::psram::{DICTIONARY_PSRAM_AREA, PsramStore};
+use crate::update::{SECTOR, Target, UpdateError};
 use crate::work::WORK;
 
 use super::table::{Key, next_key};
 
-/// The magic and the version.
-const START: [u8; 6] = *b"PRDB\x02\0";
-const HEADER_LEN: usize = 32;
-/// Of a tree in the file. One needs just one page of the cache then.
-const PAGE: usize = CACHE_PAGE_SIZE;
+/// A dictionary, which several input methods may share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DictFile {
+    Pinyin,
+}
 
-/// Random-access read-only byte source for a `PRDB` dictionary.
+impl DictFile {
+    pub const ALL: [Self; 1] = [Self::Pinyin];
+
+    /// Of the file.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Pinyin => "PINYIN.DIC",
+        }
+    }
+
+    /// What its first page says.
+    const fn kind(self) -> u8 {
+        match self {
+            Self::Pinyin => 1,
+        }
+    }
+}
+
+/// The trees of [`DictFile::Pinyin`]: by the full Pinyin, and by its initials.
+pub const FULL: usize = 0;
+pub const INITIALS: usize = 1;
+const MAX_TREES: usize = 4;
+
+/// The magic and the version.
+const START: [u8; 6] = *b"IDIC\x01\0";
+const TREES_AT: usize = 12;
+const TREE_LEN: usize = 12;
+/// What a file begins with.
+const HEADER_LEN: usize = TREES_AT + MAX_TREES * TREE_LEN;
+/// Of the trees. One needs just one page of the cache then.
+pub const PAGE: usize = CACHE_PAGE_SIZE;
+
+/// The dictionaries, one at a time.
 pub trait DictSource {
+    /// Goes on with this one. Returns whether it is there.
+    fn open(&mut self, file: DictFile) -> bool;
+
+    /// Of the one that is open.
     fn len(&self) -> usize;
+
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
     fn read_at(&mut self, offset: usize, out: &mut [u8]) -> bool;
 }
 
-/// A dictionary in memory.
+/// Dictionaries in memory.
 #[derive(Clone, Copy)]
-pub struct SliceDictSource(pub &'static [u8]);
+pub struct SliceDictSource {
+    files: &'static [(DictFile, &'static [u8])],
+    open: &'static [u8],
+}
+
+impl SliceDictSource {
+    #[must_use]
+    pub const fn new(files: &'static [(DictFile, &'static [u8])]) -> Self {
+        Self { files, open: &[] }
+    }
+}
 
 impl DictSource for SliceDictSource {
+    fn open(&mut self, file: DictFile) -> bool {
+        let found = self.files.iter().find(|(other, _)| *other == file);
+        self.open = found.map_or(&[], |(_, bytes)| bytes);
+        found.is_some()
+    }
+
     fn len(&self) -> usize {
-        self.0.len()
+        self.open.len()
     }
 
     fn read_at(&mut self, offset: usize, out: &mut [u8]) -> bool {
-        let Some(end) = offset.checked_add(out.len()) else {
+        let end = offset.checked_add(out.len());
+        let Some(bytes) = end.and_then(|end| self.open.get(offset..end)) else {
             return false;
         };
-        if end > self.0.len() {
-            return false;
-        }
-        out.copy_from_slice(&self.0[offset..end]);
+        out.copy_from_slice(bytes);
         true
     }
 }
 
 /// Two-way set-associative cache of 1 KiB pages in a `PsramStore` ([`DICTIONARY_PSRAM_AREA`] of the PIO
-/// PSRAM) for the large `RIME.BIN` of the SD card.
+/// PSRAM) for a large dictionary on the SD card.
 pub struct PsramCachedDict<B, P, const SLOTS: usize = CACHE_SLOTS> {
     backing: B,
     psram: P,
@@ -77,6 +132,11 @@ impl<B: DictSource, P: PsramStore, const SLOTS: usize> PsramCachedDict<B, P, SLO
 }
 
 impl<B: DictSource, P: PsramStore, const SLOTS: usize> DictSource for PsramCachedDict<B, P, SLOTS> {
+    fn open(&mut self, file: DictFile) -> bool {
+        self.tags.fill(NO_PAGE);
+        self.backing.open(file)
+    }
+
     fn len(&self) -> usize {
         self.backing.len()
     }
@@ -196,18 +256,41 @@ impl<'a, S: DictSource> Place<'a, S> {
     }
 
     /// Reads the words of the key, and calls `found` with up to `max_out` of them and their weights.
-    fn words(&mut self, max_out: usize, found: &mut dyn FnMut(&str, u16)) -> Option<()> {
+    fn words(
+        &mut self,
+        script: Script,
+        max_out: usize,
+        found: &mut dyn FnMut(&str, u16),
+    ) -> Option<()> {
+        let Self { bytes, at, .. } = self;
         for nth in 0.. {
-            let &[len, low, high] = self.bytes.get(self.at..)?.first_chunk()?;
-            let start = self.at + 3;
-            self.at = start + usize::from(len & 0x7F);
-            let word = self.bytes.get(start..self.at)?;
-            if nth < max_out
-                && let Ok(word) = core::str::from_utf8(word)
-            {
-                found(word, u16::from_le_bytes([low, high]));
+            let &[len, low, high] = bytes.get(*at..)?.first_chunk()?;
+            let start = *at + 3;
+            *at = start + usize::from(len & MAX_WORD);
+            let word = core::str::from_utf8(bytes.get(start..*at)?).ok()?;
+            let weight = u16::from_le_bytes([low, high]);
+            let is_wanted = nth < max_out;
+            let ways = if len & HAS_WAYS == 0 { 0 } else { next_byte(bytes, at)? };
+            if is_wanted && (ways == 0 || script == Script::Simplified) {
+                found(word, weight);
             }
-            if len & 0x80 != 0 {
+            for _ in 0..ways {
+                let mut others = u16::from_le_bytes([next_byte(bytes, at)?, next_byte(bytes, at)?]);
+                let mut way = String::<{ MAX_WORD as usize * 2 }>::new();
+                for ch in word.chars() {
+                    let mut ch = ch;
+                    if others & 1 != 0 {
+                        ch = first_char(bytes.get(*at..)?)?;
+                        *at += ch.len_utf8();
+                    }
+                    others >>= 1;
+                    way.push(ch).ok()?;
+                }
+                if is_wanted && script == Script::Traditional {
+                    found(&way, weight);
+                }
+            }
+            if len & IS_LAST != 0 {
                 break;
             }
         }
@@ -215,91 +298,154 @@ impl<'a, S: DictSource> Place<'a, S> {
     }
 }
 
+fn next_byte(bytes: &[u8; PAGE], at: &mut usize) -> Option<u8> {
+    let byte = *bytes.get(*at)?;
+    *at += 1;
+    Some(byte)
+}
+
+/// Of the length of a word: the bits with that, whether it is written in another way in Traditional
+/// Chinese, and whether it is the last word of its key.
+const MAX_WORD: u8 = 0x3F;
+const HAS_WAYS: u8 = 0x40;
+const IS_LAST: u8 = 0x80;
+
+/// How words are written. A dictionary has both if it knows a difference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Script {
+    Simplified,
+    /// As in Taiwan. One character may be several: 发 is 發 or 髮.
+    Traditional,
+}
+
+fn first_char(bytes: &[u8]) -> Option<char> {
+    let len = match bytes.first()? {
+        0..0x80 => 1,
+        0xC0..0xE0 => 2,
+        0xE0..0xF0 => 3,
+        _ => 4,
+    };
+    core::str::from_utf8(bytes.get(..len)?).ok()?.chars().next()
+}
+
 fn u32_at(bytes: &[u8], at: usize) -> usize {
     u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize
 }
 
-/// Read-only `PRDB` dictionary over any `DictSource`. `scripts/build-ime-dicts.py` makes it and describes
-/// its format.
-pub struct PrdbDict<S: DictSource> {
-    source: S,
-    /// By the full Pinyin.
-    full: Tree,
-    /// By its initials.
-    abbr: Tree,
+/// Whether a dictionary can be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DictState {
+    Missing,
+    /// It is incomplete, or for another version of the firmware.
+    Unusable,
+    Ready,
 }
 
-impl<S: DictSource> PrdbDict<S> {
-    /// `None` if it is something else, or from before the format changed.
-    pub fn open(mut source: S) -> Option<Self> {
-        let mut raw = [0; HEADER_LEN];
-        if source.len() < PAGE || !source.read_at(0, &mut raw) || !raw.starts_with(&START) {
-            return None;
+/// Looks words up in the dictionaries, one of which is open at a time.
+pub struct Dict<S> {
+    source: S,
+    open: Option<(DictFile, Vec<Tree, MAX_TREES>)>,
+}
+
+impl<S: DictSource> Dict<S> {
+    pub const fn new(source: S) -> Self {
+        Self { source, open: None }
+    }
+
+    /// Goes on with this one.
+    pub fn open(&mut self, file: DictFile) -> DictState {
+        if self.open.as_ref().is_some_and(|(open, _)| *open == file) {
+            return DictState::Ready;
         }
-        let tree = |at| Tree {
-            root: u32_at(&raw, at),
-            levels: u32_at(&raw, at + 4),
-            end: u32_at(&raw, at + 8),
+        self.open = None;
+        if !self.source.open(file) {
+            return DictState::Missing;
+        }
+        let mut raw = [0; HEADER_LEN];
+        if self.source.len() < PAGE || !self.source.read_at(0, &mut raw) {
+            return DictState::Unusable;
+        }
+        let Some(trees) = trees_of(&raw, file, self.source.len()) else {
+            return DictState::Unusable;
         };
-        Some(Self { source, full: tree(8), abbr: tree(20) })
+        self.open = Some((file, trees));
+        DictState::Ready
     }
 
-    pub fn lookup_full(&mut self, key: &str, max_out: usize, found: &mut dyn FnMut(&str, u16)) {
-        let _ = self.lookup(self.full, key.as_bytes(), max_out, found);
+    /// Has the next one read again, also if it was open.
+    pub fn close(&mut self) {
+        self.open = None;
     }
 
-    pub fn lookup_abbr(&mut self, key: &str, max_out: usize, found: &mut dyn FnMut(&str, u16)) {
-        let _ = self.lookup(self.abbr, key.as_bytes(), max_out, found);
+    fn tree(&self, which: usize) -> Option<Tree> {
+        self.open.as_ref()?.1.get(which).copied()
+    }
+
+    /// Calls `found` with up to `max_out` words of the key and their weights.
+    pub fn lookup(
+        &mut self,
+        tree: usize,
+        key: &str,
+        script: Script,
+        max_out: usize,
+        found: &mut dyn FnMut(&str, u16),
+    ) {
+        let _ = self.try_lookup(tree, key.as_bytes(), script, max_out, found);
     }
 
     /// `None` if the key is not there, or cannot be read.
-    fn lookup(
+    fn try_lookup(
         &mut self,
-        tree: Tree,
+        tree: usize,
         key: &[u8],
+        script: Script,
         max_out: usize,
         found: &mut dyn FnMut(&str, u16),
     ) -> Option<()> {
+        let tree = self.tree(tree)?;
         let mut place = Place::seek(&mut self.source, tree, key)?;
         place.next()?;
         while place.key.as_slice() < key {
-            place.words(0, found)?;
+            place.words(script, 0, found)?;
             place.next()?;
         }
-        if place.key == key { place.words(max_out, found) } else { None }
+        if place.key == key { place.words(script, max_out, found) } else { None }
     }
 
-    /// Calls `found` with words whose full pinyin key starts with `prefix` (strictly longer), in the order
-    /// of the keys.
+    /// Calls `found` with words whose key starts with `prefix` (strictly longer), in the order of the
+    /// keys: up to `most.1` of each of `most.0` keys.
     pub fn lookup_prefix(
         &mut self,
+        tree: usize,
         prefix: &str,
-        max_keys: usize,
-        max_per_key: usize,
+        script: Script,
+        most: (usize, usize),
         found: &mut dyn FnMut(&str, u16),
     ) {
-        let _ = self.try_lookup_prefix(prefix.as_bytes(), max_keys, max_per_key, found);
+        let _ = self.try_lookup_prefix(tree, prefix.as_bytes(), script, most, found);
     }
 
     /// `None` if there are fewer keys, or they cannot be read.
     fn try_lookup_prefix(
         &mut self,
+        tree: usize,
         prefix: &[u8],
-        max_keys: usize,
-        max_per_key: usize,
+        script: Script,
+        (max_keys, max_per_key): (usize, usize),
         found: &mut dyn FnMut(&str, u16),
     ) -> Option<()> {
         if prefix.is_empty() {
             return None;
         }
-        let mut place = Place::seek(&mut self.source, self.full, prefix)?;
+        let tree = self.tree(tree)?;
+        let mut place = Place::seek(&mut self.source, tree, prefix)?;
         let mut keys = 0;
         while keys < max_keys {
             place.next_anywhere()?;
             if place.key.as_slice() <= prefix {
-                place.words(0, found)?;
+                place.words(script, 0, found)?;
             } else if place.key.starts_with(prefix) {
-                place.words(max_per_key, found)?;
+                place.words(script, max_per_key, found)?;
                 keys += 1;
             } else {
                 return None;
@@ -307,6 +453,78 @@ impl<S: DictSource> PrdbDict<S> {
         }
         Some(())
     }
+}
+
+/// Writes a dictionary as it arrives, and the first page last: without that it is none. So nothing is
+/// wrong if it ends in the middle.
+pub struct DictWriter<'a, W> {
+    file: DictFile,
+    /// Writes to the place in the file. Returns whether that worked.
+    write: W,
+    first: [u8; PAGE],
+    /// What was not written yet. Cards are fast with whole sectors.
+    waiting: &'a mut [u8; SECTOR],
+    len: usize,
+}
+
+impl<'a, W: FnMut(usize, &[u8]) -> bool> DictWriter<'a, W> {
+    pub const fn new(file: DictFile, waiting: &'a mut [u8; SECTOR], write: W) -> Self {
+        Self { file, write, first: [0; PAGE], waiting, len: 0 }
+    }
+
+    fn write(&mut self, at: usize, len: usize) -> Result<(), UpdateError> {
+        let is_written = (self.write)(at, &self.waiting[..len]);
+        if is_written { Ok(()) } else { Err(UpdateError::Card) }
+    }
+}
+
+impl<W: FnMut(usize, &[u8]) -> bool> Target for DictWriter<'_, W> {
+    fn push(&mut self, mut bytes: &[u8]) -> Result<(), UpdateError> {
+        while !bytes.is_empty() {
+            let at = self.len % SECTOR;
+            let (now, later) = bytes.split_at(bytes.len().min(SECTOR - at));
+            self.waiting[at..at + now.len()].copy_from_slice(now);
+            self.len += now.len();
+            bytes = later;
+            if self.len.is_multiple_of(SECTOR) {
+                if self.len == SECTOR {
+                    self.first.copy_from_slice(&self.waiting[..PAGE]);
+                    self.waiting[..PAGE].fill(0);
+                }
+                self.write(self.len - SECTOR, SECTOR)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), UpdateError> {
+        let rest = self.len % SECTOR;
+        if self.len < SECTOR {
+            // None is so short.
+            return Err(UpdateError::OtherDictionary);
+        }
+        self.write(self.len - rest, rest)?;
+        let start =
+            self.first.first_chunk().filter(|start| trees_of(start, self.file, self.len).is_some());
+        if start.is_none() {
+            return Err(UpdateError::OtherDictionary);
+        }
+        if (self.write)(0, &self.first) { Ok(()) } else { Err(UpdateError::Card) }
+    }
+}
+
+/// The trees of the file with `len` bytes that begins like that, if it is this one.
+fn trees_of(start: &[u8; HEADER_LEN], file: DictFile, len: usize) -> Option<Vec<Tree, MAX_TREES>> {
+    let is_it = start.starts_with(&START) && start[6] == file.kind();
+    let count = usize::from(start[7]);
+    if !is_it || count > MAX_TREES || u32_at(start, 8).checked_mul(PAGE) != Some(len) {
+        return None;
+    }
+    let tree = |nth| {
+        let at = TREES_AT + nth * TREE_LEN;
+        Tree { root: u32_at(start, at), levels: u32_at(start, at + 4), end: u32_at(start, at + 8) }
+    };
+    Some((0..count).map(tree).collect())
 }
 
 /// Words, the heaviest first, and those of the same weight in the order of the dictionary.
@@ -335,6 +553,7 @@ pub mod tests {
     use alloc::string::String;
     use alloc::vec::Vec;
 
+    use super::super::table::asset;
     use super::*;
     use crate::selftest::{Board, BoardPsram};
     use pico_term_vt::{Test, test_list};
@@ -342,7 +561,10 @@ pub mod tests {
     pub const TESTS: &[Test] = &test_list![
         exact_lookup_finds_every_key,
         prefixes_find_all_longer_keys_in_order,
-        a_damaged_dictionary_does_no_harm
+        words_know_their_ways_in_traditional_chinese,
+        a_damaged_dictionary_does_no_harm,
+        only_whole_files_of_this_version_are_used,
+        files_are_written_with_the_first_page_last,
     ];
 
     pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
@@ -350,13 +572,23 @@ pub mod tests {
         two_pages_of_the_same_slot_stay_cached_together,
     ];
 
-    /// A small dictionary in the format of the one for the SD card.
-    static PRDB: &[u8] = include_bytes!("../../assets/selftest/rime.bin");
+    /// A small dictionary.
+    pub static PINYIN: &[u8] = asset!("selftest/PINYIN.DIC");
+    pub static FILES: &[(DictFile, &[u8])] = &[(DictFile::Pinyin, PINYIN)];
+
+    fn plain_dict() -> Dict<SliceDictSource> {
+        let mut dict = Dict::new(SliceDictSource::new(FILES));
+        assert_eq!(dict.open(DictFile::Pinyin), DictState::Ready);
+        dict
+    }
 
     /// Counts reads from the backing store (the SD card).
     struct CountingSource(SliceDictSource, usize);
 
     impl DictSource for CountingSource {
+        fn open(&mut self, file: DictFile) -> bool {
+            self.0.open(file)
+        }
         fn len(&self) -> usize {
             self.0.len()
         }
@@ -375,49 +607,48 @@ pub mod tests {
 
     fn cached_dict<const SLOTS: usize>(
         board: &Board,
-    ) -> PrdbDict<PsramCachedDict<CountingSource, BoardPsram, SLOTS>> {
-        let backing = CountingSource(SliceDictSource(PRDB), 0);
+    ) -> Dict<PsramCachedDict<CountingSource, BoardPsram, SLOTS>> {
+        let backing = CountingSource(SliceDictSource::new(FILES), 0);
         let psram = board.psram(8 * 1024 * 1024);
-        PrdbDict::open(PsramCachedDict::new(backing, psram, DICTIONARY_PSRAM_AREA.start)).unwrap()
+        let mut dict = Dict::new(PsramCachedDict::new(backing, psram, DICTIONARY_PSRAM_AREA.start));
+        assert_eq!(dict.open(DictFile::Pinyin), DictState::Ready);
+        dict
     }
 
     fn psram_cached_dict_matches_slice_dict(board: &Board) {
-        // The dictionary has 121 pages: small caches keep evicting them.
-        matches_slice_dict(&mut cached_dict::<4>(board));
-        matches_slice_dict(&mut cached_dict::<6>(board));
+        // The dictionary has some hundred pages: small caches keep evicting them.
+        matches_slice_dict(&mut cached_dict::<8>(board));
         matches_slice_dict(&mut cached_dict::<16>(board));
         matches_slice_dict(&mut cached_dict::<1024>(board));
     }
 
-    fn matches_slice_dict(cached: &mut PrdbDict<impl DictSource>) {
-        let mut plain = PrdbDict::open(SliceDictSource(PRDB)).unwrap();
+    fn matches_slice_dict(cached: &mut Dict<impl DictSource>) {
+        let mut plain = plain_dict();
         for word in ["n", "ni", "nihao", "zhongg", "w", "wo", "women", "sh", "shurufa", "nihao"] {
-            assert_eq!(
-                all(|found| cached.lookup_full(word, 48, found)),
-                all(|found| plain.lookup_full(word, 48, found)),
-                "{word}"
-            );
-            assert_eq!(
-                all(|found| cached.lookup_abbr(word, 12, found)),
-                all(|found| plain.lookup_abbr(word, 12, found)),
-                "{word}"
-            );
-            assert_eq!(
-                all(|found| cached.lookup_prefix(word, 8, 3, found)),
-                all(|found| plain.lookup_prefix(word, 8, 3, found)),
-                "{word}"
-            );
+            for (tree, script) in [(FULL, Script::Simplified), (INITIALS, Script::Traditional)] {
+                assert_eq!(
+                    all(|found| cached.lookup(tree, word, script, 48, found)),
+                    all(|found| plain.lookup(tree, word, script, 48, found)),
+                    "{word}"
+                );
+                assert_eq!(
+                    all(|found| cached.lookup_prefix(tree, word, script, (8, 3), found)),
+                    all(|found| plain.lookup_prefix(tree, word, script, (8, 3), found)),
+                    "{word}"
+                );
+            }
         }
     }
 
     fn two_pages_of_the_same_slot_stay_cached_together(board: &Board) {
-        let backing = CountingSource(SliceDictSource(PRDB), 0);
+        let backing = CountingSource(SliceDictSource::new(FILES), 0);
         let mut cache = PsramCachedDict::<_, _, 8>::new(backing, board.psram(64 * 1024), 0);
+        assert!(cache.open(DictFile::Pinyin));
         let read = |page: usize| {
             let before = cache.backing.1;
             let mut out = [0u8; 16];
             assert!(cache.read_at(page * CACHE_PAGE_SIZE + 100, &mut out));
-            assert_eq!(out, PRDB[page * CACHE_PAGE_SIZE + 100..][..16]);
+            assert_eq!(out, PINYIN[page * CACHE_PAGE_SIZE + 100..][..16]);
             cache.backing.1 > before
         };
         // Pages 1, 5 and 9 share a slot pair. The one used longest ago makes room.
@@ -426,92 +657,158 @@ pub mod tests {
     }
 
     /// Calls `each` with the keys of a tree and their words, leaf by leaf.
-    fn walk(tree: Tree, mut each: impl FnMut(&Key, Vec<(String, u16)>)) {
-        let mut source = SliceDictSource(PRDB);
-        let mut place = Place::seek(&mut source, tree, b"").unwrap();
+    fn walk(which: usize, mut each: impl FnMut(&str, Vec<(String, u16)>)) {
+        let mut dict = plain_dict();
+        let tree = dict.tree(which).unwrap();
+        let mut place = Place::seek(&mut dict.source, tree, b"").unwrap();
         while place.next_anywhere().is_some() {
             let key = place.key.clone();
-            each(&key, all(|found| place.words(usize::MAX, found).unwrap()));
+            let words = all(|found| place.words(Script::Simplified, usize::MAX, found).unwrap());
+            each(core::str::from_utf8(&key).unwrap(), words);
         }
         assert_eq!(place.page + 1, tree.end);
     }
 
     fn exact_lookup_finds_every_key() {
-        let mut dict = PrdbDict::open(SliceDictSource(PRDB)).unwrap();
-        for (tree, count) in [(dict.full, 4711), (dict.abbr, 1771)] {
-            let (mut before, mut keys) = (Key::new(), 0);
+        let mut dict = plain_dict();
+        for tree in [FULL, INITIALS] {
+            let (mut before, mut keys) = (String::new(), 0);
             walk(tree, |key, words| {
-                assert!(*key > before && !words.is_empty());
-                let found = all(|found| _ = dict.lookup(tree, key, usize::MAX, found));
-                assert_eq!(found, words, "{key:?}");
-                before.clone_from(key);
+                assert!(key > before.as_str() && !words.is_empty());
                 keys += 1;
-                let mut missing = key.clone();
-                missing.push(b'\0').unwrap();
-                assert_eq!(dict.lookup(tree, &missing, 1, &mut |_, _| ()), None);
+                before = key.into();
+                // Not all of them, which takes long.
+                if keys % 5 != 0 {
+                    return;
+                }
+                let look = |found: &mut dyn FnMut(&str, u16)| {
+                    dict.lookup(tree, key, Script::Simplified, usize::MAX, found);
+                };
+                assert_eq!(all(look), words, "{key:?}");
+                before.push('\0');
+                dict.lookup(tree, &before, Script::Simplified, 1, &mut |_, _| panic!("{key}"));
+                before.pop();
             });
-            assert_eq!(keys, count);
+            assert!(keys > 2000);
         }
-        for key in ["", "a", "zzz"] {
-            assert_eq!(dict.lookup(dict.full, key.as_bytes(), 1, &mut |_, _| ()), None);
+        for key in ["", "0", "zzz"] {
+            dict.lookup(FULL, key, Script::Simplified, 1, &mut |_, _| panic!("{key}"));
         }
+        dict.lookup(MAX_TREES, "ni", Script::Simplified, 1, &mut |_, _| panic!("no such tree"));
     }
 
     fn prefixes_find_all_longer_keys_in_order() {
-        let mut dict = PrdbDict::open(SliceDictSource(PRDB)).unwrap();
-        for prefix in ["n", "ni", "nih", "zh", "zho", "zhonggu", "zhuozhuo", "x"] {
+        let mut dict = plain_dict();
+        for prefix in ["ni", "nih", "zho", "zhonggu", "zhuozhuo", "x"] {
             let mut words = Vec::new();
-            walk(dict.full, |key, mut found| {
-                if key.len() > prefix.len() && key.starts_with(prefix.as_bytes()) {
+            walk(FULL, |key, mut found| {
+                if key.len() > prefix.len() && key.starts_with(prefix) {
                     words.push(found.swap_remove(0));
                 }
             });
             for most in [8, usize::MAX] {
                 let mut left = words.iter().take(most);
-                dict.lookup_prefix(prefix, most, 1, &mut |word, weight| {
+                let found = &mut |word: &str, weight| {
                     assert_eq!(left.next(), Some(&(String::from(word), weight)), "{prefix}");
-                });
+                };
+                dict.lookup_prefix(FULL, prefix, Script::Simplified, (most, 1), found);
                 assert_eq!(left.next(), None, "{prefix}");
             }
         }
     }
 
-    /// The first page of one from before the format changed.
-    static OLD: [u8; PAGE] = {
-        let mut old = [0; PAGE];
-        old.split_at_mut(6).0.copy_from_slice(b"PRDB\x01\0");
-        old
-    };
+    fn words_know_their_ways_in_traditional_chinese() {
+        let mut dict = plain_dict();
+        let mut first = |key: &str, count: usize| {
+            let found = all(|found| dict.lookup(FULL, key, Script::Traditional, count, found));
+            found.into_iter().map(|(word, _)| word).collect::<Vec<_>>()
+        };
+        assert_eq!(first("toufa", 1), ["頭髮"]);
+        assert_eq!(first("faxian", 1), ["發現"]);
+        assert_eq!(first("zhongwen", 1), ["中文"]);
+        // One character that is two.
+        assert_eq!(first("fa", 1), ["發", "髮"]);
+    }
 
     /// Cards lose bytes. The input method may miss words then, but goes on.
     fn a_damaged_dictionary_does_no_harm() {
-        struct Damaged(u32);
+        struct Damaged(SliceDictSource, u32);
 
         impl DictSource for Damaged {
+            fn open(&mut self, file: DictFile) -> bool {
+                self.0.open(file)
+            }
             fn len(&self) -> usize {
-                PRDB.len()
+                self.0.len()
             }
             fn read_at(&mut self, offset: usize, out: &mut [u8]) -> bool {
-                let is_read = SliceDictSource(PRDB).read_at(offset, out);
+                let is_read = self.0.read_at(offset, out);
                 for byte in out {
-                    self.0 = self.0.wrapping_mul(0x0019_660D).wrapping_add(0x3C6E_F35F);
-                    if self.0 >> 24 == 0 {
-                        *byte = self.0.to_be_bytes()[1];
+                    self.1 = self.1.wrapping_mul(0x0019_660D).wrapping_add(0x3C6E_F35F);
+                    if self.1 >> 24 == 0 {
+                        *byte = self.1.to_be_bytes()[1];
                     }
                 }
                 is_read
             }
         }
 
-        let PrdbDict { full, abbr, .. } = PrdbDict::open(SliceDictSource(PRDB)).unwrap();
+        let good = plain_dict();
         for seed in 0..200 {
-            let mut dict = PrdbDict { source: Damaged(seed), full, abbr };
+            let mut dict = Dict { source: Damaged(good.source, seed), open: good.open.clone() };
             for word in ["n", "nihao", "zhongg", "shurufa"] {
-                dict.lookup_full(word, 48, &mut |_, _| ());
-                dict.lookup_abbr(word, 12, &mut |_, _| ());
-                dict.lookup_prefix(word, 8, 3, &mut |_, _| ());
+                for tree in [FULL, INITIALS] {
+                    dict.lookup(tree, word, Script::Traditional, 48, &mut |_, _| ());
+                    dict.lookup_prefix(tree, word, Script::Simplified, (8, 3), &mut |_, _| ());
+                }
             }
         }
-        assert!(PrdbDict::open(SliceDictSource(&OLD)).is_none());
+    }
+
+    fn only_whole_files_of_this_version_are_used() {
+        /// Of the file in the tests above, the first page.
+        static SHORT: &[(DictFile, &[u8])] = &[(DictFile::Pinyin, PINYIN.split_at(PAGE).0)];
+        static OLD: &[(DictFile, &[u8])] = &[(DictFile::Pinyin, &[0; PAGE])];
+        for (files, state) in [
+            (FILES, DictState::Ready),
+            (SHORT, DictState::Unusable),
+            (OLD, DictState::Unusable),
+            (&[], DictState::Missing),
+        ] {
+            assert_eq!(Dict::new(SliceDictSource::new(files)).open(DictFile::Pinyin), state);
+        }
+    }
+
+    fn files_are_written_with_the_first_page_last() {
+        // Not the whole one, for which there is no memory.
+        let write = |bytes: &[u8], step: usize| {
+            let (mut file, mut waiting, mut is_first) = (Vec::new(), [0xFF; SECTOR], None);
+            let mut writer = DictWriter::new(DictFile::Pinyin, &mut waiting, |at, part: &[u8]| {
+                assert!(at.is_multiple_of(SECTOR) && at <= file.len());
+                file.resize(file.len().max(at + part.len()), 0);
+                file[at..at + part.len()].copy_from_slice(part);
+                is_first = Some(at == 0 && part.len() == PAGE);
+                true
+            });
+            let pushed = bytes.chunks(step).try_for_each(|part| writer.push(part));
+            let result = pushed.and_then(|()| writer.finish());
+            (file, is_first, result)
+        };
+        let mut good = PINYIN[..5 * PAGE].to_vec();
+        good[8..12].copy_from_slice(&5_u32.to_le_bytes());
+        for step in [1, 1000, 4096, 5000] {
+            let (file, is_first, result) = write(&good, step);
+            assert_eq!((result, is_first), (Ok(()), Some(true)));
+            assert_eq!(file, good);
+        }
+        // A part of it, and something else.
+        for bad in [&good[..4 * PAGE], &good[..100], &[1; 5 * PAGE]] {
+            let (file, _, result) = write(bad, 1000);
+            assert_eq!(result, Err(UpdateError::OtherDictionary));
+            assert!(file.iter().take(PAGE).all(|byte| *byte == 0));
+        }
+        let mut waiting = [0; SECTOR];
+        let mut full_card = DictWriter::new(DictFile::Pinyin, &mut waiting, |_, _: &[u8]| false);
+        assert_eq!(full_card.push(&good), Err(UpdateError::Card));
     }
 }

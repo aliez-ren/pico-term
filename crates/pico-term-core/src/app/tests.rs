@@ -15,7 +15,7 @@ use crate::app::{AppMode, PicoTermApp};
 use crate::config::{InputMethods, ServerId};
 use crate::fixed::cut;
 use crate::font::FontSize;
-use crate::ime::{Ime, InputMethod};
+use crate::ime::{DictFile, Ime, InputMethod, SliceDictSource};
 use crate::key::Key;
 use crate::open_pane::OpenPane;
 use crate::panes::{Id, Title};
@@ -36,7 +36,7 @@ fn block_on<F: Future>(fut: F) -> F::Output {
     }
 }
 
-type TestApp = PicoTermApp<crate::ime::SliceDictSource>;
+type TestApp = PicoTermApp<SliceDictSource>;
 
 fn test_pane() -> PaneEntry {
     PaneEntry {
@@ -74,7 +74,12 @@ fn row_text(app: &TestApp, y: u16) -> String {
 
 /// Not on the stack, as it is not there on the board.
 fn test_app() -> Box<TestApp> {
-    let ime = Ime::new(None, crate::ime::UserDb::new(16));
+    test_app_with(crate::ime::dict::tests::FILES)
+}
+
+fn test_app_with(files: &'static [(DictFile, &'static [u8])]) -> Box<TestApp> {
+    let dictionaries = SliceDictSource::new(files);
+    let ime = Ime::new(dictionaries, crate::ime::UserDb::new(16));
     Box::new(PicoTermApp::new(ime))
 }
 

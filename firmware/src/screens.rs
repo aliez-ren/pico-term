@@ -8,6 +8,8 @@ use embassy_net::Stack;
 use embassy_time::{Duration, Instant, Ticker, Timer, with_timeout};
 use pico_term_core::app::PicoTermApp;
 use pico_term_core::fixed::Line;
+use pico_term_core::i18n::Text;
+use pico_term_core::ime::DictFile;
 use pico_term_core::key::Key;
 use pico_term_core::renderer::StripRenderer;
 use pico_term_core::update::SECTOR;
@@ -15,7 +17,7 @@ use pico_term_core::{splash, text};
 
 use crate::display::PicoCalcDisplay;
 use crate::hal::{MultiServerHal, ToConnect};
-use crate::hw::{FirmwareDictSource, HwCtx};
+use crate::hw::{Download, FirmwareDictSource, HwCtx};
 use crate::keyboard::PicoCalcKeyboard;
 use crate::net::Dialer;
 use crate::server_pool::ServerPool;
@@ -46,15 +48,20 @@ pub(crate) async fn run_wifi_page(
 /// Less may not last until the end of an update.
 const UPDATE_MIN_BATTERY: u8 = 20;
 
-/// Gets a new firmware and installs it, which does not return, or says why not.
-pub(crate) async fn run_update(
+/// Gets it, or says why not. Does not return with a new firmware.
+pub(crate) async fn run_download(
+    what: Download,
     app: &mut PicoTermApp<FirmwareDictSource>,
     hw: &mut HwCtx,
     dialer: Dialer,
     buffers: &mut update::Buffers,
 ) {
     hw.mark_active().await;
-    let message = match get_update(app, hw, dialer, buffers).await {
+    let result = match what {
+        Download::Firmware => get_update(app, hw, dialer, buffers).await,
+        Download::Dictionary(file) => get_dictionary(file, app, hw, dialer, buffers).await,
+    };
+    let message = match result {
         Ok(true) => {
             let version = &buffers.firmware.version;
             app.draw_splash(&mut hw.display, &text::installing(version), splash::STILL);
@@ -81,6 +88,71 @@ async fn next_key() -> Key {
     }
 }
 
+/// Draws how far a download is, below the name on the start screen with its wave.
+struct Progress<'a> {
+    app: &'a mut PicoTermApp<FirmwareDictSource>,
+    display: &'a mut PicoCalcDisplay,
+    /// So many bytes were there when it was drawn last.
+    shown: usize,
+    /// When the name was drawn last.
+    waved: u64,
+}
+
+impl<'a> Progress<'a> {
+    fn start(
+        app: &'a mut PicoTermApp<FirmwareDictSource>,
+        display: &'a mut PicoCalcDisplay,
+        what: Text,
+    ) -> RefCell<Self> {
+        app.draw_splash(display, what.get(), now_ms());
+        app.draw_status_bar(display, text::CONNECTING.get(), text::ESC_STOP.get());
+        RefCell::new(Self { app, display, shown: 0, waved: 0 })
+    }
+
+    fn step(&mut self, step: &update::Step<'_>) {
+        match *step {
+            update::Step::Found(version) => {
+                self.app.draw_splash(self.display, &text::getting(version), now_ms());
+                self.say(text::CONNECTING.get());
+            }
+            // Not for each packet.
+            update::Step::Got(done, total) if done >= self.shown + 64 * 1024 || done == total => {
+                self.shown = done;
+                self.say(&text::progress(done / 1024, total / 1024));
+            }
+            update::Step::Got(..) => {}
+        }
+    }
+
+    fn say(&mut self, what: &str) {
+        self.app.draw_status_bar(self.display, what, text::ESC_STOP.get());
+    }
+
+    /// Not each frame, as drawing takes a quarter of the time then.
+    fn wave(&mut self, ms: u64) {
+        if ms >= self.waved + 4 * splash::FRAME_MS {
+            self.waved = ms;
+            self.app.draw_splash_name(self.display, ms);
+        }
+    }
+}
+
+/// Puts the dictionary on the SD card. Returns `false`, as there is nothing to install.
+async fn get_dictionary(
+    file: DictFile,
+    app: &mut PicoTermApp<FirmwareDictSource>,
+    hw: &mut HwCtx,
+    dialer: Dialer,
+    buffers: &mut update::Buffers,
+) -> Result<bool, Line> {
+    let sd = hw.sd.ok_or(text::DICTIONARY_NEEDS_CARD)?;
+    let screen = Progress::start(app, &mut hw.display, text::GETTING_DICTIONARY);
+    let progress = &mut |step: &update::Step<'_>| screen.borrow_mut().step(step);
+    let work = update::download_dictionary(dialer, sd, file, hw.cfg.web, buffers, progress);
+    while_waving(pin!(work), |ms| screen.borrow_mut().wave(ms)).await?;
+    Ok(false)
+}
+
 /// Puts the firmware into the PSRAM. The `buffers` say what of it is new. Returns whether the user wants it.
 async fn get_update(
     app: &mut PicoTermApp<FirmwareDictSource>,
@@ -88,38 +160,12 @@ async fn get_update(
     dialer: Dialer,
     buffers: &mut update::Buffers,
 ) -> Result<bool, Line> {
-    app.draw_splash(&mut hw.display, text::LOOKING_FOR_UPDATE.get(), now_ms());
-    app.draw_status_bar(&mut hw.display, text::CONNECTING.get(), text::ESC_STOP.get());
-    let mut shown = 0;
-    // For the progress and the name, which take turns.
-    let screen = RefCell::new((&mut *app, &mut hw.display));
-    let psram = &mut hw.psram;
-    let progress = |step: update::Step<'_>| {
-        let (app, display) = &mut *screen.borrow_mut();
-        match step {
-            update::Step::Found(version) => {
-                app.draw_splash(*display, &text::getting(version), now_ms());
-                app.draw_status_bar(*display, text::CONNECTING.get(), text::ESC_STOP.get());
-            }
-            // Not for each packet.
-            update::Step::Got(done, total) if done >= shown + 64 * 1024 || done == total => {
-                shown = done;
-                let text = text::progress(done / 1024, total / 1024);
-                app.draw_status_bar(*display, &text, text::ESC_STOP.get());
-            }
-            update::Step::Got(..) => {}
-        }
-    };
-    // Not each frame, as drawing takes a quarter of the time then.
-    let mut drawn = 0;
-    let wave = |ms| {
-        if ms >= drawn + 4 * splash::FRAME_MS {
-            drawn = ms;
-            let (app, display) = &mut *screen.borrow_mut();
-            app.draw_splash_name(*display, ms);
-        }
-    };
-    while_waving(pin!(update::download(dialer, psram, buffers, progress)), wave).await?;
+    {
+        let screen = Progress::start(app, &mut hw.display, text::LOOKING_FOR_UPDATE);
+        let progress = &mut |step: &update::Step<'_>| screen.borrow_mut().step(step);
+        let work = update::download(dialer, &mut hw.psram, buffers, progress);
+        while_waving(pin!(work), |ms| screen.borrow_mut().wave(ms)).await?;
+    }
     let sectors = buffers.leave_out(&mut hw.flash);
     let version = &buffers.firmware.version;
     if sectors == 0 {

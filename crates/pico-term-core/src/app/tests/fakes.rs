@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::app::{DataPoll, HalServerInfo, PlatformHal};
 use crate::config::{MAX_SERVERS, PicoConfig, ServerId, ServerKind};
 use crate::events::{RexNotification, SizeChange, StatusChange};
-use crate::ime::UserDb;
+use crate::ime::{DictFile, UserDb};
 use crate::inbox::MAX_MESSAGE;
 use crate::key::Key;
 use crate::psram::{MESSAGES_PSRAM_AREA, PICOCALC_PSRAM_BYTES, PsramStore};
@@ -164,6 +164,8 @@ pub(super) struct BlobHal {
     pub(super) ended: bool,
     /// No request is answered.
     pub(super) unreachable: bool,
+    /// What the app stopped for.
+    pub(super) wanted: Option<DictFile>,
 }
 
 /// Id of a Rex server.
@@ -415,6 +417,14 @@ impl BlobHal {
 
 #[expect(clippy::unused_async_trait_impl, reason = "the trait is async for those that do wait")]
 impl PlatformHal for BlobHal {
+    fn has_card(&self) -> bool {
+        true
+    }
+
+    fn download_dictionary(&mut self, file: DictFile) {
+        self.wanted = Some(file);
+    }
+
     type Display = TestDisplay;
     type Psram = BoardPsram;
 
@@ -590,5 +600,6 @@ pub(super) fn test_hal(blob: Blob) -> BlobHal {
         loses_output: false,
         ended: false,
         unreachable: false,
+        wanted: None,
     }
 }

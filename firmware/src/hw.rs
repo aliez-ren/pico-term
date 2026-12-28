@@ -11,7 +11,7 @@ use heapless::Vec;
 use pico_term_core::app::{MAX_SCANNED, PicoTermApp};
 use pico_term_core::config::{PicoConfig, Typed, WifiAp};
 use pico_term_core::fixed::{Line, cut, whole};
-use pico_term_core::ime::{PsramCachedDict, UserDb};
+use pico_term_core::ime::{DictFile, PsramCachedDict, UserDb};
 use pico_term_core::key::Key;
 use pico_term_core::pages::About;
 use pico_term_core::psram::PsramStore;
@@ -20,7 +20,7 @@ use pico_term_core::text;
 use crate::display::PicoCalcDisplay;
 use crate::psram::PioPsram;
 use crate::screens::{now_ms, while_waving};
-use crate::sdcard::{SdCardStorage, SdRimeSource};
+use crate::sdcard::{SdCardStorage, SdDictSource};
 use crate::tailscale::Tailscale;
 use crate::update::InstalledFlash;
 use crate::{keyboard, update};
@@ -54,8 +54,8 @@ impl FarMemory for SharedPsram {
     }
 }
 
-/// `RIME.BIN` on the SD card, with a cache in the PSRAM.
-pub(crate) type FirmwareDictSource = PsramCachedDict<SdRimeSource, SharedPsram>;
+/// Dictionaries on the SD card, with a cache in the PSRAM.
+pub(crate) type FirmwareDictSource = PsramCachedDict<SdDictSource, SharedPsram>;
 
 async fn scan_cyw43_aps(control: &mut cyw43::Control<'_>) -> Vec<WifiAp, MAX_SCANNED> {
     let mut aps = Vec::new();
@@ -106,8 +106,15 @@ pub(crate) struct HwCtx {
     pub(crate) wifi_power_save: bool,
     /// What [`keyboard::is_standby`] was when the app asked for a key last.
     pub(crate) standby: bool,
-    /// Whether to look for a new firmware.
-    pub(crate) update: bool,
+    /// What to get once the app has stopped.
+    pub(crate) download: Option<Download>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Download {
+    /// A new firmware, if there is one.
+    Firmware,
+    Dictionary(DictFile),
 }
 
 impl HwCtx {
@@ -150,18 +157,11 @@ impl HwCtx {
                 }
             },
         );
-        let has_unknown_rime = self.sd.is_some_and(|sd| {
-            let sd = sd.borrow();
-            sd.has_rime_dict() && !sd.is_rime_known
-        });
         let mut about = About::new();
         // There is room for one more.
         let _ = about.push((text::VERSION, cut(update::VERSION)));
         let _ = about.push((text::SD_CARD, sd_card));
         let _ = about.push((text::PSRAM, cut(format_args!("{psram_mib} MiB {psram_bus}"))));
-        if has_unknown_rime {
-            let _ = about.push((text::RIME_BIN, text::RIME_BIN_UNKNOWN.into()));
-        }
         about
     }
 

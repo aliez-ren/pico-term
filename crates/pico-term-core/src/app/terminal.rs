@@ -164,6 +164,10 @@ impl<D: DictSource> PicoTermApp<D> {
                 self.ime_bar_dirty = true;
                 None
             }
+            ImeAction::NoDictionary => {
+                self.say(hal, text::NO_DICTIONARY, Tone::Warn);
+                None
+            }
             ImeAction::Commit(text) => {
                 self.ime_bar_dirty = true;
                 self.prediction.reset();

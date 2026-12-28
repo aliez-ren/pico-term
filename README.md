@@ -15,12 +15,12 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
     - **8 px**: 28,348 characters, `4×8` cells, `8×8` CJK, **`80×39`** terminal. 13 lines have room for about 500 combinations of colors and attributes. If a program shows more, those get the most similar ones
     - **10 px**, the default: 25,142 characters, `5×10` cells, `10×10` CJK, **`64×31`** terminal
     - Both are built into the firmware (576 KB, made by `scripts/build-fonts.py`). The font has box drawing, blocks, arrows and other symbols only two cells wide, but programs give them one in a terminal: there `font/drawn.rs` has its own for one cell. Box drawing is the middle of the font's glyph. Symbols that it does not have are drawn in full if a blank follows, and are a box otherwise. It also draws what the font lacks, such as Greek letters, Powerline and Nerd Font icons
-  - Input methods (`ime.rs`, with one module for each in `ime/`), which reuse the single bottom status bar and remember what was chosen (`userdb.bin`). Their dictionaries take 953 KiB of the flash, made by `scripts/build-ime-dicts.py`:
-    - Chinese by full Pinyin (全拼) with the words of Rime `rime-ice`, 24,000 of them built in, or 888,253 with the optional `rime.bin` on the SD card, cached in the PSRAM
-    - Traditional Chinese, as written in Taiwan, from the same dictionaries by Pinyin or Zhuyin (注音). [OpenCC](https://github.com/BYVoid/OpenCC)'s words tell which character it is: 头发 is 頭髮, and 发现 is 發現
+  - Input methods (`ime.rs`, with one module for each in `ime/`), which reuse the single bottom status bar and remember what was chosen (`userdb.bin`). Their [dictionaries](#2b-dictionaries) are on the SD card, B+ trees with pages of 1 KiB that are cached in the PSRAM (`ime/dict.rs`). That for Japanese is still in the flash:
+    - Chinese by full Pinyin (全拼) with the 888,253 words of Rime `rime-ice`
+    - Traditional Chinese, as written in Taiwan, from the same dictionary by Pinyin or Zhuyin (注音). [OpenCC](https://github.com/BYVoid/OpenCC)'s words tell which character it is: 头发 is 頭髮, and 发现 is 發現
     - Japanese by Latin letters (ローマ字), with 45,000 words of [Mozc](https://github.com/google/mozc). It converts whole sentences, by what its words and their sequence cost
   - English, Simplified Chinese, Traditional Chinese and Japanese (`i18n.rs`). All that the app says is in `text.rs`: a text without one of them does not compile, and a test checks that the fonts have its characters and that it fits on a line
-  - 8 MB PIO PSRAM block store abstraction (`psram.rs`: 0–0.5 MB live output held back during requests, 0.5–1.4 MB messages from the servers, which are read there (`inbox.rs`), 1.4–1.7 MB the terminal screen that is not visible, 1.7–3.4 MB the snapshot of a pane that opens, or the terminals that herdr-core lists while no pane is open, 3.4–4.4 MB scrollback history, 4.4–4.75 MB the tasks that are not in the SRAM while others run (`stage.rs`), 4.75–5.5 MB what arrived over TCP until it is read, 5.5–8 MB page cache of the Chinese dictionary)
+  - 8 MB PIO PSRAM block store abstraction (`psram.rs`: 0–0.5 MB live output held back during requests, 0.5–1.4 MB messages from the servers, which are read there (`inbox.rs`), 1.4–1.7 MB the terminal screen that is not visible, 1.7–3.4 MB the snapshot of a pane that opens, or the terminals that herdr-core lists while no pane is open, 3.4–4.4 MB scrollback history, 4.4–4.75 MB the tasks that are not in the SRAM while others run (`stage.rs`), 4.75–5.5 MB what arrived over TCP until it is read, 5.5–8 MB page cache of the dictionary)
 - **`crates/picocalc-chassis`**: The PicoCalc's case and clickable 67-key keyboard and on/off key (sticky modifiers, highlighting of keys that are down), traced from the official product render. A static library with a C API, drawn around the emulator's LCD.
 - **Emulator**: [picocalc-sim](https://github.com/sg/picocalc-sim) (MIT), pinned by `flake.nix` and patched with `patches/picocalc-sim/`. It runs the real `pico-term.uf2` instruction by instruction on an emulated RP2350: both cores, 520 KB SRAM, PIO, DMA, PSRAM, SD card, keyboard controller, LCD, and CYW43439.
 - **`firmware/`**: Standalone RP2350 Embassy firmware (`embassy-rp`, `cyw43`, `embassy-net`, `sunset`, `embedded-sdmmc`):
@@ -29,7 +29,7 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
   - SPI1 320×320 ILI9488/ST7365P LCD driver (`GP10–GP15`), sending by DMA
   - STM32F103 I2C1 keyboard & backlight driver (`GP6/GP7`, `0x1F`)
   - PIO1 8 MB APS6404L external PSRAM driver (`GP2-GP5/GP20/GP21`), with four bits per clock and DMA if a check at the start finds that this works, and one bit otherwise. The settings say which: `QSPI` or `SPI`
-  - SPI0 FAT32 SD-card driver (`GP16–GP19`, `GP22`) for `/PICOTERM/CONFIG.JSN`, optional `/PICOTERM/SSH.KEY`, `/PICOTERM/RIME.BIN`, and `/PICOTERM/USERDB.BIN`
+  - SPI0 FAT32 SD-card driver (`GP16–GP19`, `GP22`) for `/PICOTERM/CONFIG.JSN`, optional `/PICOTERM/SSH.KEY`, `/PICOTERM/*.DIC` for the input methods, and `/PICOTERM/USERDB.BIN`
   - CYW43439 Wi-Fi (`PIO0`, `GP23/GP24/GP25/GP29`) with live AP scanning + DHCPv4 + on-device runtime setup UI (no compile-time credentials)
   - Embedded `#![no_std]` SSH client (`sunset` 0.6.0, Curve25519 + Ed25519 / password) multiplexing `rex __internal dial-stdio` channels (no `--allow-anonymous` or plain HTTP port required), with plain TCP WebSocket fallback; for herdr-core, one `hc connect` channel
   - Tailscale ([tailfeather](https://github.com/no-std-rs/tailfeather), pinned by `flake.nix` and patched with `patches/tailfeather/`): WireGuard directly to a device or over a relay, with 55 KiB of memory of its own, which is for updates while it is off
@@ -59,7 +59,7 @@ nix develop   # the first time, this also builds libghostty-vt for the RP2350
 ./scripts/sim.sh --headless --script keys.txt   # scripted keys and screenshots, no window
 ```
 
-- **SD card**: `poc/sd.img`, created on the first run with Wi-Fi configured and, if you built it, the full Rime dictionary. It keeps your settings between runs; `--new-card` starts over.
+- **SD card**: `poc/sd.img`, created on the first run with Wi-Fi configured and the dictionaries that are in `poc/dicts/`, see [Dictionaries](#2b-dictionaries). It keeps your settings between runs; `--new-card` starts over.
 - **Network**: the emulated PicoCalc reaches this computer's `127.0.0.1` at **`10.0.2.2`**, and other machines at their usual addresses. To use Rex on this Mac, turn on *System Settings → General → Sharing → Remote Login*, then add a server (`N`) with the address `10.0.2.2`.
 - **Input methods on a Mac**: macOS takes `Ctrl+Space` for itself. Press ``Ctrl+` `` instead, which does the same, here and on the web page. Or click `Ctrl` on the case, and then press `Space`.
 - **`ON/OFF`**: a click on it on the case is a short press of that key, and holding it switches off, after which any key switches on again. In a script it is `key power`.
@@ -107,7 +107,7 @@ Controls (`?` in the list of panes shows most of them on the device; the first l
 
 - **All other pages**: `↑` `↓` move, `Enter` opens, goes to the next field or saves, `←` `→` change a value, `Ctrl+U` clears a field, `Esc` goes back
 - **Standby**: press the `ON/OFF` key briefly to turn the screen and the keys dark, and again to go on. The servers stay connected, and the sounds go on. Nothing is drawn meanwhile, the Wi-Fi saves power, which may delay the news a little, and the other keys do nothing. This needs BIOS 1.4 or later on the keyboard; from 1.6 on, that leaves the screen a faint light. A long press still switches off.
-- **Input methods**: the settings have which ones `Ctrl+Space` goes through. At first, it is that of the language of the app. If none is on, programs get the key. While something is typed, `←` `→` move to a candidate, `↑` `↓` flip pages, `1–5` choose one, and `Esc` cancels.
+- **Input methods**: *Input methods* in the settings has which ones `Ctrl+Space` goes through, and downloads their [dictionaries](#2b-dictionaries). At first, it is that of the language of the app. If none is on, programs get the key. While something is typed, `←` `→` move to a candidate, `↑` `↓` flip pages, `1–5` choose one, and `Esc` cancels.
   - **Pinyin**: `a–z` and `'` type, `Space` chooses, `-` `=` or `,` `.` flip pages too, and `Enter` takes the letters.
   - **Zhuyin**: on the usual keyboard (大千), where digits and marks are symbols, too. `Space` is the first tone, and after a whole syllable it chooses, as `Enter` does. `1–5` choose only after an arrow key. The tones may be left out, and do not narrow down the candidates, as the dictionary has none. `<` and `>` are `，` and `。`.
   - **Japanese**: `Space` goes to the candidates and on to the next one, and `Enter` takes the one that is selected, or the Hiragana before that. Typing on takes it, too. If a candidate is only the start of the sentence, the rest comes next.
@@ -129,19 +129,22 @@ python3 -m http.server -b 127.0.0.1 -d dist 8000
 
 `./scripts/test-web/run.sh` runs the page in Chromium against Headscale, with a Rex server and a herdr-core of its own, on this computer.
 
-### 2b. Full Rime `rime-ice` Dictionary on 32 GB SD Card (Optional)
+### 2b. Dictionaries
 
-The input methods work without an SD card, with ~32k characters and words for Chinese. To unlock the complete 888,253-word `rime-ice` dictionary + persistent user frequency learning on PicoCalc:
+An input method needs its dictionary on the SD card. Without one, `Enter` on it in *Input methods* in the settings downloads that, which takes about a minute, and turns it on. Several methods share one:
+
+| File | For | From |
+|---|---|---|
+| `PINYIN.DIC` (26 MB, 14 MB to download) | Pinyin, also for Traditional Chinese, and Zhuyin | [rime-ice](https://github.com/iDvel/rime-ice), [OpenCC](https://github.com/BYVoid/OpenCC) |
+
+They come from the release `dict-1` on GitHub, where the number is that of their format (`firmware/src/update.rs`). The first page of a file is written last, so one that is not complete is none, and it is removed. Without Wi-Fi, copy them to `/PICOTERM/` on a FAT32 card. To make them:
 
 ```sh
-python3 ./scripts/build-ime-dicts.py --only full
-# Copy poc/rime-ice/rime.bin to your FAT32 SD card at:
-#   /PICOTERM/RIME.BIN
+./scripts/build-ime-dicts.py                    # poc/dicts/*.DIC and *.DIC.gz
+gh release create dict-1 poc/dicts/*.DIC.gz     # with a new number if the format changes
 ```
 
-The format changed after 0.5.0. A file from before is not used, which the settings say below *About*: make it again.
-
-User phrase frequency is automatically saved to `/PICOTERM/USERDB.BIN` on the SD card.
+`RIME.BIN` of earlier versions is not used any more. What you chose is saved to `/PICOTERM/USERDB.BIN`.
 
 ### 3. Build RP2350 `.uf2` Firmware for PicoCalc (Pico 2 W)
 
@@ -166,7 +169,7 @@ Or take `pico-term.uf2` from the [releases](https://github.com/aliez-ren/pico-te
   - The first connection over SSH shows the fingerprint of the server's key and asks whether it is the right one: `Y` trusts it. On the server, `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` shows the same. Until then the server gets neither the user nor the password. Servers from versions that did not ask do so once
   - A server that shows another key later is refused. If you know why it has a new one, delete the server and add it again
   - `Runs`: `Rex` or `herdr-core`. The lists show the dinosaur of Rex or the ram of Herdr in front of the server: green while it is connected, blue while it connects, yellow after an error, and gray otherwise
-- **Settings (`S`)**: theme, text size, language, light of the screen and the keys, sound, input methods, and the way to all other pages.
+- **Settings (`S`)**: theme, text size, language, light of the screen and the keys, sound, and the way to all other pages.
 - **Update (`S`, then *Update*)**: gets the newest [release](https://github.com/aliez-ren/pico-term/releases) from GitHub over HTTPS, and installs it. It needs no server. It takes `pico-term.uf2.gz`, which is a third of the size of `pico-term.uf2`. If the newest release is what runs, nothing is downloaded.
   - The certificates have to lead to Let's Encrypt's roots, which are built in. Should GitHub change to others, that version has to be flashed over USB.
   - It is read completely into the PSRAM and checked first. Then the screen says which version it is and asks; until you press `Enter` nothing is changed.

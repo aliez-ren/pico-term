@@ -1,17 +1,16 @@
 //! The input methods: Chinese by Pinyin (Simplified or Traditional) or Zhuyin, and Japanese by Latin
 //! letters.
 //!
-//! - Dictionaries in the firmware ([`table`]) for all of them. The full Chinese one of Rime `rime-ice`,
-//!   a `PRDB` file of the SD card in a cache in the PSRAM, takes the place of the one for Chinese
+//! - Dictionaries on the SD card, see [`dict`]. Without its own, a method cannot be used. That for
+//!   Japanese is still in the firmware ([`table`])
 //! - Chinese by syllables, their beginning, or initials (简拼), and sentences of several words. All
-//!   methods for it share the Simplified dictionary, see [`hant`] and [`zhuyin`]
+//!   methods for it share one dictionary, see [`zhuyin`]
 //! - Japanese sentences ([`kana`])
 //! - Words that were chosen before come first (`PRUD` file)
 //! - Punctuation (`，。？！：；（）“”‘’《》、……——`)
 //! - Pages of candidates that fit into the status bar
 
-pub(crate) mod dict;
-pub mod hant;
+pub mod dict;
 pub mod kana;
 mod pinyin;
 pub mod table;
@@ -32,10 +31,10 @@ use crate::key::Key;
 use crate::room::{Held, Room};
 use crate::words;
 
-use dict::Heaviest;
+use dict::{Dict, FULL, Heaviest, INITIALS, Script};
 use pinyin::MAX_LETTERS;
 
-pub use dict::{DictSource, PrdbDict, PsramCachedDict, SliceDictSource};
+pub use dict::{DictFile, DictSource, DictState, DictWriter, PsramCachedDict, SliceDictSource};
 pub use pinyin::segment_pinyin;
 pub use userdb::{UserDb, UserDbEntry};
 
@@ -122,6 +121,8 @@ pub enum ImeAction {
     PassThrough,
     Consumed,
     Commit(Line),
+    /// None of the methods to turn on has its dictionary.
+    NoDictionary,
 }
 
 /// What the letters stand for.
@@ -183,6 +184,15 @@ impl InputMethod {
         }
     }
 
+    /// What it needs from the SD card.
+    #[must_use]
+    pub const fn dictionary(self) -> Option<DictFile> {
+        match self {
+            Self::Pinyin | Self::PinyinHant | Self::Zhuyin => Some(DictFile::Pinyin),
+            Self::Japanese => None,
+        }
+    }
+
     const fn is_traditional(self) -> bool {
         matches!(self, Self::PinyinHant | Self::Zhuyin)
     }
@@ -193,8 +203,8 @@ const MAX_PREEDIT: usize = 32;
 
 /// Stateful `#![no_std]` IME engine.
 pub struct Ime<S: DictSource> {
-    /// The full Chinese dictionary, if there is one on the SD card.
-    dict: Option<PrdbDict<S>>,
+    /// Of the method that is on.
+    dict: Dict<S>,
     userdb: UserDb,
     /// Those that `Ctrl+Space` goes through.
     methods: InputMethods,
@@ -241,43 +251,21 @@ impl Syllables {
     }
 }
 
-/// Words of the firmware with their weight, as `PrdbDict` has them.
-fn weighed(words: table::Words, max_out: usize, found: &mut dyn FnMut(&str, u16)) {
-    for word in words.take(max_out) {
-        found(&table::decoded(word.text), u16::from(u8::MAX - word.cost));
-    }
-}
-
 /// Where Chinese words come from.
 struct Chinese<'a, S: DictSource> {
-    dict: Option<&'a mut PrdbDict<S>>,
+    dict: &'a mut Dict<S>,
     userdb: &'a UserDb,
     is_traditional: bool,
 }
 
 impl<S: DictSource> Chinese<'_, S> {
-    /// Calls `found` with the word from the dictionary as the input method writes it, maybe in several
-    /// ways.
-    fn forms(is_traditional: bool, word: &str, found: &mut dyn FnMut(&str)) {
-        if is_traditional { hant::forms(word, found) } else { found(word) }
+    fn script(&self) -> Script {
+        if self.is_traditional { Script::Traditional } else { Script::Simplified }
     }
 
-    fn lookup_full(&mut self, key: &str, max_out: usize, found: &mut dyn FnMut(&str)) {
-        let is_traditional = self.is_traditional;
-        let mut found = |word: &str, _| Self::forms(is_traditional, word, found);
-        match &mut self.dict {
-            Some(dict) => dict.lookup_full(key, max_out, &mut found),
-            None => weighed(table::ZH.find(key.as_bytes()), max_out, &mut found),
-        }
-    }
-
-    fn lookup_abbr(&mut self, key: &str, max_out: usize, found: &mut dyn FnMut(&str)) {
-        let is_traditional = self.is_traditional;
-        let mut found = |word: &str, _| Self::forms(is_traditional, word, found);
-        match &mut self.dict {
-            Some(dict) => dict.lookup_abbr(key, max_out, &mut found),
-            None => weighed(table::ZH_ABBR.find(key.as_bytes()), max_out, &mut found),
-        }
+    fn lookup(&mut self, tree: usize, key: &str, max_out: usize, found: &mut dyn FnMut(&str)) {
+        let script = self.script();
+        self.dict.lookup(tree, key, script, max_out, &mut |word, _| found(word));
     }
 
     /// Up to three words for each of eight longer keys, the heaviest first.
@@ -285,16 +273,9 @@ impl<S: DictSource> Chinese<'_, S> {
         const KEYS: usize = 8;
         const PER_KEY: usize = 3;
         let mut heaviest = Heaviest::default();
+        let script = self.script();
         let mut add = |word: &str, weight| heaviest.add(word, weight);
-        if let Some(dict) = &mut self.dict {
-            dict.lookup_prefix(prefix, KEYS, PER_KEY, &mut add);
-        } else {
-            table::ZH
-                .starting_with(prefix.as_bytes())
-                .filter(|(key, _)| key.len() > prefix.len())
-                .take(KEYS)
-                .for_each(|(_, words)| weighed(words, PER_KEY, &mut add));
-        }
+        self.dict.lookup_prefix(FULL, prefix, script, (KEYS, PER_KEY), &mut add);
         heaviest
     }
 
@@ -310,7 +291,7 @@ impl<S: DictSource> Chinese<'_, S> {
         self.user_words(key, 1, &mut take);
         if best.is_none() {
             let mut take = |word: &str| best = best.take().or_else(|| whole(word));
-            self.lookup_full(key, 1, &mut take);
+            self.lookup(FULL, key, 1, &mut take);
         }
         best
     }
@@ -322,15 +303,13 @@ fn user_key(is_traditional: bool, key: &str) -> Line {
 }
 
 impl<S: DictSource> Ime<S> {
-    /// Without `dict`, Chinese words come from the firmware.
-    ///
     /// # Panics
     /// If there are more of them than apps.
     #[must_use]
-    pub fn new(dict: Option<PrdbDict<S>>, userdb: UserDb) -> Self {
+    pub fn new(dictionaries: S, userdb: UserDb) -> Self {
         let candidates = CANDIDATES.any().map(|space| space.hold(|| (), Candidates::new));
         Self {
-            dict,
+            dict: Dict::new(dictionaries),
             userdb,
             methods: [InputMethod::default()].into_iter().collect(),
             enabled: false,
@@ -369,15 +348,32 @@ impl<S: DictSource> Ime<S> {
         self.enabled.then_some(self.method)
     }
 
-    /// Turns on the first one, then each of the others, and then none.
+    /// Turns on the first one whose dictionary is there, then each of the others, and then none.
     fn next_method(&mut self) {
-        let next = if self.enabled {
-            self.methods.iter().skip_while(|&&method| method != self.method).nth(1)
+        let is_later = |&method: &InputMethod| method != self.method;
+        let skipped = if self.enabled {
+            self.methods.iter().copied().take_while(is_later).count() + 1
         } else {
-            self.methods.first()
+            0
         };
+        let methods = self.methods.clone();
+        let next = methods.into_iter().skip(skipped).find(|method| self.has_dictionary(*method));
         self.enabled = next.is_some();
-        self.method = next.copied().unwrap_or(self.method);
+        self.method = next.unwrap_or(self.method);
+    }
+
+    /// Goes on with the dictionary of the method, if that is there.
+    fn has_dictionary(&mut self, method: InputMethod) -> bool {
+        method.dictionary().is_none_or(|file| self.dict.open(file) == DictState::Ready)
+    }
+
+    /// Looks again which dictionaries are there, in the order of [`DictFile::ALL`]. Call this only between
+    /// words.
+    pub fn look_for_dictionaries(&mut self) -> [DictState; DictFile::ALL.len()] {
+        self.dict.close();
+        let states = DictFile::ALL.map(|file| self.dict.open(file));
+        self.enabled &= self.has_dictionary(self.method);
+        states
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -558,7 +554,7 @@ impl<S: DictSource> Ime<S> {
         }
         let total_len = self.preedit.len();
         let mut words = Chinese {
-            dict: self.dict.as_mut(),
+            dict: &mut self.dict,
             userdb: &self.userdb,
             is_traditional: self.method.is_traditional(),
         };
@@ -568,7 +564,7 @@ impl<S: DictSource> Ime<S> {
         words.user_words(&norm, usize::MAX, &mut |word| cands.push(word, total_len, kana::EDGE));
 
         // 2. Exact full-pinyin dictionary matches
-        words.lookup_full(&norm, 48, &mut |word| cands.push(word, total_len, kana::EDGE));
+        words.lookup(FULL, &norm, 48, &mut |word| cands.push(word, total_len, kana::EDGE));
 
         // 3. Greedy multi-syllable sentence composition (for multi-word input not in dict)
         if count >= 2 && cands.len() == 0 {
@@ -592,7 +588,9 @@ impl<S: DictSource> Ime<S> {
 
         // 4. Initial abbreviation (简拼) exact matches (e.g. "zw" -> "中文", "nh" -> "你好")
         if let Some(initials) = typed.initials.as_ref().filter(|initials| initials.len() <= 5) {
-            words.lookup_abbr(initials, 12, &mut |word| cands.push(word, total_len, kana::EDGE));
+            words.lookup(INITIALS, initials, 12, &mut |word| {
+                cands.push(word, total_len, kana::EDGE);
+            });
         }
 
         // 5. Prefix-phrase candidates for partial selection (e.g. pick "我是" from "woshizhongguoren")
@@ -601,14 +599,13 @@ impl<S: DictSource> Ime<S> {
             let key = typed.key(0..span);
             words.user_words(&key, 2, &mut |word| cands.push(word, end, kana::EDGE));
             let limit = if span == 1 { 12 } else { 4 };
-            words.lookup_full(&key, limit, &mut |word| cands.push(word, end, kana::EDGE));
+            words.lookup(FULL, &key, limit, &mut |word| cands.push(word, end, kana::EDGE));
         }
 
         // 6. Prefix completion in full table (e.g. "zhongg" -> "中国", "中共")
         if cands.len() < 10 {
             for word in words.lookup_prefix(&typed.prefix).words() {
-                let add = &mut |word: &str| cands.push(word, total_len, kana::EDGE);
-                Chinese::<S>::forms(words.is_traditional, word, add);
+                cands.push(word, total_len, kana::EDGE);
                 if cands.len() >= 25 {
                     break;
                 }
@@ -809,10 +806,12 @@ impl<S: DictSource> Ime<S> {
     pub fn handle_key(&mut self, key: Key) -> ImeAction {
         // macOS keeps `Ctrl+Space` from the emulator. Programs get nothing for the other one anyway.
         if matches!(key, Key::Ctrl(' ' | '`')) && !self.methods.is_empty() {
+            let was_enabled = self.enabled;
             let action =
                 if self.is_composing() { self.commit_typed() } else { ImeAction::Consumed };
             self.next_method();
-            return action;
+            let is_stuck = !was_enabled && !self.enabled;
+            return if is_stuck { ImeAction::NoDictionary } else { action };
         }
         if !self.enabled {
             return ImeAction::PassThrough;

@@ -10,7 +10,7 @@ use crate::config::{
 };
 use crate::fixed::{Line, Short, Words, cut};
 use crate::i18n::{self, Language, Text};
-use crate::ime::InputMethod;
+use crate::ime::{DictFile, DictState, InputMethod};
 use crate::key::Key;
 use crate::tree::ServerConnState;
 use crate::ui::{Hint, Logo, Row, Rows, TextInput, Tone, View, row_after, signal_level};
@@ -59,8 +59,9 @@ pub enum SettingsAction {
     Font,
     /// The configuration has another language.
     Language,
-    /// It has new brightness, sound or input methods.
+    /// It has new brightness or sound.
     Changed,
+    Inputs,
     Wifi,
     Servers,
     Tailscale,
@@ -69,7 +70,7 @@ pub enum SettingsAction {
 }
 
 /// Facts about the device.
-pub type About = Vec<(Text, Short), 5>;
+pub type About = Vec<(Text, Short), 4>;
 
 pub struct SettingsPage {
     /// Whether the configuration has changes that are not saved.
@@ -85,9 +86,8 @@ impl SettingsPage {
     const SCREEN_LIGHT: usize = 3;
     const KEY_LIGHT: usize = 4;
     const SOUND: usize = 5;
-    /// The first one of [`InputMethod::ALL`].
     const INPUTS: usize = 6;
-    const WIFI: usize = Self::INPUTS + InputMethod::ALL.len();
+    const WIFI: usize = 7;
     const SERVERS: usize = Self::WIFI + 1;
     const TAILSCALE: usize = Self::WIFI + 2;
     const HELP: usize = Self::WIFI + 3;
@@ -97,6 +97,14 @@ impl SettingsPage {
     #[must_use]
     pub fn new(about: About) -> Self {
         Self { unsaved: false, about, selection: Selection::default() }
+    }
+
+    /// With the input methods selected.
+    #[must_use]
+    pub fn for_inputs(about: About) -> Self {
+        let mut page = Self::new(about);
+        page.selection.at = Self::INPUTS;
+        page
     }
 
     pub fn handle_key(&mut self, key: Key, cfg: &mut PicoConfig) -> SettingsAction {
@@ -137,10 +145,7 @@ impl SettingsPage {
                 cfg.sound = !cfg.sound;
                 SettingsAction::Changed
             }
-            (Key::Enter | Key::Left | Key::Right, at @ Self::INPUTS..Self::WIFI) => {
-                cfg.toggle_input(InputMethod::ALL[at - Self::INPUTS]);
-                SettingsAction::Changed
-            }
+            (Key::Enter, Self::INPUTS) => SettingsAction::Inputs,
             (Key::Enter, Self::WIFI) => SettingsAction::Wifi,
             (Key::Enter, Self::SERVERS) => SettingsAction::Servers,
             (Key::Enter, Self::TAILSCALE) => SettingsAction::Tailscale,
@@ -162,11 +167,9 @@ impl SettingsPage {
         rows(Row::new(text::SCREEN_LIGHT).value(words!("{}%", cfg.screen_light)));
         rows(Row::new(text::KEY_LIGHT).value(words!("{}%", cfg.key_light)));
         rows(Row::new(text::SOUND).value(on_off(cfg.sound)));
-        rows(Row::default());
-        rows(Row::heading(text::INPUTS));
-        for method in InputMethod::ALL {
-            rows(Row::new(method.label()).value(on_off(cfg.has_input(method))));
-        }
+        let marks = cfg.input_methods();
+        let marks: Line = marks.iter().flat_map(|method| [method.mark(), " "]).collect();
+        rows(more(text::INPUTS, words!("{}", marks.trim_end()).into()));
         rows(Row::default());
         rows(Row::heading(text::CONNECTIONS));
         rows(more(text::WIFI, (&cfg.wifi_ssid).into()));
@@ -181,12 +184,11 @@ impl SettingsPage {
         }
         let at = self.selection.at;
         let selected = match at {
-            0..=Self::SOUND => at + 1,
-            Self::INPUTS..Self::WIFI => at + 3,
-            Self::WIFI..Self::HELP => at + 5,
-            _ => at + 7,
+            0..=Self::INPUTS => at + 1,
+            Self::WIFI..Self::HELP => at + 3,
+            _ => at + 5,
         };
-        let is_value = at < Self::WIFI;
+        let is_value = at < Self::INPUTS;
         View {
             title: text::SETTINGS.into(),
             status: Words::Given(""),
@@ -199,6 +201,102 @@ impl SettingsPage {
                 &[("←→", text::CHANGE), ("↑↓", text::MOVE), ("Esc", text::BACK)]
             } else {
                 &[("↲", text::OPEN), ("↑↓", text::MOVE), ("Esc", text::BACK)]
+            },
+        }
+    }
+}
+
+// ============================================================================
+// Input methods
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputsAction {
+    None,
+    Redraw,
+    Back,
+    /// The configuration has other ones.
+    Changed,
+    /// The one that is on now needs it.
+    Download(DictFile),
+}
+
+pub type DictStates = [DictState; DictFile::ALL.len()];
+
+pub struct InputsPage {
+    pub selection: Selection,
+    /// Of [`DictFile::ALL`].
+    states: DictStates,
+    /// Whether there is a place for dictionaries.
+    has_card: bool,
+    is_card_missed: bool,
+}
+
+impl InputsPage {
+    #[must_use]
+    pub fn new(states: DictStates, has_card: bool) -> Self {
+        Self { selection: Selection::default(), states, has_card, is_card_missed: false }
+    }
+
+    /// Of what the method needs.
+    fn state(&self, method: InputMethod) -> DictState {
+        let which = DictFile::ALL.iter().position(|file| Some(*file) == method.dictionary());
+        which.map_or(DictState::Ready, |which| self.states[which])
+    }
+
+    pub fn handle_key(&mut self, key: Key, cfg: &mut PicoConfig) -> InputsAction {
+        if let Some(moved) = self.selection.handle_key(key, InputMethod::ALL.len()) {
+            let had_message = core::mem::take(&mut self.is_card_missed);
+            return if moved || had_message { InputsAction::Redraw } else { InputsAction::None };
+        }
+        let method = InputMethod::ALL[self.selection.at];
+        match (key, method.dictionary()) {
+            (Key::Esc | Key::F(1), _) => InputsAction::Back,
+            (Key::Enter, Some(file)) if self.state(method) != DictState::Ready => {
+                if !self.has_card {
+                    self.is_card_missed = true;
+                    return InputsAction::Redraw;
+                }
+                if !cfg.has_input(method) {
+                    cfg.toggle_input(method);
+                }
+                InputsAction::Download(file)
+            }
+            (Key::Enter | Key::Left | Key::Right, _) if self.state(method) == DictState::Ready => {
+                cfg.toggle_input(method);
+                InputsAction::Changed
+            }
+            _ => InputsAction::None,
+        }
+    }
+
+    pub fn view<'a>(&self, cfg: &PicoConfig, rows: Rows<'_, 'a>) -> View<'a> {
+        for method in InputMethod::ALL {
+            let row = Row::new(method.label());
+            rows(match self.state(method) {
+                DictState::Ready => row.value(on_off(cfg.has_input(method))),
+                DictState::Missing => row.fixed(text::TO_DOWNLOAD).tone(Tone::Dim),
+                DictState::Unusable => row.fixed(text::TO_DOWNLOAD_AGAIN).tone(Tone::Dim),
+            });
+        }
+        let is_ready = self.state(InputMethod::ALL[self.selection.at]) == DictState::Ready;
+        let (info, info_tone) = if self.is_card_missed {
+            (text::DICTIONARY_NEEDS_CARD, Tone::Warn)
+        } else {
+            (text::INPUTS_INFO, Tone::Dim)
+        };
+        View {
+            title: text::INPUTS.into(),
+            status: Words::Given(""),
+            status_tone: Tone::Dim,
+            battery: None,
+            selected: Some(self.selection.at),
+            info: info.into(),
+            info_tone,
+            hints: if is_ready {
+                &[("←→", text::CHANGE), ("↑↓", text::MOVE), ("Esc", text::BACK)]
+            } else {
+                &[("↲", text::DOWNLOAD), ("↑↓", text::MOVE), ("Esc", text::BACK)]
             },
         }
     }
@@ -959,6 +1057,8 @@ pub mod tests {
         server_form_checks_what_was_typed,
         servers_are_deleted_only_when_confirmed,
         settings_stay_in_range,
+        input_methods_need_their_dictionary,
+        input_methods_need_their_dictionary,
     ];
 
     fn type_text(text: &str, mut press: impl FnMut(Key)) {
@@ -1127,33 +1227,60 @@ pub mod tests {
         page.selection.at = SettingsPage::KEY_LIGHT;
         page.handle_key(Key::Right, &mut cfg);
         assert_eq!(cfg.key_light, PicoConfig::default().key_light + 10);
-        // The first one is that of the language, and the order stays the same.
-        assert_eq!(cfg.input_methods(), [InputMethod::Pinyin]);
-        for (at, inputs) in [
-            (3, &[InputMethod::Pinyin, InputMethod::Japanese][..]),
-            (2, &[InputMethod::Pinyin, InputMethod::Zhuyin, InputMethod::Japanese]),
-            (0, &[InputMethod::Zhuyin, InputMethod::Japanese]),
-        ] {
-            page.selection.at = SettingsPage::INPUTS + at;
-            assert_eq!(page.handle_key(Key::Enter, &mut cfg), SettingsAction::Changed);
-            assert_eq!(cfg.input_methods(), inputs);
-        }
         // Each thing to select has its row.
         for (at, label) in [
             (0, "Theme"),
             (2, "Language"),
             (5, "Sound"),
-            (6, "拼音（简体）"),
-            (9, "日本語（ローマ字）"),
-            (10, "Wi-Fi"),
-            (12, "Tailscale"),
-            (13, "Help"),
-            (14, "Update"),
+            (6, "Input methods"),
+            (7, "Wi-Fi"),
+            (9, "Tailscale"),
+            (10, "Help"),
+            (11, "Update"),
         ] {
             page.selection.at = at;
             let mut rows = Vec::new();
             let view = page.view(&cfg, &mut |row| rows.push(row));
             assert_eq!(rows[view.selected.unwrap()].label, label);
+        }
+    }
+
+    fn input_methods_need_their_dictionary() {
+        let mut cfg = PicoConfig::default();
+        let mut page = InputsPage::new([DictState::Ready; DictFile::ALL.len()], true);
+        let at = |method| InputMethod::ALL.iter().position(|other| *other == method).unwrap();
+        // The first one is that of the language, and the order stays the same.
+        assert_eq!(cfg.input_methods(), [InputMethod::Pinyin]);
+        for (method, inputs) in [
+            (InputMethod::Japanese, &[InputMethod::Pinyin, InputMethod::Japanese][..]),
+            (
+                InputMethod::Zhuyin,
+                &[InputMethod::Pinyin, InputMethod::Zhuyin, InputMethod::Japanese],
+            ),
+            (InputMethod::Pinyin, &[InputMethod::Zhuyin, InputMethod::Japanese]),
+        ] {
+            page.selection.at = at(method);
+            assert_eq!(page.handle_key(Key::Enter, &mut cfg), InputsAction::Changed);
+            assert_eq!(cfg.input_methods(), inputs);
+        }
+
+        for state in [DictState::Missing, DictState::Unusable] {
+            let mut cfg = PicoConfig::default();
+            let states = [state; DictFile::ALL.len()];
+            let mut page = InputsPage::new(states, true);
+            page.selection.at = at(InputMethod::Zhuyin);
+            assert_eq!(page.handle_key(Key::Right, &mut cfg), InputsAction::None);
+            let download = InputsAction::Download(DictFile::Pinyin);
+            assert_eq!(page.handle_key(Key::Enter, &mut cfg), download);
+            assert_eq!(cfg.input_methods(), [InputMethod::Pinyin, InputMethod::Zhuyin]);
+            // It stays on if that did not work the first time.
+            assert_eq!(page.handle_key(Key::Enter, &mut cfg), download);
+            assert_eq!(cfg.input_methods(), [InputMethod::Pinyin, InputMethod::Zhuyin]);
+
+            let mut page = InputsPage::new(states, false);
+            assert_eq!(page.handle_key(Key::Enter, &mut cfg), InputsAction::Redraw);
+            let view = page.view(&cfg, &mut |_| {});
+            assert_eq!(view.info, text::DICTIONARY_NEEDS_CARD.get());
         }
     }
 }

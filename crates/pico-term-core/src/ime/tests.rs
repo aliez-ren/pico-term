@@ -11,10 +11,10 @@ use crate::fixed::cut;
 use crate::i18n::Language;
 use crate::key::Key;
 
-use super::dict::SliceDictSource;
+use super::dict::{SliceDictSource, tests::FILES};
 use super::pinyin::segment_pinyin;
 use super::userdb::UserDb;
-use super::{Ime, ImeAction, InputMethod, MAX_PREEDIT};
+use super::{DictState, Ime, ImeAction, InputMethod, MAX_PREEDIT};
 
 pub const TESTS: &[Test] = &test_list![
     segment_pinyin_handles_common_phrases_and_apostrophe,
@@ -24,6 +24,7 @@ pub const TESTS: &[Test] = &test_list![
     japanese_is_converted_and_chosen,
     japanese_takes_what_was_typed_and_marks,
     methods_take_turns,
+    methods_need_their_dictionary,
 ];
 
 fn segment_pinyin_handles_common_phrases_and_apostrophe() {
@@ -38,8 +39,12 @@ fn segment_pinyin_handles_common_phrases_and_apostrophe() {
 
 type TestIme = Ime<SliceDictSource>;
 
+fn new_ime() -> TestIme {
+    Ime::new(SliceDictSource::new(FILES), UserDb::new(64))
+}
+
 fn ime(method: InputMethod) -> TestIme {
-    let mut ime = Ime::new(None, UserDb::new(64));
+    let mut ime = new_ime();
     ime.set_methods(methods(&[method]));
     ime.handle_key(Key::Ctrl(' '));
     ime
@@ -72,7 +77,7 @@ fn type_keys(ime: &mut TestIme, keys: &str) -> String {
         };
         match ime.handle_key(key) {
             ImeAction::Commit(text) => out += &text,
-            ImeAction::Consumed => {}
+            ImeAction::Consumed | ImeAction::NoDictionary => {}
             ImeAction::PassThrough => out += &key.to_vt_string(false).unwrap(),
         }
     }
@@ -85,7 +90,7 @@ fn page(ime: &TestIme) -> Vec<&str> {
 }
 
 fn pinyin_finds_words_abbr_sentence_and_userdb() {
-    let mut ime = TestIme::new(None, UserDb::new(64));
+    let mut ime = new_ime();
     // F2 must pass through to terminal; Ctrl+Space toggles IME
     assert_eq!(ime.handle_key(Key::F(2)), ImeAction::PassThrough);
     assert!(!ime.is_enabled());
@@ -240,7 +245,7 @@ fn japanese_takes_what_was_typed_and_marks() {
 }
 
 fn methods_take_turns() {
-    let mut ime = TestIme::new(None, UserDb::new(64));
+    let mut ime = new_ime();
     ime.set_methods(methods(&[InputMethod::Pinyin, InputMethod::Zhuyin, InputMethod::Japanese]));
     for method in
         [Some(InputMethod::Pinyin), Some(InputMethod::Zhuyin), Some(InputMethod::Japanese), None]
@@ -264,4 +269,24 @@ fn methods_take_turns() {
     assert_eq!(Key::Ctrl('`').to_vt_string(false), None);
     assert_eq!(InputMethod::PinyinHant.key(), "pinyin-hant");
     assert_eq!(InputMethod::of_language(Language::Ja), InputMethod::Japanese);
+}
+
+fn methods_need_their_dictionary() {
+    let mut ime = TestIme::new(SliceDictSource::new(&[]), UserDb::new(64));
+    ime.set_methods(methods(&[InputMethod::Pinyin, InputMethod::Zhuyin]));
+    assert_eq!(ime.handle_key(Key::Ctrl(' ')), ImeAction::NoDictionary);
+    assert_eq!((ime.method(), ime.handle_key(Key::Char('n'))), (None, ImeAction::PassThrough));
+    // The others still take turns.
+    ime.set_methods(methods(&[InputMethod::Zhuyin, InputMethod::Japanese]));
+    for method in [Some(InputMethod::Japanese), None, Some(InputMethod::Japanese)] {
+        assert_eq!(ime.handle_key(Key::Ctrl(' ')), ImeAction::Consumed);
+        assert_eq!(ime.method(), method);
+    }
+    assert_eq!(ime.look_for_dictionaries(), [DictState::Missing]);
+    assert_eq!(ime.method(), Some(InputMethod::Japanese));
+
+    let mut ime = new_ime();
+    ime.handle_key(Key::Ctrl(' '));
+    assert_eq!(ime.look_for_dictionaries(), [DictState::Ready]);
+    assert_eq!(type_keys(&mut ime, "nihao "), "你好");
 }

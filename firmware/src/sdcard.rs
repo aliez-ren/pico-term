@@ -10,30 +10,87 @@
 //! Stores (strict FAT32 8.3 short filenames required by `embedded-sdmmc`):
 //! - `/PICOTERM/CONFIG.JSN` (Wi-Fi & Rex server profiles JSON)
 //! - `/PICOTERM/SSH.KEY`    (optional OpenSSH Ed25519 private key)
-//! - `/PICOTERM/RIME.BIN`   (optional full Rime `rime-ice` PRDB dictionary, cached in the PSRAM)
+//! - `/PICOTERM/PINYIN.DIC` and the like (dictionaries, one of which is open, cached in the PSRAM)
 //! - `/PICOTERM/USERDB.BIN` (persistent user frequency & learned phrases, PRUD v1)
 
 use core::cell::RefCell;
 use core::fmt::{self, Write};
 
-use embassy_rp::Peri;
 use embassy_rp::gpio::{Level, Output};
 use embassy_rp::peripherals::{PIN_16, PIN_17, PIN_18, PIN_19, PIN_22, SPI0};
-use embassy_rp::spi::{Blocking, Config as SpiConfig, Spi};
+use embassy_rp::spi::{Blocking, Config as SpiConfig, Error as SpiError, Spi};
+use embassy_rp::{Peri, pac};
 use embassy_time::Delay;
+use embedded_hal::spi::{ErrorType, SpiBus};
 use embedded_hal_bus::spi::ExclusiveDevice;
 use embedded_sdmmc::{
     Mode, RawDirectory, RawFile, RawVolume, SdCard, TimeSource, Timestamp, VolumeIdx, VolumeManager,
 };
 use heapless::Vec;
 use pico_term_core::config::PicoConfig;
-use pico_term_core::ime::{DictSource, UserDb};
+use pico_term_core::ime::{DictFile, DictSource, UserDb};
 use pico_term_vt::num::to_u32;
 
 use crate::room;
 
-type SdSpiDev = ExclusiveDevice<Spi<'static, SPI0, Blocking>, Output<'static>, Delay>;
+type SdSpiDev = ExclusiveDevice<SdSpi, Output<'static>, Delay>;
 type SdBlockDev = SdCard<SdSpiDev, Delay>;
+
+/// The SPI of the card. Its driver waits for each byte before it sends the next one, which takes three times
+/// as long as the bytes themselves. This one always has some on the way.
+struct SdSpi(Spi<'static, SPI0, Blocking>);
+
+/// So many bytes can wait to be sent, and as many to be read.
+const FIFO: usize = 8;
+
+impl ErrorType for SdSpi {
+    type Error = SpiError;
+}
+
+impl SpiBus for SdSpi {
+    fn read(&mut self, words: &mut [u8]) -> Result<(), SpiError> {
+        words.fill(0xFF);
+        self.transfer_in_place(words)
+    }
+
+    fn write(&mut self, words: &[u8]) -> Result<(), SpiError> {
+        for &word in words {
+            while !pac::SPI0.sr().read().tnf() {}
+            pac::SPI0.dr().write_value(pac::spi::regs::Dr(word.into()));
+        }
+        self.flush()?;
+        // Nobody wants what came meanwhile.
+        while pac::SPI0.sr().read().rne() {
+            pac::SPI0.dr().read();
+        }
+        pac::SPI0.icr().write(|w| w.set_roric(true));
+        Ok(())
+    }
+
+    fn transfer(&mut self, read: &mut [u8], write: &[u8]) -> Result<(), SpiError> {
+        self.0.blocking_transfer(read, write)
+    }
+
+    fn transfer_in_place(&mut self, words: &mut [u8]) -> Result<(), SpiError> {
+        let (mut sent, mut received) = (0, 0);
+        while received < words.len() {
+            let status = pac::SPI0.sr().read();
+            if status.rne() {
+                words[received] = pac::SPI0.dr().read().data().to_le_bytes()[0];
+                received += 1;
+            }
+            if sent < words.len() && sent - received < FIFO && status.tnf() {
+                pac::SPI0.dr().write_value(pac::spi::regs::Dr(words[sent].into()));
+                sent += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), SpiError> {
+        self.0.flush()
+    }
+}
 
 struct DummyClock;
 impl TimeSource for DummyClock {
@@ -59,10 +116,8 @@ pub struct SdCardStorage {
     _vol: RawVolume,
     root_dir: RawDirectory,
     app_dir: RawDirectory,
-    rime_file: Option<RawFile>,
-    rime_len: usize,
-    /// Whether the input method can use that file.
-    pub is_rime_known: bool,
+    /// The dictionary that is open, and its length.
+    dictionary: Option<(RawFile, usize)>,
     capacity: u64,
 }
 
@@ -83,14 +138,14 @@ impl SdCardStorage {
         cfg.frequency = 400_000;
         let spi = Spi::new_blocking(spi0, pin_sck, pin_mosi, pin_miso, cfg);
         let cs = Output::new(pin_cs, Level::High);
-        let spi_dev = ExclusiveDevice::new(spi, cs, Delay).ok()?;
+        let spi_dev = ExclusiveDevice::new(SdSpi(spi), cs, Delay).ok()?;
 
         let sdcard = SdCard::new(spi_dev, Delay);
         // Probe card size (performs CMD0/CMD8/ACMD41/CMD9 initialization).
         let capacity = sdcard.num_bytes().ok()?;
         // Bump SPI0 clock to 12 MHz to fill pages in the PSRAM fast.
         sdcard.spi(|dev| {
-            dev.bus_mut().set_frequency(12_000_000);
+            dev.bus_mut().0.set_frequency(12_000_000);
         });
 
         let mgr = VolumeManager::new_with_limits(sdcard, DummyClock, 0);
@@ -108,23 +163,7 @@ impl SdCardStorage {
             })
             .unwrap_or(root_dir);
 
-        // Look for `/PICOTERM/RIME.BIN` first, then `/RIME.BIN`.
-        let rime_file = mgr
-            .open_file_in_dir(app_dir, "RIME.BIN", Mode::ReadOnly)
-            .or_else(|_| mgr.open_file_in_dir(root_dir, "RIME.BIN", Mode::ReadOnly))
-            .ok();
-        let rime_len = rime_file.and_then(|f| mgr.file_length(f).ok()).unwrap_or(0) as usize;
-
-        Some(Self {
-            mgr,
-            _vol: vol,
-            root_dir,
-            app_dir,
-            rime_file,
-            rime_len,
-            is_rime_known: false,
-            capacity,
-        })
+        Some(Self { mgr, _vol: vol, root_dir, app_dir, dictionary: None, capacity })
     }
 
     /// The size of the whole card in bytes.
@@ -132,28 +171,56 @@ impl SdCardStorage {
         self.capacity
     }
 
-    pub fn has_rime_dict(&self) -> bool {
-        self.rime_file.is_some() && self.rime_len >= 48
+    fn close_dictionary(&mut self) {
+        if let Some((file, _)) = self.dictionary.take() {
+            let _ = self.mgr.close_file(file);
+        }
     }
 
-    pub fn rime_len(&self) -> usize {
-        self.rime_len
+    /// Goes on with this one, from `/PICOTERM/` or else from the root. Returns whether it is there.
+    fn open_dictionary(&mut self, which: DictFile) -> bool {
+        self.close_dictionary();
+        let open = |dir| self.mgr.open_file_in_dir(dir, which.name(), Mode::ReadOnly);
+        let file = open(self.app_dir).or_else(|_| open(self.root_dir));
+        self.dictionary =
+            file.ok().and_then(|file| Some((file, self.mgr.file_length(file).ok()? as usize)));
+        self.dictionary.is_some()
     }
 
-    pub fn read_rime_at(&mut self, offset: usize, out: &mut [u8]) -> bool {
-        let Some(file) = self.rime_file else {
+    fn read_dictionary_at(&mut self, offset: usize, out: &mut [u8]) -> bool {
+        let Some((file, len)) = self.dictionary else {
             return false;
         };
-        let Some(end) = offset.checked_add(out.len()) else {
-            return false;
-        };
-        if end > self.rime_len {
-            return false;
+        offset.checked_add(out.len()).is_some_and(|end| end <= len)
+            && self.mgr.file_seek_from_start(file, to_u32(offset)).is_ok()
+            && self.read(file, out) == out.len()
+    }
+
+    /// Makes an empty one, to write to with [`Self::write_dictionary_at`]. Returns whether that worked.
+    pub fn start_dictionary(&mut self, which: DictFile) -> bool {
+        self.close_dictionary();
+        let mode = Mode::ReadWriteCreateOrTruncate;
+        let file = self.mgr.open_file_in_dir(self.app_dir, which.name(), mode);
+        self.dictionary = file.ok().map(|file| (file, 0));
+        self.dictionary.is_some()
+    }
+
+    pub fn write_dictionary_at(&mut self, offset: usize, bytes: &[u8]) -> bool {
+        self.dictionary.is_some_and(|(file, _)| {
+            self.mgr.file_seek_from_start(file, to_u32(offset)).is_ok()
+                && self.mgr.write(file, bytes).is_ok()
+        })
+    }
+
+    /// Ends what [`Self::start_dictionary`] began, and removes the file unless it is complete. Returns
+    /// whether it is there.
+    pub fn end_dictionary(&mut self, which: DictFile, is_complete: bool) -> bool {
+        let closed = self.dictionary.take().map(|(file, _)| self.mgr.close_file(file));
+        let is_there = is_complete && matches!(closed, Some(Ok(())));
+        if !is_there {
+            let _ = self.mgr.delete_entry_in_dir(self.app_dir, which.name());
         }
-        if self.mgr.file_seek_from_start(file, to_u32(offset)).is_err() {
-            return false;
-        }
-        self.read(file, out) == out.len()
+        is_there
     }
 
     /// Reads as much as there is. Returns how much that was.
@@ -293,31 +360,19 @@ impl Write for FileWriter<'_> {
     }
 }
 
-/// The dictionary on the card.
-pub struct SdRimeSource {
-    sd: &'static RefCell<SdCardStorage>,
-    len: usize,
-}
+/// The dictionaries on the card, if there is one.
+pub struct SdDictSource(pub Option<&'static RefCell<SdCardStorage>>);
 
-impl SdRimeSource {
-    pub fn new(sd: &'static RefCell<SdCardStorage>) -> Option<Self> {
-        let len = {
-            let guard = sd.borrow();
-            if !guard.has_rime_dict() {
-                return None;
-            }
-            guard.rime_len()
-        };
-        Some(Self { sd, len })
+impl DictSource for SdDictSource {
+    fn open(&mut self, file: DictFile) -> bool {
+        self.0.is_some_and(|sd| sd.borrow_mut().open_dictionary(file))
     }
-}
 
-impl DictSource for SdRimeSource {
     fn len(&self) -> usize {
-        self.len
+        self.0.and_then(|sd| sd.borrow().dictionary).map_or(0, |(_, len)| len)
     }
 
     fn read_at(&mut self, offset: usize, out: &mut [u8]) -> bool {
-        self.sd.borrow_mut().read_rime_at(offset, out)
+        self.0.is_some_and(|sd| sd.borrow_mut().read_dictionary_at(offset, out))
     }
 }

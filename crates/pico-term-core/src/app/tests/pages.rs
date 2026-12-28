@@ -8,13 +8,14 @@ use crate::config::RexServerProfile;
 use crate::fixed::cut;
 use crate::i18n;
 use crate::i18n::Language;
-use crate::ime::InputMethod;
+use crate::ime::{DictFile, InputMethod};
 use crate::key::Key;
 use crate::selftest::Board;
+use crate::text;
 use crate::tree::ServerConnState;
 
 use super::fakes::{BlobHal, blob, test_hal};
-use super::{TestApp, block_on, methods, press, settle, test_app};
+use super::{TestApp, block_on, methods, press, settle, test_app, test_app_with};
 
 pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
     config_pages_let_other_tasks_run,
@@ -22,6 +23,7 @@ pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
     first_start_asks_for_the_language,
     rows_change_with_the_language,
     new_host_keys_are_asked_about,
+    dictionaries_are_downloaded_on_request,
 ];
 
 /// The keyboard is read by another task, so a page that never waits gets no keys.
@@ -89,7 +91,8 @@ fn settings_are_saved_when_leaving(board: &Board) {
     press(&mut app, &mut hal, [Key::Down, Key::Down, Key::Right, Key::Right]);
     assert_eq!((next(&mut app), next(&mut app)), (Some(InputMethod::PinyinHant), None));
     assert_eq!(hal.saved.inputs, None);
-    press(&mut app, &mut hal, [Key::Down, Key::Down, Key::Down, Key::Down, Key::Enter, Key::Esc]);
+    press(&mut app, &mut hal, [Key::Down, Key::Down, Key::Down, Key::Down, Key::Enter]);
+    press(&mut app, &mut hal, [Key::Enter, Key::Esc]);
     assert_eq!(hal.saved.inputs, Some(methods(&[InputMethod::Pinyin, InputMethod::PinyinHant])));
     assert_eq!(
         [(); 3].map(|()| next(&mut app)),
@@ -186,4 +189,30 @@ fn new_host_keys_are_asked_about(board: &Board) {
     press(&mut app, &mut hal, [Key::Char('y')]);
     assert!(!asks(&app));
     assert_eq!(keys(&hal), ["", "SHA256:b"]);
+}
+
+fn dictionaries_are_downloaded_on_request(board: &Board) {
+    let mut app = test_app_with(&[]);
+    let mut hal = test_hal(blob(board, [""]));
+    hal.saved.servers.push(RexServerProfile::default()).unwrap();
+    app.init(&mut hal);
+    // It says where they are to be had.
+    press(&mut app, &mut hal, [Key::Char('/')]);
+    press(&mut app, &mut hal, [Key::Ctrl(' ')]);
+    assert_eq!(app.toast.as_ref().unwrap().0, text::NO_DICTIONARY.get());
+    press(&mut app, &mut hal, [Key::Esc]);
+
+    press(&mut app, &mut hal, [Key::Char('s')]);
+    hal.keys.extend([Key::Down; 6]);
+    hal.keys.extend([Key::Enter, Key::Down, Key::Enter]);
+    assert!((0..9).any(|_| !block_on(app.step(&mut hal))));
+    assert_eq!(hal.wanted, Some(DictFile::Pinyin));
+    assert_eq!(hal.saved.input_methods(), [InputMethod::Pinyin, InputMethod::PinyinHant]);
+    // Then it is on that page again, but only once.
+    block_on(app.shutdown(&mut hal));
+    app.init(&mut hal);
+    let AppMode::Pages(pages) = &app.mode else { panic!("no page") };
+    assert!(matches!(pages.as_slice(), [Page::Settings(_), Page::Inputs(_)]));
+    app.init(&mut hal);
+    assert!(matches!(app.mode, AppMode::Picker));
 }

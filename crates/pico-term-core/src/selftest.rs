@@ -17,7 +17,6 @@ pub const TESTS: &[&[Test]] = &[
     crate::i18n::tests::TESTS,
     crate::ime::tests::TESTS,
     crate::ime::dict::tests::TESTS,
-    crate::ime::hant::tests::TESTS,
     crate::ime::kana::tests::TESTS,
     crate::ime::table::tests::TESTS,
     crate::ime::zhuyin::tests::TESTS,

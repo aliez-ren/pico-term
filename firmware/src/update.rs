@@ -1,13 +1,15 @@
-//! Replaces the firmware with the newest release on GitHub: [`download`] puts it into the PSRAM, and
-//! [`install`] from there into the flash.
+//! Downloads from GitHub: dictionaries to the SD card, and the newest release of the firmware, which
+//! [`download`] puts into the PSRAM, and [`install`] from there into the flash.
 //!
 //! There is no room for two of them in the flash, so what runs is overwritten. The first sector is
 //! erased first and written last: without it the boot ROM finds nothing to start, and waits for a
 //! UF2 file over USB, as with BOOTSEL held down. So if the power fails on the way, that is all it
 //! takes to repair it.
 
+use core::cell::RefCell;
 use core::hint::black_box;
 use core::num::NonZeroUsize;
+use core::pin::pin;
 use core::ptr::read_volatile;
 
 use embassy_futures::select::{Either, select};
@@ -17,17 +19,18 @@ use embassy_rp::flash::{Blocking, Flash};
 use embassy_rp::peripherals::FLASH;
 use embassy_rp::{pac, rom_data};
 use embassy_time::{Duration, Timer, with_timeout};
-use embedded_io_async::Write;
+use embedded_io_async::{Read, Write};
 use embedded_tls::{TlsConfig, TlsConnection, TlsContext, TlsError};
 use heapless::String;
 use pico_term_core::fixed::{Line, cut};
 use pico_term_core::http::{HeadReader, MAX_LINE, Url, release_tag};
+use pico_term_core::ime::{DictFile, DictWriter};
 use pico_term_core::key::Key;
 use pico_term_core::psram::PsramStore;
 use pico_term_core::text;
 use pico_term_core::update::{
-    CRC_START, FLASH_BYTES, Firmware, INFO_LEN, SECTOR, Sector, Unpacker, UpdateError, crc,
-    crc_step, firmware_info,
+    CRC_START, FLASH_BYTES, Firmware, INFO_LEN, Receiver, SECTOR, Sector, Target, Unpacker,
+    UpdateError, crc, crc_step, firmware_info,
 };
 use pico_term_vt::num::to_u32;
 use tailfeather::control::tls::{
@@ -35,9 +38,10 @@ use tailfeather::control::tls::{
 };
 
 use crate::display::PicoCalcDisplay;
-use crate::net::{DialError, Dialer};
+use crate::net::{DialError, Dialer, Socket};
 use crate::psram::{READ_CHUNK, ram_psram_read};
 use crate::random::Rng;
+use crate::sdcard::SdCardStorage;
 use crate::tailscale::{self, WallClock};
 use crate::{core1, keyboard};
 
@@ -54,12 +58,20 @@ const LATEST: &str = match option_env!("UPDATE_URL") {
     Some(url) => url,
     None => "https://github.com/aliez-ren/pico-term/releases/latest/download/pico-term.uf2.gz",
 };
+/// Where the dictionaries are that this version knows. The number is that of their format. Another address
+/// is for tests.
+const DICTIONARIES: &str = match option_env!("DICTIONARIES_URL") {
+    Some(url) => url,
+    None => "https://github.com/aliez-ren/pico-term/releases/download/dict-1",
+};
+/// The page around the emulator has them, too, as a browser may not get them from GitHub.
+const DICTIONARIES_OF_PAGE: &str = "http://100.100.100.100:81";
 /// The tag of the release that this is, if .github/workflows/firmware.yml built it for one.
 const RELEASE: Option<&str> = option_env!("PICO_TERM_RELEASE");
 /// GitHub needs two: to the newest release, and to where its files are.
 const MAX_REDIRECTS: usize = 4;
 
-/// How far [`download`] is.
+/// How far a download is.
 pub enum Step<'a> {
     /// This version was found.
     Found(&'a str),
@@ -69,20 +81,30 @@ pub enum Step<'a> {
 
 /// For one connection after the other, and what comes of them.
 pub struct Buffers {
+    url: Address,
+    link: LinkBuffers,
+    sector: [u8; SECTOR],
+    pub firmware: Firmware,
+}
+
+struct LinkBuffers {
     rsa: RsaWorkspace,
     rx: [u8; TLS_READ_BUFFER],
     tx: [u8; TLS_WRITE_BUFFER],
-    sector: [u8; SECTOR],
-    pub firmware: Firmware,
+    head: HeadReader,
 }
 
 impl Buffers {
     #[expect(clippy::large_stack_arrays, reason = "it is made in the room")]
     pub const fn new() -> Self {
         Self {
-            rsa: RsaWorkspace::new(),
-            rx: [0; TLS_READ_BUFFER],
-            tx: [0; TLS_WRITE_BUFFER],
+            url: Address::new(),
+            link: LinkBuffers {
+                rsa: RsaWorkspace::new(),
+                rx: [0; TLS_READ_BUFFER],
+                tx: [0; TLS_WRITE_BUFFER],
+                head: HeadReader::new(),
+            },
             sector: [0; SECTOR],
             firmware: Firmware::EMPTY,
         }
@@ -91,36 +113,78 @@ impl Buffers {
 
 type Address = String<MAX_LINE>;
 
-enum Answer {
-    Moved(Address),
-    /// It is in the buffers.
-    Firmware,
-}
-
 /// Reads the newest release from GitHub into the PSRAM, unless it is what runs. The `buffers` say then what
 /// it is.
 pub async fn download<P: PsramStore>(
     dialer: Dialer,
     psram: &mut P,
     buffers: &mut Buffers,
-    mut progress: impl FnMut(Step<'_>),
+    progress: &mut dyn FnMut(&Step<'_>),
 ) -> Result<(), Line> {
+    if psram.capacity() < FLASH_BYTES {
+        return Err(text::NEEDS_PSRAM.into());
+    }
+    let Buffers { url, link, sector, firmware } = buffers;
+    let mut receiver = Receiver::new(psram, firmware, sector);
+    *url = cut(LATEST);
+    let is_complete = fetch(dialer, url, link, &mut receiver, progress).await?;
+    if is_complete { Ok(()) } else { Err(text::UPDATE_STOPPED.into()) }
+}
+
+/// Puts a dictionary on the card. Returns whether it is there, or else the user stopped that.
+pub async fn download_dictionary(
+    dialer: Dialer,
+    sd: &RefCell<SdCardStorage>,
+    file: DictFile,
+    is_web: bool,
+    buffers: &mut Buffers,
+    progress: &mut dyn FnMut(&Step<'_>),
+) -> Result<bool, Line> {
+    if !sd.borrow_mut().start_dictionary(file) {
+        return Err(text::CARD_FAILED.into());
+    }
+    let folder = if is_web { DICTIONARIES_OF_PAGE } else { DICTIONARIES };
+    let Buffers { url, link, sector, .. } = buffers;
+    *url = cut(format_args!("{folder}/{}.gz", file.name()));
+    let write = |at, bytes: &[u8]| sd.borrow_mut().write_dictionary_at(at, bytes);
+    let mut writer = DictWriter::new(file, sector, write);
+    let result = fetch(dialer, url, link, &mut writer, progress).await;
+    let is_complete = matches!(result, Ok(true));
+    if sd.borrow_mut().end_dictionary(file, is_complete) == is_complete {
+        result
+    } else {
+        Err(text::CARD_FAILED.into())
+    }
+}
+
+/// Reads the file at `url` into `target`. Returns whether it is complete, or else the user stopped that.
+/// Not generic, as its frame on the stack would have all of it twice.
+async fn fetch(
+    dialer: Dialer,
+    url: &mut Address,
+    buffers: &mut LinkBuffers,
+    target: &mut dyn Target,
+    progress: &mut dyn FnMut(&Step<'_>),
+) -> Result<bool, Line> {
     let work = async {
-        if psram.capacity() < FLASH_BYTES {
-            return Err(text::NEEDS_PSRAM.into());
+        let is_safe = is_safe(url);
+        if is_safe {
+            tailscale::need_clock(dialer.stack).await?;
         }
-        tailscale::need_clock(dialer.stack).await?;
-        let mut url: Address = cut(LATEST);
+        let mut target = Some(target);
         for _ in 0..=MAX_REDIRECTS {
-            match get(dialer, &url, buffers, psram, &mut progress).await? {
-                Answer::Firmware => return Ok(()),
-                Answer::Moved(to) => url = to,
+            if get(dialer, url, buffers, &mut target, progress).await? {
+                return Ok(true);
             }
-            if let Some(tag) = release_tag(&url) {
+            let moved = buffers.head.head.location.as_ref();
+            // Nobody in between may choose the file.
+            let moved = moved.filter(|to| !is_safe || self::is_safe(to));
+            url.clone_from(moved.ok_or(text::GITHUB_UNEXPECTED)?);
+            if let Some(tag) = release_tag(url) {
                 if RELEASE == Some(tag) {
                     return Err(text::runs_already(VERSION));
                 }
-                progress(Step::Found(tag));
+                progress(&Step::Found(tag));
             }
         }
         Err(text::GITHUB_UNEXPECTED.into())
@@ -130,91 +194,156 @@ pub async fn download<P: PsramStore>(
             Timer::after_millis(20).await;
         }
     };
-    match select(work, stop).await {
+    match select(pin!(work), stop).await {
         Either::First(result) => result,
-        Either::Second(()) => Err(text::UPDATE_STOPPED.into()),
+        Either::Second(()) => Ok(false),
     }
 }
 
-/// Asks for `url`, and puts it into the PSRAM if it is a file.
-async fn get<P: PsramStore>(
+fn is_safe(url: &str) -> bool {
+    Url::parse(url).is_some_and(|url| url.is_safe)
+}
+
+/// A connection to a server.
+enum Link<'a> {
+    Tls(TlsConnection<'a, Socket, Suite>),
+    Plain(Socket, &'a mut [u8]),
+}
+
+impl Link<'_> {
+    /// Nothing may be sent before, with [`Self::Tls`].
+    async fn open(&mut self, host: &str, rsa: &mut RsaWorkspace) -> Result<(), Line> {
+        let Self::Tls(tls) = self else {
+            return Ok(());
+        };
+        // The servers with the files have RSA certificates.
+        let config = TlsConfig::new().with_server_name(host).enable_rsa_signatures();
+        let trust = VerifyingProvider::<_, WallClock>::new(Rng, None, rsa);
+        let context = TlsContext::new(&config, trust);
+        match with_timeout(Duration::from_secs(20), tls.open(context)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(
+                TlsError::InvalidCertificate
+                | TlsError::InvalidCertificateEntry
+                | TlsError::InvalidSignature
+                | TlsError::InvalidSignatureScheme,
+            )) => Err(text::NOT_TRUSTED.into()),
+            Ok(Err(_)) => Err(text::CONNECTION_WAS_LOST.into()),
+            Err(_) => Err(text::GITHUB_NO_ANSWER.into()),
+        }
+    }
+
+    async fn send(&mut self, parts: &[&str]) -> Result<(), Line> {
+        for part in parts {
+            let sent = match self {
+                Self::Tls(tls) => tls.write_all(part.as_bytes()).await.is_ok(),
+                Self::Plain(socket, _) => socket.write_all(part.as_bytes()).await.is_ok(),
+            };
+            if !sent {
+                return Err(text::CONNECTION_WAS_LOST.into());
+            }
+        }
+        let flushed = match self {
+            Self::Tls(tls) => tls.flush().await.is_ok(),
+            Self::Plain(socket, _) => socket.flush().await.is_ok(),
+        };
+        if flushed { Ok(()) } else { Err(text::CONNECTION_WAS_LOST.into()) }
+    }
+
+    /// Waits for more, and has `take` use it.
+    async fn receive(
+        &mut self,
+        take: &mut impl FnMut(&[u8]) -> Result<Got, Line>,
+    ) -> Result<Got, Line> {
+        let more = async {
+            match self {
+                Self::Tls(tls) => {
+                    let mut read = tls.read_buffered().await.ok()?;
+                    Some(read.pop_all()).filter(|bytes| !bytes.is_empty()).map(take)
+                }
+                Self::Plain(socket, buffer) => {
+                    let len = socket.read(buffer).await.ok().filter(|len| *len > 0)?;
+                    Some(take(&buffer[..len]))
+                }
+            }
+        };
+        let more = with_timeout(Duration::from_secs(20), more).await;
+        more.map_err(|_| text::SERVER_STOPPED_SENDING)?.ok_or(text::CONNECTION_WAS_LOST)?
+    }
+}
+
+/// What came of a part of the answer.
+enum Got {
+    More,
+    All,
+    Moved,
+}
+
+/// Asks for `url`, and puts it into the `target` if it is a file. Returns whether it is, or else the head says
+/// where it is now.
+async fn get(
     dialer: Dialer,
     url: &str,
-    buffers: &mut Buffers,
-    psram: &mut P,
-    progress: &mut impl FnMut(Step<'_>),
-) -> Result<Answer, Line> {
+    buffers: &mut LinkBuffers,
+    target: &mut Option<&mut dyn Target>,
+    progress: &mut dyn FnMut(&Step<'_>),
+) -> Result<bool, Line> {
     let url = Url::parse(url).ok_or(text::GITHUB_UNEXPECTED)?;
     let query = dialer.stack.dns_query(url.host, DnsQueryType::A);
     let addresses = with_timeout(Duration::from_secs(10), query).await;
     let address = addresses.ok().and_then(Result::ok).and_then(|found| found.first().copied());
     let address = address.ok_or(text::GITHUB_NO_ADDRESS)?;
-    let socket = dialer.dial_alone(IpEndpoint::new(address, 443)).await;
+    let socket = dialer.dial_alone(IpEndpoint::new(address, url.port)).await;
     let socket = socket.map_err(|error| match error {
         DialError::NoMemory => text::NOT_ENOUGH_MEMORY.into(),
         DialError::Timeout | DialError::Refused => text::GITHUB_NO_ANSWER.into(),
         DialError::Tailscale(error) => error,
     })?;
+    let LinkBuffers { rsa, rx, tx, head } = buffers;
+    let mut link = if url.is_safe {
+        Link::Tls(TlsConnection::new(socket, rx, tx))
+    } else {
+        Link::Plain(socket, rx)
+    };
+    link.open(url.host, rsa).await?;
+    link.send(&url.request()).await?;
 
-    let Buffers { rsa, rx, tx, sector, firmware } = buffers;
-    let mut tls = TlsConnection::<_, Suite>::new(socket, rx, tx);
-    // The servers with the files have RSA certificates.
-    let config = TlsConfig::new().with_server_name(url.host).enable_rsa_signatures();
-    let trust = VerifyingProvider::<_, WallClock>::new(Rng, None, rsa);
-    match with_timeout(Duration::from_secs(20), tls.open(TlsContext::new(&config, trust))).await {
-        Ok(Ok(())) => {}
-        Ok(Err(
-            TlsError::InvalidCertificate
-            | TlsError::InvalidCertificateEntry
-            | TlsError::InvalidSignature
-            | TlsError::InvalidSignatureScheme,
-        )) => return Err(text::NOT_TRUSTED.into()),
-        Ok(Err(_)) => return Err(text::CONNECTION_WAS_LOST.into()),
-        Err(_) => return Err(text::GITHUB_NO_ANSWER.into()),
-    }
-    let lost = |_: TlsError| Line::from(text::CONNECTION_WAS_LOST);
-    for part in url.request() {
-        tls.write_all(part.as_bytes()).await.map_err(lost)?;
-    }
-    tls.flush().await.map_err(lost)?;
-
-    let mut head = HeadReader::default();
-    // Until the file begins.
-    let mut room = Some((firmware, sector));
+    head.clear();
+    // Once the file begins.
     let mut unpacker = None;
     let (mut done, mut total) = (0, 0);
-    loop {
-        let read = with_timeout(Duration::from_secs(20), tls.read_buffered()).await;
-        let mut read = read.map_err(|_| text::SERVER_STOPPED_SENDING)?.map_err(lost)?;
-        let mut bytes = read.pop_all();
-        if bytes.is_empty() {
-            return Err(text::CONNECTION_WAS_LOST.into());
-        }
+    let mut take = |mut bytes: &[u8]| {
         if unpacker.is_none() {
             let answer = head.push(bytes).map_err(|_| text::GITHUB_UNEXPECTED)?;
-            let Some((head, rest)) = answer else { continue };
-            match (head.status, head.location) {
+            let Some(rest) = answer else { return Ok(Got::More) };
+            match (head.head.status, &head.head.location) {
                 (200, _) => {
                     let inflater = dialer.stage.inflater().ok_or(text::NOT_ENOUGH_MEMORY)?;
-                    unpacker = room
-                        .take()
-                        .map(|(firmware, sector)| Unpacker::new(inflater, firmware, sector));
-                    total = head.length.ok_or(text::GITHUB_UNEXPECTED)?;
+                    unpacker = target.take().map(|target| Unpacker::new(inflater, target));
+                    total = head.head.length.ok_or(text::GITHUB_UNEXPECTED)?;
                 }
-                (301 | 302 | 303 | 307 | 308, Some(to)) => return Ok(Answer::Moved(to)),
+                (301 | 302 | 303 | 307 | 308, Some(_)) => return Ok(Got::Moved),
                 (404, _) => return Err(text::NO_RELEASE.into()),
                 (status, _) => return Err(text::github_answers(status)),
             }
             bytes = rest;
         }
         if let Some(unpacker) = &mut unpacker {
-            unpacker.push(psram, bytes).map_err(UpdateError::message)?;
+            unpacker.push(bytes).map_err(UpdateError::message)?;
             done += bytes.len();
-            progress(Step::Got(done, total));
+            progress(&Step::Got(done, total));
         }
         if let Some(unpacker) = unpacker.take_if(|unpacker| unpacker.is_complete()) {
-            unpacker.finish(psram).map_err(UpdateError::message)?;
-            return Ok(Answer::Firmware);
+            unpacker.finish().map_err(UpdateError::message)?;
+            return Ok(Got::All);
+        }
+        Ok(Got::More)
+    };
+    loop {
+        match link.receive(&mut take).await? {
+            Got::More => {}
+            Got::All => return Ok(true),
+            Got::Moved => return Ok(false),
         }
     }
 }

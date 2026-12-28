@@ -22,7 +22,7 @@ use crate::font::FontSize;
 use crate::i18n::Language;
 use crate::ime::{DictSource, Ime};
 use crate::open_pane::OpenPane;
-use crate::pages::{LanguagePage, ServerForm, WifiPage};
+use crate::pages::{LanguagePage, ServerForm, SettingsPage, WifiPage};
 use crate::prediction::Prediction;
 use crate::renderer::{DisplaySink, StripRenderer};
 use crate::tailscale::TailscalePage;
@@ -89,6 +89,8 @@ pub struct PicoTermApp<D: DictSource> {
     bootstraps: usize,
     last_key_us: u64,
     ime: Ime<D>,
+    /// Whether the app stopped for a dictionary, and goes on with the page of the input methods.
+    returns_to_inputs: bool,
     tree: TreePickerState,
     agents: AgentList,
     /// Whether [`AppMode::Picker`] has the list of agents instead of that of all panes.
@@ -130,6 +132,7 @@ impl<D: DictSource> PicoTermApp<D> {
             bootstraps: 0,
             last_key_us: 0,
             ime,
+            returns_to_inputs: false,
             tree: TreePickerState::new(),
             agents: AgentList::default(),
             shows_agents: false,
@@ -241,6 +244,12 @@ impl<D: DictSource> PicoTermApp<D> {
             AppMode::Picker
         };
         self.sync_servers(hal);
+        // There may be a new one.
+        self.ime.look_for_dictionaries();
+        if core::mem::take(&mut self.returns_to_inputs) {
+            self.open_page(Page::Settings(SettingsPage::for_inputs(hal.about())));
+            self.open_inputs(hal);
+        }
         self.need_full_redraw = true;
     }
 

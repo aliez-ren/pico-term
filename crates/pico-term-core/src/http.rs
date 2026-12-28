@@ -9,24 +9,33 @@ pub const MAX_LINE: usize = 2048;
 /// GitHub sends almost 6 KB.
 const MAX_HEAD: usize = 32 * 1024;
 
-/// An address that begins with `https://`.
+/// An address that begins with `https://` or `http://`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Url<'a> {
+    /// Whether it is `https://`.
+    pub is_safe: bool,
     pub host: &'a str,
+    pub port: u16,
     path: &'a str,
 }
 
 impl<'a> Url<'a> {
-    /// `None` for all other addresses, also those with a user or a port.
+    /// `None` for all other addresses, also those with a user.
     #[must_use]
     pub fn parse(url: &'a str) -> Option<Self> {
-        let rest = url.strip_prefix("https://")?;
+        let (scheme, rest) = url.split_once("://")?;
+        let is_safe = scheme == "https";
         let (host, path) = rest.split_at(rest.find('/')?);
+        let (host, port) = match host.split_once(':') {
+            Some((host, port)) => (host, port.parse().ok()?),
+            None => (host, if is_safe { 443 } else { 80 }),
+        };
         let is_name = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-');
-        let is_good = !host.is_empty()
+        let is_good = (is_safe || scheme == "http")
+            && !host.is_empty()
             && host.bytes().all(is_name)
             && path.bytes().all(|b| b.is_ascii_graphic());
-        is_good.then_some(Self { host, path })
+        is_good.then_some(Self { is_safe, host, port, path })
     }
 
     /// The parts of it. The server closes the connection after its answer.
@@ -58,20 +67,41 @@ pub struct Head {
 pub struct BadAnswer;
 
 /// Reads a [`Head`] as it arrives.
-#[derive(Default)]
 pub struct HeadReader {
-    head: Head,
+    /// As much as was read.
+    pub head: Head,
     /// Full if it is too long.
     line: Vec<u8, MAX_LINE>,
     len: usize,
 }
 
+impl Default for HeadReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HeadReader {
+    #[must_use]
+    pub const fn new() -> Self {
+        let head = Head { status: 0, location: None, length: None };
+        Self { head, line: Vec::new(), len: 0 }
+    }
+
+    /// Starts again, without a new one, which is large.
+    pub fn clear(&mut self) {
+        self.head.status = 0;
+        self.head.location = None;
+        self.head.length = None;
+        self.line.clear();
+        self.len = 0;
+    }
+
     /// Returns the head once it is complete, and what of `bytes` comes after it.
     ///
     /// # Errors
     /// If it is no HTTP answer, or its head is too long.
-    pub fn push<'a>(&mut self, bytes: &'a [u8]) -> Result<Option<(Head, &'a [u8])>, BadAnswer> {
+    pub fn push<'a>(&mut self, bytes: &'a [u8]) -> Result<Option<&'a [u8]>, BadAnswer> {
         for (at, &byte) in bytes.iter().enumerate() {
             self.len += 1;
             if self.len > MAX_HEAD {
@@ -87,7 +117,7 @@ impl HeadReader {
             if self.head.status == 0 {
                 self.head.status = status(line).ok_or(BadAnswer)?;
             } else if line.is_empty() {
-                return Ok(Some((core::mem::take(&mut self.head), &bytes[at + 1..])));
+                return Ok(Some(&bytes[at + 1..]));
             } else if !is_full {
                 self.field(line)?;
             }
@@ -134,15 +164,18 @@ pub mod tests {
 
     fn addresses_are_taken_apart() {
         let url = Url::parse("https://github.com/a/b?c=d%20e").unwrap();
-        assert_eq!(url.host, "github.com");
+        assert_eq!((url.is_safe, url.host, url.port), (true, "github.com", 443));
         assert!(
             url.request().concat().starts_with("GET /a/b?c=d%20e HTTP/1.1\r\nHost: github.com\r\n")
         );
+        let url = Url::parse("http://10.0.2.2:8000/c").unwrap();
+        assert_eq!((url.is_safe, url.host, url.port), (false, "10.0.2.2", 8000));
+        assert_eq!(Url::parse("http://a.b/c").map(|url| url.port), Some(80));
         for bad in [
-            "http://a.b/c",
+            "ftp://a.b/c",
             "https://a.b",
             "https:///c",
-            "https://a.b:1/c",
+            "https://a.b:x/c",
             "https://a@b/c",
             "https://a.b/c d",
             "/c",
@@ -162,27 +195,27 @@ pub mod tests {
             "HTTP/1.1 302 Found\r\nA: {long}\r\nLOCATION:  https://a.b/c \r\nContent-Length: 5\r\nB: d\r\n\r\nUF2\n\n"
         );
         for step in [1, 7, 1000, text.len()] {
-            let (mut reader, mut found, mut rest) = (HeadReader::default(), None, Vec::new());
+            let (mut reader, mut found, mut rest) = (HeadReader::new(), false, Vec::new());
             for bytes in text.as_bytes().chunks(step) {
-                if found.is_some() {
+                if found {
                     rest.extend_from_slice(bytes);
-                } else if let Some((head, after)) = reader.push(bytes).unwrap() {
-                    found = Some(head);
+                } else if let Some(after) = reader.push(bytes).unwrap() {
+                    found = true;
                     rest.extend_from_slice(after);
                 }
             }
             let location = whole("https://a.b/c");
-            assert_eq!(found, Some(Head { status: 302, location, length: Some(5) }));
+            assert_eq!(reader.head, Head { status: 302, location, length: Some(5) });
             assert_eq!(rest, b"UF2\n\n");
         }
     }
 
     fn bad_heads_are_refused() {
-        let refused = |text: &str| HeadReader::default().push(text.as_bytes()) == Err(BadAnswer);
+        let refused = |text: &str| HeadReader::new().push(text.as_bytes()) == Err(BadAnswer);
         assert!(refused("SSH-2.0-OpenSSH\r\n"));
         assert!(refused("HTTP/1.1 abc\r\n"));
         assert!(refused("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"));
         assert!(refused(&format!("HTTP/1.1 200 OK\r\nA: {}", "x".repeat(MAX_HEAD))));
-        assert_eq!(HeadReader::default().push(b"HTTP/1.1 200 OK\r\n"), Ok(None));
+        assert_eq!(HeadReader::new().push(b"HTTP/1.1 200 OK\r\n"), Ok(None));
     }
 }

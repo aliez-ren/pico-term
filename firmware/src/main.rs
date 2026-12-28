@@ -37,7 +37,7 @@ mod wifi_firmware;
 mod ws_client;
 
 use core::cell::RefCell;
-use core::pin::pin;
+use core::pin::{Pin, pin};
 
 use cyw43::aligned_bytes;
 use cyw43_pio::{PioSpi, RM2_CLOCK_DIVIDER};
@@ -55,7 +55,7 @@ use embassy_rp::{bind_interrupts, dma};
 use embassy_time::{Duration, Instant, Timer};
 use pico_term_core::app::PicoTermApp;
 use pico_term_core::config::{PicoConfig, RexServerProfile, Typed};
-use pico_term_core::ime::{Ime, PrdbDict, PsramCachedDict, UserDb};
+use pico_term_core::ime::{Ime, PsramCachedDict, UserDb};
 use pico_term_core::psram::DICTIONARY_PSRAM_AREA;
 use pico_term_core::text;
 use static_cell::StaticCell;
@@ -67,9 +67,9 @@ use crate::keyboard::PicoCalcKeyboard;
 use crate::net::Dialer;
 use crate::psram::PioPsram;
 use crate::screens::{
-    draw_boot_splash, now_ms, run_update, run_wifi_page, show_crash, while_waving,
+    draw_boot_splash, now_ms, run_download, run_wifi_page, show_crash, while_waving,
 };
-use crate::sdcard::{SdCardStorage, SdRimeSource, USERDB_ENTRIES};
+use crate::sdcard::{SdCardStorage, SdDictSource, USERDB_ENTRIES};
 use crate::server_pool::{MAX_CONCURRENT_SERVERS, ServerPool, server_worker_task};
 use crate::stage::SharedStage;
 use crate::tailscale::{Tailscale, tailscale_task};
@@ -146,8 +146,7 @@ fn init_config(sd: Option<Card>) -> &'static mut PicoConfig {
     CONFIG.init_with(|| sd.map_or_default(|sd| sd.borrow_mut().load_config()))
 }
 
-/// Opens the dictionary of the SD card, if there is one, and constructs
-/// `PicoTermApp` in-place inside a static slot so its ~7.2 KiB struct never sits on `main`'s
+/// Constructs `PicoTermApp` in-place inside a static slot so its ~7.2 KiB struct never sits on `main`'s
 /// async stack frame during terminal snapshot decoding.
 #[inline(never)]
 fn init_ime_and_app(
@@ -161,15 +160,9 @@ fn init_ime_and_app(
 
     // A cache in the PSRAM, of 2560 pages with 1 KiB each. It reads the SD card about once in 25 keys, and
     // once in five for words that did not come before. With half the memory it would be up to twice as often.
-    let dict = sd.and_then(|sd| {
-        let source = SdRimeSource::new(sd)?;
-        let dict =
-            PrdbDict::open(PsramCachedDict::new(source, psram, DICTIONARY_PSRAM_AREA.start))?;
-        sd.borrow_mut().is_rime_known = true;
-        Some(dict)
-    });
+    let dictionaries = PsramCachedDict::new(SdDictSource(sd), psram, DICTIONARY_PSRAM_AREA.start);
 
-    let app = APP.init_with(|| PicoTermApp::new(Ime::new(dict, userdb)));
+    let app = APP.init_with(|| PicoTermApp::new(Ime::new(dictionaries, userdb)));
     app.apply_config(cfg);
     app
 }
@@ -301,7 +294,7 @@ async fn main(spawner: Spawner) {
         last_activity: Instant::now(),
         wifi_power_save: false,
         standby: false,
-        update: false,
+        download: None,
     };
 
     // Each round is one network: joining it, then the app with all its servers.
@@ -337,14 +330,17 @@ async fn main(spawner: Spawner) {
         app.shutdown(&mut hal).await;
         pool.disconnect_all();
         Timer::after(Duration::from_millis(100)).await;
-        if core::mem::take(&mut hw.update) {
+        if let Some(what) = hw.download.take() {
             // The servers take a moment to give their memory back.
             Timer::after(Duration::from_secs(1)).await;
             tailscale.stop();
             {
                 let mut room = room::alone().await;
                 let (mut buffers, mut room) = room.place(update::Buffers::new);
-                let (run, _) = room.place(|| run_update(app, &mut hw, dialer, &mut buffers));
+                let (mut run, _) =
+                    room.place(|| run_download(what, app, &mut hw, dialer, &mut buffers));
+                // Otherwise the compiler makes it a part of the frame that `main` always has.
+                let run: Pin<&mut dyn Future<Output = ()>> = run.as_mut();
                 run.await;
             }
             tailscale.configure(hw.cfg);

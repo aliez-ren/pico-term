@@ -42,9 +42,9 @@ if [[ ! -f "$CARD" ]]; then
   mkdir "$files/PICOTERM"
   # picocalc-sim's access point lets any network name and password join.
   echo '{"wifi_ssid":"PicoCalc-Sim","wifi_pass":"picocalc"}' >"$files/PICOTERM/CONFIG.JSN"
-  if [[ -f "$ROOT_DIR/poc/rime-ice/rime.bin" ]]; then
-    cp "$ROOT_DIR/poc/rime-ice/rime.bin" "$files/PICOTERM/RIME.BIN"
-  fi
+  for dictionary in "$ROOT_DIR"/poc/dicts/*.DIC; do
+    [[ ! -f "$dictionary" ]] || cp "$dictionary" "$files/PICOTERM/"
+  done
   # 4 GB (sparse) for the 32 KB clusters of a real card. With 1 KB clusters, each read of the
   # 20 MB dictionary follows thousands of FAT entries, and each Pinyin letter takes up to half a second.
   "$MKCARD" "$CARD.new" -s 4096 "$files"

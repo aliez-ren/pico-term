@@ -229,6 +229,10 @@ impl<D: DictSource> PicoTermApp<D> {
                     self.need_full_redraw |= !self.ime.is_composing();
                     return;
                 }
+                ImeAction::NoDictionary => {
+                    self.say(hal, text::NO_DICTIONARY, Tone::Warn);
+                    return;
+                }
                 ImeAction::Commit(text) => {
                     self.save_words(hal);
                     self.find_more(&text);

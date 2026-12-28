@@ -1,4 +1,4 @@
-//! The dictionaries in the firmware. `scripts/build-ime-dicts.py` makes them and describes their format.
+//! The dictionary in the firmware. `scripts/build-ime-dicts.py` makes them and describes their format.
 
 use pico_term_vt::num::{to_u8, to_u16};
 
@@ -8,8 +8,6 @@ use crate::fixed::Line;
 #[derive(Clone, Copy)]
 pub struct Table {
     data: &'static [u8],
-    /// Whether words have classes.
-    has_classes: bool,
 }
 
 /// See `ASSETS` in the firmware's memory.x.
@@ -24,14 +22,8 @@ macro_rules! asset {
 }
 pub(super) use asset;
 
-/// Simplified Chinese by full Pinyin.
-pub static ZH: Table = Table { data: asset!("ime_zh.bin"), has_classes: false };
-/// Simplified Chinese by the initials of the Pinyin.
-pub static ZH_ABBR: Table = Table { data: asset!("ime_zh_abbr.bin"), has_classes: false };
-/// Traditional Chinese by Simplified Chinese.
-pub static HANT: Table = Table { data: asset!("ime_hant.bin"), has_classes: false };
 /// Japanese by Hiragana.
-pub static JA: Table = Table { data: asset!("ime_ja.bin"), has_classes: true };
+pub static JA: Table = Table { data: asset!("ime_ja.bin") };
 
 /// More than any key has.
 const MAX_KEY: usize = 40;
@@ -161,9 +153,8 @@ impl Keys {
 fn word_at(table: Table, at: usize) -> (Word, usize, bool) {
     let data = &table.data[at..];
     let len = usize::from(data[0] & 0x7F);
-    let (right, left, start) = if table.has_classes { (data[2], data[3], 4) } else { (0, 0, 2) };
-    let word = Word { cost: data[1], right, left, text: &data[start..start + len] };
-    (word, start + len, data[0] & 0x80 != 0)
+    let word = Word { cost: data[1], right: data[2], left: data[3], text: &data[4..4 + len] };
+    (word, 4 + len, data[0] & 0x80 != 0)
 }
 
 pub struct Words {
@@ -233,7 +224,7 @@ pub mod tests {
     pub const TESTS: &[Test] = &test_list![every_key_is_found, keys_are_found_by_how_they_start];
 
     fn every_key_is_found() {
-        for table in [ZH, ZH_ABBR, HANT, JA] {
+        for table in [JA] {
             let mut keys = Keys::at_block(table, 0).unwrap();
             let (mut i, mut words) = (0, 0);
             loop {
@@ -255,19 +246,14 @@ pub mod tests {
             }
             assert_eq!((i / KEYS_PER_BLOCK + 1, words), (table.u32_at(0), table.u32_at(4)));
         }
-        for key in ["", "a\0", "nihaoa", "zzz"] {
-            assert_eq!(ZH.find(key.as_bytes()).next(), None);
-        }
+        assert_eq!(JA.find(b"").next(), None);
     }
 
     fn keys_are_found_by_how_they_start() {
-        let found: Vec<_> = ZH.starting_with(b"zhuang").map(|(key, _)| key).collect();
-        assert_eq!(found[0], b"zhuang");
-        assert!(found.len() > 5 && found.iter().all(|key| key.starts_with(b"zhuang")));
-        assert_eq!(ZH.starting_with(b"zz").count(), 0);
-        assert_eq!(ZH.starting_with(b"").count(), 21583);
-        let word = HANT.find(&encoded("头发".chars()).unwrap()).next().unwrap();
-        assert_eq!(decoded(word.text), "頭髮");
+        let prefix = encoded("がくせ".chars()).unwrap();
+        let found: Vec<_> = JA.starting_with(&prefix).map(|(key, _)| key).collect();
+        assert!(found.len() > 1 && found.iter().all(|key| key.starts_with(&prefix)));
+        assert_eq!(JA.starting_with(&encoded("んん".chars()).unwrap()).count(), 0);
         assert_eq!(encoded("ok".chars()), None);
     }
 }

@@ -41,7 +41,6 @@ macro_rules! formats {
 pub const WIFI: Text = Text::name("Wi-Fi");
 pub const TAILSCALE: Text = Text::name("Tailscale");
 pub const PSRAM: Text = Text::name("PSRAM");
-pub const RIME_BIN: Text = Text::name("RIME.BIN");
 
 texts! {
     // What can be made.
@@ -103,6 +102,12 @@ texts! {
     // 開 and 關 alone look the same in the smaller font.
     ON: "On", "开", "開啟", "オン";
     OFF: "Off", "关", "關閉", "オフ";
+    DOWNLOAD: "Download", "下载", "下載", "ダウンロード";
+    TO_DOWNLOAD: "to download", "未下载", "未下載", "未ダウンロード";
+    TO_DOWNLOAD_AGAIN: "to download again", "需要重新下载", "需要重新下載", "再ダウンロードが必要";
+    INPUTS_INFO: "Ctrl+Space goes through those that are on", "按 Ctrl+Space 切换已开启的输入法", "按 Ctrl+Space 切換已開啟的輸入法", "Ctrl+Space でオンの入力方式を切り替えます";
+    DICTIONARY_NEEDS_CARD: "Its dictionary needs an SD card", "词库需要 SD 卡", "詞庫需要 SD 卡", "辞書には SD カードが必要です";
+    NO_DICTIONARY: "No dictionary yet: S, Input methods", "还没有词库：在列表按 S，选“输入法”", "還沒有詞庫：在清單按 S，選「輸入法」", "辞書がありません：一覧で S、「入力方式」";
     CONNECTIONS: "Connections", "连接", "連線", "接続";
     SERVERS: "Servers", "服务器", "伺服器", "サーバー";
     ABOUT: "About", "关于", "關於", "情報";
@@ -112,7 +117,6 @@ texts! {
     VERSION: "Version", "版本", "版本", "バージョン";
     ADDRESS: "Address", "地址", "位址", "アドレス";
     SD_CARD: "SD card", "SD 卡", "SD 卡", "SD カード";
-    RIME_BIN_UNKNOWN: "unknown format: make it again", "格式不对：请重新生成", "格式不對：請重新產生", "不明な形式：作り直してください";
     SD_CARD_NONE: "none: settings are lost", "无：设置不会保留", "無：設定不會保留", "なし：設定は保存されません";
 
     // Wi-Fi.
@@ -199,7 +203,7 @@ texts! {
 
     // Update.
     LOOKING_FOR_UPDATE: "Looking for a new version on GitHub…", "正在 GitHub 上查找新版本…", "正在 GitHub 上尋找新版本…", "GitHub で新しいバージョンを探しています…";
-    NO_RELEASE: "There is no version to download yet", "还没有可下载的版本", "還沒有可下載的版本", "ダウンロードできるバージョンがまだありません";
+    NO_RELEASE: "There is nothing to download yet", "还没有可下载的文件", "還沒有可下載的檔案", "ダウンロードできるファイルがまだありません";
     GITHUB_NO_ADDRESS: "Cannot find GitHub (DNS)", "找不到 GitHub 的地址（DNS）", "找不到 GitHub 的位址（DNS）", "GitHub のアドレスが不明です（DNS）";
     GITHUB_NO_ANSWER: "GitHub does not answer", "GitHub 没有响应", "GitHub 沒有回應", "GitHub が応答しません";
     GITHUB_UNEXPECTED: "GitHub answers, but not as expected", "GitHub 有响应，但内容不符合预期", "GitHub 有回應，但內容不符預期", "GitHub の応答が想定と異なります";
@@ -209,6 +213,9 @@ texts! {
     FILE_DAMAGED: "The file is damaged", "文件已损坏", "檔案已損壞", "ファイルが壊れています";
     FILE_INCOMPLETE: "Only a part of the file came", "只收到了文件的一部分", "只收到了檔案的一部分", "ファイルの一部しか届きませんでした";
     OTHER_FIRMWARE: "This is not PICO TERM, or too old to update itself", "这不是 PICO TERM，或版本太旧，不支持自我更新", "這不是 PICO TERM，或版本太舊，不支援自我更新", "PICO TERM ではないか、自己更新に未対応の旧版です";
+    OTHER_DICTIONARY: "It is for another version of PICO TERM: update that", "词库适用于其他版本，请先更新 PICO TERM", "詞庫適用於其他版本，請先更新 PICO TERM", "別のバージョン用の辞書です。PICO TERM を更新してください";
+    CARD_FAILED: "The SD card is full, or cannot be written", "SD 卡已满或无法写入", "SD 卡已滿或無法寫入", "SD カードがいっぱいか、書き込めません";
+    GETTING_DICTIONARY: "Getting the dictionary…", "正在下载词库…", "正在下載詞庫…", "辞書をダウンロードしています…";
     PSRAM_UNRELIABLE: "The PSRAM does not keep what is written to it", "PSRAM 无法正确保存写入的内容", "PSRAM 無法正確保存寫入的內容", "PSRAM が書き込んだ内容を保持しません";
     DO_NOT_SWITCH_OFF: "Do not switch it off", "请勿关闭电源", "請勿關閉電源", "電源を切らないでください";
     ANY_KEY: "Any key: go on", "按任意键继续", "按任意鍵繼續", "何かキーを押すと続行";

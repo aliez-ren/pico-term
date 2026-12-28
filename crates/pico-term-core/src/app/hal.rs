@@ -7,7 +7,7 @@ use crate::config::{MAX_SERVERS, PicoConfig, ServerId, Typed, WifiAp};
 use crate::events::{RexNotification, SizeChange, StatusChange};
 use crate::fixed::Line;
 use crate::i18n::Text;
-use crate::ime::UserDb;
+use crate::ime::{DictFile, UserDb};
 use crate::key::Key;
 use crate::pages::About;
 use crate::psram::PsramStore;
@@ -174,6 +174,14 @@ pub trait PlatformHal {
     fn joined_wifi(&self) -> Option<Typed> {
         None
     }
+
+    /// Whether there is an SD card, which has the dictionaries.
+    fn has_card(&self) -> bool {
+        false
+    }
+
+    /// Notes to get that dictionary, once the app stops for it.
+    fn download_dictionary(&mut self, _file: DictFile) {}
 
     /// Facts about the device for the settings page.
     fn about(&self) -> About {

@@ -1,64 +1,65 @@
 #!/usr/bin/env python3
-"""
-Makes the dictionaries of the input methods (`crates/pico-term-core/src/ime/`):
+"""Makes the dictionaries of the input methods. The full ones go to `poc/dicts/`, compressed, too, and are
+for the folder `/PICOTERM/` of the SD card:
+  - `PINYIN.DIC`: Chinese by Pinyin, from Rime `rime-ice` (GPL-3.0) and OpenCC (Apache-2.0)
+With `--firmware`, those that the firmware still has and what its tests need go to
+`crates/pico-term-core/assets/`:
+  - `ime_ja.bin`, `ime_ja_joins.bin`: Japanese, from Mozc (BSD-3-Clause)
+  - `selftest/PINYIN.DIC`: the most frequent words of that dictionary
 
-  1. Those in the firmware (`crates/pico-term-core/assets/`), as tables (see below):
-     - `ime_zh.bin`, `ime_zh_abbr.bin`: characters and the most frequent words of Rime `rime-ice`
-       (雾凇拼音) by their Pinyin, and by its initials
-     - `ime_hant.bin`: the Traditional characters and words that OpenCC has for Simplified ones, as
-       written in Taiwan. Words are only there if their characters alone would become something else
-     - `ime_ja.bin`: Japanese words of Mozc by their reading, with what they cost and two classes
-     - `ime_ja_joins.bin`: what it costs to put a word after another, a u8 for each class on the left
-       and in it each one on the right, and then the two classes of a noun
-     - `selftest/rime.bin`: a small PRDB dictionary for the tests
-  2. The full one for the SD card (`poc/rime-ice/rime.bin` -> copy to `/PICOTERM/RIME.BIN`):
-     complete `8105.dict.yaml` + `base.dict.yaml` + `ext.dict.yaml` (+ optional `--extra`)
+Japanese needs numpy.
 
-`ime_ja` needs numpy.
-
-Table (little-endian), whose keys are sorted by their bytes:
-  blocks:  u32
-  words:   u32
-  offsets: [u32; blocks], from the start of the file, of every 16th key
-  keys, one after the other:
-    lengths:    u8, the number of bytes that the key shares with the one before (0 for the first of a
-                block) in the upper half, and that of its other bytes in the lower half. If that is
-                15, another u8 has what is to be added.
-    other bytes of the key
-    candidates, the best one first:
-      length:   u8, the bytes of the word, and 0x80 for the last candidate
-      cost:     u8, higher for rare words
-      classes:  [u8; 2], only in Japanese: as the word on the left of a join, and on the right
-      word
-  Chinese keys are ASCII. All other keys and all words are encoded: Hiragana is one byte, the code
-  point - 0x3040, and what else is below U+A000 two, 0x8000 | (code point - 0x3000), the higher first.
-  A Japanese word of no bytes is its reading in Katakana.
-
-PRDB v2 (little-endian) is for the SD card, of which the input method caches pages of 1 KiB. So it is two
-trees of such pages, by the full Pinyin and by its initials, whose keys are sorted by their bytes:
+A dictionary (little-endian) is for the SD card, of which the input method caches pages of 1 KiB. So it is
+some B+ trees of such pages, whose keys are sorted by their bytes:
   first page:
-    magic:   [u8; 4] = b"PRDB"
-    version: u16     = 2
-    zero:    u16
+    magic:   [u8; 4] = b"IDIC"
+    version: u16     = 1
+    kind:    u8, which of the dictionaries it is, see KINDS
+    trees:   u8
+    pages:   u32, of the whole file
     for each tree, as numbers of pages from the start of the file:
       root:   u32
       levels: u32, of branches above the leaves
       end:    u32, the page after the last leaf
-    words:   u32
-  leaf: keys, one after the other, each as in a table, but with other candidates:
-      length: u8, the bytes of the word, and 0x80 for the last candidate
+  leaf: keys, one after the other:
+    lengths:    u8, the number of bytes that the key shares with the one before (0 for the first of a
+                page) in the upper half, and that of its other bytes in the lower half. If that is 15,
+                another u8 has what is to be added.
+    other bytes of the key
+    candidates, the best one first:
+      length: u8, the bytes of the word, with 0x80 for the last candidate, and 0x40 if it is written in
+              another way in Traditional Chinese
       weight: u16, higher for frequent words
       word in UTF-8
+      only with 0x40, its ways in Traditional Chinese:
+        ways: u8
+        for each: u16, a bit for each character that is another one, the lowest for the first, and these
+                  in UTF-8
   branch:
     child: u32, the page of the first child. The others follow it.
-    for each child but the first, a key as in a table, without candidates: not after any key of the child,
+    for each child but the first, a key as in a leaf, without candidates: not after any key of the child,
     and after all keys of the one before
   The rest of a page is zero, which no key starts with. The leaves of a tree follow each other.
+The trees of `PINYIN.DIC` are by the full Pinyin and by its initials.
+
+A table of the firmware has the same keys:
+  blocks:  u32
+  words:   u32
+  offsets: [u32; blocks], from the start of the file, of every 16th key, which shares nothing
+  keys, one after the other, with other candidates:
+      length:   u8, the bytes of the word, and 0x80 for the last candidate
+      cost:     u8, higher for rare words
+      classes:  [u8; 2]: as the word on the left of a join, and on the right
+      word
+  All keys and words are encoded: Hiragana is one byte, the code point - 0x3040, and what else is below
+  U+A000 two, 0x8000 | (code point - 0x3000), the higher first. A word of no bytes is its reading in
+  Katakana.
 """
 
 from __future__ import annotations
 
 import argparse
+import gzip
 import math
 import os
 import struct
@@ -78,7 +79,8 @@ MOZC_BASE = (
 )
 MOZC_FILES = [f"dictionary{i:02}.txt" for i in range(10)] + ["id.def", "connection_single_column.txt"]
 
-PAGE = 1024  # Of a PRDB dictionary
+PAGE = 1024  # Of a dictionary
+KINDS = {"PINYIN.DIC": 1}
 
 
 def load_font_codepoints(font_bin_path: str) -> set[int]:
@@ -193,50 +195,55 @@ def build_tree(entries: list[tuple[bytes, bytes]], first_page: int) -> tuple[lis
     return pages, (first_page + len(pages) - 1, levels, end)
 
 
-def build_prdb(
-    full_map: dict[str, list[tuple[str, int]]],
-    abbr_map: dict[str, list[tuple[str, int]]],
-    out_path: str,
-):
-    def entries(src_map: dict[str, list[tuple[str, int]]], max_cands: int):
-        """The keys with their candidates, and the number of those."""
-        out, words = [], 0
-        for key in sorted(src_map):
-            if not 1 <= len(key) <= 32:
-                continue
-            best: dict[str, int] = {}
-            for word, wt in src_map[key]:
-                best[word] = max(wt, best.get(word, 0))
-            ranked = sorted(best.items(), key=lambda kv: (-kv[1], len(kv[0]), kv[0]))
-            candidates = [
-                bytes([len(word.encode())]) + struct.pack("<H", quantize_weight(wt)) + word.encode()
-                for word, wt in ranked[:max_cands]
-                if 0 < len(word.encode()) <= 63
-            ]
-            # They have to fit into a page with their key.
-            while sum(map(len, candidates)) + 2 + len(key) > PAGE:
-                candidates.pop()
-            if candidates:
-                candidates[-1] = bytes([candidates[-1][0] | 0x80]) + candidates[-1][1:]
-                out.append((key.encode("ascii"), b"".join(candidates)))
-                words += len(candidates)
-        return out, words
+def candidate(word: str, weight: int, ways: list[str]) -> bytes:
+    """`ways` are how it is written in Traditional Chinese."""
+    out = bytes([len(word.encode()) | (0x40 if ways not in ([], [word]) else 0)])
+    out += struct.pack("<H", weight) + word.encode()
+    if out[0] & 0x40:
+        out += bytes([len(ways)])
+        for way in ways:
+            assert len(way) == len(word) <= 16
+            other = [at for at, (a, b) in enumerate(zip(word, way)) if a != b]
+            out += struct.pack("<H", sum(1 << at for at in other)) + "".join(way[at] for at in other).encode()
+    return out
 
-    full, words = entries(full_map, max_cands=64)
-    abbr, _ = entries(abbr_map, max_cands=12)
-    full_pages, full_tree = build_tree(full, 1)
-    abbr_pages, abbr_tree = build_tree(abbr, 1 + len(full_pages))
-    header = struct.pack("<4sHH7I", b"PRDB", 2, 0, *full_tree, *abbr_tree, words)
 
-    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    with open(out_path, "wb") as f:
-        for page in [header, *full_pages, *abbr_pages]:
-            assert len(page) <= PAGE
-            f.write(page.ljust(PAGE, b"\0"))
-    print(
-        f"[ime] wrote {out_path}: {os.path.getsize(out_path) / 1024:.1f} KiB "
-        f"(full_keys={len(full)}, abbr_keys={len(abbr)}, words={words})"
-    )
+def tree_entries(words_by_key: dict[str, list[tuple[str, int]]], most: int, traditional=None):
+    """The keys with up to so many candidates, the heaviest first."""
+    out = []
+    for key in sorted(words_by_key):
+        best: dict[str, int] = {}
+        for word, weight in words_by_key[key]:
+            best[word] = max(weight, best.get(word, 0))
+        ranked = sorted(best.items(), key=lambda kv: (-kv[1], len(kv[0]), kv[0]))[:most]
+        candidates = [candidate(word, wt, traditional(word) if traditional else []) for word, wt in ranked]
+        # They have to fit into a page with their key.
+        while sum(map(len, candidates)) + 2 + len(key) > PAGE:
+            candidates.pop()
+        candidates[-1] = bytes([candidates[-1][0] | 0x80]) + candidates[-1][1:]
+        out.append((key.encode("ascii"), b"".join(candidates)))
+    return out
+
+
+def build_dictionary(name: str, trees: list[list[tuple[bytes, bytes]]], out_dir: str, compress: bool = True):
+    pages, places = [], []
+    for entries in trees:
+        tree, place = build_tree(entries, 1 + len(pages))
+        pages += tree
+        places += place
+    kind = KINDS[name]
+    header = struct.pack(f"<4sHBBI{len(places)}I", b"IDIC", 1, kind, len(trees), 1 + len(pages), *places)
+    data = b"".join(page.ljust(PAGE, b"\0") for page in [header, *pages])
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, name), "wb") as f:
+        f.write(data)
+    print(f"[ime] wrote {name}: {len(data) / 1024:.0f} KiB, keys {[len(entries) for entries in trees]}")
+    if compress:
+        # Without a name or a time, as the firmware expects.
+        data = gzip.compress(data, 9, mtime=0)
+        with open(os.path.join(out_dir, name + ".gz"), "wb") as f:
+            f.write(data)
+        print(f"[ime] wrote {name}.gz: {len(data) / 1024:.0f} KiB")
 
 
 def encode(text: str) -> bytes | None:
@@ -276,52 +283,8 @@ def build_table(entries: dict[bytes, list[tuple[int, bytes, bytes]]], out_path: 
     print(f"[ime] wrote {out_path}: {(start + len(data)) / 1024:.1f} KiB ({len(entries)} keys, {words} words)")
 
 
-def builtin_zh(paths: dict[str, str], font_cps: set[int]):
-    """All single characters that the 8 px font has, and the 24,000 most frequent words, by their full
-    Pinyin and by its initials."""
-    full_map: dict[str, list[tuple[str, int]]] = defaultdict(list)
-    abbr_map: dict[str, list[tuple[str, int]]] = defaultdict(list)
-
-    def is_usable(word: str) -> bool:
-        return all(ord(ch) in font_cps for ch in word) and encode(word) is not None
-
-    for word, syls, wt in parse_rime_dict_yaml(paths["8105.dict.yaml"]):
-        key = "".join(syls)
-        if len(word) == 1 and is_usable(word) and 1 <= len(key) <= 8:
-            full_map[key].append((word, wt))
-
-    raw_words = []
-    for word, syls, wt in parse_rime_dict_yaml(paths["base.dict.yaml"]):
-        key = "".join(syls)
-        if 2 <= len(word) <= 4 and is_usable(word) and len(key) <= 24:
-            raw_words.append((wt, word, syls, key))
-    raw_words.sort(key=lambda x: -x[0])
-    for wt, word, syls, key in raw_words[:24000]:
-        full_map[key].append((word, wt))
-        if 2 <= len(syls) <= 4:
-            abbr_map["".join(s[0] for s in syls)].append((word, wt))
-    return full_map, abbr_map
-
-
-def compile_zh(paths: dict[str, str], font_cps: set[int], out_dir: str):
-    maps = builtin_zh(paths, font_cps)
-    for words, name, most in zip(maps, ("ime_zh.bin", "ime_zh_abbr.bin"), (64, 12)):
-        entries = {}
-        for key, candidates in words.items():
-            best: dict[str, int] = {}
-            for word, wt in candidates:
-                best[word] = max(wt, best.get(word, 0))
-            ranked = sorted(best.items(), key=lambda kv: (-kv[1], len(kv[0]), kv[0]))[:most]
-            entries[key.encode()] = [(255 - quantize_weight(wt) // 257, b"", encode(word)) for word, wt in ranked]
-        build_table(entries, os.path.join(out_dir, name))
-    # Few words are enough for the tests: they need some hundred KiB, with the keys that they look up.
-    full_map, abbr_map = maps
-    small = {key: words[:8] for key, words in full_map.items() if key[0] in "nsw" or key.startswith("zh")}
-    small_abbr = {key: words[:4] for key, words in abbr_map.items() if key[0] in "nswz"}
-    build_prdb(small, small_abbr, os.path.join(out_dir, "selftest", "rime.bin"))
-
-
-def compile_hant(paths: dict[str, str], font_cps: set[int], out_dir: str):
+def traditional_forms(paths: dict[str, str], font_cps: set[int]):
+    """Returns what tells how a word is written in Taiwan. One character may be several: 发 is 發 or 髮."""
     def read(name: str) -> dict[str, list[str]]:
         with open(paths[name], encoding="utf-8") as f:
             lines = (line.rstrip("\n").split("\t") for line in f if "\t" in line and not line.startswith("#"))
@@ -345,7 +308,7 @@ def compile_hant(paths: dict[str, str], font_cps: set[int], out_dir: str):
     def convert(text: str) -> str:
         out, at = "", 0
         while at < len(text):
-            # As in `hant.rs`.
+            # The longest words that are known tell which of its forms a character takes.
             for end in range(min(len(text), at + 6), at, -1):
                 if text[at:end] in known:
                     out += known[text[at:end]][0]
@@ -360,8 +323,7 @@ def compile_hant(paths: dict[str, str], font_cps: set[int], out_dir: str):
     for key in sorted(phrases, key=lambda key: (len(key), key)):
         if 2 <= len(key) <= 6 and convert(key) != phrases[key] and is_usable(key) and is_usable(phrases[key]):
             known[key] = [phrases[key]]
-    entries = {encode(key): [(0, b"", encode(value)) for value in values] for key, values in known.items()}
-    build_table(entries, os.path.join(out_dir, "ime_hant.bin"))
+    return lambda word: known[word] if len(word) == 1 and word in known else [convert(word)]
 
 
 JA_CLASSES = 160
@@ -464,54 +426,50 @@ def compile_ja(paths: dict[str, str], font_cps: set[int], out_dir: str):
     build_table(entries, os.path.join(out_dir, "ime_ja.bin"))
 
 
-def compile_full(paths: dict[str, str], extra_yamls: list[str], out_path: str):
-    """Full SD-card dictionary: all of 8105 + base + ext (+ any user custom .dict.yaml)."""
-    full_map: dict[str, list[tuple[str, int]]] = defaultdict(list)
-    abbr_map: dict[str, list[tuple[str, int]]] = defaultdict(list)
-
-    all_files = [paths["8105.dict.yaml"], paths["base.dict.yaml"], paths["ext.dict.yaml"]] + extra_yamls
-    total = 0
-    for p in all_files:
-        for word, syls, wt in parse_rime_dict_yaml(p):
-            key = "".join(syls)
-            if not (1 <= len(key) <= 32):
-                continue
-            if len(word.encode("utf-8")) > 48:
-                continue
-            full_map[key].append((word, wt))
-            if 2 <= len(syls) <= 5 and wt >= 200:
-                abbr = "".join(s[0] for s in syls)
-                abbr_map[abbr].append((word, wt))
-            total += 1
-
-    print(f"[ime] full SD-card entries parsed: {total}")
-    build_prdb(full_map, abbr_map, out_path)
+def compile_pinyin(paths: dict[str, str], traditional, out_dir: str, most_words: int = 0):
+    """All words of `rime-ice`, or all characters and only so many words, the most frequent ones."""
+    entries = []
+    for name in RIME_FILES[:2] if most_words else RIME_FILES:
+        for word, syls, weight in parse_rime_dict_yaml(paths[name]):
+            if len("".join(syls)) <= 32 and len(word) <= 16 and len(word.encode()) <= 48:
+                entries.append((word, syls, weight))
+    if most_words:
+        words = sorted((entry for entry in entries if len(entry[0]) > 1), key=lambda entry: -entry[2])
+        entries = [entry for entry in entries if len(entry[0]) == 1] + words[:most_words]
+    full: dict[str, list[tuple[str, int]]] = defaultdict(list)
+    initials: dict[str, list[tuple[str, int]]] = defaultdict(list)
+    for word, syls, weight in entries:
+        full["".join(syls)].append((word, quantize_weight(weight)))
+        if 2 <= len(syls) <= 5 and weight >= 200:
+            initials["".join(syl[0] for syl in syls)].append((word, quantize_weight(weight)))
+    trees = [tree_entries(full, 64, traditional), tree_entries(initials, 12, traditional)]
+    build_dictionary("PINYIN.DIC", trees, out_dir, compress=not most_words)
 
 
 def main():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    poc = os.path.join(root, "poc")
     assets = os.path.join(root, "crates", "pico-term-core", "assets")
     ap = argparse.ArgumentParser(description="Makes the dictionaries of the input methods")
-    ap.add_argument("--cache-dir", default=os.path.join(root, "poc"))
-    ap.add_argument("--font-bin", default=os.path.join(assets, "fusion_8px.bin"))
-    ap.add_argument("--out-dir", default=assets, help="Of those in the firmware")
-    ap.add_argument("--full-out", default=os.path.join(root, "poc", "rime-ice", "rime.bin"))
-    ap.add_argument("--extra", action="append", default=[], help="Extra Rime .dict.yaml files to include in full dict")
-    ap.add_argument("--only", choices=["all", "zh", "hant", "ja", "full"], default="all")
+    ap.add_argument("names", nargs="*", metavar="NAME", help=f"Of {', '.join(KINDS)}. All of them without any")
+    ap.add_argument("--out-dir", default=os.path.join(poc, "dicts"))
+    ap.add_argument("--firmware", action="store_true", help="Makes those in the firmware and for its tests instead")
     args = ap.parse_args()
+    names = args.names or list(KINDS)
+    if unknown := set(names) - set(KINDS):
+        ap.error(f"there is no {', '.join(unknown)}")
 
     def files(name: str, base: str, names: list[str]) -> dict[str, str]:
-        return ensure_files(os.path.join(args.cache_dir, name), base, names)
+        return ensure_files(os.path.join(poc, name), base, names)
 
-    font_cps = load_font_codepoints(args.font_bin)
-    if args.only in ("all", "zh"):
-        compile_zh(files("rime-ice", RIME_ICE_BASE, RIME_FILES), font_cps, args.out_dir)
-    if args.only in ("all", "hant"):
-        compile_hant(files("opencc", OPENCC_BASE, OPENCC_FILES), font_cps, args.out_dir)
-    if args.only in ("all", "ja"):
-        compile_ja(files("mozc", MOZC_BASE, MOZC_FILES), font_cps, args.out_dir)
-    if args.only in ("all", "full"):
-        compile_full(files("rime-ice", RIME_ICE_BASE, RIME_FILES), args.extra, args.full_out)
+    font_cps = load_font_codepoints(os.path.join(assets, "fusion_8px.bin"))
+    out_dir = os.path.join(assets, "selftest") if args.firmware else args.out_dir
+    if "PINYIN.DIC" in names:
+        traditional = traditional_forms(files("opencc", OPENCC_BASE, OPENCC_FILES), font_cps)
+        most_words = 12000 if args.firmware else 0
+        compile_pinyin(files("rime-ice", RIME_ICE_BASE, RIME_FILES), traditional, out_dir, most_words)
+    if args.firmware and not args.names:
+        compile_ja(files("mozc", MOZC_BASE, MOZC_FILES), font_cps, assets)
 
 
 if __name__ == "__main__":

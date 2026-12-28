@@ -524,7 +524,7 @@ pub mod tests {
         // Servers saved before there was a choice are Rex servers.
         let old = PicoConfig::from_json_bytes(br#"{"servers":[{"host":"10.0.0.5"}]}"#);
         assert_eq!(old.servers[0].kind, ServerKind::Rex);
-        assert_eq!((migrated.theme, migrated.font), (ThemeMode::Dark, FontSize::Px8));
+        assert_eq!((migrated.theme, migrated.font), (ThemeMode::Dark, FontSize::Px10));
         assert_eq!((migrated.screen_light, migrated.sound), (70, true));
     }
 }

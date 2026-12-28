@@ -11,8 +11,8 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
   - Minimal RFC 6455 WebSocket client framing (`ws.rs`)
   - One interface (`backend.rs`) to two kinds of server: Rex (`rex.rs`) and herdr-core (`herdr.rs`)
   - 320×320 zero-framebuffer RGB565 strip renderer on a strict half-width / full-width grid, with the monospaced [Fusion Pixel Font](https://github.com/TakWolf/fusion-pixel-font) in two sizes (`F` in the list of panes switches):
-    - **8 px**, the default: 28,348 characters, `4×8` cells, `8×8` CJK, **`80×39`** terminal
-    - **10 px**: 25,142 characters, `5×10` cells, `10×10` CJK, **`64×31`** terminal
+    - **8 px**: 28,348 characters, `4×8` cells, `8×8` CJK, **`80×39`** terminal
+    - **10 px**, the default: 25,142 characters, `5×10` cells, `10×10` CJK, **`64×31`** terminal
     - Both are built into the firmware (576 KB, made by `scripts/build-fonts.py`). The font has box drawing, blocks, arrows and other symbols only two cells wide, but programs give them one in a terminal: there they are drawn in full if a blank follows (but for blocks, whose blanks are part of the picture), and otherwise `font.rs` has its own for one cell, or a box if there is none. It also draws what the font lacks, such as Greek letters, Powerline and Nerd Font icons
   - Input methods (`ime.rs`), which reuse the single bottom status bar and remember what was chosen (`userdb.bin`). Their dictionaries take 953 KiB of the flash, made by `scripts/build-ime-dicts.py`:
     - Chinese by full Pinyin (全拼) with the words of Rime `rime-ice`, 24,000 of them built in, or 888,253 with the optional `rime.bin` on the SD card, cached in the upper 4 MB of the PSRAM

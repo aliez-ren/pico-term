@@ -26,9 +26,9 @@ pub const MAX_LINE_H: usize = 10;
 /// switches it, and `CONFIG.JSN` keeps it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FontSize {
-    #[default]
     #[serde(rename = "8px")]
     Px8,
+    #[default]
     #[serde(rename = "10px")]
     Px10,
 }

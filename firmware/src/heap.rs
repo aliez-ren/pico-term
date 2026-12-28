@@ -10,9 +10,7 @@ pub const SIZE: usize = 407 * 1024;
 pub static mut MEMORY: [MaybeUninit<u8>; SIZE] = [MaybeUninit::uninit(); SIZE];
 
 #[global_allocator]
-static HEAP: Heap = Heap {
-    heap: LlffHeap::empty(),
-};
+static HEAP: Heap = Heap { heap: LlffHeap::empty() };
 /// The most bytes in use so far.
 static HEAP_PEAK: AtomicUsize = AtomicUsize::new(0);
 

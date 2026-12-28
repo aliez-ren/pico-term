@@ -600,15 +600,8 @@ impl Agent {
 /// In place of a logo, where no agent is known to run: a prompt in a frame. The font has none.
 #[must_use]
 pub fn shell_logo(font: FontSize) -> Glyph {
-    let px8 = [
-        0b1111_1111,
-        0b1000_0001,
-        0b1010_0001,
-        0b1001_0001,
-        0b1010_1101,
-        0b1000_0001,
-        0b1111_1111,
-    ];
+    let px8 =
+        [0b1111_1111, 0b1000_0001, 0b1010_0001, 0b1001_0001, 0b1010_1101, 0b1000_0001, 0b1111_1111];
     let px10 = [
         0b11_1111_1111,
         0b10_0000_0001,
@@ -743,7 +736,8 @@ pub mod tests {
 
     fn logos_leave_a_line_free() {
         for font in FontSize::ALL {
-            let servers = [ServerKind::Rex, ServerKind::HerdrCore].map(|kind| server_logo(kind, font));
+            let servers =
+                [ServerKind::Rex, ServerKind::HerdrCore].map(|kind| server_logo(kind, font));
             let others = servers.into_iter().chain([shell_logo(font)]);
             for logo in Agent::ALL.map(|agent| agent.logo(font)).into_iter().chain(others) {
                 assert!(logo.iter().any(|&row| row != 0));

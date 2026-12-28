@@ -44,10 +44,10 @@ use tailfeather_reactor::tcp::{NetStack, Packet};
 use tailfeather_reactor::tcp_async::{self, Tcp};
 
 use pico_term_core::config::PicoConfig;
+use pico_term_core::i18n::Text;
 use pico_term_core::tailscale::{
     TailscaleDevice, TailscaleRequest, TailscaleState, TailscaleView, is_tailscale_address,
 };
-use pico_term_core::i18n::Text;
 use pico_term_core::text;
 
 use crate::core1;
@@ -67,7 +67,6 @@ const DATAGRAM: usize = tailfeather::tunnel::MAX_DATAGRAM_LEN;
 /// In one piece each, so that what else is on the heap is not left without any.
 const ROOM_TO_RUN: usize = 48 * 1024;
 const ROOM_TO_SYNC: usize = 32 * 1024;
-
 
 const CONTROL_URL: &str = match option_env!("CONTROL") {
     Some(url) => url,
@@ -174,7 +173,11 @@ impl Tailscale {
         !self.on_web.get() && self.on.get() && is_tailscale_address(address)
     }
 
-    pub async fn connect(&'static self, address: Ipv4Addr, port: u16) -> Result<TailscaleStream, String> {
+    pub async fn connect(
+        &'static self,
+        address: Ipv4Addr,
+        port: u16,
+    ) -> Result<TailscaleStream, String> {
         let error = |text: Text| Err(format!("Tailscale: {text}"));
         let reactor = Reactor::with_clock(SystemClock);
         for attempt in 0..2 {
@@ -189,7 +192,12 @@ impl Tailscale {
                     return error(text::TS_NOT_IN_NETWORK);
                 }
             }
-            let tcp = self.tcp.connect(&reactor, address, port, 49152 + RoscRng.next_u32() as u16 % 16384);
+            let tcp = self.tcp.connect(
+                &reactor,
+                address,
+                port,
+                49152 + RoscRng.next_u32() as u16 % 16384,
+            );
             match with_timeout(Duration::from_secs(15), tcp).await {
                 Ok(Ok(stream)) => {
                     stream.set_liveness(KEEP_ALIVE.into(), TIMEOUT.into());
@@ -322,18 +330,14 @@ async fn session(
     let network = udp_buffers.open(stack)?;
     let identity = Identity(card.cloned());
     let config = config();
-    let mut node: Box<Node> = runtime::restore(&config, &network, &identity)
-        .map_err(|error| match error {
+    let mut node: Box<Node> =
+        runtime::restore(&config, &network, &identity).map_err(|error| match error {
             DAMAGED => text::TS_LOGIN_DAMAGED.into(),
             error => text::ts_failed(error),
         })?;
     let runtime = try_boxed(|| Runtime::new(config, &mut node, &network, &identity));
     let runtime = runtime.ok_or(text::TS_NO_MEMORY.get())?;
-    let runtime = runtime
-        .as_ref()
-        .get_ref()
-        .as_ref()
-        .map_err(|error| text::ts_failed(error))?;
+    let runtime = runtime.as_ref().get_ref().as_ref().map_err(|error| text::ts_failed(error))?;
     let mut buffers = try_boxed(LinkBuffers::new).ok_or(text::TS_NO_MEMORY.get())?;
     let run = try_boxed(|| runtime.run(this.tcp, &mut buffers)).ok_or(text::TS_NO_MEMORY.get())?;
     match select(run, follow(this, stack, runtime, card.is_some())).await {
@@ -402,10 +406,7 @@ async fn follow(
             }
             let address = stack.config_v4().map(|config| config.address);
             let moved = async {
-                while stack
-                    .config_v4()
-                    .is_none_or(|config| Some(config.address) == address)
-                {
+                while stack.config_v4().is_none_or(|config| Some(config.address) == address) {
                     Timer::after_secs(2).await;
                 }
             };
@@ -596,13 +597,9 @@ async fn set_clock(stack: Stack<'static>) -> Result<(), &'static str> {
     let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);
     socket.bind(0).map_err(|_| text::TS_NO_CLOCK_PORT.get())?;
     let mut error = text::TS_NO_TIME_ADDRESS.get();
-    for host in [
-        "time.cloudflare.com",
-        "time.google.com",
-        "pool.ntp.org",
-        "ntp.nict.jp",
-        "time.apple.com",
-    ] {
+    for host in
+        ["time.cloudflare.com", "time.google.com", "pool.ntp.org", "ntp.nict.jp", "time.apple.com"]
+    {
         let query = stack.dns_query(host, DnsQueryType::A);
         let Ok(Ok(addresses)) = with_timeout(Duration::from_secs(5), query).await else {
             continue;

@@ -298,7 +298,12 @@ unsafe extern "C" fn write_flash(plan: *const Plan) -> ! {
                     && last < count
                     && (*plan.sectors.add(last)).index as usize == index + BLOCK_SECTORS - 1;
                 let sectors = if is_block { BLOCK_SECTORS } else { 1 };
-                (plan.erase)(offset as u32, sectors * SECTOR, (BLOCK_SECTORS * SECTOR) as u32, ERASE_64K);
+                (plan.erase)(
+                    offset as u32,
+                    sectors * SECTOR,
+                    (BLOCK_SECTORS * SECTOR) as u32,
+                    ERASE_64K,
+                );
                 erased_until = index + sectors;
             }
             tries = 0;
@@ -309,7 +314,8 @@ unsafe extern "C" fn write_flash(plan: *const Plan) -> ! {
                 let mut crc = CRC_START;
                 let mut byte = 0;
                 while byte < size {
-                    crc = crc_step(crc, read_volatile((FLASH_UNCACHED + offset + byte) as *const u8));
+                    crc =
+                        crc_step(crc, read_volatile((FLASH_UNCACHED + offset + byte) as *const u8));
                     byte += 1;
                 }
                 (plan.connect)();

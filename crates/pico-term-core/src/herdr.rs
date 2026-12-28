@@ -3,9 +3,9 @@
 //! The connection starts with a line of JSON each way (`hello`), then carries frames:
 //! `[channel u32 LE][kind u8][len u32 LE][payload]`. Channel 0 has JSON-RPC, the others streams.
 
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use alloc::format;
 
 use pico_term_vt::Terminal;
 use serde::Deserialize;
@@ -13,21 +13,21 @@ use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 
 use crate::agent::program_name;
-use crate::backend;
-use crate::font::FontSize;
 use crate::app::PlatformHal;
+use crate::backend;
 use crate::config::ThemeMode;
+use crate::font::FontSize;
 use crate::protocol::{
-    BlockNode, MachineNode, New, PaneEntry, ProgramStatus, RexNotification, ServerConnState, SessionNode,
-    StatusChange, TerminalBlockMeta, TerminalSetThemeArgs, collect_ordered_panes, format_pane_display_title, status_summary,
+    BlockNode, MachineNode, New, PaneEntry, ProgramStatus, RexNotification, ServerConnState,
+    SessionNode, StatusChange, TerminalBlockMeta, TerminalSetThemeArgs, collect_ordered_panes,
+    format_pane_display_title, status_summary,
 };
 use crate::psram::{HISTORY_PSRAM_AREA, PsramStore};
 use crate::spaces::{self, Document, Labels};
 use crate::text;
 
 /// The first line to send. Frames follow the line that answers it.
-pub const HELLO: &str =
-    "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"hello\",\"params\":{\"framed\":true,\"generation\":1}}\n";
+pub const HELLO: &str = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"hello\",\"params\":{\"framed\":true,\"generation\":1}}\n";
 
 /// Frame kinds.
 pub const DATA: u8 = 0;
@@ -83,8 +83,13 @@ pub enum Incoming<'a> {
     /// A message on channel 0 that was too long to keep.
     TooLong,
     /// The next bytes of a stream.
-    Stream { channel: u32, bytes: &'a [u8] },
-    Close { channel: u32 },
+    Stream {
+        channel: u32,
+        bytes: &'a [u8],
+    },
+    Close {
+        channel: u32,
+    },
 }
 
 /// Takes the connection apart as it arrives, without keeping stream bytes.
@@ -251,12 +256,7 @@ pub fn parse_event(server_id: &str, line: &[u8]) -> Event {
         msg: String,
     }
 
-    let mut event = Event {
-        refresh: Refresh::No,
-        notification: None,
-        status: None,
-        size: None,
-    };
+    let mut event = Event { refresh: Refresh::No, notification: None, status: None, size: None };
     let Ok(line) = serde_json::from_slice::<Line>(line) else {
         return event;
     };
@@ -382,7 +382,8 @@ impl Info {
         let is_interpreter = matches!(name, "node" | "bun") || name.starts_with("python");
         let script = argv(1).filter(|arg| is_interpreter && !arg.starts_with('-'));
         meta.set_program([script, argv(0), Some(&foreground.name)]);
-        let (title, folder_len) = format_pane_display_title(self.name.as_deref().unwrap_or(""), &meta);
+        let (title, folder_len) =
+            format_pane_display_title(self.name.as_deref().unwrap_or(""), &meta);
         spaces::Terminal {
             block: BlockNode {
                 block_id: self.address,
@@ -391,7 +392,9 @@ impl Info {
                 creator_name: String::new(),
                 flavor: String::new(),
                 agent: meta.agent,
-                status: Some(ProgramStatus::of(self.status.as_ref().map_or("", |status| &status.state))),
+                status: Some(ProgramStatus::of(
+                    self.status.as_ref().map_or("", |status| &status.state),
+                )),
                 focused: false,
                 is_terminal: true,
             },
@@ -430,7 +433,8 @@ pub(crate) async fn fetch_sessions<H: PlatformHal>(
     let mut terminals: Vec<_> = list.terminals.into_iter().map(Info::into_terminal).collect();
     let mut sessions = Vec::new();
     // Only machines that are connected have terminals in the list.
-    for machine in core::iter::once("").chain(machines.iter().map(|machine| machine.name.as_str())) {
+    for machine in core::iter::once("").chain(machines.iter().map(|machine| machine.name.as_str()))
+    {
         let is_here = |t: &mut spaces::Terminal| spaces::machine(&t.block.block_id) == machine;
         let here: Vec<_> = terminals.extract_if(.., is_here).collect();
         if here.is_empty() {
@@ -558,7 +562,8 @@ pub(crate) async fn close_pane<H: PlatformHal>(
     struct Killed {
         state: String,
     }
-    let killed: Killed = call(hal, server_id, "terminal.kill", &json!({"terminal": address})).await?;
+    let killed: Killed =
+        call(hal, server_id, "terminal.kill", &json!({"terminal": address})).await?;
     if killed.state == "finished" { Ok(()) } else { Err(()) }
 }
 
@@ -661,8 +666,8 @@ impl FirstPaint {
         }
         self.matched = None;
         let lines = term.lines().len() - usize::from(term.screen().dims().1);
-        self.has_oldest = self.history >= Self::MOST_LINES
-            || !term.on_alternate_screen() && lines < self.history;
+        self.has_oldest =
+            self.history >= Self::MOST_LINES || !term.on_alternate_screen() && lines < self.history;
         true
     }
 
@@ -724,7 +729,9 @@ pub mod tests {
                         assert_ne!(bytes, b"");
                         stream.extend_from_slice(bytes);
                     }
-                    Incoming::Close { channel } => events.push(format!("close {channel}").into_bytes()),
+                    Incoming::Close { channel } => {
+                        events.push(format!("close {channel}").into_bytes());
+                    }
                 }
             }
             assert_eq!(piece, b"");
@@ -789,7 +796,10 @@ pub mod tests {
             );
             parse_event("srv", line.as_bytes())
         };
-        assert_eq!(event("created", r#"{"address":"rohan/t7","status":null}"#).refresh, Refresh::Now);
+        assert_eq!(
+            event("created", r#"{"address":"rohan/t7","status":null}"#).refresh,
+            Refresh::Now
+        );
         assert_eq!(event("title", r#"{"title":"x"}"#).refresh, Refresh::Soon);
         assert_eq!(event("foreground", "null").refresh, Refresh::Soon);
         let doc = br#"{"jsonrpc":"2.0","method":"event","params":{"seq":43,"type":"doc","data":{"name":"herdr-app","version":2}}}"#;
@@ -798,7 +808,8 @@ pub mod tests {
         assert_eq!(resized.size, Some((String::from("rohan/t7"), 120, 40)));
         assert_eq!(resized.refresh, Refresh::No);
 
-        let status = |status: &str| event("status", &format!(r#"{{"records":{{}},"status":{status}}}"#));
+        let status =
+            |status: &str| event("status", &format!(r#"{{"records":{{}},"status":{status}}}"#));
         let blocked = status(r#"{"state":"blocked","kind":"question","msg":"Go on?"}"#);
         let want = RexNotification {
             server_id: String::from("srv"),
@@ -814,7 +825,10 @@ pub mod tests {
         };
         assert_eq!(blocked.status, Some(want(ProgramStatus::Blocked)));
         let working = status(r#"{"state":"working"}"#);
-        assert_eq!((working.notification, working.status), (None, Some(want(ProgramStatus::Working))));
+        assert_eq!(
+            (working.notification, working.status),
+            (None, Some(want(ProgramStatus::Working)))
+        );
         let gone = status("null");
         assert_eq!((gone.notification, gone.status), (None, Some(want(ProgramStatus::Silent))));
 
@@ -829,7 +843,8 @@ pub mod tests {
         let end = paint.len() - 1;
         let term = Terminal::new(80, 39).unwrap();
         for piece in 1..=paint.len() {
-            let mut first = FirstPaint { history: 150, matched: Some(0), give_up_us: 5, has_oldest: false };
+            let mut first =
+                FirstPaint { history: 150, matched: Some(0), give_up_us: 5, has_oldest: false };
             for (i, part) in paint.chunks(piece).enumerate() {
                 let from = i * piece;
                 let ends = (from..from + piece).contains(&(end - 1));
@@ -837,7 +852,8 @@ pub mod tests {
             }
             assert!(!first.is_arriving() && first.has_oldest());
         }
-        let mut first = FirstPaint { history: 150, matched: Some(0), give_up_us: 5, has_oldest: false };
+        let mut first =
+            FirstPaint { history: 150, matched: Some(0), give_up_us: 5, has_oldest: false };
         assert!(!first.ends_with(b"", &term, 4));
         assert!(first.ends_with(b"", &term, 5));
     }

@@ -15,8 +15,8 @@ use pico_term_core::herdr::{
     CLOSE, CREDIT, DATA, FrameDecoder, HELLO, Incoming, MAX_MESSAGE, Refresh, ResponseHead,
     encode_frame, encode_request, hello_accepted, parse_event,
 };
-use pico_term_core::protocol::{RexNotification, ServerConnState};
 use pico_term_core::i18n::Text;
+use pico_term_core::protocol::{RexNotification, ServerConnState};
 use pico_term_core::text;
 
 use crate::server_pool::{
@@ -126,27 +126,19 @@ pub async fn serve_herdr_slot<C: Read + Write>(
         conn.send_live_credit().await?;
         let room = conn.has_room();
         let wake_at = conn.wake_at();
-        let Connection {
-            io,
-            live,
-            pending_data,
-            ..
-        } = &mut conn;
+        let Connection { io, live, pending_data, .. } = &mut conn;
         let read = async {
             if !room {
                 core::future::pending::<()>().await;
             }
             io.read(&mut buf).await
         };
-        let app_took_something = select(
-            pending_data_can_move(slot, pending_data),
-            async {
-                if live.is_none() {
-                    core::future::pending::<()>().await;
-                }
-                pool.live_credit.wait().await;
-            },
-        );
+        let app_took_something = select(pending_data_can_move(slot, pending_data), async {
+            if live.is_none() {
+                core::future::pending::<()>().await;
+            }
+            pool.live_credit.wait().await;
+        });
         match select4(slot.cmd_ch.receive(), read, app_took_something, Timer::at(wake_at)).await {
             Either4::First(cmd @ WorkerCmd::Connect { .. }) => return Ok(Some(cmd)),
             Either4::First(WorkerCmd::Disconnect) => return Ok(None),
@@ -175,7 +167,9 @@ async fn say_hello<C: Read + Write>(io: &mut C, buf: &mut [u8]) -> Res<Vec<u8>> 
             }
         }
         match io.read(buf).await {
-            Ok(n) if n > 0 && received.len() <= MAX_MESSAGE => received.extend_from_slice(&buf[..n]),
+            Ok(n) if n > 0 && received.len() <= MAX_MESSAGE => {
+                received.extend_from_slice(&buf[..n]);
+            }
             _ => return fail(text::HC_FAILED),
         }
     }
@@ -215,7 +209,8 @@ impl<C: Read + Write> Connection<'_, C> {
                 let terminal = String::from(params["terminal"].as_str().unwrap_or(""));
                 let number = |name| params[name].as_u64().unwrap_or(0) as u16;
                 let size = (number("cols"), number("rows"));
-                self.start_call(Call::OpenData { terminal, size }, "terminal.attach", &request).await
+                self.start_call(Call::OpenData { terminal, size }, "terminal.attach", &request)
+                    .await
             }
             WorkerCmd::Write(input) => match &self.live {
                 Some(live) => {

@@ -195,7 +195,8 @@ impl History {
             return Err(VtError::InvalidValue);
         }
         let len = |at: usize| {
-            u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]]) as usize
+            u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
+                as usize
         };
         let (mut node, mut memory) = (Bytes::new(len(0))?, Bytes::new(len(4))?);
         if !psram.read(addr + HEADER_LEN, node.as_mut_slice())

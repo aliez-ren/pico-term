@@ -1,0 +1,2 @@
+# Lines may be as long as `max_width` whatever is in them, not only some of it.
+use_small_heuristics = "Max"

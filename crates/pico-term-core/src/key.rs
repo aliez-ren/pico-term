@@ -64,10 +64,7 @@ impl Key {
     /// Whether holding the key down presses it again and again.
     #[must_use]
     pub const fn repeats(self) -> bool {
-        !matches!(
-            self,
-            Self::Enter | Self::Esc | Self::ShiftEnter | Self::F(_)
-        )
+        !matches!(self, Self::Enter | Self::Esc | Self::ShiftEnter | Self::F(_))
     }
 
     /// Encodes a key press into UTF-8 VT escape sequence bytes suitable for

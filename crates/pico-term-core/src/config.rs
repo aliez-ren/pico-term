@@ -76,11 +76,7 @@ impl ServerKind {
     /// The kind of server that has this [`RexServerProfile::server_id`].
     #[must_use]
     pub fn of_server_id(server_id: &str) -> Self {
-        if server_id.starts_with(HERDR_CORE_ID_PREFIX) {
-            Self::HerdrCore
-        } else {
-            Self::Rex
-        }
+        if server_id.starts_with(HERDR_CORE_ID_PREFIX) { Self::HerdrCore } else { Self::Rex }
     }
 }
 
@@ -116,12 +112,7 @@ impl RexServerProfile {
             ServerKind::Rex => "",
             ServerKind::HerdrCore => HERDR_CORE_ID_PREFIX,
         };
-        format!(
-            "{prefix}{}|{}|{}",
-            self.host.trim(),
-            self.user.trim(),
-            self.pass
-        )
+        format!("{prefix}{}|{}|{}", self.host.trim(), self.user.trim(), self.pass)
     }
 
     #[must_use]
@@ -164,11 +155,8 @@ impl RexServerProfile {
             return h.to_string();
         }
         let u = self.user.trim();
-        let mut label = if !u.is_empty() && !h.is_empty() {
-            format!("{u}@{h}")
-        } else {
-            h.to_string()
-        };
+        let mut label =
+            if !u.is_empty() && !h.is_empty() { format!("{u}@{h}") } else { h.to_string() };
         if self.kind == ServerKind::HerdrCore {
             label.push_str(" [hc]");
         }
@@ -326,11 +314,8 @@ impl PicoConfig {
                 self.active_server = 0;
             } else if !self.ws_server.trim().is_empty() {
                 let raw = self.ws_server.trim();
-                let host = if raw.starts_with("ws://") {
-                    raw.to_string()
-                } else {
-                    format!("ws://{raw}")
-                };
+                let host =
+                    if raw.starts_with("ws://") { raw.to_string() } else { format!("ws://{raw}") };
                 self.servers.push(RexServerProfile {
                     alias: String::new(),
                     host,
@@ -369,7 +354,11 @@ impl PicoConfig {
     }
 
     /// Inserts or updates a server profile and marks it active.
-    pub fn upsert_server(&mut self, edit_idx: Option<usize>, mut profile: RexServerProfile) -> usize {
+    pub fn upsert_server(
+        &mut self,
+        edit_idx: Option<usize>,
+        mut profile: RexServerProfile,
+    ) -> usize {
         profile.alias = profile.alias.trim().to_string();
         profile.host = profile.host.trim().to_string();
         profile.user = profile.user.trim().to_string();
@@ -469,10 +458,7 @@ pub mod tests {
             assert_eq!(ServerKind::of_server_id(id) == ServerKind::Rex, *id == rex_id);
         }
         assert_eq!(cfg.upsert_server(None, profile), 0);
-        assert_eq!(
-            cfg.active_profile().unwrap().tree_label(),
-            "MacBook · user@192.168.1.50 [hc]"
-        );
+        assert_eq!(cfg.active_profile().unwrap().tree_label(), "MacBook · user@192.168.1.50 [hc]");
 
         for ssid in ["Home", "Phone", "Home"] {
             cfg.wifi_ssid = String::from(ssid);
@@ -485,7 +471,10 @@ pub mod tests {
 
     fn tags_belong_to_one_pane_and_follow_its_server() {
         let mut cfg = PicoConfig::default();
-        let server = |host: &str| RexServerProfile { host: String::from(host), ..RexServerProfile::default() };
+        let server = |host: &str| RexServerProfile {
+            host: String::from(host),
+            ..RexServerProfile::default()
+        };
         cfg.upsert_server(None, server("10.0.0.5"));
         cfg.upsert_server(None, server("10.0.0.6"));
         let ids: Vec<String> = cfg.servers.iter().map(RexServerProfile::server_id).collect();

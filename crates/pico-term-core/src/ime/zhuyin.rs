@@ -12,17 +12,47 @@ pub const FIRST_TONE: char = 'ˉ';
 #[must_use]
 pub const fn symbol(key: char) -> Option<char> {
     Some(match key {
-        '1' => 'ㄅ', 'q' => 'ㄆ', 'a' => 'ㄇ', 'z' => 'ㄈ',
-        '2' => 'ㄉ', 'w' => 'ㄊ', 's' => 'ㄋ', 'x' => 'ㄌ',
-        'e' => 'ㄍ', 'd' => 'ㄎ', 'c' => 'ㄏ',
-        'r' => 'ㄐ', 'f' => 'ㄑ', 'v' => 'ㄒ',
-        '5' => 'ㄓ', 't' => 'ㄔ', 'g' => 'ㄕ', 'b' => 'ㄖ',
-        'y' => 'ㄗ', 'h' => 'ㄘ', 'n' => 'ㄙ',
-        'u' => 'ㄧ', 'j' => 'ㄨ', 'm' => 'ㄩ',
-        '8' => 'ㄚ', 'i' => 'ㄛ', 'k' => 'ㄜ', ',' => 'ㄝ',
-        '9' => 'ㄞ', 'o' => 'ㄟ', 'l' => 'ㄠ', '.' => 'ㄡ',
-        '0' => 'ㄢ', 'p' => 'ㄣ', ';' => 'ㄤ', '/' => 'ㄥ', '-' => 'ㄦ',
-        '6' => 'ˊ', '3' => 'ˇ', '4' => 'ˋ', '7' => '˙',
+        '1' => 'ㄅ',
+        'q' => 'ㄆ',
+        'a' => 'ㄇ',
+        'z' => 'ㄈ',
+        '2' => 'ㄉ',
+        'w' => 'ㄊ',
+        's' => 'ㄋ',
+        'x' => 'ㄌ',
+        'e' => 'ㄍ',
+        'd' => 'ㄎ',
+        'c' => 'ㄏ',
+        'r' => 'ㄐ',
+        'f' => 'ㄑ',
+        'v' => 'ㄒ',
+        '5' => 'ㄓ',
+        't' => 'ㄔ',
+        'g' => 'ㄕ',
+        'b' => 'ㄖ',
+        'y' => 'ㄗ',
+        'h' => 'ㄘ',
+        'n' => 'ㄙ',
+        'u' => 'ㄧ',
+        'j' => 'ㄨ',
+        'm' => 'ㄩ',
+        '8' => 'ㄚ',
+        'i' => 'ㄛ',
+        'k' => 'ㄜ',
+        ',' => 'ㄝ',
+        '9' => 'ㄞ',
+        'o' => 'ㄟ',
+        'l' => 'ㄠ',
+        '.' => 'ㄡ',
+        '0' => 'ㄢ',
+        'p' => 'ㄣ',
+        ';' => 'ㄤ',
+        '/' => 'ㄥ',
+        '-' => 'ㄦ',
+        '6' => 'ˊ',
+        '3' => 'ˇ',
+        '4' => 'ˋ',
+        '7' => '˙',
         _ => return None,
     })
 }
@@ -194,7 +224,8 @@ pub mod tests {
     use crate::ime::VALID_SYLLABLES;
     use pico_term_vt::{Test, test_list};
 
-    pub const TESTS: &[Test] = &test_list![keys_make_syllables, every_syllable_can_be_typed, symbols_can_be_drawn];
+    pub const TESTS: &[Test] =
+        &test_list![keys_make_syllables, every_syllable_can_be_typed, symbols_can_be_drawn];
 
     fn pinyin(keys: &str) -> Vec<String> {
         let typed: String = keys.chars().map(|key| symbol(key).unwrap_or(FIRST_TONE)).collect();
@@ -211,7 +242,10 @@ pub mod tests {
         assert_eq!(pinyin("xm3-6"), ["lv", "er"]);
         assert_eq!(pinyin("sc"), ["n", "h"]);
         let typed = syllables("ㄋㄧˇㄏ");
-        assert_eq!(typed.iter().map(|syllable| (syllable.end, syllable.has_tone)).collect::<Vec<_>>(), [(8, true), (11, false)]);
+        assert_eq!(
+            typed.iter().map(|syllable| (syllable.end, syllable.has_tone)).collect::<Vec<_>>(),
+            [(8, true), (11, false)]
+        );
         assert!(typed[1].is_initial() && !typed[0].is_initial());
     }
 
@@ -225,8 +259,10 @@ pub mod tests {
                 }
             }
         }
-        let missing: Vec<_> =
-            VALID_SYLLABLES.iter().filter(|syllable| !typed.iter().any(|typed| typed == *syllable)).collect();
+        let missing: Vec<_> = VALID_SYLLABLES
+            .iter()
+            .filter(|syllable| !typed.iter().any(|typed| typed == *syllable))
+            .collect();
         // Other spellings, and sounds that are no syllables.
         assert_eq!(missing, [&"hm", &"hng", &"lue", &"ng", &"nue"]);
     }

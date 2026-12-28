@@ -47,11 +47,7 @@ impl Console {
     /// Works after a crash too, whatever had UART0 before.
     fn new() -> Self {
         let (uart, pin) = unsafe { (UART0::steal(), PIN_0::steal()) };
-        Self(UartTx::new_blocking(
-            uart,
-            pin,
-            embassy_rp::uart::Config::default(),
-        ))
+        Self(UartTx::new_blocking(uart, pin, embassy_rp::uart::Config::default()))
     }
 }
 

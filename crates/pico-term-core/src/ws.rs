@@ -199,9 +199,7 @@ impl WsDecoder {
             // of up to twice that size, which a fragmented heap may not have.
             let whole = self.buffered_frame_len().saturating_sub(self.buf.len());
             if whole <= data.len() || self.buf.try_reserve_exact(whole).is_err() {
-                self.buf
-                    .try_reserve_exact(data.len())
-                    .map_err(|_| WsError::FrameTooLarge)?;
+                self.buf.try_reserve_exact(data.len()).map_err(|_| WsError::FrameTooLarge)?;
             }
         }
         self.buf.extend_from_slice(data);
@@ -272,9 +270,7 @@ impl WsDecoder {
                 }
                 let n = self.buf.len().min(self.stream_bin_remaining);
                 let mut chunk = Vec::new();
-                chunk
-                    .try_reserve_exact(n)
-                    .map_err(|_| WsError::FrameTooLarge)?;
+                chunk.try_reserve_exact(n).map_err(|_| WsError::FrameTooLarge)?;
                 chunk.extend_from_slice(&self.buf[..n]);
                 self.buf.drain(..n);
                 self.maybe_shrink_buf();
@@ -324,9 +320,7 @@ impl WsDecoder {
             }
 
             let mut payload = Vec::new();
-            payload
-                .try_reserve_exact(len)
-                .map_err(|_| WsError::FrameTooLarge)?;
+            payload.try_reserve_exact(len).map_err(|_| WsError::FrameTooLarge)?;
             payload.extend_from_slice(&self.buf[start + mask_len..total_len]);
             if masked {
                 let mask = [
@@ -371,9 +365,7 @@ impl WsDecoder {
                     if self.frag_buf.len().saturating_add(payload.len()) > self.max_frame_bytes {
                         return Err(WsError::FrameTooLarge);
                     }
-                    self.frag_buf
-                        .try_reserve(payload.len())
-                        .map_err(|_| WsError::FrameTooLarge)?;
+                    self.frag_buf.try_reserve(payload.len()).map_err(|_| WsError::FrameTooLarge)?;
                     self.frag_buf.extend_from_slice(&payload);
                     if fin {
                         self.frag_opcode = None;
@@ -409,7 +401,13 @@ pub mod tests {
     ];
 
     fn upgrade_request_and_response() {
-        let req = build_upgrade_request("192.168.1.50:7297", "/api/control", "rex.control.v1", &[7u8; 16], false);
+        let req = build_upgrade_request(
+            "192.168.1.50:7297",
+            "/api/control",
+            "rex.control.v1",
+            &[7u8; 16],
+            false,
+        );
         assert!(req.starts_with("GET /api/control HTTP/1.1\r\n"));
         assert!(req.contains("Sec-WebSocket-Protocol: rex.control.v1\r\n"));
         assert!(req.ends_with("\r\n\r\n") && !req.contains("permessage-deflate"));
@@ -419,7 +417,9 @@ pub mod tests {
         // As Rex writes it.
         let accepted = b"HTTP/1.1 101 Switching Protocols\r\nSec-Websocket-Extensions: permessage-deflate; server_no_context_takeover\r\n\r\n";
         assert!(is_compression_accepted(accepted));
-        assert!(!is_compression_accepted(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n"));
+        assert!(!is_compression_accepted(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n"
+        ));
 
         let resp = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\nEXTRA";
         let end = parse_upgrade_response(resp).unwrap().unwrap();
@@ -432,10 +432,7 @@ pub mod tests {
         dec.push_bytes(&frame[..3]);
         assert_eq!(dec.next_message().unwrap(), None);
         dec.push_bytes(&frame[3..]);
-        assert_eq!(
-            dec.next_message().unwrap(),
-            Some(WsMessage::Text(String::from("hello rex!")))
-        );
+        assert_eq!(dec.next_message().unwrap(), Some(WsMessage::Text(String::from("hello rex!"))));
 
         // Unmasked fragmented binary message from server
         let f1 = [0x02u8, 0x03, b'a', b'b', b'c'];
@@ -443,10 +440,7 @@ pub mod tests {
         dec.push_bytes(&f1);
         assert_eq!(dec.next_message().unwrap(), None);
         dec.push_bytes(&f2);
-        assert_eq!(
-            dec.next_message().unwrap(),
-            Some(WsMessage::Binary(b"abcde".to_vec()))
-        );
+        assert_eq!(dec.next_message().unwrap(), Some(WsMessage::Binary(b"abcde".to_vec())));
     }
 
     fn streaming_binary_frame_yields_incremental_chunks_without_buffering() {

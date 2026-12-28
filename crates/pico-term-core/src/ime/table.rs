@@ -47,7 +47,8 @@ pub struct Word {
 
 impl Table {
     fn u32_at(self, at: usize) -> usize {
-        u32::from_le_bytes([self.data[at], self.data[at + 1], self.data[at + 2], self.data[at + 3]]) as usize
+        u32::from_le_bytes([self.data[at], self.data[at + 1], self.data[at + 2], self.data[at + 3]])
+            as usize
     }
 
     fn block(self, i: usize) -> usize {

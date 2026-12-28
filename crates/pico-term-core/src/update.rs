@@ -173,8 +173,14 @@ impl Receiver {
         Ok(())
     }
 
-    fn take_block<P: PsramStore>(&mut self, psram: &mut P, block: &[u8]) -> Result<(), UpdateError> {
-        let word = |at: usize| u32::from_le_bytes([block[at], block[at + 1], block[at + 2], block[at + 3]]);
+    fn take_block<P: PsramStore>(
+        &mut self,
+        psram: &mut P,
+        block: &[u8],
+    ) -> Result<(), UpdateError> {
+        let word = |at: usize| {
+            u32::from_le_bytes([block[at], block[at + 1], block[at + 2], block[at + 3]])
+        };
         if (word(0), word(4), word(508)) != (0x0A32_4655, 0x9E5D_5157, 0x0AB1_6F30) {
             return Err(if self.blocks == 0 { UpdateError::NotUf2 } else { UpdateError::Damaged });
         }
@@ -274,7 +280,11 @@ impl Unpacker {
         self.trailer.len() == GZIP_TRAILER
     }
 
-    pub fn push<P: PsramStore>(&mut self, psram: &mut P, mut bytes: &[u8]) -> Result<(), UpdateError> {
+    pub fn push<P: PsramStore>(
+        &mut self,
+        psram: &mut P,
+        mut bytes: &[u8],
+    ) -> Result<(), UpdateError> {
         while !bytes.is_empty() && !self.is_complete() {
             if self.header.len() < GZIP_HEADER {
                 bytes = fill(&mut self.header, GZIP_HEADER, bytes);
@@ -284,7 +294,8 @@ impl Unpacker {
             } else if self.inflater.is_done() {
                 bytes = fill(&mut self.trailer, GZIP_TRAILER, bytes);
             } else {
-                let (read, made) = self.inflater.inflate(bytes).map_err(|_| UpdateError::Damaged)?;
+                let (read, made) =
+                    self.inflater.inflate(bytes).map_err(|_| UpdateError::Damaged)?;
                 bytes = &bytes[read..];
                 let file = self.inflater.output(made);
                 self.crc = crc_more(self.crc, file);
@@ -299,7 +310,8 @@ impl Unpacker {
         let &[c0, c1, c2, c3, l0, l1, l2, l3] = self.trailer.as_slice() else {
             return Err(UpdateError::Incomplete);
         };
-        let (crc, len) = (u32::from_le_bytes([c0, c1, c2, c3]), u32::from_le_bytes([l0, l1, l2, l3]));
+        let (crc, len) =
+            (u32::from_le_bytes([c0, c1, c2, c3]), u32::from_le_bytes([l0, l1, l2, l3]));
         if !self.crc != crc || self.len != len as usize {
             return Err(UpdateError::Damaged);
         }
@@ -323,13 +335,19 @@ pub mod tests {
 
     pub const TESTS: &[Test] = &test_list![checksum_is_the_usual_one];
 
-    pub const BOARD_TESTS: &[Test<fn(&Board)>] =
-        &test_list![firmware_is_put_in_its_place, other_files_are_refused, packed_files_are_unpacked];
+    pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
+        firmware_is_put_in_its_place,
+        other_files_are_refused,
+        packed_files_are_unpacked
+    ];
 
     fn checksum_is_the_usual_one() {
         assert_eq!(!crc(b"123456789"), 0xCBF4_3926);
         // The one that checks the flash.
-        assert_eq!(b"123456789".iter().fold(CRC_START, |crc, &byte| crc_step(crc, byte)), crc(b"123456789"));
+        assert_eq!(
+            b"123456789".iter().fold(CRC_START, |crc, &byte| crc_step(crc, byte)),
+            crc(b"123456789")
+        );
     }
 
     /// A block with `PAGE` bytes for each of `addresses`. The first one says what the firmware is.
@@ -337,7 +355,8 @@ pub mod tests {
         let mut file = Vec::new();
         for (number, &address) in addresses.iter().enumerate() {
             let mut block = [0; BLOCK];
-            let mut put = |at: usize, word: u32| block[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            let mut put =
+                |at: usize, word: u32| block[at..at + 4].copy_from_slice(&word.to_le_bytes());
             put(0, 0x0A32_4655);
             put(4, 0x9E5D_5157);
             put(8, HAS_FAMILY);
@@ -397,7 +416,10 @@ pub mod tests {
         let plain = receive(board, &uf2(&ADDRESSES, Some("1.2.3 (abc)")), 4096).unwrap();
         for step in 1..=PACKED.len() {
             let firmware = unpack(PACKED, step).unwrap();
-            assert_eq!((firmware.version, firmware.sectors), (plain.version.clone(), plain.sectors.clone()));
+            assert_eq!(
+                (firmware.version, firmware.sectors),
+                (plain.version.clone(), plain.sectors.clone())
+            );
         }
         for len in [0, 5, 10, 60, PACKED.len() - 8, PACKED.len() - 1] {
             assert_eq!(unpack(&PACKED[..len], 7).unwrap_err(), UpdateError::Incomplete);

@@ -152,10 +152,7 @@ impl<B: DictSource, P: PsramStore> DictSource for PsramCachedDict<B, P> {
             }
             self.tags[first] = self.tags[first] & !NEWER_WAY | (way as u16 * NEWER_WAY);
 
-            self.psram.read(
-                psram_page_addr + in_page,
-                &mut out[written..written + chunk],
-            );
+            self.psram.read(psram_page_addr + in_page, &mut out[written..written + chunk]);
             pos += chunk;
             written += chunk;
         }
@@ -236,12 +233,8 @@ impl<S: DictSource> PrdbDict<S> {
         }
         let mut s_buf = [0u8; 4];
         let mut e_buf = [0u8; 4];
-        if !self
-            .source
-            .read_at(dir_off as usize + b_start * 4, &mut s_buf)
-            || !self
-                .source
-                .read_at(dir_off as usize + b_end * 4, &mut e_buf)
+        if !self.source.read_at(dir_off as usize + b_start * 4, &mut s_buf)
+            || !self.source.read_at(dir_off as usize + b_end * 4, &mut e_buf)
         {
             return None;
         }
@@ -347,12 +340,7 @@ impl<S: DictSource> PrdbDict<S> {
         None
     }
 
-    fn decode_candidates(
-        &mut self,
-        rec: KeyRecord,
-        max_out: usize,
-        out: &mut Vec<(String, u16)>,
-    ) {
+    fn decode_candidates(&mut self, rec: KeyRecord, max_out: usize, out: &mut Vec<(String, u16)>) {
         if rec.blob_len == 0 || max_out == 0 {
             return;
         }
@@ -405,7 +393,12 @@ impl<S: DictSource> PrdbDict<S> {
     }
 
     /// Finds top candidates whose full pinyin key starts with `prefix` (strictly longer).
-    pub fn lookup_prefix(&mut self, prefix: &str, max_keys: usize, max_per_key: usize) -> Vec<(String, u16)> {
+    pub fn lookup_prefix(
+        &mut self,
+        prefix: &str,
+        max_keys: usize,
+        max_per_key: usize,
+    ) -> Vec<(String, u16)> {
         let pbytes = prefix.as_bytes();
         if pbytes.is_empty() || pbytes.len() >= 32 || self.hdr.full_count == 0 {
             return Vec::new();
@@ -413,7 +406,8 @@ impl<S: DictSource> PrdbDict<S> {
         let Some((b_start, b_end)) = Self::bucket_for_prefix(pbytes) else {
             return Vec::new();
         };
-        let Some((mut lo, mut hi)) = self.read_dir_range(self.hdr.full_dir_off, b_start, b_end) else {
+        let Some((mut lo, mut hi)) = self.read_dir_range(self.hdr.full_dir_off, b_start, b_end)
+        else {
             return Vec::new();
         };
         hi = hi.min(self.hdr.full_count);
@@ -487,12 +481,7 @@ pub struct UserDb {
 impl UserDb {
     #[must_use]
     pub fn new(max_entries: usize) -> Self {
-        Self {
-            entries: Vec::new(),
-            max_entries: max_entries.max(16),
-            seq: 1,
-            dirty: false,
-        }
+        Self { entries: Vec::new(), max_entries: max_entries.max(16), seq: 1, dirty: false }
     }
 
     #[must_use]
@@ -520,11 +509,7 @@ impl UserDb {
             return;
         }
         self.seq = self.seq.wrapping_add(1).max(1);
-        if let Some(e) = self
-            .entries
-            .iter_mut()
-            .find(|e| e.key == key && e.word == word)
-        {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.key == key && e.word == word) {
             e.count = e.count.saturating_add(1);
             e.last_seq = self.seq;
             self.dirty = true;
@@ -532,11 +517,8 @@ impl UserDb {
         }
         if self.entries.len() >= self.max_entries {
             // Evict least-recently-used low-count entry
-            if let Some((evict_idx, _)) = self
-                .entries
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, e)| (e.count.min(4), e.last_seq))
+            if let Some((evict_idx, _)) =
+                self.entries.iter().enumerate().min_by_key(|(_, e)| (e.count.min(4), e.last_seq))
             {
                 self.entries.swap_remove(evict_idx);
             }
@@ -602,8 +584,10 @@ impl UserDb {
             }
             let klen = data[pos] as usize;
             let wlen = data[pos + 1] as usize;
-            let cnt = u32::from_le_bytes([data[pos + 2], data[pos + 3], data[pos + 4], data[pos + 5]]);
-            let lseq = u32::from_le_bytes([data[pos + 6], data[pos + 7], data[pos + 8], data[pos + 9]]);
+            let cnt =
+                u32::from_le_bytes([data[pos + 2], data[pos + 3], data[pos + 4], data[pos + 5]]);
+            let lseq =
+                u32::from_le_bytes([data[pos + 6], data[pos + 7], data[pos + 8], data[pos + 9]]);
             pos += 10;
             if pos + klen + wlen > data.len() {
                 break;
@@ -627,29 +611,39 @@ impl UserDb {
 
 /// Sorted table of standard Mandarin Pinyin syllables (including `nv`/`lv`/`nve`/`lve`).
 const VALID_SYLLABLES: &[&str] = &[
-    "a", "ai", "an", "ang", "ao",
-    "ba", "bai", "ban", "bang", "bao", "bei", "ben", "beng", "bi", "bian", "biao", "bie", "bin", "bing", "bo", "bu",
-    "ca", "cai", "can", "cang", "cao", "ce", "cei", "cen", "ceng", "cha", "chai", "chan", "chang", "chao", "che", "chen", "cheng", "chi", "chong", "chou", "chu", "chua", "chuai", "chuan", "chuang", "chui", "chun", "chuo", "ci", "cong", "cou", "cu", "cuan", "cui", "cun", "cuo",
-    "da", "dai", "dan", "dang", "dao", "de", "dei", "den", "deng", "di", "dia", "dian", "diao", "die", "ding", "diu", "dong", "dou", "du", "duan", "dui", "dun", "duo",
-    "e", "ei", "en", "eng", "er",
-    "fa", "fan", "fang", "fei", "fen", "feng", "fiao", "fo", "fou", "fu",
-    "ga", "gai", "gan", "gang", "gao", "ge", "gei", "gen", "geng", "gong", "gou", "gu", "gua", "guai", "guan", "guang", "gui", "gun", "guo",
-    "ha", "hai", "han", "hang", "hao", "he", "hei", "hen", "heng", "hm", "hng", "hong", "hou", "hu", "hua", "huai", "huan", "huang", "hui", "hun", "huo",
-    "ji", "jia", "jian", "jiang", "jiao", "jie", "jin", "jing", "jiong", "jiu", "ju", "juan", "jue", "jun",
-    "ka", "kai", "kan", "kang", "kao", "ke", "kei", "ken", "keng", "kong", "kou", "ku", "kua", "kuai", "kuan", "kuang", "kui", "kun", "kuo",
-    "la", "lai", "lan", "lang", "lao", "le", "lei", "leng", "li", "lia", "lian", "liang", "liao", "lie", "lin", "ling", "liu", "lo", "long", "lou", "lu", "luan", "lue", "lun", "luo", "lv", "lve",
-    "m", "ma", "mai", "man", "mang", "mao", "me", "mei", "men", "meng", "mi", "mian", "miao", "mie", "min", "ming", "miu", "mo", "mou", "mu",
-    "n", "na", "nai", "nan", "nang", "nao", "ne", "nei", "nen", "neng", "ng", "ni", "nian", "niang", "niao", "nie", "nin", "ning", "niu", "nong", "nou", "nu", "nuan", "nue", "nun", "nuo", "nv", "nve",
-    "o", "ou",
-    "pa", "pai", "pan", "pang", "pao", "pei", "pen", "peng", "pi", "pian", "piao", "pie", "pin", "ping", "po", "pou", "pu",
-    "qi", "qia", "qian", "qiang", "qiao", "qie", "qin", "qing", "qiong", "qiu", "qu", "quan", "que", "qun",
-    "ran", "rang", "rao", "re", "ren", "reng", "ri", "rong", "rou", "ru", "rua", "ruan", "rui", "run", "ruo",
-    "sa", "sai", "san", "sang", "sao", "se", "sen", "seng", "sha", "shai", "shan", "shang", "shao", "she", "shei", "shen", "sheng", "shi", "shou", "shu", "shua", "shuai", "shuan", "shuang", "shui", "shun", "shuo", "si", "song", "sou", "su", "suan", "sui", "sun", "suo",
-    "ta", "tai", "tan", "tang", "tao", "te", "tei", "teng", "ti", "tian", "tiao", "tie", "ting", "tong", "tou", "tu", "tuan", "tui", "tun", "tuo",
-    "wa", "wai", "wan", "wang", "wei", "wen", "weng", "wo", "wu",
-    "xi", "xia", "xian", "xiang", "xiao", "xie", "xin", "xing", "xiong", "xiu", "xu", "xuan", "xue", "xun",
-    "ya", "yan", "yang", "yao", "ye", "yi", "yin", "ying", "yo", "yong", "you", "yu", "yuan", "yue", "yun",
-    "za", "zai", "zan", "zang", "zao", "ze", "zei", "zen", "zeng", "zha", "zhai", "zhan", "zhang", "zhao", "zhe", "zhei", "zhen", "zheng", "zhi", "zhong", "zhou", "zhu", "zhua", "zhuai", "zhuan", "zhuang", "zhui", "zhun", "zhuo", "zi", "zong", "zou", "zu", "zuan", "zui", "zun", "zuo",
+    "a", "ai", "an", "ang", "ao", "ba", "bai", "ban", "bang", "bao", "bei", "ben", "beng", "bi",
+    "bian", "biao", "bie", "bin", "bing", "bo", "bu", "ca", "cai", "can", "cang", "cao", "ce",
+    "cei", "cen", "ceng", "cha", "chai", "chan", "chang", "chao", "che", "chen", "cheng", "chi",
+    "chong", "chou", "chu", "chua", "chuai", "chuan", "chuang", "chui", "chun", "chuo", "ci",
+    "cong", "cou", "cu", "cuan", "cui", "cun", "cuo", "da", "dai", "dan", "dang", "dao", "de",
+    "dei", "den", "deng", "di", "dia", "dian", "diao", "die", "ding", "diu", "dong", "dou", "du",
+    "duan", "dui", "dun", "duo", "e", "ei", "en", "eng", "er", "fa", "fan", "fang", "fei", "fen",
+    "feng", "fiao", "fo", "fou", "fu", "ga", "gai", "gan", "gang", "gao", "ge", "gei", "gen",
+    "geng", "gong", "gou", "gu", "gua", "guai", "guan", "guang", "gui", "gun", "guo", "ha", "hai",
+    "han", "hang", "hao", "he", "hei", "hen", "heng", "hm", "hng", "hong", "hou", "hu", "hua",
+    "huai", "huan", "huang", "hui", "hun", "huo", "ji", "jia", "jian", "jiang", "jiao", "jie",
+    "jin", "jing", "jiong", "jiu", "ju", "juan", "jue", "jun", "ka", "kai", "kan", "kang", "kao",
+    "ke", "kei", "ken", "keng", "kong", "kou", "ku", "kua", "kuai", "kuan", "kuang", "kui", "kun",
+    "kuo", "la", "lai", "lan", "lang", "lao", "le", "lei", "leng", "li", "lia", "lian", "liang",
+    "liao", "lie", "lin", "ling", "liu", "lo", "long", "lou", "lu", "luan", "lue", "lun", "luo",
+    "lv", "lve", "m", "ma", "mai", "man", "mang", "mao", "me", "mei", "men", "meng", "mi", "mian",
+    "miao", "mie", "min", "ming", "miu", "mo", "mou", "mu", "n", "na", "nai", "nan", "nang", "nao",
+    "ne", "nei", "nen", "neng", "ng", "ni", "nian", "niang", "niao", "nie", "nin", "ning", "niu",
+    "nong", "nou", "nu", "nuan", "nue", "nun", "nuo", "nv", "nve", "o", "ou", "pa", "pai", "pan",
+    "pang", "pao", "pei", "pen", "peng", "pi", "pian", "piao", "pie", "pin", "ping", "po", "pou",
+    "pu", "qi", "qia", "qian", "qiang", "qiao", "qie", "qin", "qing", "qiong", "qiu", "qu", "quan",
+    "que", "qun", "ran", "rang", "rao", "re", "ren", "reng", "ri", "rong", "rou", "ru", "rua",
+    "ruan", "rui", "run", "ruo", "sa", "sai", "san", "sang", "sao", "se", "sen", "seng", "sha",
+    "shai", "shan", "shang", "shao", "she", "shei", "shen", "sheng", "shi", "shou", "shu", "shua",
+    "shuai", "shuan", "shuang", "shui", "shun", "shuo", "si", "song", "sou", "su", "suan", "sui",
+    "sun", "suo", "ta", "tai", "tan", "tang", "tao", "te", "tei", "teng", "ti", "tian", "tiao",
+    "tie", "ting", "tong", "tou", "tu", "tuan", "tui", "tun", "tuo", "wa", "wai", "wan", "wang",
+    "wei", "wen", "weng", "wo", "wu", "xi", "xia", "xian", "xiang", "xiao", "xie", "xin", "xing",
+    "xiong", "xiu", "xu", "xuan", "xue", "xun", "ya", "yan", "yang", "yao", "ye", "yi", "yin",
+    "ying", "yo", "yong", "you", "yu", "yuan", "yue", "yun", "za", "zai", "zan", "zang", "zao",
+    "ze", "zei", "zen", "zeng", "zha", "zhai", "zhan", "zhang", "zhao", "zhe", "zhei", "zhen",
+    "zheng", "zhi", "zhong", "zhou", "zhu", "zhua", "zhuai", "zhuan", "zhuang", "zhui", "zhun",
+    "zhuo", "zi", "zong", "zou", "zu", "zuan", "zui", "zun", "zuo",
 ];
 
 fn is_valid_syllable(s: &str) -> bool {
@@ -866,7 +860,8 @@ impl Syllables {
 
 /// Adds it, unless the same is there already.
 fn push_unique(out: &mut Vec<ImeCandidate>, candidate: ImeCandidate) {
-    if !out.iter().any(|c| c.text == candidate.text && c.consumed_bytes == candidate.consumed_bytes) {
+    if !out.iter().any(|c| c.text == candidate.text && c.consumed_bytes == candidate.consumed_bytes)
+    {
         out.push(candidate);
     }
 }
@@ -974,7 +969,12 @@ impl<S: DictSource> Ime<S> {
         }
     }
 
-    fn lookup_prefix(&mut self, prefix: &str, max_keys: usize, max_per_key: usize) -> Vec<(String, u16)> {
+    fn lookup_prefix(
+        &mut self,
+        prefix: &str,
+        max_keys: usize,
+        max_per_key: usize,
+    ) -> Vec<(String, u16)> {
         if let Some(dict) = &mut self.dict {
             return dict.lookup_prefix(prefix, max_keys, max_per_key);
         }
@@ -993,7 +993,8 @@ impl<S: DictSource> Ime<S> {
         if self.method == InputMethod::Zhuyin {
             let typed = zhuyin::syllables(&self.preedit);
             let is_initials = typed.len() >= 2 && typed.iter().all(zhuyin::Syllable::is_initial);
-            let initials = || typed.iter().filter_map(|syllable| syllable.initial().chars().next()).collect();
+            let initials =
+                || typed.iter().filter_map(|syllable| syllable.initial().chars().next()).collect();
             let mut prefix: String = typed.iter().map(zhuyin::Syllable::pinyin).collect();
             if let Some(last) = typed.last().filter(|last| last.is_initial()) {
                 prefix.truncate(prefix.len() - last.pinyin().len() + last.initial().len());
@@ -1029,7 +1030,9 @@ impl<S: DictSource> Ime<S> {
                     out.push_str(&self.preedit[s..e]);
                 }
             }
-            InputMethod::Japanese if self.preedit.ends_with("nn") => out += &kana::finished(&self.preedit),
+            InputMethod::Japanese if self.preedit.ends_with("nn") => {
+                out += &kana::finished(&self.preedit);
+            }
             InputMethod::Zhuyin | InputMethod::Japanese => out += &self.preedit,
         }
         if self.font.text_cells(&out) <= max_cells {
@@ -1083,10 +1086,7 @@ impl<S: DictSource> Ime<S> {
 
     fn current_page_slice(&self) -> &[ImeCandidate] {
         let start = *self.page_starts.get(self.current_page).unwrap_or(&0);
-        let end = *self
-            .page_starts
-            .get(self.current_page + 1)
-            .unwrap_or(&self.candidates.len());
+        let end = *self.page_starts.get(self.current_page + 1).unwrap_or(&self.candidates.len());
         &self.candidates[start.min(self.candidates.len())..end.min(self.candidates.len())]
     }
 
@@ -1100,7 +1100,8 @@ impl<S: DictSource> Ime<S> {
         Some(ImeBarView {
             preedit_display: self.format_preedit_display(),
             candidates: slice,
-            highlighted: (self.method != InputMethod::Japanese || self.choosing).then_some(highlighted),
+            highlighted: (self.method != InputMethod::Japanese || self.choosing)
+                .then_some(highlighted),
             numbered: self.method != InputMethod::Zhuyin || self.choosing,
             has_prev_page: self.current_page > 0,
             has_next_page: self.current_page + 1 < self.page_starts.len(),
@@ -1113,7 +1114,12 @@ impl<S: DictSource> Ime<S> {
     }
 
     fn user_words(&self, key: &str, max_out: usize) -> Vec<String> {
-        self.userdb.lookup(&self.user_key(key)).into_iter().take(max_out).map(|e| e.word.clone()).collect()
+        self.userdb
+            .lookup(&self.user_key(key))
+            .into_iter()
+            .take(max_out)
+            .map(|e| e.word.clone())
+            .collect()
     }
 
     /// The word from the dictionary as the input method writes it, maybe in several ways.
@@ -1236,7 +1242,10 @@ impl<S: DictSource> Ime<S> {
         let mut out = Vec::new();
         let mut push = |(text, class): (String, u8), len: usize| {
             let key = kana[..len].iter().collect();
-            push_unique(&mut out, ImeCandidate { text, consumed_bytes: reading.ends[len - 1], key, class });
+            push_unique(
+                &mut out,
+                ImeCandidate { text, consumed_bytes: reading.ends[len - 1], key, class },
+            );
         };
 
         // 1. All of it: what was chosen before, the best sentence, words, and as it is
@@ -1261,7 +1270,8 @@ impl<S: DictSource> Ime<S> {
 
         // 3. The start of it, first the first word of the sentence
         let first = sentence.first;
-        for len in core::iter::once(first).chain((1..all.min(12)).rev().filter(|&len| len != first)) {
+        for len in core::iter::once(first).chain((1..all.min(12)).rev().filter(|&len| len != first))
+        {
             if len >= all {
                 continue;
             }
@@ -1328,9 +1338,7 @@ impl<S: DictSource> Ime<S> {
             self.committed_key.push_str(&chosen.key);
             self.committed_class = chosen.class;
             self.choosing = true;
-            let rest = self.preedit[chosen.consumed_bytes..]
-                .trim_start_matches('\'')
-                .to_string();
+            let rest = self.preedit[chosen.consumed_bytes..].trim_start_matches('\'').to_string();
             self.preedit = rest;
             self.refresh_candidates();
             ImeAction::Consumed
@@ -1407,7 +1415,8 @@ impl<S: DictSource> Ime<S> {
     /// Handles a key event in Terminal mode.
     pub fn handle_key(&mut self, key: Key) -> ImeAction {
         if key == Key::Ctrl(' ') && !self.methods.is_empty() {
-            let action = if self.is_composing() { self.commit_typed() } else { ImeAction::Consumed };
+            let action =
+                if self.is_composing() { self.commit_typed() } else { ImeAction::Consumed };
             self.next_method();
             return action;
         }
@@ -1590,9 +1599,9 @@ impl<S: DictSource> Ime<S> {
 #[cfg(feature = "selftest")]
 pub mod tests {
     use super::*;
+    use crate::selftest::Board;
     use crate::selftest::BoardPsram;
     use pico_term_vt::{Test, test_list};
-    use crate::selftest::Board;
 
     pub const TESTS: &[Test] = &test_list![
         segment_pinyin_handles_common_phrases_and_apostrophe,
@@ -1611,16 +1620,12 @@ pub mod tests {
     ];
 
     fn segment_pinyin_handles_common_phrases_and_apostrophe() {
-        let segs: Vec<&str> = segment_pinyin("zhongwen")
-            .into_iter()
-            .map(|(s, e)| &"zhongwen"[s..e])
-            .collect();
+        let segs: Vec<&str> =
+            segment_pinyin("zhongwen").into_iter().map(|(s, e)| &"zhongwen"[s..e]).collect();
         assert_eq!(segs, vec!["zhong", "wen"]);
 
-        let xian: Vec<&str> = segment_pinyin("xi'an")
-            .into_iter()
-            .map(|(s, e)| &"xi'an"[s..e])
-            .collect();
+        let xian: Vec<&str> =
+            segment_pinyin("xi'an").into_iter().map(|(s, e)| &"xi'an"[s..e]).collect();
         assert_eq!(xian, vec!["xi", "an"]);
     }
 
@@ -1672,7 +1677,10 @@ pub mod tests {
         // Full pinyin: "zhongwen" -> "中文"
         assert_eq!(type_keys(&mut ime, "zhongwen"), "");
         let view = ime.bar_view().expect("bar_view active");
-        assert_eq!((view.preedit_display.as_str(), view.highlighted, view.numbered), ("zhong'wen", Some(0), true));
+        assert_eq!(
+            (view.preedit_display.as_str(), view.highlighted, view.numbered),
+            ("zhong'wen", Some(0), true)
+        );
         assert!(page(&ime).contains(&"中文"), "expected 中文 in {:?}", page(&ime));
         assert_eq!(type_keys(&mut ime, " ,"), "中文，");
         assert!(!ime.is_composing());
@@ -1711,7 +1719,10 @@ pub mod tests {
         let mut ime = ime(InputMethod::Zhuyin);
         type_keys(&mut ime, "su3cl3");
         let view = ime.bar_view().unwrap();
-        assert_eq!((view.preedit_display.as_str(), view.highlighted, view.numbered), ("ㄋㄧˇㄏㄠˇ", Some(0), false));
+        assert_eq!(
+            (view.preedit_display.as_str(), view.highlighted, view.numbered),
+            ("ㄋㄧˇㄏㄠˇ", Some(0), false)
+        );
         assert_eq!(type_keys(&mut ime, " <"), "你好，");
         assert_eq!(type_keys(&mut ime, "sucl\n"), "你好");
         // `Space` is the first tone first, and then chooses.
@@ -1738,7 +1749,10 @@ pub mod tests {
         let mut ime = ime(InputMethod::Japanese);
         type_keys(&mut ime, "nihongowonyuuryokushimasu");
         let view = ime.bar_view().unwrap();
-        assert_eq!((view.highlighted, view.numbered, view.candidates[0].text.as_str()), (None, true, "日本語を入力します"));
+        assert_eq!(
+            (view.highlighted, view.numbered, view.candidates[0].text.as_str()),
+            (None, true, "日本語を入力します")
+        );
         // The first `Space` goes to the candidates, the next ones go on.
         type_keys(&mut ime, " ");
         assert_eq!(ime.bar_view().unwrap().highlighted, Some(0));
@@ -1801,7 +1815,12 @@ pub mod tests {
     fn methods_take_turns() {
         let mut ime = TestIme::new(None, UserDb::new(64));
         ime.set_methods(vec![InputMethod::Pinyin, InputMethod::Zhuyin, InputMethod::Japanese]);
-        for method in [Some(InputMethod::Pinyin), Some(InputMethod::Zhuyin), Some(InputMethod::Japanese), None] {
+        for method in [
+            Some(InputMethod::Pinyin),
+            Some(InputMethod::Zhuyin),
+            Some(InputMethod::Japanese),
+            None,
+        ] {
             assert_eq!(ime.handle_key(Key::Ctrl(' ')), ImeAction::Consumed);
             assert_eq!(ime.method(), method);
         }
@@ -1850,10 +1869,15 @@ pub mod tests {
         // The dictionary has ~55 pages: small caches keep evicting them.
         for pages in [2, 6, 16, 1024] {
             let mut cached = cached_dict(board, pages);
-            for word in ["n", "ni", "nihao", "zhongg", "w", "wo", "women", "sh", "shurufa", "nihao"] {
+            for word in ["n", "ni", "nihao", "zhongg", "w", "wo", "women", "sh", "shurufa", "nihao"]
+            {
                 assert_eq!(cached.lookup_full(word, 48), plain.lookup_full(word, 48), "{word}");
                 assert_eq!(cached.lookup_abbr(word, 12), plain.lookup_abbr(word, 12), "{word}");
-                assert_eq!(cached.lookup_prefix(word, 8, 3), plain.lookup_prefix(word, 8, 3), "{word}");
+                assert_eq!(
+                    cached.lookup_prefix(word, 8, 3),
+                    plain.lookup_prefix(word, 8, 3),
+                    "{word}"
+                );
             }
         }
     }
@@ -1870,10 +1894,7 @@ pub mod tests {
         };
         // Pages 1, 5 and 9 share a slot pair. The one used longest ago makes room.
         let loads = [1, 5, 1, 5, 1, 9, 1, 9, 5, 9, 1].map(read);
-        assert_eq!(
-            loads,
-            [true, true, false, false, false, true, false, false, true, false, true]
-        );
+        assert_eq!(loads, [true, true, false, false, false, true, false, false, true, false, true]);
     }
 
     fn exact_lookup_finds_every_key() {

@@ -105,7 +105,9 @@ pub fn type_letter(typed: &mut String, letter: char) {
     } else if before == Some('n') && !is_after_n && letter != 'n' {
         typed.pop();
         typed.push('ん');
-    } else if letter != 'n' && before.is_some_and(|before| before == letter || (before, letter) == ('t', 'c')) {
+    } else if letter != 'n'
+        && before.is_some_and(|before| before == letter || (before, letter) == ('t', 'c'))
+    {
         typed.pop();
         typed.push('っ');
     }
@@ -119,7 +121,9 @@ pub fn type_letter(typed: &mut String, letter: char) {
     // The longest that there is. Letters before it that make nothing stay as they are.
     for at in letters_at(typed)..typed.len() {
         let before = &typed[at..typed.len() - 1];
-        if let Some((_, row)) = ROWS.iter().find(|(letters, row)| *letters == before && !row[vowel].is_empty()) {
+        if let Some((_, row)) =
+            ROWS.iter().find(|(letters, row)| *letters == before && !row[vowel].is_empty())
+        {
             typed.truncate(at);
             typed.push_str(row[vowel]);
             return;
@@ -324,8 +328,9 @@ pub fn convert(kana: &[char], after: u8, chosen: &UserDb) -> Sentence {
         let node = &nodes[usize::from(i)];
         node.cost + join(node.right, EDGE)
     });
-    let path: Vec<_> =
-        core::iter::successors(last, |&i| nodes[usize::from(i)].before).map(|i| nodes[usize::from(i)]).collect();
+    let path: Vec<_> = core::iter::successors(last, |&i| nodes[usize::from(i)].before)
+        .map(|i| nodes[usize::from(i)])
+        .collect();
     let mut sentence = Sentence {
         text: String::new(),
         class: path.first().map_or(after, |node| node.right),
@@ -407,7 +412,10 @@ pub mod tests {
             ("きょうはいいてんきですね", "今日はいい天気ですね"),
             ("にほんごをにゅうりょくできますか", "日本語を入力できますか"),
             ("このばぐをしゅうせいしてください", "このバグを修正してください"),
-            ("てすとがしっぱいしているのでなおしてください", "テストが失敗しているので直してください"),
+            (
+                "てすとがしっぱいしているのでなおしてください",
+                "テストが失敗しているので直してください",
+            ),
             ("りんごをたべました", "りんごを食べました"),
             ("さーばーにせつぞくできません", "サーバーに接続できません"),
             ("ふぁいるをさくじょしました", "ファイルを削除しました"),

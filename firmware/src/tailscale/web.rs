@@ -55,7 +55,8 @@ pub async fn session(this: &Tailscale, stack: Stack<'static>) -> Result<(), Stri
                 for &byte in &buf[..len] {
                     if byte != b'\n' {
                         line.push(byte);
-                    } else if let Ok(network) = serde_json::from_slice(&core::mem::take(&mut line)) {
+                    } else if let Ok(network) = serde_json::from_slice(&core::mem::take(&mut line))
+                    {
                         show(this, network);
                     }
                 }

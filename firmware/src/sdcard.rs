@@ -25,8 +25,7 @@ use embassy_rp::spi::{Blocking, Config as SpiConfig, Spi};
 use embassy_time::Delay;
 use embedded_hal_bus::spi::ExclusiveDevice;
 use embedded_sdmmc::{
-    Mode, RawDirectory, RawFile, RawVolume, SdCard, TimeSource, Timestamp, VolumeIdx,
-    VolumeManager,
+    Mode, RawDirectory, RawFile, RawVolume, SdCard, TimeSource, Timestamp, VolumeIdx, VolumeManager,
 };
 use pico_term_core::config::PicoConfig;
 use pico_term_core::ime::DictSource;
@@ -105,19 +104,9 @@ impl SdCardStorage {
             .open_file_in_dir(app_dir, "RIME.BIN", Mode::ReadOnly)
             .or_else(|_| mgr.open_file_in_dir(root_dir, "RIME.BIN", Mode::ReadOnly))
             .ok();
-        let rime_len = rime_file
-            .and_then(|f| mgr.file_length(f).ok())
-            .unwrap_or(0) as usize;
+        let rime_len = rime_file.and_then(|f| mgr.file_length(f).ok()).unwrap_or(0) as usize;
 
-        Some(Self {
-            mgr,
-            _vol: vol,
-            root_dir,
-            app_dir,
-            rime_file,
-            rime_len,
-            capacity,
-        })
+        Some(Self { mgr, _vol: vol, root_dir, app_dir, rime_file, rime_len, capacity })
     }
 
     /// The size of the whole card in bytes.
@@ -216,11 +205,9 @@ impl SdCardStorage {
     }
 
     fn write_small_file(&mut self, name: &str, data: &[u8]) -> bool {
-        let Ok(file) = self.mgr.open_file_in_dir(
-            self.app_dir,
-            name,
-            Mode::ReadWriteCreateOrTruncate,
-        ) else {
+        let Ok(file) =
+            self.mgr.open_file_in_dir(self.app_dir, name, Mode::ReadWriteCreateOrTruncate)
+        else {
             return false;
         };
         let ok = self.mgr.write(file, data).is_ok() && self.mgr.flush_file(file).is_ok();

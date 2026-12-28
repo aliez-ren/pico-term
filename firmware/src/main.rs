@@ -45,6 +45,7 @@ use core::pin::{Pin, pin};
 use cyw43::aligned_bytes;
 use cyw43_pio::{PioSpi, RM2_CLOCK_DIVIDER};
 use embassy_executor::Spawner;
+use embassy_futures::select::{Either, select};
 use embassy_net::{Config as NetConfig, Stack, StackResources};
 use embassy_rp::block::ImageDef;
 use embassy_rp::gpio::{Level, Output};
@@ -52,26 +53,23 @@ use embassy_rp::i2c::I2c;
 use embassy_rp::peripherals::{DMA_CH0, DMA_CH2, I2C1, PIO0, PIO1, TRNG};
 use embassy_rp::pio::{InterruptHandler as PioInterruptHandler, Pio};
 use embassy_rp::{bind_interrupts, dma};
-use embassy_futures::select::{Either, select};
 use embassy_time::{Duration, Instant, Ticker, Timer, with_timeout};
 use serde_json::Value;
 use static_cell::StaticCell;
 
 use pico_term_core::app::{AppConfig, DataPoll, HalServerInfo, PicoTermApp, PlatformHal};
 use pico_term_core::config::{PicoConfig, RexServerProfile, WifiAp};
-use pico_term_core::ime::{
-    Ime, PrdbDict, PsramCachedDict, UserDb,
-};
+use pico_term_core::i18n::Text;
+use pico_term_core::ime::{Ime, PrdbDict, PsramCachedDict, UserDb};
 use pico_term_core::key::Key;
 use pico_term_core::protocol::{RexNotification, ServerConnState, StatusChange};
 use pico_term_core::psram::{LIVE_DATA_PSRAM_AREA, PsramQueue, PsramStore};
 use pico_term_core::renderer::StripRenderer;
 use pico_term_core::splash;
 use pico_term_core::tailscale::{TailscaleRequest, TailscaleView};
-use pico_term_core::update::{Firmware, SECTOR, Sector};
-use pico_term_core::i18n::Text;
 use pico_term_core::text;
 use pico_term_core::ui::Battery;
+use pico_term_core::update::{Firmware, SECTOR, Sector};
 
 use crate::display::PicoCalcDisplay;
 use crate::keyboard::PicoCalcKeyboard;
@@ -129,10 +127,7 @@ bind_interrupts!(struct Irqs {
 
 #[embassy_executor::task]
 async fn cyw43_task(
-    runner: cyw43::Runner<
-        'static,
-        cyw43::SpiBus<Output<'static>, PioSpi<'static, PIO0, 0>>,
-    >,
+    runner: cyw43::Runner<'static, cyw43::SpiBus<Output<'static>, PioSpi<'static, PIO0, 0>>>,
 ) -> ! {
     runner.run().await
 }
@@ -157,10 +152,7 @@ async fn scan_cyw43_aps(control: &mut cyw43::Control<'_>) -> Vec<WifiAp> {
                 if let Ok(ssid) = core::str::from_utf8(&bss.ssid[..len]) {
                     let s = ssid.trim();
                     if !s.is_empty() {
-                        aps.push(WifiAp {
-                            ssid: s.to_string(),
-                            rssi: bss.rssi,
-                        });
+                        aps.push(WifiAp { ssid: s.to_string(), rssi: bss.rssi });
                     }
                 }
             }
@@ -275,9 +267,7 @@ impl HwCtx {
         stack: Stack<'static>,
         app: &mut PicoTermApp<FirmwareDictSource>,
     ) -> Result<(), (String, bool)> {
-        self.wifi_ctrl
-            .set_power_management(cyw43::PowerManagementMode::Performance)
-            .await;
+        self.wifi_ctrl.set_power_management(cyw43::PowerManagementMode::Performance).await;
         self.wifi_power_save = false;
         if !self.joined_ssid.is_empty() {
             let _ = with_timeout(Duration::from_secs(3), self.wifi_ctrl.leave()).await;
@@ -469,11 +459,7 @@ impl<'a> MultiServerHal<'a> {
             if sid.is_empty() {
                 continue;
             }
-            if let Some(prof) = cfg
-                .servers
-                .iter()
-                .find(|p| p.is_valid() && p.server_id() == sid)
-            {
+            if let Some(prof) = cfg.servers.iter().find(|p| p.is_valid() && p.server_id() == sid) {
                 self.pool.update_label(&sid, prof.tree_label());
             } else {
                 self.pool.disconnect_slot(idx);
@@ -482,10 +468,7 @@ impl<'a> MultiServerHal<'a> {
     }
 
     async fn rpc(&mut self, server_id: &str, method: &str, params: &Value) -> Result<RpcReply, ()> {
-        let cmd = WorkerCmd::Rpc {
-            method: method.to_string(),
-            payload: params.clone(),
-        };
+        let cmd = WorkerCmd::Rpc { method: method.to_string(), payload: params.clone() };
         self.call(server_id, cmd).await
     }
 
@@ -600,10 +583,7 @@ impl PlatformHal for MultiServerHal<'_> {
         &mut self.hw.display
     }
 
-    async fn draw<R: Send>(
-        &mut self,
-        work: impl FnOnce(&mut PicoCalcDisplay) -> R + Send,
-    ) -> R {
+    async fn draw<R: Send>(&mut self, work: impl FnOnce(&mut PicoCalcDisplay) -> R + Send) -> R {
         let display = &mut self.hw.display;
         // Certificates take Core 1 longer than this takes here.
         // Safety: the app only awaits this, and nobody forgets the app's futures.
@@ -750,9 +730,7 @@ impl PlatformHal for MultiServerHal<'_> {
         slot.drain_data_channel();
         if with_timeout(
             Duration::from_secs(2),
-            slot.cmd_ch.send(WorkerCmd::OpenData {
-                request: request.to_string(),
-            }),
+            slot.cmd_ch.send(WorkerCmd::OpenData { request: request.to_string() }),
         )
         .await
         .is_err()
@@ -774,8 +752,8 @@ impl PlatformHal for MultiServerHal<'_> {
         if let Some(idx) = self.active_data_slot.take() {
             let slot = &self.pool.slots[idx];
             slot.close_data_done.reset();
-            let _ = with_timeout(Duration::from_secs(1), slot.cmd_ch.send(WorkerCmd::CloseData))
-                .await;
+            let _ =
+                with_timeout(Duration::from_secs(1), slot.cmd_ch.send(WorkerCmd::CloseData)).await;
             let _ = with_timeout(Duration::from_secs(3), slot.close_data_done.wait()).await;
             slot.drain_data_channel();
         }
@@ -911,11 +889,7 @@ async fn run_wifi_page(
 const UPDATE_MIN_BATTERY: u8 = 20;
 
 /// Gets a new firmware and installs it, which does not return, or says why not.
-async fn run_update(
-    app: &mut PicoTermApp<FirmwareDictSource>,
-    hw: &mut HwCtx,
-    dialer: Dialer,
-) {
+async fn run_update(app: &mut PicoTermApp<FirmwareDictSource>, hw: &mut HwCtx, dialer: Dialer) {
     hw.mark_active().await;
     let message = match get_update(app, hw, dialer).await {
         Ok(Some((firmware, sectors))) => {
@@ -978,11 +952,7 @@ async fn get_update(
         let (app, display) = &mut *screen.borrow_mut();
         app.draw_splash_name(*display, ms);
     };
-    let firmware = while_waving(
-        pin!(update::download(dialer, psram, progress)),
-        wave,
-    )
-    .await?;
+    let firmware = while_waving(pin!(update::download(dialer, psram, progress)), wave).await?;
     let sectors = update::changes(&firmware);
     if sectors.is_empty() {
         return Err(text::runs_already(&firmware.version));
@@ -997,7 +967,11 @@ async fn get_update(
                 return Ok(Some((firmware, sectors)));
             }
             Key::Enter => {
-                app.draw_status_bar(&mut hw.display, text::PLUG_IT_IN.get(), text::ESC_NOT_NOW.get());
+                app.draw_status_bar(
+                    &mut hw.display,
+                    text::PLUG_IT_IN.get(),
+                    text::ESC_NOT_NOW.get(),
+                );
             }
             Key::Esc | Key::F(1) => return Ok(None),
             _ => {}
@@ -1127,9 +1101,8 @@ async fn main(spawner: Spawner) {
     let p = embassy_rp::init(embassy_rp::config::Config::default());
 
     // 1. Initialize 320x320 SPI1 LCD, and start Core 1, which draws the terminal on it
-    let mut display = PicoCalcDisplay::new(
-        p.SPI1, p.DMA_CH1, p.PIN_10, p.PIN_11, p.PIN_13, p.PIN_14, p.PIN_15,
-    );
+    let mut display =
+        PicoCalcDisplay::new(p.SPI1, p.DMA_CH1, p.PIN_10, p.PIN_11, p.PIN_13, p.PIN_14, p.PIN_15);
     display.init().await;
     core1::start(p.CORE1);
 
@@ -1142,8 +1115,7 @@ async fn main(spawner: Spawner) {
     kbd.set_lcd_backlight(180).await;
     kbd.set_kbd_backlight(40).await;
     show_crash(&mut display, &mut kbd).await;
-    spawner
-        .spawn(audio::audio_task(p.PWM_SLICE5, p.PIN_26, p.PIN_27).unwrap());
+    spawner.spawn(audio::audio_task(p.PWM_SLICE5, p.PIN_26, p.PIN_27).unwrap());
 
     // 3. Initialize PicoCalc 8 MB PIO1 PSRAM (APS6404L)
     let pio1 = Pio::new(p.PIO1, Irqs);
@@ -1151,14 +1123,11 @@ async fn main(spawner: Spawner) {
     let psram = SharedPsram(Rc::new(RefCell::new(psram_raw)));
 
     // 3b. Mount optional SPI0 SD card (GP16-GP19, GP22) + load runtime config & IME
-    let sd_storage = SdCardStorage::try_mount(
-        p.SPI0, p.PIN_16, p.PIN_17, p.PIN_18, p.PIN_19, p.PIN_22,
-    )
-    .map(|s| Rc::new(RefCell::new(s)));
+    let sd_storage =
+        SdCardStorage::try_mount(p.SPI0, p.PIN_16, p.PIN_17, p.PIN_18, p.PIN_19, p.PIN_22)
+            .map(|s| Rc::new(RefCell::new(s)));
 
-    let cfg = sd_storage
-        .as_ref()
-        .map_or_default(|sd| sd.borrow_mut().load_config());
+    let cfg = sd_storage.as_ref().map_or_default(|sd| sd.borrow_mut().load_config());
 
     keyboard::set_lights(cfg.screen_light, cfg.key_light);
     let app = init_ime_and_app(sd_storage.as_ref(), &psram, &cfg);
@@ -1199,9 +1168,7 @@ async fn main(spawner: Spawner) {
 
     let set_up = async {
         control.init(clm).await;
-        control
-            .set_power_management(cyw43::PowerManagementMode::Performance)
-            .await;
+        control.set_power_management(cyw43::PowerManagementMode::Performance).await;
         // Let CYW43439 radio & background runner settle after `up()` + `SetPm` so the
         // very first cold-boot `control.join()` succeeds on attempt 1/2 instead of failing.
         Timer::after(Duration::from_millis(500)).await;

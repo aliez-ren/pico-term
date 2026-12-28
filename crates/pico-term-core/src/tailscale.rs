@@ -2,10 +2,10 @@
 //! the host of a server.
 
 use alloc::borrow::Cow;
+use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
-use alloc::boxed::Box;
 use core::net::Ipv4Addr;
 
 use qrcodegen_no_heap::{QrCode, QrCodeEcc, Version};
@@ -118,11 +118,7 @@ impl TailscalePage {
     }
 
     fn total_items(&self) -> usize {
-        if self.on {
-            TS_LIST_START + self.view.devices.len()
-        } else {
-            TS_ACTION_TOGGLE + 1
-        }
+        if self.on { TS_LIST_START + self.view.devices.len() } else { TS_ACTION_TOGGLE + 1 }
     }
 
     fn toggle(&mut self) -> TailscaleAction {
@@ -185,15 +181,21 @@ impl TailscalePage {
         let failed = matches!(self.view.state, TailscaleState::Failed(_));
         let (status, status_tone) = match &self.view.state {
             _ if !self.on => (text::OFF.get(), Tone::Dim),
-            TailscaleState::Off | TailscaleState::Starting(_) => (text::CONNECTING.get(), Tone::Session),
+            TailscaleState::Off | TailscaleState::Starting(_) => {
+                (text::CONNECTING.get(), Tone::Session)
+            }
             TailscaleState::Login(_) => (text::TS_LOG_IN.get(), Tone::Warn),
             TailscaleState::Approval => (text::TS_WAITING_FOR_APPROVAL.get(), Tone::Warn),
             TailscaleState::Ready(address) => (address.as_str(), Tone::Good),
             TailscaleState::Failed(_) => (text::FAILED.get(), Tone::Warn),
         };
-        let mut rows = vec![Row::new(text::TAILSCALE).value(if self.on { text::ON } else { text::OFF })];
+        let mut rows =
+            vec![Row::new(text::TAILSCALE).value(if self.on { text::ON } else { text::OFF })];
         if self.on {
-            rows.push(Row::new(if failed { text::TS_TRY_AGAIN } else { text::TS_REFRESH_DEVICES }).tone(Tone::Session));
+            rows.push(
+                Row::new(if failed { text::TS_TRY_AGAIN } else { text::TS_REFRESH_DEVICES })
+                    .tone(Tone::Session),
+            );
             rows.push(Row::new(text::TS_NEW_LOGIN).tone(Tone::Session));
             rows.push(Row::default());
             rows.push(Row::heading(text::TS_DEVICES));
@@ -234,7 +236,9 @@ impl TailscalePage {
                 _ if self.confirming => &[("↲", text::LOG_IN_AGAIN), ("Esc", text::KEEP)],
                 TS_ACTION_TOGGLE if self.on => &[("↲", text::TURN_OFF), ("↑↓", text::MOVE), BACK],
                 TS_ACTION_TOGGLE => &[("↲", text::TURN_ON), BACK],
-                TS_ACTION_REFRESH | TS_ACTION_NEW_LOGIN => &[("↲", text::DO_IT), ("↑↓", text::MOVE), BACK],
+                TS_ACTION_REFRESH | TS_ACTION_NEW_LOGIN => {
+                    &[("↲", text::DO_IT), ("↑↓", text::MOVE), BACK]
+                }
                 _ => &[("↲", text::NEW_SERVER), ("R", text::REFRESH), ("↑↓", text::MOVE), BACK],
             },
         }

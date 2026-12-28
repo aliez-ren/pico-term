@@ -29,8 +29,12 @@ pub struct GhosttyReader {
 }
 
 // Allocator interface (mirrors GhosttyAllocatorVtable / GhosttyAllocator)
-pub type GhosttyAllocatorAllocFn =
-    unsafe extern "C" fn(ctx: *mut c_void, len: usize, alignment: u8, ret_addr: usize) -> *mut c_void;
+pub type GhosttyAllocatorAllocFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    len: usize,
+    alignment: u8,
+    ret_addr: usize,
+) -> *mut c_void;
 pub type GhosttyAllocatorResizeFn = unsafe extern "C" fn(
     ctx: *mut c_void,
     memory: *mut c_void,
@@ -100,17 +104,8 @@ pub struct GhosttyStyle {
 
 impl GhosttyStyle {
     pub const DEFAULT: Self = {
-        let none = GhosttyStyleColor {
-            tag: 0,
-            value: [0; 3],
-        };
-        Self {
-            fg_color: none,
-            bg_color: none,
-            underline_color: none,
-            flags: 0,
-            reserved: 0,
-        }
+        let none = GhosttyStyleColor { tag: 0, value: [0; 3] };
+        Self { fg_color: none, bg_color: none, underline_color: none, flags: 0, reserved: 0 }
     };
 }
 

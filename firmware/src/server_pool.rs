@@ -28,8 +28,8 @@ use pico_term_core::protocol::{
     parse_rex_status,
 };
 use pico_term_core::rex_output::Inflater;
-use pico_term_core::ws::WsMessage;
 use pico_term_core::text;
+use pico_term_core::ws::WsMessage;
 
 use crate::heap;
 use crate::herdr_client::serve_herdr_slot;
@@ -178,7 +178,8 @@ impl ServerSlot {
 
     pub fn push_status(&self, change: StatusChange) {
         let mut st = self.status.borrow_mut();
-        st.statuses.retain(|old| old.block_id != change.block_id || old.server_id != change.server_id);
+        st.statuses
+            .retain(|old| old.block_id != change.block_id || old.server_id != change.server_id);
         st.statuses.push(change);
     }
 
@@ -230,9 +231,7 @@ impl ServerPool {
     }
 
     pub fn find_slot_by_id(&self, server_id: &str) -> Option<usize> {
-        self.slots
-            .iter()
-            .position(|s| s.status.borrow().server_id == server_id)
+        self.slots.iter().position(|s| s.status.borrow().server_id == server_id)
     }
 
     /// Starts (or ensures) connection to `profile` in a slot.
@@ -253,10 +252,7 @@ impl ServerPool {
                 let mut st = self.slots[idx].status.borrow_mut();
                 st.label = label;
                 st.last_used = seq;
-                matches!(
-                    st.conn_state,
-                    ServerConnState::Disconnected | ServerConnState::Error(_)
-                )
+                matches!(st.conn_state, ServerConnState::Disconnected | ServerConnState::Error(_))
             };
             if need_connect {
                 let mut st = self.slots[idx].status.borrow_mut();
@@ -307,11 +303,8 @@ impl ServerPool {
         self.slots[idx].drain_data_channel();
         // Flush stale pending commands if any before sending Connect.
         while self.slots[idx].cmd_ch.try_receive().is_ok() {}
-        let _ = self.slots[idx].cmd_ch.try_send(WorkerCmd::Connect {
-            profile,
-            ssh_key,
-            sd_mounted,
-        });
+        let _ =
+            self.slots[idx].cmd_ch.try_send(WorkerCmd::Connect { profile, ssh_key, sd_mounted });
         idx
     }
 
@@ -482,10 +475,7 @@ async fn exec_control_rpc(
     *next_id += 1;
     let (id_str, text) =
         encode_control_request(id, method, payload).map_err(|_| RpcError::Failed)?;
-    ctrl_ws
-        .send_text(&text)
-        .await
-        .map_err(|_| RpcError::ControlLost)?;
+    ctrl_ws.send_text(&text).await.map_err(|_| RpcError::ControlLost)?;
 
     let deadline = Instant::now() + Duration::from_secs(12);
     loop {
@@ -867,48 +857,40 @@ async fn run_server(
                             sd_mounted,
                             cmd: if herdr_core { HC_CONNECT_CMD } else { DEFAULT_DIAL_STDIO_CMD },
                         };
-                        run_ssh_tunnel(
-                            sock,
-                            ssh_cfg,
-                            &mut ssh_in,
-                            &mut ssh_out,
-                            async |tunnel| {
-                                let ctrl_io = match tunnel.open_dial_stdio().await {
-                                    Ok(io) => io,
-                                    Err(NetError::Timeout) => {
-                                        return Err(SshFailReason::ChannelTimeout);
-                                    }
-                                    Err(_) => return Err(SshFailReason::ChannelFailed),
-                                };
-                                if herdr_core {
-                                    next_cmd_slot =
-                                        serve_herdr_slot(pool, slot, ctrl_io).await?;
-                                    return Ok(());
+                        run_ssh_tunnel(sock, ssh_cfg, &mut ssh_in, &mut ssh_out, async |tunnel| {
+                            let ctrl_io = match tunnel.open_dial_stdio().await {
+                                Ok(io) => io,
+                                Err(NetError::Timeout) => {
+                                    return Err(SshFailReason::ChannelTimeout);
                                 }
-                                let ctrl_ws = match WsClient::connect_stream(
-                                    Stream::Ssh(ctrl_io),
-                                    "localhost",
-                                    CONTROL_PATH,
-                                    CONTROL_SUBPROTOCOL,
-                                    64 * 1024,
-                                    CTRL_READ_BUF,
-                                    (Instant::now().as_ticks() as u32)
-                                        ^ (slot_idx as u32 * 0x517C),
-                                    None,
-                                )
-                                .await
-                                {
-                                    Ok(ws) => ws,
-                                    Err(NetError::HandshakeTimeout | NetError::Timeout) => {
-                                        return Err(SshFailReason::WsHandshakeTimeout);
-                                    }
-                                    Err(_) => return Err(SshFailReason::WsHandshakeFailed),
-                                };
-                                let opener = DataOpener::Ssh(&tunnel);
-                                next_cmd_slot = serve_connected_slot(slot, ctrl_ws, opener).await?;
-                                Ok(())
-                            },
-                        )
+                                Err(_) => return Err(SshFailReason::ChannelFailed),
+                            };
+                            if herdr_core {
+                                next_cmd_slot = serve_herdr_slot(pool, slot, ctrl_io).await?;
+                                return Ok(());
+                            }
+                            let ctrl_ws = match WsClient::connect_stream(
+                                Stream::Ssh(ctrl_io),
+                                "localhost",
+                                CONTROL_PATH,
+                                CONTROL_SUBPROTOCOL,
+                                64 * 1024,
+                                CTRL_READ_BUF,
+                                (Instant::now().as_ticks() as u32) ^ (slot_idx as u32 * 0x517C),
+                                None,
+                            )
+                            .await
+                            {
+                                Ok(ws) => ws,
+                                Err(NetError::HandshakeTimeout | NetError::Timeout) => {
+                                    return Err(SshFailReason::WsHandshakeTimeout);
+                                }
+                                Err(_) => return Err(SshFailReason::WsHandshakeFailed),
+                            };
+                            let opener = DataOpener::Ssh(&tunnel);
+                            next_cmd_slot = serve_connected_slot(slot, ctrl_ws, opener).await?;
+                            Ok(())
+                        })
                         .await
                     }
                     _ => Err(SshFailReason::Detail(text::SSH_NO_MEMORY.into())),
@@ -922,11 +904,7 @@ async fn run_server(
 /// Long-lived Embassy worker task (pool of [`MAX_CONCURRENT_SERVERS`] instances)
 /// managing one independent Rex server connection.
 #[embassy_executor::task(pool_size = MAX_CONCURRENT_SERVERS)]
-pub async fn server_worker_task(
-    pool: &'static ServerPool,
-    slot_idx: usize,
-    dialer: Dialer,
-) -> ! {
+pub async fn server_worker_task(pool: &'static ServerPool, slot_idx: usize, dialer: Dialer) -> ! {
     let slot = &pool.slots[slot_idx];
     let mut pending_cmd: Option<WorkerCmd> = None;
 
@@ -937,11 +915,7 @@ pub async fn server_worker_task(
         };
 
         let (profile, ssh_key, sd_mounted) = match cmd {
-            WorkerCmd::Connect {
-                profile,
-                ssh_key,
-                sd_mounted,
-            } => (profile, ssh_key, sd_mounted),
+            WorkerCmd::Connect { profile, ssh_key, sd_mounted } => (profile, ssh_key, sd_mounted),
             WorkerCmd::Disconnect => {
                 let mut st = slot.status.borrow_mut();
                 st.conn_state = ServerConnState::Disconnected;

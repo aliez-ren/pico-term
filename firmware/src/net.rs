@@ -91,11 +91,7 @@ impl WifiSocket {
         let tx_slice: &'static mut [u8] =
             unsafe { core::slice::from_raw_parts_mut(tx.as_mut_ptr(), tx.len()) };
         let sock = TcpSocket::new(stack, rx_slice, tx_slice);
-        Some(Self {
-            sock,
-            _rx: rx,
-            _tx: tx,
-        })
+        Some(Self { sock, _rx: rx, _tx: tx })
     }
 }
 

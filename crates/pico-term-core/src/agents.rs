@@ -80,7 +80,8 @@ impl AgentList {
     fn position(&self, listed: &[&PaneEntry]) -> usize {
         let is_it = |pane: &&PaneEntry| {
             let selected = self.selected.as_ref();
-            selected.is_some_and(|(server, block)| *server == pane.server_id && *block == pane.block_id)
+            selected
+                .is_some_and(|(server, block)| *server == pane.server_id && *block == pane.block_id)
         };
         listed.iter().position(is_it).unwrap_or_else(|| self.at.min(listed.len().saturating_sub(1)))
     }

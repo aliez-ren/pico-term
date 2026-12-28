@@ -6,23 +6,24 @@ use alloc::vec::Vec;
 use pico_term_vt::{Rgb, Terminal};
 use serde_json::Value;
 
-use crate::font::FontSize;
 use crate::app::PlatformHal;
 use crate::backend;
 use crate::config::ThemeMode;
+use crate::font::FontSize;
 use crate::protocol::{
     BlockClosePayload, BootstrapPayload, ClientPerformPayload, DATA_SUBPROTOCOL,
     DataConnectPayload, DataConnectResponse, EmptyPayload, New, PaneEntry, SHELL_LAYOUT,
-    SessionAttachPayload, SessionDestroyPayload, SessionDisownBlockPayload,
-    SessionNewSplitPayload, SessionNewWindowPayload, SessionNode, SessionOwnBlockPayload, SwitchAppearanceArgs, TERMINAL_DATA_REF, TerminalArea,
-    TerminalBlobReadArgs, TerminalBlobReadPayload, TerminalBlobReadResponse, TerminalBlockMeta,
-    TerminalFormatArgs, TerminalFormatPayload, TerminalFormatResponse, TerminalModesPayload,
-    TerminalProcessPayload, TerminalProgramStatusPayload, TerminalResizeArgs, TerminalResizePayload, TerminalSetThemeArgs,
+    SessionAttachPayload, SessionDestroyPayload, SessionDisownBlockPayload, SessionNewSplitPayload,
+    SessionNewWindowPayload, SessionNode, SessionOwnBlockPayload, SwitchAppearanceArgs,
+    TERMINAL_DATA_REF, TerminalArea, TerminalBlobReadArgs, TerminalBlobReadPayload,
+    TerminalBlobReadResponse, TerminalBlockMeta, TerminalFormatArgs, TerminalFormatPayload,
+    TerminalFormatResponse, TerminalModesPayload, TerminalProcessPayload,
+    TerminalProgramStatusPayload, TerminalResizeArgs, TerminalResizePayload, TerminalSetThemeArgs,
     TerminalSetThemePayload, TerminalTitlePayload, TerminalWriteArgs, TerminalWritePayload,
     extract_panes_from_view, format_pane_display_title, is_alternate_screen,
-    parse_other_app_client_ids, parse_session_list, parse_session_view,
-    parse_program_status_resp, parse_terminal_process_resp, parse_terminal_title_resp,
-    session_create_shell_payload, status_of,
+    parse_other_app_client_ids, parse_program_status_resp, parse_session_list, parse_session_view,
+    parse_terminal_process_resp, parse_terminal_title_resp, session_create_shell_payload,
+    status_of,
 };
 use crate::psram::PsramStore;
 use crate::scrollback::{
@@ -42,10 +43,7 @@ async fn rpc<H: PlatformHal, P: serde::Serialize>(
 
 /// Asks a server that just connected to report events.
 pub(crate) async fn bootstrap<H: PlatformHal>(hal: &mut H, server_id: &str) -> Result<(), ()> {
-    let payload = BootstrapPayload {
-        event_scope: "session",
-        attach_session_ids: None,
-    };
+    let payload = BootstrapPayload { event_scope: "session", attach_session_ids: None };
     rpc(hal, server_id, "session.bootstrap", &payload).await.map(|_| ())
 }
 
@@ -62,9 +60,7 @@ pub(crate) async fn fetch_sessions<H: PlatformHal>(
             hal,
             server_id,
             "session.attach",
-            &SessionAttachPayload {
-                session_id: &s.session_id,
-            },
+            &SessionAttachPayload { session_id: &s.session_id },
         )
         .await
             && let Some(mut node) = parse_session_view(&view)
@@ -172,19 +168,14 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
         New::Pane { .. } => Some(created["block_ids"][0].as_str().ok_or(())?),
         _ => None,
     };
-    let view = rpc(
-        hal,
-        server_id,
-        "session.attach",
-        &SessionAttachPayload { session_id },
-    )
-    .await?;
+    let view = rpc(hal, server_id, "session.attach", &SessionAttachPayload { session_id }).await?;
     let mut panes = Vec::new();
     extract_panes_from_view(server_id, &view, &mut panes);
     panes
         .into_iter()
         .find(|pane| {
-            window_id.is_none_or(|id| pane.window_id == id) && block_id.is_none_or(|id| pane.block_id == id)
+            window_id.is_none_or(|id| pane.window_id == id)
+                && block_id.is_none_or(|id| pane.block_id == id)
         })
         .ok_or(())
 }
@@ -251,10 +242,7 @@ pub(crate) async fn release_pane<H: PlatformHal>(hal: &mut H, pane: &PaneEntry) 
         hal,
         &pane.server_id,
         "session.disown_block",
-        &SessionDisownBlockPayload {
-            session_id: &pane.session_id,
-            block_ids: [&pane.block_id],
-        },
+        &SessionDisownBlockPayload { session_id: &pane.session_id, block_ids: [&pane.block_id] },
     )
     .await;
 }
@@ -324,8 +312,11 @@ pub(crate) async fn read_screen<H: PlatformHal>(
             break;
         };
         let args = TerminalBlobReadArgs { id, offset, max_bytes: SCREEN_MAX_RESPONSE as u32 };
-        let payload =
-            TerminalBlobReadPayload { session_id: &pane.session_id, block_id: &pane.block_id, args };
+        let payload = TerminalBlobReadPayload {
+            session_id: &pane.session_id,
+            block_id: &pane.block_id,
+            args,
+        };
         let resp =
             rpc(hal, &pane.server_id, "com.superlogical.terminal.blob_read", &payload).await?;
         let more: TerminalBlobReadResponse = serde_json::from_value(resp).map_err(|_| ())?;
@@ -371,16 +362,10 @@ pub(crate) async fn switch_app_themes<H: PlatformHal>(
         let payload = ClientPerformPayload {
             client_id: &client_id,
             action: "client.appearance.switch_mode",
-            args: SwitchAppearanceArgs {
-                mode: theme.as_scheme(),
-            },
+            args: SwitchAppearanceArgs { mode: theme.as_scheme() },
             timeout_ms: 1500,
         };
-        switched += usize::from(
-            rpc(hal, server_id, "client.perform", &payload)
-                .await
-                .is_ok(),
-        );
+        switched += usize::from(rpc(hal, server_id, "client.perform", &payload).await.is_ok());
     }
     switched
 }
@@ -482,9 +467,7 @@ pub(crate) async fn load_older_scrollback<H: PlatformHal>(
 ) -> Result<(), ()> {
     let id = sb.blob_id.ok_or(())?;
     let end = sb.loaded_from;
-    let mut from = end
-        .saturating_sub(SCROLLBACK_SEGMENT_BYTES)
-        .max(sb.window_start);
+    let mut from = end.saturating_sub(SCROLLBACK_SEGMENT_BYTES).max(sb.window_start);
     let oldest = from == sb.window_start;
     let mut offset = from;
     let mut first_read = true;
@@ -531,9 +514,5 @@ pub(crate) async fn load_older_scrollback<H: PlatformHal>(
 /// If a read starts inside a multi-byte UTF-8 character, the server replaces each leftover
 /// continuation byte (1 source byte, at most 3) with a 3-byte U+FFFD.
 fn stray_utf8_bytes(chunk: &str) -> usize {
-    chunk
-        .chars()
-        .take(3)
-        .take_while(|&c| c == char::REPLACEMENT_CHARACTER)
-        .count()
+    chunk.chars().take(3).take_while(|&c| c == char::REPLACEMENT_CHARACTER).count()
 }

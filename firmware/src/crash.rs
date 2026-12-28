@@ -5,7 +5,11 @@ use core::fmt::{self, Write};
 use core::mem::MaybeUninit;
 use core::panic::PanicInfo;
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicU8, Ordering::{Relaxed, Release}, compiler_fence};
+use core::sync::atomic::{
+    AtomicU8,
+    Ordering::{Relaxed, Release},
+    compiler_fence,
+};
 
 use cortex_m_rt::ExceptionFrame;
 

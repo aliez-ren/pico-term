@@ -32,7 +32,7 @@ pub(crate) async fn fetch_sessions<H: PlatformHal>(
     match ServerKind::of_server_id(server_id) {
         ServerKind::Rex => {
             rex::fetch_sessions(hal, server_id, known).await.map(|all| (all, Vec::new()))
-        },
+        }
         ServerKind::HerdrCore => herdr::fetch_sessions(hal, server_id).await,
     }
 }
@@ -59,7 +59,8 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
     theme: ThemeMode,
     font: FontSize,
 ) -> Result<PaneEntry, ()> {
-    let (New::Session { server_id, .. } | New::Tab { server_id, .. } | New::Pane { server_id, .. }) = new
+    let (New::Session { server_id, .. } | New::Tab { server_id, .. } | New::Pane { server_id, .. }) =
+        new
     else {
         return Err(());
     };
@@ -144,11 +145,7 @@ pub(crate) async fn open_stream<H: PlatformHal>(
 pub(crate) fn new_terminal(theme: ThemeMode, font: FontSize) -> Option<Terminal> {
     let rgb = |hex: &str| {
         let n = u32::from_str_radix(hex.rsplit('#').next()?, 16).ok()?;
-        Some(Rgb {
-            r: (n >> 16) as u8,
-            g: (n >> 8) as u8,
-            b: n as u8,
-        })
+        Some(Rgb { r: (n >> 16) as u8, g: (n >> 8) as u8, b: n as u8 })
     };
     let colors = TerminalSetThemeArgs::for_mode(theme);
     let mut palette = [Rgb::BLACK; 16];

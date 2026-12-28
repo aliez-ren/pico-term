@@ -229,16 +229,16 @@ impl PicoCalcDisplay {
         self.cmd_with_data(
             0xE0,
             &[
-                0x00, 0x03, 0x09, 0x08, 0x16, 0x0A, 0x3F, 0x78, 0x4C, 0x09, 0x0A, 0x08, 0x16,
-                0x1A, 0x0F,
+                0x00, 0x03, 0x09, 0x08, 0x16, 0x0A, 0x3F, 0x78, 0x4C, 0x09, 0x0A, 0x08, 0x16, 0x1A,
+                0x0F,
             ],
         );
         // Negative gamma control
         self.cmd_with_data(
             0xE1,
             &[
-                0x00, 0x16, 0x19, 0x03, 0x0F, 0x05, 0x32, 0x45, 0x46, 0x04, 0x0E, 0x0D, 0x35,
-                0x37, 0x0F,
+                0x00, 0x16, 0x19, 0x03, 0x0F, 0x05, 0x32, 0x45, 0x46, 0x04, 0x0E, 0x0D, 0x35, 0x37,
+                0x0F,
             ],
         );
         // Power control 1 & 2, VCOM
@@ -281,21 +281,11 @@ impl PicoCalcDisplay {
     fn set_window(&mut self, x0: u16, y0: u16, x1: u16, y1: u16) {
         self.cmd_with_data(
             0x2A,
-            &[
-                (x0 >> 8) as u8,
-                (x0 & 0xFF) as u8,
-                (x1 >> 8) as u8,
-                (x1 & 0xFF) as u8,
-            ],
+            &[(x0 >> 8) as u8, (x0 & 0xFF) as u8, (x1 >> 8) as u8, (x1 & 0xFF) as u8],
         );
         self.cmd_with_data(
             0x2B,
-            &[
-                (y0 >> 8) as u8,
-                (y0 & 0xFF) as u8,
-                (y1 >> 8) as u8,
-                (y1 & 0xFF) as u8,
-            ],
+            &[(y0 >> 8) as u8, (y0 & 0xFF) as u8, (y1 >> 8) as u8, (y1 & 0xFF) as u8],
         );
     }
 

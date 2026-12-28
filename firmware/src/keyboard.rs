@@ -189,13 +189,7 @@ pub struct PicoCalcKeyboard<'a> {
 
 impl<'a> PicoCalcKeyboard<'a> {
     pub fn new(i2c: I2c<'a, I2C1, Async>) -> Self {
-        Self {
-            i2c,
-            ctrl: false,
-            alt: false,
-            shift: false,
-            last_raw: (0, 0),
-        }
+        Self { i2c, ctrl: false, alt: false, shift: false, last_raw: (0, 0) }
     }
 
     pub fn i2c_config() -> I2cConfig {
@@ -205,25 +199,16 @@ impl<'a> PicoCalcKeyboard<'a> {
     }
 
     pub async fn set_lcd_backlight(&mut self, level: u8) {
-        let _ = self
-            .i2c
-            .write_async(KBD_ADDR, [REG_ID_BKL | REG_WRITE, level])
-            .await;
+        let _ = self.i2c.write_async(KBD_ADDR, [REG_ID_BKL | REG_WRITE, level]).await;
     }
 
     pub async fn set_kbd_backlight(&mut self, level: u8) {
-        let _ = self
-            .i2c
-            .write_async(KBD_ADDR, [REG_ID_BK2 | REG_WRITE, level])
-            .await;
+        let _ = self.i2c.write_async(KBD_ADDR, [REG_ID_BK2 | REG_WRITE, level]).await;
     }
 
     pub async fn battery_pct(&mut self) -> Option<u8> {
         let mut buf = [0u8; 2];
-        self.i2c
-            .write_read_async(KBD_ADDR, [REG_ID_BAT], &mut buf)
-            .await
-            .ok()?;
+        self.i2c.write_read_async(KBD_ADDR, [REG_ID_BAT], &mut buf).await.ok()?;
         CHARGING.store(buf[1] & 0x80 != 0, Ordering::Relaxed);
         Some(buf[1] & 0x7F)
     }
@@ -231,10 +216,7 @@ impl<'a> PicoCalcKeyboard<'a> {
     /// Whether Caps Lock is on, which the keyboard keeps track of itself.
     async fn caps_lock(&mut self) -> Option<bool> {
         let mut buf = [0u8; 2];
-        self.i2c
-            .write_read_async(KBD_ADDR, [REG_ID_KEY], &mut buf)
-            .await
-            .ok()?;
+        self.i2c.write_read_async(KBD_ADDR, [REG_ID_KEY], &mut buf).await.ok()?;
         Some(buf[0] & KEY_CAPSLOCK != 0)
     }
 
@@ -247,10 +229,7 @@ impl<'a> PicoCalcKeyboard<'a> {
     /// State and code of the next entry in the STM32 keyboard FIFO.
     async fn poll_event(&mut self) -> Option<(u8, u8)> {
         let mut buf = [0u8; 2];
-        self.i2c
-            .write_read_async(KBD_ADDR, [REG_ID_FIF], &mut buf)
-            .await
-            .ok()?;
+        self.i2c.write_read_async(KBD_ADDR, [REG_ID_FIF], &mut buf).await.ok()?;
 
         let (state, code) = (buf[0], buf[1]);
         if state == 0 && code == 0 {

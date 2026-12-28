@@ -23,7 +23,9 @@ impl<'a> Url<'a> {
         let rest = url.strip_prefix("https://")?;
         let (host, path) = rest.split_at(rest.find('/')?);
         let is_name = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-');
-        let is_good = !host.is_empty() && host.bytes().all(is_name) && path.bytes().all(|b| b.is_ascii_graphic());
+        let is_good = !host.is_empty()
+            && host.bytes().all(is_name)
+            && path.bytes().all(|b| b.is_ascii_graphic());
         is_good.then_some(Self { host, path })
     }
 
@@ -31,7 +33,9 @@ impl<'a> Url<'a> {
     #[must_use]
     pub fn request(&self) -> String {
         let Self { host, path } = self;
-        format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: pico-term\r\nAccept: */*\r\nConnection: close\r\n\r\n")
+        format!(
+            "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: pico-term\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+        )
     }
 }
 
@@ -93,7 +97,9 @@ impl HeadReader {
 
     fn field(&mut self, line: &[u8]) -> Result<(), BadAnswer> {
         // Others may have any bytes.
-        let Some((name, value)) = core::str::from_utf8(line).ok().and_then(|line| line.split_once(':')) else {
+        let Some((name, value)) =
+            core::str::from_utf8(line).ok().and_then(|line| line.split_once(':'))
+        else {
             return Ok(());
         };
         if name.eq_ignore_ascii_case("location") {
@@ -127,16 +133,29 @@ pub mod tests {
         let url = Url::parse("https://github.com/a/b?c=d%20e").unwrap();
         assert_eq!(url.host, "github.com");
         assert!(url.request().starts_with("GET /a/b?c=d%20e HTTP/1.1\r\nHost: github.com\r\n"));
-        for bad in ["http://a.b/c", "https://a.b", "https:///c", "https://a.b:1/c", "https://a@b/c", "https://a.b/c d", "/c"] {
+        for bad in [
+            "http://a.b/c",
+            "https://a.b",
+            "https:///c",
+            "https://a.b:1/c",
+            "https://a@b/c",
+            "https://a.b/c d",
+            "/c",
+        ] {
             assert_eq!(Url::parse(bad), None, "{bad}");
         }
-        assert_eq!(release_tag("https://github.com/a/b/releases/download/v1.2.3/c.uf2"), Some("v1.2.3"));
+        assert_eq!(
+            release_tag("https://github.com/a/b/releases/download/v1.2.3/c.uf2"),
+            Some("v1.2.3")
+        );
         assert_eq!(release_tag("https://github.com/a/b/releases/latest/download/c.uf2"), None);
     }
 
     fn heads_are_read_in_any_pieces() {
         let long = "x".repeat(3 * MAX_LINE);
-        let text = format!("HTTP/1.1 302 Found\r\nA: {long}\r\nLOCATION:  https://a.b/c \r\nContent-Length: 5\r\nB: d\r\n\r\nUF2\n\n");
+        let text = format!(
+            "HTTP/1.1 302 Found\r\nA: {long}\r\nLOCATION:  https://a.b/c \r\nContent-Length: 5\r\nB: d\r\n\r\nUF2\n\n"
+        );
         for step in [1, 7, 1000, text.len()] {
             let (mut reader, mut found, mut rest) = (HeadReader::default(), None, Vec::new());
             for bytes in text.as_bytes().chunks(step) {

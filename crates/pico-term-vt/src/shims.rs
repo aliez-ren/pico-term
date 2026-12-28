@@ -40,9 +40,5 @@ pub extern "C" fn round(x: f64) -> f64 {
     if x.is_nan() || x.is_infinite() || x.abs() >= 4_503_599_627_370_496.0 {
         return x;
     }
-    if x >= 0.0 {
-        ((x + 0.5) as i64) as f64
-    } else {
-        ((x - 0.5) as i64) as f64
-    }
+    if x >= 0.0 { ((x + 0.5) as i64) as f64 } else { ((x - 0.5) as i64) as f64 }
 }

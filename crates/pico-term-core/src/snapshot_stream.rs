@@ -49,10 +49,7 @@ pub enum SnapshotEvent {
     },
     /// `TAG_FINISH` has now arrived; `tail_vt` holds any live VT bytes that followed
     /// immediately after `TAG_FINISH`.
-    Finished {
-        tail_vt: Vec<u8>,
-        total_bytes: usize,
-    },
+    Finished { tail_vt: Vec<u8>, total_bytes: usize },
 }
 
 fn try_clone_slice(src: &[u8]) -> Result<Vec<u8>, SnapshotError> {
@@ -60,8 +57,7 @@ fn try_clone_slice(src: &[u8]) -> Result<Vec<u8>, SnapshotError> {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    out.try_reserve_exact(src.len())
-        .map_err(|_| SnapshotError::TooLarge)?;
+    out.try_reserve_exact(src.len()).map_err(|_| SnapshotError::TooLarge)?;
     out.extend_from_slice(src);
     Ok(out)
 }
@@ -73,8 +69,7 @@ fn fill(buf: &mut Vec<u8>, target: usize, chunk: &mut &[u8]) -> Result<bool, Sna
         // Grow in 4 KiB steps, but never past the end of the record.
         let step = n.max(4096).min(target - buf.len());
         if buf.try_reserve_exact(step).is_err() {
-            buf.try_reserve_exact(n)
-                .map_err(|_| SnapshotError::Vt(VtError::OutOfMemory))?;
+            buf.try_reserve_exact(n).map_err(|_| SnapshotError::Vt(VtError::OutOfMemory))?;
         }
     }
     let (now, rest) = chunk.split_at(n);
@@ -201,9 +196,7 @@ impl SnapshotAssembler {
     /// Total snapshot bytes seen so far (useful for progress indication while skipping history).
     pub fn total_bytes(&self) -> usize {
         match &self.phase {
-            Phase::Buffering {
-                buf, spill, pages, ..
-            } => {
+            Phase::Buffering { buf, spill, pages, .. } => {
                 buf.len()
                     + pages.iter().map(|page| page.len).sum::<usize>()
                     + spill.as_ref().map_or(0, PageSpill::written)
@@ -240,21 +233,13 @@ impl SnapshotAssembler {
         mut chunk: &[u8],
     ) -> Result<Option<SnapshotEvent>, SnapshotError> {
         let viewport_only = self.max_history_pages == Some(0);
-        let Phase::Buffering {
-            buf,
-            scan,
-            spill,
-            pages,
-            rows,
-        } = &mut self.phase
-        else {
+        let Phase::Buffering { buf, scan, spill, pages, rows } = &mut self.phase else {
             return self.skip_to_finish(chunk);
         };
 
         loop {
-            let spill_start = pages
-                .last()
-                .map_or(self.spill_area.start, |page| page.addr + page.len);
+            let spill_start =
+                pages.last().map_or(self.spill_area.start, |page| page.addr + page.len);
             if let Some(page) = spill {
                 let n = page.push(psram, chunk)?;
                 chunk = &chunk[n..];
@@ -365,14 +350,8 @@ impl SnapshotAssembler {
     }
 
     fn skip_to_finish(&mut self, mut slice: &[u8]) -> Result<Option<SnapshotEvent>, SnapshotError> {
-        let Phase::SkippingToFinish {
-            hdr,
-            hdr_len,
-            skip_body,
-            finish_seen,
-            total_bytes,
-            ..
-        } = &mut self.phase
+        let Phase::SkippingToFinish { hdr, hdr_len, skip_body, finish_seen, total_bytes, .. } =
+            &mut self.phase
         else {
             return Ok(None);
         };
@@ -477,21 +456,12 @@ pub mod tests {
             let mut line = String::new();
             for col in 0..12 {
                 let k = if unique_styles { i * 12 + col } else { col };
-                write!(
-                    line,
-                    "\x1b[38;2;{};{};90m测{col:02}",
-                    k % 256,
-                    k / 256 % 256
-                )
-                .unwrap();
+                write!(line, "\x1b[38;2;{};{};90m测{col:02}", k % 256, k / 256 % 256).unwrap();
             }
             // Graphemes and hyperlinks take the page's other tables.
             line.push_str("\x1b[0me\u{301}👩\u{200d}💻");
-            write!(
-                line,
-                "\x1b]8;;http://x/{i}\x1b\\L\x1b]8;id=a{i};http://y\x1b\\M\x1b]8;;\x1b\\"
-            )
-            .unwrap();
+            write!(line, "\x1b]8;;http://x/{i}\x1b\\L\x1b]8;id=a{i};http://y\x1b\\M\x1b]8;;\x1b\\")
+                .unwrap();
             line.push_str("\r\n");
             term.vt_write(line.as_bytes());
         }
@@ -519,20 +489,14 @@ pub mod tests {
                     }
                     match asm.push(&mut psram, &chunk).unwrap() {
                         Some(SnapshotEvent::Ready {
-                            terminal,
-                            tail_vt,
-                            history_pending,
-                            ..
+                            terminal, tail_vt, history_pending, ..
                         }) => {
                             term = Some(terminal);
                             if !history_pending {
                                 tail = Some(tail_vt);
                             }
                         }
-                        Some(SnapshotEvent::Finished {
-                            tail_vt,
-                            total_bytes,
-                        }) => {
+                        Some(SnapshotEvent::Finished { tail_vt, total_bytes }) => {
                             tail = Some(tail_vt);
                             end = total_bytes;
                         }
@@ -561,14 +525,11 @@ pub mod tests {
         let mut psram = board.psram(4 * 1024 * 1024);
         let mut asm = SnapshotAssembler::new(160 * 1024, Some(0), 0..4 * 1024 * 1024);
         let middle = PAGE_400_ROWS.len() / 2 / 4096;
-        let result = PAGE_400_ROWS
-            .chunks(4096)
-            .enumerate()
-            .find_map(|(i, chunk)| {
-                let mut chunk = chunk.to_vec();
-                chunk[0] ^= u8::from(i == middle);
-                asm.push(&mut psram, &chunk).transpose()
-            });
+        let result = PAGE_400_ROWS.chunks(4096).enumerate().find_map(|(i, chunk)| {
+            let mut chunk = chunk.to_vec();
+            chunk[0] ^= u8::from(i == middle);
+            asm.push(&mut psram, &chunk).transpose()
+        });
         assert!(matches!(result, Some(Err(SnapshotError::InvalidEnvelope))));
     }
 
@@ -588,15 +549,11 @@ pub mod tests {
         };
 
         // Feed a 256 KiB history record (tag=3) + FINISH (tag=6) + live tail_vt in 137-byte chunks
-        let record = |tag: u16, len: u32| {
-            [&tag.to_le_bytes()[..], &len.to_le_bytes(), &[0; 4]].concat()
-        };
+        let record =
+            |tag: u16, len: u32| [&tag.to_le_bytes()[..], &len.to_le_bytes(), &[0; 4]].concat();
         let start = record(3, 256 * 1024);
         let end = [&record(TAG_FINISH, 0)[..], b"LIVE_VT_TAIL"].concat();
-        let mut stream = start
-            .into_iter()
-            .chain(core::iter::repeat_n(0xAA, 256 * 1024))
-            .chain(end);
+        let mut stream = start.into_iter().chain(core::iter::repeat_n(0xAA, 256 * 1024)).chain(end);
 
         let mut psram = board.psram(0);
         let mut finished = None;
@@ -606,10 +563,7 @@ pub mod tests {
             finished = asm.push(&mut psram, &chunk).unwrap();
         }
         match finished.unwrap() {
-            SnapshotEvent::Finished {
-                tail_vt,
-                total_bytes,
-            } => {
+            SnapshotEvent::Finished { tail_vt, total_bytes } => {
                 assert_eq!(tail_vt, b"LIVE_VT_TAIL");
                 assert_eq!(total_bytes, 1000 + 10 + 256 * 1024 + 10);
             }

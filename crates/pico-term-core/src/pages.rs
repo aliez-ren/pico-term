@@ -156,7 +156,12 @@ impl SettingsPage {
         let mut rows = alloc::vec![
             Row::heading(text::SCREEN_AND_SOUND),
             Row::new(text::THEME).value(cfg.theme.label()),
-            Row::new(text::TEXT_SIZE).value(format!("{} ({}×{})", font.label(), font.cols(), font.rows())),
+            Row::new(text::TEXT_SIZE).value(format!(
+                "{} ({}×{})",
+                font.label(),
+                font.cols(),
+                font.rows()
+            )),
             Row::new(text::LANGUAGE).value(cfg.language.unwrap_or_default().label()),
             Row::new(text::SCREEN_LIGHT).value(format!("{}%", cfg.screen_light)),
             Row::new(text::KEY_LIGHT).value(format!("{}%", cfg.key_light)),
@@ -164,7 +169,10 @@ impl SettingsPage {
             Row::default(),
             Row::heading(text::INPUTS),
         ];
-        rows.extend(InputMethod::ALL.map(|method| Row::new(method.label()).value(on_off(cfg.has_input(method)))));
+        rows.extend(
+            InputMethod::ALL
+                .map(|method| Row::new(method.label()).value(on_off(cfg.has_input(method)))),
+        );
         rows.extend([
             Row::default(),
             Row::heading(text::CONNECTIONS),
@@ -452,9 +460,21 @@ impl WifiPage {
         rows.push(Row::new(scan).tone(Tone::Dim));
         let selected = if at < Self::NETWORKS { at } else { at + 2 };
         let hints: &'static [Hint<'static>] = match at {
-            Self::SSID => &[("↲", text::NEXT), ("Ctrl+U", text::CLEAR), ("↑↓", text::MOVE), ("Esc", text::BACK)],
-            Self::PASS => &[("↲", text::JOIN), ("Ctrl+U", text::CLEAR), ("↑↓", text::MOVE), ("Esc", text::BACK)],
-            Self::JOIN => &[("↲", text::JOIN), ("R", text::SCAN), ("↑↓", text::MOVE), ("Esc", text::BACK)],
+            Self::SSID => &[
+                ("↲", text::NEXT),
+                ("Ctrl+U", text::CLEAR),
+                ("↑↓", text::MOVE),
+                ("Esc", text::BACK),
+            ],
+            Self::PASS => &[
+                ("↲", text::JOIN),
+                ("Ctrl+U", text::CLEAR),
+                ("↑↓", text::MOVE),
+                ("Esc", text::BACK),
+            ],
+            Self::JOIN => {
+                &[("↲", text::JOIN), ("R", text::SCAN), ("↑↓", text::MOVE), ("Esc", text::BACK)]
+            }
             _ => &[("↲", text::CHOOSE), ("R", text::SCAN), ("↑↓", text::MOVE), ("Esc", text::BACK)],
         };
         View {
@@ -545,14 +565,12 @@ impl ServersPage {
             }
             let name = server.display_name();
             let endpoint = server.endpoint_label();
-            rows.push(
-                Row {
-                    logo: Some(Logo::Server(server.kind, tone)),
-                    ..Row::new(name)
-                        .detail(if endpoint == name { String::new() } else { endpoint })
-                        .badge(badge, tone)
-                },
-            );
+            rows.push(Row {
+                logo: Some(Logo::Server(server.kind, tone)),
+                ..Row::new(name)
+                    .detail(if endpoint == name { String::new() } else { endpoint })
+                    .badge(badge, tone)
+            });
         }
         rows.push(Row::new(text::ADD_SERVER).icon('＋', Tone::Good).tone(Tone::Good));
         if self.deleting {
@@ -772,9 +790,19 @@ impl ServerForm {
             info_tone,
             hints: match at {
                 _ if self.discarding => &[("↲", text::LEAVE), ("Esc", text::GO_ON_EDITING)],
-                Self::KIND => &[("←→", text::CHANGE), ("↲", text::NEXT), ("↑↓", text::MOVE), ("Esc", text::BACK)],
+                Self::KIND => &[
+                    ("←→", text::CHANGE),
+                    ("↲", text::NEXT),
+                    ("↑↓", text::MOVE),
+                    ("Esc", text::BACK),
+                ],
                 Self::SAVE => &[("↲", text::SAVE), ("↑↓", text::MOVE), ("Esc", text::BACK)],
-                _ => &[("↲", text::NEXT), ("Ctrl+U", text::CLEAR), ("↑↓", text::MOVE), ("Esc", text::BACK)],
+                _ => &[
+                    ("↲", text::NEXT),
+                    ("Ctrl+U", text::CLEAR),
+                    ("↑↓", text::MOVE),
+                    ("Esc", text::BACK),
+                ],
             },
         }
     }
@@ -990,7 +1018,9 @@ pub mod tests {
         cfg.servers.push(RexServerProfile::default());
         let mut page = ServersPage::new(cfg);
         assert_eq!(page.handle_key(Key::Enter), ServersAction::Open(0));
-        for (answer, action) in [(Key::Esc, ServersAction::Redraw), (Key::Enter, ServersAction::Delete(0))] {
+        for (answer, action) in
+            [(Key::Esc, ServersAction::Redraw), (Key::Enter, ServersAction::Delete(0))]
+        {
             assert_eq!(page.handle_key(Key::Char('d')), ServersAction::Redraw);
             assert_eq!(page.handle_key(answer), action);
         }
@@ -1028,7 +1058,17 @@ pub mod tests {
             assert_eq!(page.cfg.input_methods(), inputs);
         }
         // Each thing to select has its row.
-        for (at, label) in [(0, "Theme"), (2, "Language"), (5, "Sound"), (6, "拼音（简体）"), (9, "日本語（ローマ字）"), (10, "Wi-Fi"), (12, "Tailscale"), (13, "Help"), (14, "Update")] {
+        for (at, label) in [
+            (0, "Theme"),
+            (2, "Language"),
+            (5, "Sound"),
+            (6, "拼音（简体）"),
+            (9, "日本語（ローマ字）"),
+            (10, "Wi-Fi"),
+            (12, "Tailscale"),
+            (13, "Help"),
+            (14, "Update"),
+        ] {
             page.selection.at = at;
             let view = page.view();
             assert_eq!(view.rows[view.selected.unwrap()].label, label);

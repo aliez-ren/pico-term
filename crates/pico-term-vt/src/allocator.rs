@@ -13,10 +13,7 @@ static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// Returns `(current_live_bytes, peak_live_bytes)` allocated by `libghostty-vt`.
 pub fn memory_stats() -> (usize, usize) {
-    (
-        LIVE_BYTES.load(Ordering::Relaxed),
-        PEAK_BYTES.load(Ordering::Relaxed),
-    )
+    (LIVE_BYTES.load(Ordering::Relaxed), PEAK_BYTES.load(Ordering::Relaxed))
 }
 
 /// Resets the recorded peak memory watermark to the current live usage.
@@ -87,7 +84,5 @@ static VTABLE: GhosttyAllocatorVtable = GhosttyAllocatorVtable {
 };
 
 /// Global `GhosttyAllocator` backed by Rust's `#[global_allocator]`.
-pub static RUST_ALLOCATOR: GhosttyAllocator = GhosttyAllocator {
-    ctx: ptr::null_mut(),
-    vtable: &raw const VTABLE,
-};
+pub static RUST_ALLOCATOR: GhosttyAllocator =
+    GhosttyAllocator { ctx: ptr::null_mut(), vtable: &raw const VTABLE };

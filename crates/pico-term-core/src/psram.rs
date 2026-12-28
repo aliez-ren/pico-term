@@ -34,11 +34,7 @@ pub struct PsramQueue {
 impl PsramQueue {
     #[must_use]
     pub fn new(area: Range<usize>) -> Self {
-        Self {
-            area,
-            head: 0,
-            len: 0,
-        }
+        Self { area, head: 0, len: 0 }
     }
 
     pub fn clear(&mut self) {
@@ -83,8 +79,8 @@ impl PsramQueue {
 #[cfg(feature = "selftest")]
 pub mod tests {
     use super::*;
-    use pico_term_vt::{Test, test_list};
     use crate::selftest::Board;
+    use pico_term_vt::{Test, test_list};
 
     pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
         queue_returns_bytes_in_order_across_the_end_of_its_area,

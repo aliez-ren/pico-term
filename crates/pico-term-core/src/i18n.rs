@@ -137,11 +137,14 @@ pub mod tests {
         });
         set_language(Language::En);
         let said = said.each_ref().map(|(start, count)| (start.as_str(), count.as_str()));
-        assert_eq!(said, [
-            ("Could not start a new tab", "2 sessions"),
-            ("无法新建标签页", "2 个会话"),
-            ("無法新增分頁", "2 個工作階段"),
-            ("新しいタブを開始できませんでした", "2 セッション"),
-        ]);
+        assert_eq!(
+            said,
+            [
+                ("Could not start a new tab", "2 sessions"),
+                ("无法新建标签页", "2 个会话"),
+                ("無法新增分頁", "2 個工作階段"),
+                ("新しいタブを開始できませんでした", "2 セッション"),
+            ]
+        );
     }
 }

@@ -63,8 +63,7 @@ fn u32_at(bytes: &[u8], at: usize) -> u32 {
 }
 
 fn reserve(out: &mut Vec<u8>, additional: usize) -> Result<(), SnapshotError> {
-    out.try_reserve_exact(additional)
-        .map_err(|_| SnapshotError::Vt(VtError::OutOfMemory))
+    out.try_reserve_exact(additional).map_err(|_| SnapshotError::Vt(VtError::OutOfMemory))
 }
 
 /// Writes a record to PSRAM.
@@ -229,11 +228,7 @@ impl PageSpill {
         // Everything moves towards the start of the record, so this never overwrites what is still
         // to be read. The headers come last, as they have the counts and the checksum.
         let body = self.addr + PAGE_HEADER_LEN;
-        let mut out = RecordWriter {
-            psram,
-            at: body,
-            crc: 0,
-        };
+        let mut out = RecordWriter { psram, at: body, crc: 0 };
         let mut kept_styles = 0u16;
         let mut block = [0u8; STYLE_LEN * 16];
         let mut at = PAGE_HEADER_LEN;
@@ -344,8 +339,7 @@ fn clean_grid(grid: &mut [u8], rows: u16) -> Result<Vec<u16>, SnapshotError> {
                 if let Err(i) = used.binary_search(&style)
                     && style != 0
                 {
-                    used.try_reserve(1)
-                        .map_err(|_| SnapshotError::Vt(VtError::OutOfMemory))?;
+                    used.try_reserve(1).map_err(|_| SnapshotError::Vt(VtError::OutOfMemory))?;
                     used.insert(i, style);
                 }
             }
@@ -360,9 +354,7 @@ pub mod tests {
     use super::*;
     use pico_term_vt::{Test, test_list};
 
-    pub const TESTS: &[Test] = &test_list![
-        crc32c_matches_the_published_check_value,
-    ];
+    pub const TESTS: &[Test] = &test_list![crc32c_matches_the_published_check_value,];
 
     fn crc32c_matches_the_published_check_value() {
         assert_eq!(!crc32c_update(!0, b"123456789"), 0xE306_9283);

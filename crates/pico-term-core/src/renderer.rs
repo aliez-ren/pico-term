@@ -238,7 +238,11 @@ impl StripRenderer {
     /// Draws a line's part of a scroll bar.
     fn fill_scroll_bar(&mut self, is_thumb: bool) {
         let p = self.palette();
-        self.fill_rect_x(SCREEN_W - 2, SCREEN_W, if is_thumb { p.scroll_thumb } else { p.scroll_track });
+        self.fill_rect_x(
+            SCREEN_W - 2,
+            SCREEN_W,
+            if is_thumb { p.scroll_thumb } else { p.scroll_track },
+        );
     }
 
     #[inline]
@@ -251,17 +255,9 @@ impl StripRenderer {
     #[inline]
     fn brighten_rgb(c: Rgb, on_light_bg: bool) -> Rgb {
         if on_light_bg {
-            Rgb {
-                r: c.r.saturating_sub(35),
-                g: c.g.saturating_sub(35),
-                b: c.b.saturating_sub(35),
-            }
+            Rgb { r: c.r.saturating_sub(35), g: c.g.saturating_sub(35), b: c.b.saturating_sub(35) }
         } else {
-            Rgb {
-                r: c.r.saturating_add(45),
-                g: c.g.saturating_add(45),
-                b: c.b.saturating_add(45),
-            }
+            Rgb { r: c.r.saturating_add(45), g: c.g.saturating_add(45), b: c.b.saturating_add(45) }
         }
     }
 
@@ -430,8 +426,11 @@ impl StripRenderer {
             if item_end > limit && i > 0 {
                 break;
             }
-            let (num_fg, cand_fg, bg) =
-                if Some(i) == view.highlighted { (hi_fg, hi_fg, hi_bg) } else { (num_fg, cand_fg, bg) };
+            let (num_fg, cand_fg, bg) = if Some(i) == view.highlighted {
+                (hi_fg, hi_fg, hi_bg)
+            } else {
+                (num_fg, cand_fg, bg)
+            };
             // Characters have a blank column at their right, and here one at the left, too.
             let cell_w = self.font.cell_w();
             self.fill_rect_x(col * cell_w - 1, item_end.min(limit) * cell_w, bg);
@@ -500,7 +499,12 @@ impl StripRenderer {
     }
 
     /// Draws a screen of text with a header, such as the report of a crash.
-    pub fn draw_status_screen<D: DisplaySink>(&mut self, sink: &mut D, header: &str, message: &str) {
+    pub fn draw_status_screen<D: DisplaySink>(
+        &mut self,
+        sink: &mut D,
+        header: &str,
+        message: &str,
+    ) {
         let p = self.palette();
         let bg = p.bg;
         let hdr_bg = p.hdr_bg;
@@ -687,11 +691,7 @@ impl StripRenderer {
         } else if cell.faint {
             fg_rgb = Self::dim_rgb(fg_rgb, on_light_bg);
         }
-        let fg = if cell.invisible {
-            bg_565
-        } else {
-            fg_rgb.to_rgb565()
-        };
+        let fg = if cell.invisible { bg_565 } else { fg_rgb.to_rgb565() };
         (fg, bg_565)
     }
 }
@@ -788,12 +788,7 @@ fn push_blanks(
     bg: Rgb,
 ) {
     while *col < to_col.min(MAX_ROW_CELLS) && *n_cells < MAX_ROW_CELLS {
-        cells[*n_cells] = RowCell {
-            col: *col as u16,
-            fg,
-            bg,
-            ..RowCell::BLANK
-        };
+        cells[*n_cells] = RowCell { col: *col as u16, fg, bg, ..RowCell::BLANK };
         *n_cells += 1;
         *col += 1;
     }
@@ -1038,7 +1033,14 @@ impl StripRenderer {
                     b'C' => {
                         let n = params.parse::<usize>().unwrap_or(1).max(1);
                         let to = col.saturating_add(n);
-                        push_blanks(&mut row_cells, &mut n_cells, &mut col, to, default_fg, default_bg);
+                        push_blanks(
+                            &mut row_cells,
+                            &mut n_cells,
+                            &mut col,
+                            to,
+                            default_fg,
+                            default_bg,
+                        );
                     }
                     _ => {}
                 }
@@ -1344,12 +1346,17 @@ impl StripRenderer {
         for (at, ch) in field.value.chars().chain([' ']).enumerate().skip(hidden) {
             let cells = font.char_cells(ch);
             let is_cursor = at == cursor;
-            if col + cells > limit || at > cursor && ch == ' ' && at == field.value.chars().count() {
+            if col + cells > limit || at > cursor && ch == ' ' && at == field.value.chars().count()
+            {
                 break;
             }
             let (fg, bg) = if is_cursor { (p.bg, p.pane_fg) } else { (p.pane_fg, p.bg) };
             // An empty field shows its placeholder behind the cursor.
-            let ch = if field.value.is_empty() { field.placeholder.chars().next().unwrap_or(' ') } else { ch };
+            let ch = if field.value.is_empty() {
+                field.placeholder.chars().next().unwrap_or(' ')
+            } else {
+                ch
+            };
             let g = ui_glyph(ch, self.font).rows;
             self.draw_glyph(&g, col, cells, fg, bg);
             col += cells;
@@ -1423,11 +1430,13 @@ impl StripRenderer {
         for line in 0..lines {
             self.fill_strip(p.bg);
             for y in 0..line_h {
-                let Some(code_y) = (line * line_h + y).checked_sub(above).filter(|&y| y < height) else {
+                let Some(code_y) = (line * line_h + y).checked_sub(above).filter(|&y| y < height)
+                else {
                     continue;
                 };
                 for x in 0..width {
-                    let dark = qr.dark((x / scale).wrapping_sub(4), (code_y / scale).wrapping_sub(4));
+                    let dark =
+                        qr.dark((x / scale).wrapping_sub(4), (code_y / scale).wrapping_sub(4));
                     self.set_px(left + x, y, if dark { 0x0000 } else { 0xFFFF });
                 }
             }
@@ -1558,9 +1567,7 @@ pub mod tests {
         assert_ne!(view.candidates.len(), 0);
 
         for font in FontSize::ALL {
-            let mut sink = BarSink {
-                strips: alloc::vec::Vec::new(),
-            };
+            let mut sink = BarSink { strips: alloc::vec::Vec::new() };
             renderer(font).draw_ime_status_bar(&mut sink, &view);
             let line_h = font.line_h();
             assert_eq!(
@@ -1588,7 +1595,8 @@ pub mod tests {
                 renderer(font).draw_ime_status_bar(&mut line, &view);
 
                 let numbered = view.candidates.iter().enumerate();
-                let candidates: Vec<_> = numbered.map(|(at, it)| alloc::format!("{}{}", at + 1, it.text)).collect();
+                let candidates: Vec<_> =
+                    numbered.map(|(at, it)| alloc::format!("{}{}", at + 1, it.text)).collect();
                 let text = alloc::format!(" {} | {}", view.preedit_display, candidates.join(" "));
                 let cols = usize::from(font.cols());
                 let blanks = cols - font.text_cells(&text) - 3;
@@ -1597,7 +1605,10 @@ pub mod tests {
                 same.fill_strip(palette.bar_bg);
                 same.draw_text(&text, 0, cols, palette.bar_fg, palette.bar_bg);
                 let is_drawn = |pixel: &u16| ![palette.bar_bg, palette.sel_bg].contains(pixel);
-                assert!(line.0.iter().map(is_drawn).eq(same.buf[..line.0.len()].iter().map(is_drawn)), "{text}");
+                assert!(
+                    line.0.iter().map(is_drawn).eq(same.buf[..line.0.len()].iter().map(is_drawn)),
+                    "{text}"
+                );
                 ime.handle_key(Key::Char('='));
             }
         }
@@ -1637,7 +1648,16 @@ pub mod tests {
         fn draw(line: &str) -> alloc::vec::Vec<u16> {
             let mut sink = CaptureSink::new();
             let lines = [alloc::string::String::from(line)];
-            StripRenderer::new().draw_scrollback(&mut sink, &[], &lines, 0, 1, Rgb::WHITE, Rgb::BLACK, true);
+            StripRenderer::new().draw_scrollback(
+                &mut sink,
+                &[],
+                &lines,
+                0,
+                1,
+                Rgb::WHITE,
+                Rgb::BLACK,
+                true,
+            );
             sink.row0
         }
         for (moves, spaces) in [
@@ -1659,7 +1679,14 @@ pub mod tests {
             // The last columns are on the screen, whatever is before them.
             let line = alloc::format!("中WWii{}h", " ".repeat(usize::from(font.cols()) - 7));
             let (row, bg) = draw_line(font, &line);
-            for (cell, ch) in [(0, '中'), (2, 'W'), (3, 'W'), (4, 'i'), (5, 'i'), (usize::from(font.cols()) - 1, 'h')] {
+            for (cell, ch) in [
+                (0, '中'),
+                (2, 'W'),
+                (3, 'W'),
+                (4, 'i'),
+                (5, 'i'),
+                (usize::from(font.cols()) - 1, 'h'),
+            ] {
                 let cells = char_width(ch);
                 let glyph = glyph(ch, cells == 2, font).rows;
                 for y in 0..font.line_h() {
@@ -1702,7 +1729,11 @@ pub mod tests {
             for symbol in "─╮●○→—\u{F07B}".chars() {
                 for next in [" ", "a"] {
                     let output = |symbol| alloc::format!("{symbol}{next}");
-                    assert_eq!(second_cell(&output(symbol)), second_cell(&output(' ')), "{symbol:?}");
+                    assert_eq!(
+                        second_cell(&output(symbol)),
+                        second_cell(&output(' ')),
+                        "{symbol:?}"
+                    );
                 }
             }
         }
@@ -1725,12 +1756,22 @@ pub mod tests {
         let scrollback = |font, line: &str| {
             let lines = alloc::vec![alloc::string::String::from(line)];
             let mut sink = CaptureSink::new();
-            renderer(font).draw_scrollback(&mut sink, &[], &lines, 0, 1, Rgb::WHITE, Rgb::BLACK, true);
+            renderer(font).draw_scrollback(
+                &mut sink,
+                &[],
+                &lines,
+                0,
+                1,
+                Rgb::WHITE,
+                Rgb::BLACK,
+                true,
+            );
             sink.row0
         };
         for font in FontSize::ALL {
-            for draw in [&|line: &str| draw_line(font, line).0, &|line: &str| scrollback(font, line)]
-                as [&dyn Fn(&str) -> alloc::vec::Vec<u16>; 2]
+            for draw in
+                [&|line: &str| draw_line(font, line).0, &|line: &str| scrollback(font, line)]
+                    as [&dyn Fn(&str) -> alloc::vec::Vec<u16>; 2]
             {
                 let cell = |line: &str, x| cell_pixels(&draw(line), font, x);
                 // Narrow and wide emoji do not hide or move what is after them.
@@ -1755,14 +1796,8 @@ pub mod tests {
         renderer.draw_status_screen(&mut light_sink, "HDR", "");
 
         // Far-right background pixel of row 0 header strip switches from dark navy to light tint.
-        assert_eq!(
-            dark_sink.row0[SCREEN_W - 1],
-            Rgb { r: 28, g: 38, b: 60 }.to_rgb565()
-        );
-        assert_eq!(
-            light_sink.row0[SCREEN_W - 1],
-            Rgb { r: 226, g: 234, b: 244 }.to_rgb565()
-        );
+        assert_eq!(dark_sink.row0[SCREEN_W - 1], Rgb { r: 28, g: 38, b: 60 }.to_rgb565());
+        assert_eq!(light_sink.row0[SCREEN_W - 1], Rgb { r: 226, g: 234, b: 244 }.to_rgb565());
     }
 
     /// Keeps the first lines of the screen: all of it would not fit in memory.
@@ -1826,7 +1861,8 @@ pub mod tests {
                 (qr, screen)
             };
             let first_light = |screen: &Screen| {
-                let at = screen.0[SCREEN_W * line_h..].iter().position(|&pixel| pixel == LIGHT).unwrap();
+                let at =
+                    screen.0[SCREEN_W * line_h..].iter().position(|&pixel| pixel == LIGHT).unwrap();
                 (at % SCREEN_W, at / SCREEN_W + line_h)
             };
 
@@ -1841,7 +1877,9 @@ pub mod tests {
                     let expected = if dark { 0x0000 } else { LIGHT };
                     for y in 0..cell_w {
                         let start = (top + row * cell_w + y) * SCREEN_W + left + col * cell_w;
-                        assert!(screen.0[start..start + cell_w].iter().all(|&pixel| pixel == expected));
+                        assert!(
+                            screen.0[start..start + cell_w].iter().all(|&pixel| pixel == expected)
+                        );
                     }
                 }
             }
@@ -1881,7 +1919,11 @@ pub mod tests {
             assert!(!screen.is_blank(font, 2, last - 3) && screen.is_blank(font, 2, last - 4));
             assert!(screen.is_blank(font, 2, last + 1));
             // A logo of two cells, then the label and what follows it, or that alone.
-            assert!(!screen.is_blank(font, 3, 1) && !screen.is_blank(font, 3, 2) && screen.is_blank(font, 3, 3));
+            assert!(
+                !screen.is_blank(font, 3, 1)
+                    && !screen.is_blank(font, 3, 2)
+                    && screen.is_blank(font, 3, 3)
+            );
             assert!(screen.is_blank(font, 3, 5) && !screen.is_blank(font, 3, 6));
             assert_eq!(screen.cell(font, 4, 4), screen.cell(font, 3, 6));
             // Only the label has the color of the row.
@@ -1891,12 +1933,21 @@ pub mod tests {
 
             // The line goes on to what is below a row, unless that is hidden.
             let row = |above, goes_on| Row { tree: Some((above, true)), goes_on, ..Row::new("x") };
-            let rows = alloc::vec![row(&[], Some(true)), row(&[false], None), row(&[], Some(false))];
+            let rows =
+                alloc::vec![row(&[], Some(true)), row(&[false], None), row(&[], Some(false))];
             let screen = draw(font, &view(rows, None), &mut 0);
-            let stem = |line: usize, y: usize| screen.cell(font, line, 3)[(y + 1) * font.cell_w() - 1];
+            let stem =
+                |line: usize, y: usize| screen.cell(font, line, 3)[(y + 1) * font.cell_w() - 1];
             let bottom = font.line_h() - 1;
-            assert_eq!([stem(1, bottom), stem(2, 0), stem(3, bottom)], [palette.tree_fg, palette.tree_fg, palette.bg]);
-            assert!([1, 3].iter().all(|&line| screen.is_blank(font, line, 5) && !screen.is_blank(font, line, 6)));
+            assert_eq!(
+                [stem(1, bottom), stem(2, 0), stem(3, bottom)],
+                [palette.tree_fg, palette.tree_fg, palette.bg]
+            );
+            assert!(
+                [1, 3]
+                    .iter()
+                    .all(|&line| screen.is_blank(font, line, 5) && !screen.is_blank(font, line, 6))
+            );
             // The second line of a row is selected with it.
             let second = || Row { continues: true, ..Row::new("") };
             let rows = alloc::vec![Row::new(""), second(), Row::new(""), second()];
@@ -1918,10 +1969,13 @@ pub mod tests {
             let end = cols - 1;
             let long = "K".repeat(cols);
             // Those that do not fit are left out.
-            let hints: &[Hint<'_>] = &[("A", Text::name("b")), (&long, Text::name("c")), ("D", Text::name("e"))];
+            let hints: &[Hint<'_>] =
+                &[("A", Text::name("b")), (&long, Text::name("c")), ("D", Text::name("e"))];
             let screen = draw(font, &View { hints, ..view(Vec::new(), None) }, &mut 0);
             let cells = |color: u16| {
-                (0..end).filter(|&cell| screen.cell(font, 0, cell).contains(&color)).collect::<Vec<_>>()
+                (0..end)
+                    .filter(|&cell| screen.cell(font, 0, cell).contains(&color))
+                    .collect::<Vec<_>>()
             };
             assert_eq!(cells(palette.hdr_fg), [1]);
             assert_eq!(cells(palette.bar_accent), [4, 9]);
@@ -1948,7 +2002,9 @@ pub mod tests {
             };
             // Which cells of the line have this color.
             let cells = |screen: &Screen, color: u16| {
-                (0..cols).filter(|&cell| screen.cell(font, 0, cell).contains(&color)).collect::<Vec<_>>()
+                (0..cols)
+                    .filter(|&cell| screen.cell(font, 0, cell).contains(&color))
+                    .collect::<Vec<_>>()
             };
             let end = cols - 1;
 
@@ -2009,7 +2065,8 @@ pub mod tests {
             let icon = |text| (None, text, Tone::Warn);
             let items = ["\u{F241} ", "\u{F0928} ", "⇪", "", "中"].map(icon);
             let right = [&items[..], &[(logo, "", Tone::Warn)]].concat();
-            let cells = (last - 14..=last + 1).map(|cell| if is_drawn(&right, cell) { '#' } else { ' ' });
+            let cells =
+                (last - 14..=last + 1).map(|cell| if is_drawn(&right, cell) { '#' } else { ' ' });
             assert_eq!(cells.collect::<alloc::string::String>(), " ## ## ## ## ## ");
         }
     }

@@ -14,6 +14,7 @@ use core::ops::Range;
 use pico_term_vt::{Rgb, Terminal, VtError, memory_stats};
 use serde_json::Value;
 
+use crate::agents::{AgentList, pane_tone};
 use crate::backend;
 use crate::config::{PicoConfig, RexServerProfile, ServerKind, ThemeMode, WifiAp};
 use crate::font::FontSize;
@@ -21,7 +22,6 @@ use crate::herdr::FirstPaint;
 use crate::i18n::{self, Language, Text};
 use crate::ime::{DictSource, Ime, ImeAction, InputMethod};
 use crate::key::Key;
-use crate::agents::{AgentList, pane_tone};
 use crate::pages::{
     FormAction, HelpPage, LanguageAction, LanguagePage, ServerForm, ServersAction, ServersPage,
     SettingsAction, SettingsPage, WifiAction, WifiPage, server_look,
@@ -241,10 +241,7 @@ pub struct AppConfig {
 
 impl Default for AppConfig {
     fn default() -> Self {
-        Self {
-            max_snapshot_bytes: 4 * 1024 * 1024,
-            max_history_pages: Some(0),
-        }
+        Self { max_snapshot_bytes: 4 * 1024 * 1024, max_history_pages: Some(0) }
     }
 }
 
@@ -378,8 +375,10 @@ async fn draw_lines<H: PlatformHal>(
         let row = (line - top) as usize;
         line = part.end;
         let (renderer, term, thumb) = (&mut *renderer, &mut *term, &thumb);
-        hal.draw(move |display| renderer.draw_lines(display, term, page.as_ref(), part, row, thumb))
-            .await?;
+        hal.draw(move |display| {
+            renderer.draw_lines(display, term, page.as_ref(), part, row, thumb)
+        })
+        .await?;
     }
     Ok((first..(end - lines.start) as usize, lines.len()))
 }
@@ -426,7 +425,8 @@ impl<'a> Picker<'a> {
     fn row(&self, row: &'a PickerRow) -> Row<'a> {
         let mut out = Row::new(row.label.as_str()).detail(row.detail.as_str());
         out.tree = (row.depth > 0).then_some((row.ancestor_cont.as_slice(), row.is_last));
-        out.goes_on = (row.kind == PickerRowKind::Session).then_some(row.has_children && !row.collapsed);
+        out.goes_on =
+            (row.kind == PickerRowKind::Session).then_some(row.has_children && !row.collapsed);
         if let Some(tab) = &row.tab {
             out.goes_on = Some(tab.goes_on);
             out.note = tab.label.as_str().into();
@@ -437,9 +437,9 @@ impl<'a> Picker<'a> {
                 out.logo = Some(Logo::Server(ServerKind::of_server_id(&row.server_id), tone));
                 let is_connected = *state == ServerConnState::Connected;
                 let is_known = self.known.contains(&row.server_id);
-                let badge = if is_connected && !is_known { text::LOADING.get() } else { &row.badge };
-                out.tone(Tone::Group)
-                    .badge(badge, if is_connected { Tone::Dim } else { tone })
+                let badge =
+                    if is_connected && !is_known { text::LOADING.get() } else { &row.badge };
+                out.tone(Tone::Group).badge(badge, if is_connected { Tone::Dim } else { tone })
             }
             PickerRowKind::Session => out.tone(Tone::Group).badge(row.badge.as_str(), Tone::Dim),
             PickerRowKind::Pane(pane) => {
@@ -470,10 +470,11 @@ impl<'a> Picker<'a> {
         let Some(row) = self.tree.selected_row() else {
             return MORE.to_vec();
         };
-        let is_session =
-            |id: &String| row.kind == PickerRowKind::Session && backend::is_session(&row.server_id, id);
-        let can_close =
-            matches!(row.kind, PickerRowKind::Pane(_)) || row.session_id.as_ref().is_some_and(is_session);
+        let is_session = |id: &String| {
+            row.kind == PickerRowKind::Session && backend::is_session(&row.server_id, id)
+        };
+        let can_close = matches!(row.kind, PickerRowKind::Pane(_))
+            || row.session_id.as_ref().is_some_and(is_session);
         let enter = match &row.kind {
             PickerRowKind::Pane(_) => Some(text::OPEN),
             // The server connects to its machines by itself.
@@ -957,7 +958,12 @@ impl<D: DictSource> PicoTermApp<D> {
 
     /// Returns to the list, which is there at once and up to date a bit later. `problem` is why, if
     /// it was not the user.
-    async fn leave_pane<H: PlatformHal>(&mut self, hal: &mut H, pane: PaneEntry, problem: Option<&str>) {
+    async fn leave_pane<H: PlatformHal>(
+        &mut self,
+        hal: &mut H,
+        pane: PaneEntry,
+        problem: Option<&str>,
+    ) {
         self.release_terminal_resources();
         self.ime.clear();
         self.ime_bar_dirty = false;
@@ -965,7 +971,11 @@ impl<D: DictSource> PicoTermApp<D> {
         if self.tree.find_pane(&pane.server_id, &pane.block_id).is_some() {
             self.tree.select_pane(&pane);
         }
-        if self.tree.find_pane(&pane.server_id, &pane.block_id).is_some_and(|pane| pane.agent.is_some()) {
+        if self
+            .tree
+            .find_pane(&pane.server_id, &pane.block_id)
+            .is_some_and(|pane| pane.agent.is_some())
+        {
             self.agents.select(&pane);
         }
         if let Some(problem) = problem {
@@ -1065,7 +1075,9 @@ impl<D: DictSource> PicoTermApp<D> {
 
     /// Makes it, and opens its pane, or the form for a server.
     async fn make<H: PlatformHal>(&mut self, hal: &mut H, new: New) {
-        let (New::Session { server_id, .. } | New::Tab { server_id, .. } | New::Pane { server_id, .. }) = &new
+        let (New::Session { server_id, .. }
+        | New::Tab { server_id, .. }
+        | New::Pane { server_id, .. }) = &new
         else {
             self.open_page(Page::Server(ServerForm::new(None, RexServerProfile::default())));
             return;
@@ -1077,7 +1089,8 @@ impl<D: DictSource> PicoTermApp<D> {
             PickerRowKind::Session => !is_new_session,
             _ => true,
         };
-        let near = self.tree.selected_row().filter(has_folder).and_then(|_| self.tree.selected_pane());
+        let near =
+            self.tree.selected_row().filter(has_folder).and_then(|_| self.tree.selected_pane());
         let near = near.map(|pane| pane.block_id.clone());
         let what = new.name();
         self.say_now(hal, text::starting(what));
@@ -1107,7 +1120,9 @@ impl<D: DictSource> PicoTermApp<D> {
         if closed.is_ok() {
             match closing {
                 Closing::Pane(pane) => self.tree.remove_pane(server_id, &pane.block_id),
-                Closing::Session { session_id, .. } => self.tree.remove_session(server_id, session_id),
+                Closing::Session { session_id, .. } => {
+                    self.tree.remove_session(server_id, session_id);
+                }
             }
             self.say(hal, text::closed(name), Tone::Dim);
         } else {
@@ -1167,7 +1182,8 @@ impl<D: DictSource> PicoTermApp<D> {
         }
         let mut top = *page.top();
         let servers = &self.tree.servers;
-        let state = |idx| servers.iter().find(|s| s.config_idx == Some(idx)).map(|s| s.state.clone());
+        let state =
+            |idx| servers.iter().find(|s| s.config_idx == Some(idx)).map(|s| s.state.clone());
         let mut view = match &*page {
             Page::Language(page) => page.view(),
             Page::Settings(page) => page.view(),
@@ -1258,7 +1274,8 @@ impl<D: DictSource> PicoTermApp<D> {
         let icon = |icon: Option<char>| icon.map_or_else(String::new, |icon| format!("{icon} "));
         let (wifi, battery) = (icon(self.wifi_icon), icon(self.last_battery.map(Battery::icon)));
         let battery_tone = self.last_battery.map_or(Tone::Dim, Battery::tone);
-        let (wifi, battery) = ((None, wifi.as_str(), Tone::Dim), (None, battery.as_str(), battery_tone));
+        let (wifi, battery) =
+            ((None, wifi.as_str(), Tone::Dim), (None, battery.as_str(), battery_tone));
         let caps_lock = (None, if self.caps_lock { "⇪" } else { "" }, Tone::Dim);
         let input = (None, self.ime.method().map_or("", InputMethod::mark), Tone::Dim);
         let own_chip = self.pane_chip(&pane.server_id, &pane.block_id);
@@ -1274,7 +1291,8 @@ impl<D: DictSource> PicoTermApp<D> {
         }
         // Another pane waits for the user.
         let waiting = self.tree.next_waiting(Some(pane));
-        let key = waiting.map_or_else(String::new, |pane| self.pane_chip(&pane.server_id, &pane.block_id));
+        let key = waiting
+            .map_or_else(String::new, |pane| self.pane_chip(&pane.server_id, &pane.block_id));
         let waiting = (waiting.map(|pane| Logo::of_pane(pane.agent)), key.as_str(), Tone::Warn);
         let bar = Bar {
             chip: &own_chip,
@@ -1917,7 +1935,12 @@ impl<D: DictSource> PicoTermApp<D> {
     }
 
     /// Connects to the server, if it is not, and shows it in the list.
-    async fn connect_and_show<H: PlatformHal>(&mut self, hal: &mut H, cfg: &PicoConfig, idx: usize) {
+    async fn connect_and_show<H: PlatformHal>(
+        &mut self,
+        hal: &mut H,
+        cfg: &PicoConfig,
+        idx: usize,
+    ) {
         let Some(server_id) = cfg.servers.get(idx).map(RexServerProfile::server_id) else {
             return;
         };
@@ -1945,9 +1968,8 @@ impl<D: DictSource> PicoTermApp<D> {
             }
             TailscaleAction::UseDevice(device) => {
                 let cfg = hal.load_config();
-                let is_it = |server: &RexServerProfile| {
-                    server.tailscale_address() == Some(device.address)
-                };
+                let is_it =
+                    |server: &RexServerProfile| server.tailscale_address() == Some(device.address);
                 if let Some(idx) = cfg.servers.iter().position(is_it) {
                     self.edit_server(hal, idx);
                 } else {
@@ -2017,7 +2039,8 @@ impl<D: DictSource> PicoTermApp<D> {
     /// Fetches older history if the user is getting close to it.
     async fn load_scrollback_ahead<H: PlatformHal>(&mut self, hal: &mut H, pane: &PaneEntry) {
         let font = self.renderer.font();
-        let AppMode::Terminal { term, first_paint, scrollback: Some(scrollback), .. } = &mut self.mode
+        let AppMode::Terminal { term, first_paint, scrollback: Some(scrollback), .. } =
+            &mut self.mode
         else {
             return;
         };
@@ -2198,13 +2221,7 @@ impl<D: DictSource> PicoTermApp<D> {
             }
 
             // If currently browsing PSRAM scrollback history, handle navigation locally
-            let in_scrollback = matches!(
-                self.mode,
-                AppMode::Terminal {
-                    scrollback: Some(_),
-                    ..
-                }
-            );
+            let in_scrollback = matches!(self.mode, AppMode::Terminal { scrollback: Some(_), .. });
             if in_scrollback {
                 let mut exit_and_forward = false;
                 self.need_full_redraw = true;
@@ -2227,7 +2244,8 @@ impl<D: DictSource> PicoTermApp<D> {
                     let goes_on = scroll.is_some_and(|scroll| match sb {
                         Scrollback::Text(sb) => sb.scroll(scroll),
                         Scrollback::Lines(view) => {
-                            let is_arriving = first_paint.as_ref().is_some_and(FirstPaint::is_arriving);
+                            let is_arriving =
+                                first_paint.as_ref().is_some_and(FirstPaint::is_arriving);
                             let lines = term.as_ref().filter(|_| !is_arriving).map(Terminal::lines);
                             view.scroll(scroll, lines, font)
                         }
@@ -2290,11 +2308,8 @@ impl<D: DictSource> PicoTermApp<D> {
         let mut got_chunk = false;
         let mut lost = false;
         let mut bell_rang = false;
-        let max_chunks = if matches!(self.mode, AppMode::Terminal { assembler: Some(_), .. }) {
-            64
-        } else {
-            32
-        };
+        let max_chunks =
+            if matches!(self.mode, AppMode::Terminal { assembler: Some(_), .. }) { 64 } else { 32 };
         for chunk_idx in 0..max_chunks {
             match hal.poll_data_chunk(chunk_idx == 0).await {
                 Ok(DataPoll::None) => break,
@@ -2348,10 +2363,7 @@ impl<D: DictSource> PicoTermApp<D> {
                                         self.need_full_redraw = true;
                                     }
                                 }
-                                Ok(Some(SnapshotEvent::Finished {
-                                    tail_vt,
-                                    total_bytes,
-                                })) => {
+                                Ok(Some(SnapshotEvent::Finished { tail_vt, total_bytes })) => {
                                     if preview.shown {
                                         let font = self.renderer.font();
                                         if let Err(err) = restore_snapshot(hal, asm, term, font) {
@@ -2363,7 +2375,11 @@ impl<D: DictSource> PicoTermApp<D> {
                                     if let Some(t) = term.as_mut()
                                         && !tail_vt.is_empty()
                                     {
-                                        t.vt_write_with(hal.psram_mut(), PARKED_PSRAM_AREA, &tail_vt);
+                                        t.vt_write_with(
+                                            hal.psram_mut(),
+                                            PARKED_PSRAM_AREA,
+                                            &tail_vt,
+                                        );
                                         if t.take_bell() {
                                             bell_rang = true;
                                         }
@@ -2423,8 +2439,9 @@ impl<D: DictSource> PicoTermApp<D> {
 
         // Most of the history does not even get here.
         let dropped = hal.dropped_history();
-        if let AppMode::Terminal { assembler: Some(asm), term: Some(_), sync_skipped_bytes, .. } =
-            &mut self.mode
+        if let AppMode::Terminal {
+            assembler: Some(asm), term: Some(_), sync_skipped_bytes, ..
+        } = &mut self.mode
         {
             let bytes = asm.total_bytes() + dropped;
             if bytes / (32 * 1024) != *sync_skipped_bytes / (32 * 1024) {
@@ -2441,18 +2458,14 @@ impl<D: DictSource> PicoTermApp<D> {
         // abort back to the picker instead of hanging on "Loading snap..." forever.
         if close_reason.is_none()
             && !got_chunk
-            && let AppMode::Terminal {
-                assembler: Some(_),
-                term: None,
-                loading_idle_ticks,
-                ..
-            } = &mut self.mode
-            {
-                *loading_idle_ticks = loading_idle_ticks.saturating_add(1);
-                if *loading_idle_ticks >= 2500 {
-                    close_reason = Some(text::NO_ANSWER.into());
-                }
+            && let AppMode::Terminal { assembler: Some(_), term: None, loading_idle_ticks, .. } =
+                &mut self.mode
+        {
+            *loading_idle_ticks = loading_idle_ticks.saturating_add(1);
+            if *loading_idle_ticks >= 2500 {
+                close_reason = Some(text::NO_ANSWER.into());
             }
+        }
 
         if let Some(reason) = close_reason {
             self.leave_pane(hal, pane_clone, Some(&reason)).await;
@@ -2460,7 +2473,9 @@ impl<D: DictSource> PicoTermApp<D> {
         }
 
         // Start again from a new snapshot, but not before the user is done with the history.
-        if lost && (is_arriving || !matches!(self.mode, AppMode::Terminal { scrollback: Some(_), .. })) {
+        if lost
+            && (is_arriving || !matches!(self.mode, AppMode::Terminal { scrollback: Some(_), .. }))
+        {
             let history = FirstPaint::FIRST_LINES;
             if self.open_stream(hal, pane_clone.clone(), history).await.is_err() {
                 self.leave_pane(hal, pane_clone, Some(text::CLOSED.get())).await;
@@ -2474,13 +2489,7 @@ impl<D: DictSource> PicoTermApp<D> {
         }
 
         // 3. Render either the history or the live terminal + status bar
-        if matches!(
-            self.mode,
-            AppMode::Terminal {
-                scrollback: Some(_),
-                ..
-            }
-        ) {
+        if matches!(self.mode, AppMode::Terminal { scrollback: Some(_), .. }) {
             if self.need_full_redraw {
                 self.draw_scrollback_screen(hal).await;
                 self.need_full_redraw = false;
@@ -2567,8 +2576,8 @@ pub mod tests {
         SCROLLBACK_SEGMENT_BYTES,
     };
     use crate::selftest::{Board, BoardPsram};
-    use alloc::string::ToString;
     use alloc::collections::VecDeque;
+    use alloc::string::ToString;
     use core::fmt::Write;
     use pico_term_vt::{Test, test_list};
 
@@ -2613,9 +2622,9 @@ pub mod tests {
     }
     impl DisplaySink for TestDisplay {
         fn push_strip(&mut self, y: u16, _height: u16, rgb565: &[u16]) {
-            self.pixels[y as usize] = rgb565.iter().fold(0, |hash, &pixel| {
-                (hash ^ u64::from(pixel)).wrapping_mul(0x100_0000_01B3)
-            });
+            self.pixels[y as usize] = rgb565
+                .iter()
+                .fold(0, |hash, &pixel| (hash ^ u64::from(pixel)).wrapping_mul(0x100_0000_01B3));
             self.strips += 1;
             self.clock_us += 1000;
         }
@@ -2688,10 +2697,7 @@ pub mod tests {
     }
 
     fn blob<T: core::fmt::Display>(board: &Board, parts: impl IntoIterator<Item = T>) -> Blob {
-        let mut blob = Blob {
-            psram: board.psram(PICOCALC_PSRAM_BYTES),
-            len: 0,
-        };
+        let mut blob = Blob { psram: board.psram(PICOCALC_PSRAM_BYTES), len: 0 };
         let mut buf = String::new();
         for part in parts {
             write!(buf, "{part}").unwrap();
@@ -2809,17 +2815,22 @@ pub mod tests {
                         let cwd = started["cwd"].as_str().unwrap_or("/home/me");
                         serde_json::json!({"address": started["address"], "cwd": cwd, "labels": started["labels"]})
                     }));
-                    terminals.retain(|t| !self.killed.iter().any(|killed| t["address"] == killed.as_str()));
+                    terminals.retain(|t| {
+                        !self.killed.iter().any(|killed| t["address"] == killed.as_str())
+                    });
                     list
                 }
                 "doc.get" => {
                     assert_eq!(params["name"], "herdr-app");
                     let machine = params["on"].as_str().unwrap_or("");
-                    let (_, document) = self.documents.iter().find(|(on, _)| *on == machine).ok_or(())?;
+                    let (_, document) =
+                        self.documents.iter().find(|(on, _)| *on == machine).ok_or(())?;
                     let document: Value = serde_json::from_str(document).unwrap();
                     serde_json::json!({"value": document, "version": 3})
                 }
-                "terminal.get" => serde_json::json!({"address": terminal, "cwd": format!("/of/{terminal}")}),
+                "terminal.get" => {
+                    serde_json::json!({"address": terminal, "cwd": format!("/of/{terminal}")})
+                }
                 "terminal.run" if params["cwd"] == "/of/gone" => return Err(()),
                 "terminal.run" => {
                     let id = format!("t{}", 90 + self.started.len());
@@ -2830,7 +2841,8 @@ pub mod tests {
                     terminal
                 }
                 "terminal.label" => {
-                    let started = self.started.iter_mut().find(|t| t["address"] == terminal).unwrap();
+                    let started =
+                        self.started.iter_mut().find(|t| t["address"] == terminal).unwrap();
                     for (key, value) in params["labels"].as_object().unwrap() {
                         started["labels"][key] = value.clone();
                     }
@@ -2939,25 +2951,28 @@ pub mod tests {
                     Ok(Value::Null)
                 }
                 "com.superlogical.terminal.process" => {
-                    let agent = self.rex.agents.iter().find(|(block, _)| payload["block_id"] == *block);
+                    let agent =
+                        self.rex.agents.iter().find(|(block, _)| payload["block_id"] == *block);
                     let name = if agent.is_some() { "claude" } else { "zsh" };
                     Ok(serde_json::json!({"foreground": {"pid": 1, "name": name}}))
                 }
                 "com.superlogical.terminal.program_status" => {
                     self.rex.asked += 1;
-                    let agent = self.rex.agents.iter().find(|(block, _)| payload["block_id"] == *block);
+                    let agent =
+                        self.rex.agents.iter().find(|(block, _)| payload["block_id"] == *block);
                     let Some((_, state)) = agent else {
                         return Ok(serde_json::json!({"records": []}));
                     };
-                    Ok(serde_json::json!({"records": [{"id": "sub", "state": "done"}, {"state": state}]}))
+                    Ok(
+                        serde_json::json!({"records": [{"id": "sub", "state": "done"}, {"state": state}]}),
+                    )
                 }
                 "session.bootstrap" => Ok(Value::Null),
                 "session.list" => {
                     let ids = core::iter::once("s").chain(self.rex.others.iter().copied());
                     let open = ids.filter(|id| !self.rex.closed.iter().any(|closed| closed == id));
-                    let sessions: Vec<Value> = open
-                        .map(|id| serde_json::json!({"session_id": id, "label": id}))
-                        .collect();
+                    let sessions: Vec<Value> =
+                        open.map(|id| serde_json::json!({"session_id": id, "label": id})).collect();
                     Ok(serde_json::json!({"sessions": sessions}))
                 }
                 "session.attach" if payload["session_id"] == "s" => Ok(self.rex.view()),
@@ -2970,8 +2985,13 @@ pub mod tests {
                     Ok(Value::Null)
                 }
                 "session.new_split" => {
-                    assert_eq!((&payload["session_id"], &payload["side"]), (&"s".into(), &"after".into()));
-                    self.rex.splits.push((String::from(payload["anchor_id"].as_str().unwrap()), "split"));
+                    assert_eq!(
+                        (&payload["session_id"], &payload["side"]),
+                        (&"s".into(), &"after".into())
+                    );
+                    self.rex
+                        .splits
+                        .push((String::from(payload["anchor_id"].as_str().unwrap()), "split"));
                     Ok(serde_json::json!({"block_ids": ["split"]}))
                 }
                 "session.new_window" if payload["session_id"] != "s" => Err(()),
@@ -2984,9 +3004,7 @@ pub mod tests {
                     self.rex.splits.retain(|(_, block)| payload["block_id"] != *block);
                     Ok(Value::Null)
                 }
-                "data.connect" => {
-                    Ok(serde_json::json!({"ticket": "t", "expires_in_ms": 1000}))
-                }
+                "data.connect" => Ok(serde_json::json!({"ticket": "t", "expires_in_ms": 1000})),
                 _ => Err(()),
             }
         }
@@ -3063,11 +3081,7 @@ pub mod tests {
     }
 
     fn herdr_pane() -> PaneEntry {
-        PaneEntry {
-            server_id: String::from(HERDR),
-            block_id: String::from("t7"),
-            ..test_pane()
-        }
+        PaneEntry { server_id: String::from(HERDR), block_id: String::from("t7"), ..test_pane() }
     }
 
     fn row_text(app: &TestApp, y: u16) -> String {
@@ -3114,9 +3128,16 @@ pub mod tests {
 
     async fn open_history(hal: &mut BlobHal, app: &TestApp) -> Result<Option<PsramScrollback>, ()> {
         let AppMode::Terminal { term: Some(term), .. } = &app.mode else {
-            return backend::open_scrollback(hal, &test_pane(), (Rgb::WHITE, Rgb::BLACK), app.renderer.font()).await;
+            return backend::open_scrollback(
+                hal,
+                &test_pane(),
+                (Rgb::WHITE, Rgb::BLACK),
+                app.renderer.font(),
+            )
+            .await;
         };
-        backend::open_scrollback(hal, &test_pane(), term.default_colors(), app.renderer.font()).await
+        backend::open_scrollback(hal, &test_pane(), term.default_colors(), app.renderer.font())
+            .await
     }
 
     fn open(blob: Blob) -> (BlobHal, Option<PsramScrollback>) {
@@ -3203,7 +3224,8 @@ pub mod tests {
         let mut misaligned = 0;
         for pad in 1..=line.len() {
             let text = (0..1200).map(|i| format!("{i} 编译输出中文测试😀\r\n"));
-            misaligned += assert_holds_newest_lines(blob(board, text.chain([String::from("x").repeat(pad)])));
+            misaligned +=
+                assert_holds_newest_lines(blob(board, text.chain([String::from("x").repeat(pad)])));
         }
         assert!(misaligned > 0, "test must cover reads that start inside a character");
     }
@@ -3407,7 +3429,11 @@ pub mod tests {
     }
 
     /// Opens a pane with `snapshot` and stops where its history would start. Returns the rest.
-    fn open_without_history<'a>(app: &mut TestApp, hal: &mut BlobHal, snapshot: &'a [u8]) -> &'a [u8] {
+    fn open_without_history<'a>(
+        app: &mut TestApp,
+        hal: &mut BlobHal,
+        snapshot: &'a [u8],
+    ) -> &'a [u8] {
         app.mode = AppMode::Terminal {
             pane: test_pane(),
             assembler: Some(SnapshotAssembler::new(
@@ -3467,7 +3493,8 @@ pub mod tests {
         app.need_full_redraw = true;
         assert!(block_on(app.step(&mut hal)));
         assert!(shown == hal.display.pixels, "the display is out of date");
-        let AppMode::Terminal { preview: Preview { shown: true, .. }, term: Some(term), .. } = &app.mode
+        let AppMode::Terminal { preview: Preview { shown: true, .. }, term: Some(term), .. } =
+            &app.mode
         else {
             panic!("no preview");
         };
@@ -3506,7 +3533,9 @@ pub mod tests {
             hal.keys.push_back(Key::Char('x'));
             assert_eq!([0, 1].map(|y| row_text(&app, y)), ["$", ""]);
         }
-        assert!(matches!(&app.mode, AppMode::Terminal { preview, .. } if preview.next_us == u64::MAX));
+        assert!(
+            matches!(&app.mode, AppMode::Terminal { preview, .. } if preview.next_us == u64::MAX)
+        );
         assert_eq!(hal.typed, "xx");
     }
 
@@ -3541,7 +3570,8 @@ pub mod tests {
     fn heap_stays_within_budget(board: &Board) {
         // Each line changes color ten times, like highlighted code.
         let word = |i: usize| format!("\x1b[38;5;{};48;5;{}mword123", i % 256, i % 251);
-        let line = |y: usize| (0..10).map(|x| word(x * 11 + y * 7)).collect::<String>() + "\x1b[0m\r\n";
+        let line =
+            |y: usize| (0..10).map(|x| word(x * 11 + y * 7)).collect::<String>() + "\x1b[0m\r\n";
         let mut hal = test_hal(blob(board, (0..5000).map(line)));
 
         let start = (board.heap_use)().0;
@@ -3625,7 +3655,9 @@ pub mod tests {
         let mut hal = test_hal(blob(board, [""]));
         app.init(&mut hal);
         // Without a server, it asks for one.
-        assert!(matches!(&app.mode, AppMode::Pages(pages) if matches!(pages[..], [Page::Server(_)])));
+        assert!(
+            matches!(&app.mode, AppMode::Pages(pages) if matches!(pages[..], [Page::Server(_)]))
+        );
         let typed = "10.0.0.5".chars().map(Key::Char);
         hal.keys = typed.chain([Key::Enter, Key::Char('m'), Key::End]).collect();
         assert!(block_on(app.step(&mut hal)));
@@ -3653,9 +3685,19 @@ pub mod tests {
         press(&mut app, &mut hal, [Key::Down, Key::Down, Key::Right, Key::Right]);
         assert_eq!((next(&mut app), next(&mut app)), (Some(InputMethod::PinyinHant), None));
         assert_eq!(hal.saved.inputs, None);
-        press(&mut app, &mut hal, [Key::Down, Key::Down, Key::Down, Key::Down, Key::Enter, Key::Esc]);
-        assert_eq!(hal.saved.inputs, Some(alloc::vec![InputMethod::Pinyin, InputMethod::PinyinHant]));
-        assert_eq!([(); 3].map(|()| next(&mut app)), [Some(InputMethod::Pinyin), Some(InputMethod::PinyinHant), None]);
+        press(
+            &mut app,
+            &mut hal,
+            [Key::Down, Key::Down, Key::Down, Key::Down, Key::Enter, Key::Esc],
+        );
+        assert_eq!(
+            hal.saved.inputs,
+            Some(alloc::vec![InputMethod::Pinyin, InputMethod::PinyinHant])
+        );
+        assert_eq!(
+            [(); 3].map(|()| next(&mut app)),
+            [Some(InputMethod::Pinyin), Some(InputMethod::PinyinHant), None]
+        );
         i18n::set_language(Language::En);
     }
 
@@ -3663,14 +3705,14 @@ pub mod tests {
         let mut app = test_app();
         let mut hal = test_hal(blob(board, [""]));
         app.init_wifi_config(&mut hal, "", false);
-        assert!(matches!(&app.mode, AppMode::Pages(pages) if matches!(pages[..], [Page::Language(_)])));
+        assert!(
+            matches!(&app.mode, AppMode::Pages(pages) if matches!(pages[..], [Page::Language(_)]))
+        );
         press(&mut app, &mut hal, [Key::Esc, Key::Down, Key::Down]);
         assert_eq!((i18n::language(), hal.saved.language), (Language::ZhHant, None));
         press(&mut app, &mut hal, [Key::Enter]);
         assert_eq!(hal.saved.language, Some(Language::ZhHant));
-        let is_wifi = |app: &TestApp| {
-            matches!(&app.mode, AppMode::Pages(pages) if matches!(pages[..], [Page::Language(_), Page::Wifi(_)]))
-        };
+        let is_wifi = |app: &TestApp| matches!(&app.mode, AppMode::Pages(pages) if matches!(pages[..], [Page::Language(_), Page::Wifi(_)]));
         assert!(is_wifi(&app));
         // Back to choose another one.
         press(&mut app, &mut hal, [Key::Esc, Key::Down, Key::Enter]);
@@ -3681,7 +3723,9 @@ pub mod tests {
         for (language, ssid) in [(Some(Language::En), ""), (None, "Home")] {
             (hal.saved.language, hal.saved.wifi_ssid) = (language, String::from(ssid));
             app.init_wifi_config(&mut hal, "", false);
-            assert!(matches!(&app.mode, AppMode::Pages(pages) if matches!(pages[..], [Page::Wifi(_)])));
+            assert!(
+                matches!(&app.mode, AppMode::Pages(pages) if matches!(pages[..], [Page::Wifi(_)]))
+            );
             assert_eq!(i18n::language(), Language::En);
         }
     }
@@ -3699,7 +3743,10 @@ pub mod tests {
             (Key::Enter, Language::En, "Add server"),
         ] {
             press(&mut app, &mut hal, [key]);
-            assert_eq!((hal.saved.language, app.tree.rows[0].label.as_str()), (Some(language), label));
+            assert_eq!(
+                (hal.saved.language, app.tree.rows[0].label.as_str()),
+                (Some(language), label)
+            );
         }
         // It is there from the start, too.
         hal.saved.language = Some(Language::Ja);
@@ -3758,7 +3805,10 @@ pub mod tests {
             let pane = app.tree.find_pane(REX, block).unwrap().clone();
             app.tree.select_pane(&pane);
             press(&mut app, &mut hal, [Key::F(key)]);
-            assert_eq!((toast(&app), badge(&app)), (format!("F{key} is now {block}"), format!("F{key}")));
+            assert_eq!(
+                (toast(&app), badge(&app)),
+                (format!("F{key} is now {block}"), format!("F{key}"))
+            );
         }
         press(&mut app, &mut hal, [3, 4, 5].map(Key::F));
         assert_eq!((open_block(&app), badge(&app).as_str()), (None, "F10"));
@@ -4049,7 +4099,8 @@ pub mod tests {
         assert_eq!(hal.rex.asked, 8);
 
         // `F5` goes round those that wait, and only then to the pane before.
-        hal.statuses = alloc::vec![change("two", ProgramStatus::Idle), change("four", ProgramStatus::Blocked)];
+        hal.statuses =
+            alloc::vec![change("two", ProgramStatus::Idle), change("four", ProgramStatus::Blocked)];
         press(&mut app, &mut hal, []);
         assert_eq!(looks(&app), [WAITING, RESTING, SHELL, WAITING]);
         open_from_list(&mut app, &mut hal, "two");
@@ -4093,7 +4144,10 @@ pub mod tests {
         app.init(&mut hal);
         settle(&mut app, &mut hal);
         press(&mut app, &mut hal, [Key::F(2), Key::Down, Key::Enter, Key::Char('x'), Key::F(6)]);
-        assert_eq!(agent_rows(&app), (alloc::vec![(Tone::Dim, "No agent is running".into(), String::new())], None));
+        assert_eq!(
+            agent_rows(&app),
+            (alloc::vec![(Tone::Dim, "No agent is running".into(), String::new())], None)
+        );
         assert_eq!(app.toast.as_ref().unwrap().0, text::SELECT_TO_TAG.get());
 
         let change = |block: &str, status| StatusChange {
@@ -4123,7 +4177,8 @@ pub mod tests {
 
         // The selection goes along into another group.
         press(&mut app, &mut hal, [Key::Down, Key::F(8)]);
-        hal.statuses = alloc::vec![change("one", ProgramStatus::Idle), change("two", ProgramStatus::Silent)];
+        hal.statuses =
+            alloc::vec![change("one", ProgramStatus::Idle), change("two", ProgramStatus::Silent)];
         press(&mut app, &mut hal, []);
         let want = alloc::vec![
             row(Tone::Good, "Working", "1"),
@@ -4194,7 +4249,8 @@ pub mod tests {
     /// Depth, label, detail and badge of each row but the first, which is the server.
     fn rows_below_server(app: &TestApp) -> Vec<(usize, &str, &str, &str)> {
         let rows = app.tree.rows[1..].iter();
-        rows.map(|row| (row.depth, row.label.as_str(), row.detail.as_str(), row.badge.as_str())).collect()
+        rows.map(|row| (row.depth, row.label.as_str(), row.detail.as_str(), row.badge.as_str()))
+            .collect()
     }
 
     fn herdr_core_terminals_are_listed_as_in_the_herdr_app(board: &Board) {
@@ -4230,7 +4286,8 @@ pub mod tests {
         assert_eq!(app.tree.rows.len(), 2);
         press(&mut app, &mut hal, [Key::Esc]);
         press(&mut app, &mut hal, "/src".chars().map(Key::Char));
-        let found: Vec<_> = app.tree.rows.iter().map(|row| (row.label.as_str(), row.detail.as_str())).collect();
+        let found: Vec<_> =
+            app.tree.rows.iter().map(|row| (row.label.as_str(), row.detail.as_str())).collect();
         assert_eq!(found, [("zsh", "~/src  api")]);
 
         // Without the documents, the labels still have the spaces.
@@ -4240,7 +4297,12 @@ pub mod tests {
         let sessions = app.tree.servers[0].sessions.iter();
         let sessions: Vec<_> =
             sessions.map(|s| (s.session_id.as_str(), s.label.as_str(), s.pane_count())).collect();
-        let want = [("/sp1", "api", 3), ("/", "No session", 1), ("rohan/sp1", "web", 1), ("rohan/sp2", "docs", 1)];
+        let want = [
+            ("/sp1", "api", 3),
+            ("/", "No session", 1),
+            ("rohan/sp1", "web", 1),
+            ("rohan/sp2", "docs", 1),
+        ];
         assert_eq!(sessions, want);
     }
 
@@ -4281,7 +4343,10 @@ pub mod tests {
         select(&mut app, "rohan", "via T");
         press(&mut app, &mut hal, [Key::Char('n')]);
         assert_eq!(open_block(&app), Some("rohan/t92"));
-        assert_eq!((&hal.herdr.started[2]["on"], &hal.herdr.started[2]["cwd"]), (&"rohan".into(), &Value::Null));
+        assert_eq!(
+            (&hal.herdr.started[2]["on"], &hal.herdr.started[2]["cwd"]),
+            (&"rohan".into(), &Value::Null)
+        );
         assert_eq!(hal.herdr.started[2]["labels"]["herdr.space"], "sp:t92");
         press(&mut app, &mut hal, [Key::F(1)]);
         select(&mut app, "test", "");
@@ -4302,13 +4367,17 @@ pub mod tests {
         assert_eq!(app.tree.selected_row().unwrap().label, "claude · Fix it");
 
         // A new pane in a tab of the app, and in one that the app does not know yet.
-        for (near, made, tab) in [("t1", "t94", "tb1"), ("rohan/t90", "rohan/t95", "adopt:tb:t90")] {
+        for (near, made, tab) in [("t1", "t94", "tb1"), ("rohan/t90", "rohan/t95", "adopt:tb:t90")]
+        {
             let pane = app.tree.find_pane(HERDR, near).unwrap().clone();
             app.tree.select_pane(&pane);
             press(&mut app, &mut hal, [Key::Char('n')]);
             assert_eq!(open_block(&app), Some(made));
             let started = hal.herdr.started.last().unwrap();
-            assert_eq!((&started["labels"]["herdr.tab"], &started["cwd"]), (&tab.into(), &format!("/of/{near}").into()));
+            assert_eq!(
+                (&started["labels"]["herdr.tab"], &started["cwd"]),
+                (&tab.into(), &format!("/of/{near}").into())
+            );
             assert_eq!(place(&app, made), place(&app, near));
             press(&mut app, &mut hal, [Key::F(1)]);
             settle(&mut app, &mut hal);
@@ -4330,7 +4399,8 @@ pub mod tests {
 
         // Without sessions, the machine itself is next, not the one below.
         for session in ["/sp1", "/", "/sp:t91", "/sp:t93"] {
-            let is_it = |row: &crate::protocol::PickerRow| row.session_id.as_deref() == Some(session);
+            let is_it =
+                |row: &crate::protocol::PickerRow| row.session_id.as_deref() == Some(session);
             app.tree.selected = app.tree.rows.iter().position(is_it).unwrap();
             app.tree.remove_session(HERDR, session);
         }
@@ -4339,7 +4409,8 @@ pub mod tests {
 
         // The folder of a pane may be gone.
         let new = New::Tab { server_id: String::from(HERDR), session_id: String::from("/sp1") };
-        let made = backend::create_shell_pane(&mut hal, &new, Some("gone"), app.theme, FontSize::Px8);
+        let made =
+            backend::create_shell_pane(&mut hal, &new, Some("gone"), app.theme, FontSize::Px8);
         assert_eq!(block_on(made).unwrap().block_id, "t96");
         assert_eq!(hal.herdr.started[6]["cwd"], Value::Null);
     }
@@ -4363,7 +4434,11 @@ pub mod tests {
         app.ime.set_methods(alloc::vec![InputMethod::Zhuyin, InputMethod::Japanese]);
         hal.herdr.input.clear();
         hal.keys = [Key::Ctrl(' '), Key::Ctrl(' ')].into();
-        hal.keys.extend("neko ".chars().map(Key::Char).chain([Key::Enter, Key::Ctrl(' '), Key::Char('a')]));
+        hal.keys.extend("neko ".chars().map(Key::Char).chain([
+            Key::Enter,
+            Key::Ctrl(' '),
+            Key::Char('a'),
+        ]));
         assert!(block_on(app.step(&mut hal)));
         assert_eq!(hal.herdr.input, "猫a".as_bytes());
         while !hal.output.is_empty() {
@@ -4382,7 +4457,9 @@ pub mod tests {
     fn homepage_switches_the_font(board: &Board) {
         let mut app = test_app();
         let mut hal = test_hal(blob(board, [""]));
-        for (font, size, cell) in [(FontSize::Px10, (64_u16, 31_u16), [5, 10]), (FontSize::Px8, (80, 39), [4, 8])] {
+        for (font, size, cell) in
+            [(FontSize::Px10, (64_u16, 31_u16), [5, 10]), (FontSize::Px8, (80, 39), [4, 8])]
+        {
             app.mode = AppMode::Picker;
             hal.keys.push_back(Key::Char('f'));
             let before = hal.display.strips;
@@ -4415,8 +4492,9 @@ pub mod tests {
 
     /// The text of the topmost line of the history on the screen.
     fn history_top(app: &TestApp, hal: &mut BlobHal) -> String {
-        let AppMode::Terminal { term: Some(term), scrollback: Some(Scrollback::Lines(view)), .. } =
-            &app.mode
+        let AppMode::Terminal {
+            term: Some(term), scrollback: Some(Scrollback::Lines(view)), ..
+        } = &app.mode
         else {
             panic!("not browsing");
         };

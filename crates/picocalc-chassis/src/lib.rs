@@ -177,12 +177,7 @@ impl KeyShape {
                 let (ax, ay) = dir.turn_from_up(-26.0, -34.5);
                 let (bx, by) = dir.turn_from_up(26.0, -4.9);
                 let (cx, cy) = DPAD_CENTER;
-                (
-                    cx + ax.min(bx),
-                    cy + ay.min(by),
-                    cx + ax.max(bx),
-                    cy + ay.max(by),
-                )
+                (cx + ax.min(bx), cy + ay.min(by), cx + ax.max(bx), cy + ay.max(by))
             }
         }
     }
@@ -263,10 +258,7 @@ pub struct PicoCalcChassis {
 pub fn buffer_size(lcd_scale: usize) -> (usize, usize) {
     let u = units_to_px(lcd_scale);
     let even = |v: f32| (v.ceil() as usize).next_multiple_of(2);
-    (
-        even((CANVAS.2 - CANVAS.0) * u),
-        even((CANVAS.3 - CANVAS.1) * u),
-    )
+    (even((CANVAS.2 - CANVAS.0) * u), even((CANVAS.3 - CANVAS.1) * u))
 }
 
 fn units_to_px(lcd_scale: usize) -> f32 {
@@ -367,26 +359,13 @@ impl PicoCalcChassis {
 
     /// Lets go of the modifiers clicked earlier.
     pub fn release_latched(&mut self) -> Vec<KeyEvent> {
-        self.latched
-            .drain(..)
-            .map(|key| KeyEvent {
-                key,
-                pressed: false,
-            })
-            .collect()
+        self.latched.drain(..).map(|key| KeyEvent { key, pressed: false }).collect()
     }
 
     /// Lets go of the key under the mouse button, then of the clicked modifiers.
     pub fn release_all(&mut self) -> Vec<KeyEvent> {
-        let mut events: Vec<_> = self
-            .mouse_key
-            .take()
-            .map(|key| KeyEvent {
-                key,
-                pressed: false,
-            })
-            .into_iter()
-            .collect();
+        let mut events: Vec<_> =
+            self.mouse_key.take().map(|key| KeyEvent { key, pressed: false }).into_iter().collect();
         events.extend(self.release_latched());
         events
     }
@@ -432,7 +411,6 @@ impl PicoCalcChassis {
 // Key table
 // ---------------------------------------------------------------------------
 
-#[expect(clippy::too_many_lines, reason = "a table")]
 fn build_picocalc_keys() -> Vec<KeyDef> {
     let mut keys = Vec::with_capacity(67);
 
@@ -444,11 +422,7 @@ fn build_picocalc_keys() -> Vec<KeyDef> {
         (Dir::Right, code::RIGHT),
     ];
     for (dir, code) in dpad {
-        keys.push(KeyDef {
-            shape: KeyShape::Dpad(dir),
-            legend: Legend::Arrow(dir),
-            code,
-        });
+        keys.push(KeyDef { shape: KeyShape::Dpad(dir), legend: Legend::Arrow(dir), code });
     }
 
     // --- 2. Wide function rows ---
@@ -477,22 +451,14 @@ fn build_picocalc_keys() -> Vec<KeyDef> {
     for (y, row) in wide_rows {
         for (i, (legend, code)) in row.into_iter().enumerate() {
             let x = 123.8 + i as f32 * 42.8;
-            keys.push(KeyDef {
-                shape: KeyShape::Rect((x, y, x + 38.8, y + 19.8)),
-                legend,
-                code,
-            });
+            keys.push(KeyDef { shape: KeyShape::Rect((x, y, x + 38.8, y + 19.8)), legend, code });
         }
     }
 
     // --- 3. 10-column grid ---
     let mut grid = |col: usize, y: f32, legend, code| {
         let x = COL_X0 + col as f32 * COL_PITCH;
-        keys.push(KeyDef {
-            shape: KeyShape::Rect((x, y, x + KEY_W, y + KEY_H)),
-            legend,
-            code,
-        });
+        keys.push(KeyDef { shape: KeyShape::Rect((x, y, x + KEY_W, y + KEY_H)), legend, code });
     };
 
     let symbols = [
@@ -531,12 +497,7 @@ fn build_picocalc_keys() -> Vec<KeyDef> {
     ];
     for (y, row) in letter_rows {
         for (i, &letter) in row.iter().enumerate() {
-            grid(
-                i,
-                y,
-                Legend::Letter(letter),
-                letter.as_bytes()[0].to_ascii_lowercase(),
-            );
+            grid(i, y, Legend::Letter(letter), letter.as_bytes()[0].to_ascii_lowercase());
         }
     }
     grid(7, 509.7, Legend::Punct(",", "<"), b',');
@@ -552,40 +513,16 @@ fn build_picocalc_keys() -> Vec<KeyDef> {
 
     // --- 4. Bottom row, inset from the grid ---
     let bottom = [
-        (
-            39.4,
-            82.2,
-            Legend::Word("Shift", COL_GREEN, 11.4),
-            code::LSHIFT,
-        ),
-        (
-            85.9,
-            112.5,
-            Legend::Word("Ctrl", COL_WHITE, 11.4),
-            code::CTRL,
-        ),
-        (
-            116.3,
-            142.9,
-            Legend::Word("Alt", COL_YELLOW, 11.4),
-            code::ALT,
-        ),
+        (39.4, 82.2, Legend::Word("Shift", COL_GREEN, 11.4), code::LSHIFT),
+        (85.9, 112.5, Legend::Word("Ctrl", COL_WHITE, 11.4), code::CTRL),
+        (116.3, 142.9, Legend::Word("Alt", COL_YELLOW, 11.4), code::ALT),
         (146.7, 218.8, Legend::Space, b' '),
         (222.6, 249.2, Legend::Pair(";", ":"), b';'),
         (253.0, 279.6, Legend::Pair("‘", "“"), b'\''),
-        (
-            283.4,
-            326.2,
-            Legend::Word("Shift", COL_GREEN, 11.4),
-            code::RSHIFT,
-        ),
+        (283.4, 326.2, Legend::Word("Shift", COL_GREEN, 11.4), code::RSHIFT),
     ];
     for (x0, x1, legend, code) in bottom {
-        keys.push(KeyDef {
-            shape: KeyShape::Rect((x0, 541.3, x1, 568.0)),
-            legend,
-            code,
-        });
+        keys.push(KeyDef { shape: KeyShape::Rect((x0, 541.3, x1, 568.0)), legend, code });
     }
 
     keys
@@ -655,17 +592,11 @@ impl Fonts {
         const LABEL: &[(&str, u32)] = &[
             ("/System/Library/Fonts/Helvetica.ttc", 0),
             ("/System/Library/Fonts/Supplemental/Arial.ttf", 0),
-            (
-                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-                0,
-            ),
+            ("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", 0),
             ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
         ];
         const BRAND: &[(&str, u32)] = &[("/System/Library/Fonts/Avenir Next.ttc", 2)];
-        Self {
-            label: Face::load(LABEL, 0.2),
-            brand: Face::load(&[BRAND, LABEL].concat(), 0.0),
-        }
+        Self { label: Face::load(LABEL, 0.2), brand: Face::load(&[BRAND, LABEL].concat(), 0.0) }
     }
 }
 
@@ -673,10 +604,7 @@ impl Face {
     fn load(candidates: &[(&str, u32)], spread: f32) -> Self {
         let font = candidates.iter().find_map(|&(path, collection_index)| {
             let bytes = std::fs::read(path).ok()?;
-            let settings = FontSettings {
-                collection_index,
-                ..FontSettings::default()
-            };
+            let settings = FontSettings { collection_index, ..FontSettings::default() };
             Font::from_bytes(bytes, settings).ok()
         });
         // A web page has no system fonts, so its build names one to carry along.
@@ -694,20 +622,12 @@ impl Face {
     }
 
     fn advance(&self, c: char) -> f32 {
-        self.font
-            .as_ref()
-            .map_or(0.6, |f| f.metrics(c, 100.0).advance_width / 100.0)
+        self.font.as_ref().map_or(0.6, |f| f.metrics(c, 100.0).advance_width / 100.0)
     }
 
     fn rasterize(&self, c: char, px: f32) -> GlyphBitmap {
         let Some(f) = &self.font else {
-            return GlyphBitmap {
-                left: 0.0,
-                bottom: 0.0,
-                w: 0,
-                h: 0,
-                coverage: Vec::new(),
-            };
+            return GlyphBitmap { left: 0.0, bottom: 0.0, w: 0, h: 0, coverage: Vec::new() };
         };
         let (m, coverage) = f.rasterize(c, px);
         GlyphBitmap {
@@ -731,11 +651,7 @@ impl GlyphBitmap {
         let src = |x: usize, y: usize| {
             // `x`/`y` are in the padded bitmap; wrapping makes the border fail the test.
             let (x, y) = (x.wrapping_sub(1), y.wrapping_sub(1));
-            if x < self.w && y < self.h {
-                f32::from(self.coverage[y * self.w + x])
-            } else {
-                0.0
-            }
+            if x < self.w && y < self.h { f32::from(self.coverage[y * self.w + x]) } else { 0.0 }
         };
         let coverage = (0..w * h)
             .map(|i| {
@@ -747,13 +663,7 @@ impl GlyphBitmap {
                 src(x, y).max(around * e) as u8
             })
             .collect();
-        Self {
-            left: self.left - 1.0,
-            bottom: self.bottom - 1.0,
-            w,
-            h,
-            coverage,
-        }
+        Self { left: self.left - 1.0, bottom: self.bottom - 1.0, w, h, coverage }
     }
 }
 
@@ -848,17 +758,13 @@ impl Painter {
     }
 
     fn circle(&mut self, (cx, cy): (f32, f32), r: f32, col: u32) {
-        self.fill((cx - r, cy - r, cx + r, cy + r), col, |x, y| {
-            (x - cx).hypot(y - cy) - r
-        });
+        self.fill((cx - r, cy - r, cx + r, cy + r), col, |x, y| (x - cx).hypot(y - cy) - r);
     }
 
     fn polygon(&mut self, pts: &[(f32, f32)], col: u32) {
-        let b = pts
-            .iter()
-            .fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |b, p| {
-                (b.0.min(p.0), b.1.min(p.1), b.2.max(p.0), b.3.max(p.1))
-            });
+        let b = pts.iter().fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |b, p| {
+            (b.0.min(p.0), b.1.min(p.1), b.2.max(p.0), b.3.max(p.1))
+        });
         self.fill(b, col, |x, y| sd_polygon(pts, x, y));
     }
 
@@ -877,23 +783,12 @@ impl Painter {
         let len = (tip.0 - tail.0).hypot(tip.1 - tail.1);
         let (dx, dy) = ((tip.0 - tail.0) / len, (tip.1 - tail.1) / len);
         let at = |along: f32, side: f32| {
-            (
-                tail.0 + dx * along - dy * side,
-                tail.1 + dy * along + dx * side,
-            )
+            (tail.0 + dx * along - dy * side, tail.1 + dy * along + dx * side)
         };
         let (s, neck) = (shaft / 2.0, len - head.1);
         let hw = head.0 / 2.0;
         self.polygon(
-            &[
-                at(0.0, -s),
-                at(neck, -s),
-                at(neck, -hw),
-                tip,
-                at(neck, hw),
-                at(neck, s),
-                at(0.0, s),
-            ],
+            &[at(0.0, -s), at(neck, -s), at(neck, -hw), tip, at(neck, hw), at(neck, s), at(0.0, s)],
             col,
         );
     }
@@ -902,9 +797,7 @@ impl Painter {
     fn text(&mut self, face: &Face, text: &str, x: f32, baseline: f32, size: f32, col: u32) {
         let (mut pen, base) = self.to_px(x, baseline);
         for c in text.chars() {
-            let g = face
-                .rasterize(c, size * self.u)
-                .embolden(face.spread * self.u);
+            let g = face.rasterize(c, size * self.u).embolden(face.spread * self.u);
             let left = (pen + g.left).round() as i32;
             let top = (base - g.bottom).round() as i32 - g.h as i32;
             for (i, &cov) in g.coverage.iter().enumerate() {
@@ -919,9 +812,7 @@ impl Painter {
     fn text_down(&mut self, face: &Face, text: &str, baseline_x: f32, y: f32, size: f32, col: u32) {
         let (base, mut pen) = self.to_px(baseline_x, y);
         for c in text.chars() {
-            let g = face
-                .rasterize(c, size * self.u)
-                .embolden(face.spread * self.u);
+            let g = face.rasterize(c, size * self.u).embolden(face.spread * self.u);
             let top = (pen + g.left).round() as i32;
             let right = (base + g.bottom).round() as i32 + g.h as i32 - 1;
             for (i, &cov) in g.coverage.iter().enumerate() {
@@ -952,10 +843,7 @@ impl Painter {
             }
             let ny = (sdf(x, y + E) - sdf(x, y - E)) / (2.0 * E);
             if ny < 0.0 {
-                (
-                    mix(COL_EDGE_DARK, COL_EDGE_LIGHT, -ny),
-                    line * (0.45 + 0.55 * -ny),
-                )
+                (mix(COL_EDGE_DARK, COL_EDGE_LIGHT, -ny), line * (0.45 + 0.55 * -ny))
             } else {
                 (COL_EDGE_DARK, line * 0.45)
             }
@@ -1034,13 +922,10 @@ fn render_static_shell(p: &mut Painter, fonts: &Fonts) {
 
     // Power LED and vertical wordmark on the strip right of the LCD.
     let led = (321.5, 78.9);
-    p.shade(
-        (led.0 - 9.0, led.1 - 9.0, led.0 + 9.0, led.1 + 9.0),
-        |x, y| {
-            let d = (x - led.0).hypot(y - led.1);
-            (COL_LED, 0.22 * (1.0 - d / 9.0).max(0.0).powi(2))
-        },
-    );
+    p.shade((led.0 - 9.0, led.1 - 9.0, led.0 + 9.0, led.1 + 9.0), |x, y| {
+        let d = (x - led.0).hypot(y - led.1);
+        (COL_LED, 0.22 * (1.0 - d / 9.0).max(0.0).powi(2))
+    });
     p.circle(led, 3.7, COL_LED);
     p.circle((led.0 - 0.9, led.1 - 1.0), 1.4, 0x86F58C);
     let logo = "PicoCalc";
@@ -1088,13 +973,7 @@ fn render_badge(p: &mut Painter) {
         line(&[(x + 4.0, TOP), (x + 0.4, 27.4)]);
         line(&[(x + 1.7, 26.4), (x + 4.3, BASE)]);
     }
-    line(&[
-        (85.0, TOP),
-        (87.2, BASE),
-        (89.1, 24.4),
-        (91.1, BASE),
-        (93.2, TOP),
-    ]);
+    line(&[(85.0, TOP), (87.2, BASE), (89.1, 24.4), (91.1, BASE), (93.2, TOP)]);
     line(&[(103.2, TOP), (103.2, BASE)]);
     line(&[(103.2, 26.4), (104.0, 24.6), (105.7, 23.8)]);
 }
@@ -1116,17 +995,9 @@ fn draw_key(p: &mut Painter, fonts: &Fonts, k: &KeyDef, v: KeyVisual) {
         return;
     }
     let (mut top, mut bot, glow) = if v.pressed {
-        (
-            mix(COL_KEY_PRESSED, 0, 0.25),
-            COL_KEY_PRESSED,
-            Some(COL_GLOW_PRESSED),
-        )
+        (mix(COL_KEY_PRESSED, 0, 0.25), COL_KEY_PRESSED, Some(COL_GLOW_PRESSED))
     } else if v.latched {
-        (
-            COL_KEY_LATCHED,
-            mix(COL_KEY_LATCHED, 0, 0.12),
-            Some(COL_GLOW_LATCHED),
-        )
+        (COL_KEY_LATCHED, mix(COL_KEY_LATCHED, 0, 0.12), Some(COL_GLOW_LATCHED))
     } else {
         (COL_KEY_TOP, COL_KEY_BOT, None)
     };
@@ -1209,14 +1080,7 @@ fn draw_legend(p: &mut Painter, fonts: &Fonts, k: &KeyDef, b: Bounds, dy: f32, p
             let gap = (KEY_W - 5.0 - wa - ws).clamp(0.0, if wa < 6.0 { 1.6 } else { 0.8 });
             let x = cx - (wa + gap + ws) / 2.0;
             p.text(f, a, x, centered(SIZE) + 0.2, SIZE, white);
-            p.text(
-                f,
-                s,
-                x + wa + gap,
-                centered(SIZE) + 0.2 - raise,
-                ssize,
-                COL_GREEN,
-            );
+            p.text(f, s, x + wa + gap, centered(SIZE) + 0.2 - raise, ssize, COL_GREEN);
         }
         Legend::Words(a, s) => {
             const SIZE: f32 = 8.4;
@@ -1232,14 +1096,7 @@ fn draw_legend(p: &mut Painter, fonts: &Fonts, k: &KeyDef, b: Bounds, dy: f32, p
         }
         Legend::Word(s, col, size) => {
             let col = if pressed { 0xFFFFFF } else { col };
-            p.text(
-                f,
-                s,
-                cx - f.measure(s) * size / 2.0,
-                centered(size),
-                size,
-                col,
-            );
+            p.text(f, s, cx - f.measure(s) * size / 2.0, centered(size), size, col);
         }
         Legend::Dashes => {
             p.round_rect((cx - 8.6, cy - 4.0, cx - 1.6, cy - 2.3), 0.1, white);
@@ -1268,14 +1125,7 @@ fn draw_legend(p: &mut Painter, fonts: &Fonts, k: &KeyDef, b: Bounds, dy: f32, p
             let y = y0 + 27.0;
             p.round_rect((x0 + 19.6, y - 8.6, x0 + 21.8, y + 1.1), 0.1, white);
             p.arrow((x0 + 21.8, y), (x0 + 4.8, y), 2.2, (7.0, 5.2), white);
-            p.text(
-                f,
-                "Enter",
-                cx - f.measure("Enter") * SIZE / 2.0,
-                y0 + 43.2,
-                SIZE,
-                white,
-            );
+            p.text(f, "Enter", cx - f.measure("Enter") * SIZE / 2.0, y0 + 43.2, SIZE, white);
         }
         Legend::Power => {
             const TEXT: &str = "ON/OFF";
@@ -1291,11 +1141,7 @@ fn draw_legend(p: &mut Painter, fonts: &Fonts, k: &KeyDef, b: Bounds, dy: f32, p
             // Keyboard backlight bulb.
             let bulb = (b.2 - 7.0, y0 + 7.4);
             p.circle(bulb, 2.1, COL_YELLOW);
-            p.round_rect(
-                (bulb.0 - 1.0, bulb.1 + 1.2, bulb.0 + 1.0, bulb.1 + 4.3),
-                0.4,
-                COL_YELLOW,
-            );
+            p.round_rect((bulb.0 - 1.0, bulb.1 + 1.2, bulb.0 + 1.0, bulb.1 + 4.3), 0.4, COL_YELLOW);
             for deg in [-180.0f32, -135.0, -90.0, -45.0, 0.0] {
                 let (sin, cos) = deg.to_radians().sin_cos();
                 let at = |r: f32| (bulb.0 + cos * r, bulb.1 + sin * r);
@@ -1317,13 +1163,8 @@ mod tests {
     fn click(ch: &mut PicoCalcChassis, key: u8, down: bool) -> Vec<(u8, bool)> {
         let shape = ch.keys.iter().find(|k| k.code == key).unwrap().shape;
         let (x0, y0, x1, y1) = shape.bounds();
-        let (px, py) = ch
-            .painter
-            .to_px(f32::midpoint(x0, x1), f32::midpoint(y0, y1));
-        ch.mouse(px, py, down)
-            .into_iter()
-            .map(|e| (e.key, e.pressed))
-            .collect()
+        let (px, py) = ch.painter.to_px(f32::midpoint(x0, x1), f32::midpoint(y0, y1));
+        ch.mouse(px, py, down).into_iter().map(|e| (e.key, e.pressed)).collect()
     }
 
     #[test]
@@ -1349,10 +1190,7 @@ mod tests {
         let keys = build_picocalc_keys();
         for y in 320..580 {
             for x in 20..345 {
-                let hits = keys
-                    .iter()
-                    .filter(|k| k.shape.contains(x as f32, y as f32))
-                    .count();
+                let hits = keys.iter().filter(|k| k.shape.contains(x as f32, y as f32)).count();
                 assert!(hits <= 1, "{hits} keys at ({x}, {y})");
             }
         }
@@ -1362,11 +1200,7 @@ mod tests {
     fn mouse_holds_keys_and_clicked_modifiers_last_for_one_key() {
         let mut ch = PicoCalcChassis::new(1);
         assert_eq!(click(&mut ch, b'a', true), [(b'a', true)]);
-        assert_eq!(
-            click(&mut ch, b's', true),
-            [],
-            "dragging off a key keeps it down"
-        );
+        assert_eq!(click(&mut ch, b's', true), [], "dragging off a key keeps it down");
         assert_eq!(click(&mut ch, b's', false), [(b'a', false)]);
 
         // Ctrl+Shift+F1: the modifiers outlast their own clicks and go up after the key.
@@ -1375,11 +1209,7 @@ mod tests {
             assert_eq!(click(&mut ch, key, false), []);
         }
         assert_eq!(click(&mut ch, code::F1, true), [(code::F1, true)]);
-        let up = [
-            (code::F1, false),
-            (code::CTRL, false),
-            (code::LSHIFT, false),
-        ];
+        let up = [(code::F1, false), (code::CTRL, false), (code::LSHIFT, false)];
         assert_eq!(click(&mut ch, code::F1, false), up);
 
         // A second click takes a modifier back.
@@ -1409,10 +1239,7 @@ mod tests {
             let ((w, _), (lx, ly)) = (ch.size(), ch.lcd_origin());
             let side = LCD_PX * scale;
             for (x, y) in [(0, 0), (side - 1, 0), (0, side - 1), (side - 1, side - 1)] {
-                assert_eq!(
-                    ch.painter.buf[(ly + y) * w + lx + x],
-                    0xFF00_0000 | COL_GLASS
-                );
+                assert_eq!(ch.painter.buf[(ly + y) * w + lx + x], 0xFF00_0000 | COL_GLASS);
             }
         }
     }

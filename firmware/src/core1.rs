@@ -40,11 +40,8 @@ struct Job {
 // Safety: `state` says which core may use `work`.
 unsafe impl Sync for Job {}
 
-static JOB: Job = Job {
-    state: AtomicU8::new(IDLE),
-    work: UnsafeCell::new(None),
-    done: AtomicWaker::new(),
-};
+static JOB: Job =
+    Job { state: AtomicU8::new(IDLE), work: UnsafeCell::new(None), done: AtomicWaker::new() };
 
 /// To be called once, before any [`run`].
 pub fn start(core1: Peri<'static, CORE1>) {

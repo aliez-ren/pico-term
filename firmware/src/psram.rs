@@ -104,10 +104,7 @@ done:
         sm.set_pin_dirs(Direction::In, &[&miso_pin]);
         sm.set_enable(true);
 
-        let mut dev = Self {
-            _sm: sm,
-            detected_bytes: 0,
-        };
+        let mut dev = Self { _sm: sm, detected_bytes: 0 };
 
         // Reset sequence: 0x66 then 0x99
         send(command(8, 0, CMD_RSTEN, 0));

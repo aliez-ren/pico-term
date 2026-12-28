@@ -324,16 +324,10 @@ where
     };
 
     let app_fut = async {
-        if with_timeout(Duration::from_secs(15), auth_ready.wait())
-            .await
-            .is_err()
-        {
+        if with_timeout(Duration::from_secs(15), auth_ready.wait()).await.is_err() {
             return Err(SshFailReason::AuthTimeout(stage.get()));
         }
-        let tunnel = SshTunnel {
-            client: &client,
-            session_opened: &session_opened,
-        };
+        let tunnel = SshTunnel { client: &client, session_opened: &session_opened };
         app(tunnel).await
     };
 

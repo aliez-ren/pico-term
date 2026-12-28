@@ -6,12 +6,12 @@ use alloc::vec::Vec;
 use embassy_net::{IpAddress, IpEndpoint, Ipv4Address};
 use embassy_time::{Duration, Instant, with_deadline, with_timeout};
 use embedded_io_async::{Error, ErrorKind, ErrorType, Read, Write};
+use pico_term_core::rex_output::{Inflater, RexOutput};
+use pico_term_core::text;
 use pico_term_core::ws::{
     WsDecoder, WsMessage, build_upgrade_request, encode_binary, encode_close, encode_pong,
     encode_text, is_compression_accepted, parse_upgrade_response,
 };
-use pico_term_core::rex_output::{Inflater, RexOutput};
-use pico_term_core::text;
 use sunset_async::ChanInOut;
 
 use crate::net::{DialError, Socket};
@@ -184,15 +184,11 @@ impl<'c> WsClient<'c> {
 
         let mut decoder = WsDecoder::new(max_frame_bytes);
         if !leftover.is_empty() {
-            decoder
-                .try_push_bytes(&leftover)
-                .map_err(|_| NetError::Protocol)?;
+            decoder.try_push_bytes(&leftover).map_err(|_| NetError::Protocol)?;
         }
 
         let mut read_buf = Vec::new();
-        read_buf
-            .try_reserve_exact(read_buf_bytes)
-            .map_err(|_| NetError::Io)?;
+        read_buf.try_reserve_exact(read_buf_bytes).map_err(|_| NetError::Io)?;
         read_buf.resize(read_buf_bytes, 0);
 
         Ok(Self {
@@ -223,23 +219,15 @@ impl<'c> WsClient<'c> {
     }
 
     pub fn try_pop_stream_event(&mut self) -> Result<Option<WsMessage>, NetError> {
-        self.decoder
-            .next_stream_event()
-            .map_err(|_| NetError::Protocol)
+        self.decoder.next_stream_event().map_err(|_| NetError::Protocol)
     }
 
     pub async fn read_raw_into_decoder(&mut self) -> Result<usize, NetError> {
-        let n = self
-            .stream
-            .read(&mut self.read_buf)
-            .await
-            .map_err(|_| NetError::Io)?;
+        let n = self.stream.read(&mut self.read_buf).await.map_err(|_| NetError::Io)?;
         if n == 0 {
             return Err(NetError::Io);
         }
-        self.decoder
-            .try_push_bytes(&self.read_buf[..n])
-            .map_err(|_| NetError::Protocol)?;
+        self.decoder.try_push_bytes(&self.read_buf[..n]).map_err(|_| NetError::Protocol)?;
         Ok(n)
     }
 

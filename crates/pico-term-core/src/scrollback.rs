@@ -12,9 +12,8 @@ use crate::psram::{PsramStore, SCROLLBACK_PSRAM_AREA};
 use crate::text;
 
 pub(crate) const SCROLLBACK_PSRAM_BASE: usize = SCROLLBACK_PSRAM_AREA.start;
-pub(crate) const SCROLLBACK_PSRAM_CAP: usize = SCROLLBACK_PSRAM_AREA.end
-    - SCROLLBACK_PSRAM_BASE
-    - SCROLLBACK_INDEX_BYTES;
+pub(crate) const SCROLLBACK_PSRAM_CAP: usize =
+    SCROLLBACK_PSRAM_AREA.end - SCROLLBACK_PSRAM_BASE - SCROLLBACK_INDEX_BYTES;
 pub(crate) const SCROLLBACK_MAX_LINES: usize = 4096;
 /// One line index entry: little-endian `u32` text offset + `u32` byte length.
 pub(crate) const SCROLLBACK_INDEX_ENTRY: usize = 8;
@@ -89,7 +88,12 @@ impl LineView {
     }
 
     /// `lines` is `None` while they arrive. Returns whether the user goes on browsing.
-    pub(crate) fn scroll(&mut self, scroll: Scroll, lines: Option<Range<u32>>, font: FontSize) -> bool {
+    pub(crate) fn scroll(
+        &mut self,
+        scroll: Scroll,
+        lines: Option<Range<u32>>,
+        font: FontSize,
+    ) -> bool {
         let is_known = lines.is_some();
         let lines = lines.unwrap_or(Self::UNKNOWN);
         let top = self.top(&lines, font);
@@ -203,7 +207,12 @@ impl PsramScrollback {
     }
 
     /// Indexes the line `start .. end` in front of the others.
-    pub(crate) fn push_older_line<P: PsramStore>(&mut self, psram: &mut P, start: usize, mut end: usize) {
+    pub(crate) fn push_older_line<P: PsramStore>(
+        &mut self,
+        psram: &mut P,
+        start: usize,
+        mut end: usize,
+    ) {
         if end > start {
             let mut last = [0u8; 1];
             psram.read(self.text_addr(end - 1), &mut last);
@@ -292,7 +301,8 @@ impl PsramScrollback {
     pub(crate) fn wants_older(&self) -> bool {
         !self.complete
             && !self.stalled
-            && (self.to_oldest || self.top_line < SCROLLBACK_LOOKAHEAD_PAGES * self.font.page_step())
+            && (self.to_oldest
+                || self.top_line < SCROLLBACK_LOOKAHEAD_PAGES * self.font.page_step())
     }
 
     /// Lines that will be available once everything is loaded, judging by the text so far.

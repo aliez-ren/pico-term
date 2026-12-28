@@ -149,12 +149,7 @@ pub fn encode_control_request<P: Serialize>(
     payload: &P,
 ) -> Result<(String, String), ProtocolError> {
     let id_str = format!("{id}");
-    let req = ControlRequest {
-        kind: "request",
-        id: &id_str,
-        method,
-        payload,
-    };
+    let req = ControlRequest { kind: "request", id: &id_str, method, payload };
     let text = serde_json::to_string(&req).map_err(|_| ProtocolError::Json)?;
     Ok((id_str, text))
 }
@@ -227,11 +222,7 @@ pub struct SessionCreatePayload<'a> {
 
 #[must_use]
 pub fn session_create_shell_payload() -> SessionCreatePayload<'static> {
-    SessionCreatePayload {
-        initial_windows: [InitialWindowSpec {
-            layout: SHELL_LAYOUT,
-        }],
-    }
+    SessionCreatePayload { initial_windows: [InitialWindowSpec { layout: SHELL_LAYOUT }] }
 }
 
 #[derive(Serialize)]
@@ -245,11 +236,8 @@ pub struct SessionNewSplitPayload<'a> {
 }
 
 /// A shell alone.
-pub const SHELL_LAYOUT: LayoutNodeSpec<'static> = LayoutNodeSpec {
-    block: BlockSpec {
-        flavor: TERMINAL_SHELL_FLAVOR,
-    },
-};
+pub const SHELL_LAYOUT: LayoutNodeSpec<'static> =
+    LayoutNodeSpec { block: BlockSpec { flavor: TERMINAL_SHELL_FLAVOR } };
 
 #[derive(Serialize)]
 pub struct SessionNewWindowPayload<'a> {
@@ -560,19 +548,14 @@ pub fn parse_rex_status(server_id: &str, event_payload: &Value) -> Option<Status
 /// state `done`, `blocked`, or `error`).
 #[must_use]
 pub fn parse_rex_notification(server_id: &str, event_payload: &Value) -> Option<RexNotification> {
-    let BlockEvent { session_id, block_id, name, payload: inner } = BlockEvent::parse(event_payload)?;
+    let BlockEvent { session_id, block_id, name, payload: inner } =
+        BlockEvent::parse(event_payload)?;
     let summary = match name {
         "desktop_notification" => {
-            let title = inner
-                .and_then(|p| p.get("title"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            let body = inner
-                .and_then(|p| p.get("body"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
+            let title =
+                inner.and_then(|p| p.get("title")).and_then(|v| v.as_str()).unwrap_or("").trim();
+            let body =
+                inner.and_then(|p| p.get("body")).and_then(|v| v.as_str()).unwrap_or("").trim();
             if !body.is_empty() {
                 truncate_summary(body, 40)
             } else if !title.is_empty() {
@@ -610,8 +593,7 @@ pub fn parse_other_app_client_ids(val: &Value) -> Vec<String> {
         return out;
     };
     for client in arr {
-        let state = str_at(client, "connection_state")
-            .unwrap_or("");
+        let state = str_at(client, "connection_state").unwrap_or("");
         if state != "connected" {
             continue;
         }
@@ -696,11 +678,10 @@ pub fn parse_terminal_process_resp(val: &Value, meta: &mut TerminalBlockMeta) {
     let home = str_at(val, "home").unwrap_or("");
     if let Some(fg) = val.get("foreground") {
         // The script that an interpreter runs says the most.
-        meta.set_program(["script", "argv0", "name"].map(|key| fg.get(key).and_then(Value::as_str)));
-        meta.fg_pid = fg
-            .get("pid")
-            .and_then(serde_json::Value::as_u64)
-            .map(|p| p as u32);
+        meta.set_program(
+            ["script", "argv0", "name"].map(|key| fg.get(key).and_then(Value::as_str)),
+        );
+        meta.fg_pid = fg.get("pid").and_then(serde_json::Value::as_u64).map(|p| p as u32);
         if let Some(cwd) = str_at(fg, "cwd") {
             meta.cwd = shorten_home(cwd, home);
         }
@@ -790,8 +771,7 @@ fn window_name(window_id: &str, label: &str) -> String {
 /// (e.g. `vim`, `less`, `htop`, full-screen TUI apps).
 #[must_use]
 pub fn is_alternate_screen(modes_resp: &Value) -> bool {
-    str_at(modes_resp, "screen")
-        .is_some_and(|s| s == "alternate")
+    str_at(modes_resp, "screen").is_some_and(|s| s == "alternate")
 }
 
 #[derive(Serialize)]
@@ -936,13 +916,8 @@ pub struct LayerNode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LayoutTree {
-    Leaf {
-        block_id: String,
-    },
-    Split {
-        before: Box<LayoutTree>,
-        after: Box<LayoutTree>,
-    },
+    Leaf { block_id: String },
+    Split { before: Box<LayoutTree>, after: Box<LayoutTree> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1011,10 +986,21 @@ pub enum PickerRowKind {
 pub enum New {
     Server,
     /// On the machine of the session `near`, if the server has several.
-    Session { server_id: String, near: String },
-    Tab { server_id: String, session_id: String },
+    Session {
+        server_id: String,
+        near: String,
+    },
+    Tab {
+        server_id: String,
+        session_id: String,
+    },
     /// In the tab, next to the block.
-    Pane { server_id: String, session_id: String, window_id: String, block_id: String },
+    Pane {
+        server_id: String,
+        session_id: String,
+        window_id: String,
+        block_id: String,
+    },
 }
 
 impl New {
@@ -1079,35 +1065,22 @@ impl SessionNode {
 impl WindowNode {
     #[must_use]
     pub fn pane_count(&self) -> usize {
-        self.layers
-            .iter()
-            .flat_map(|l| l.blocks.iter())
-            .filter(|b| b.is_terminal)
-            .count()
+        self.layers.iter().flat_map(|l| l.blocks.iter()).filter(|b| b.is_terminal).count()
     }
 }
 
 fn short_creator_name(creator: &str) -> String {
-    creator
-        .rsplit('.')
-        .next()
-        .unwrap_or(creator)
-        .to_string()
+    creator.rsplit('.').next().unwrap_or(creator).to_string()
 }
 
 fn parse_layout_tree(value: &Value) -> Option<LayoutTree> {
     if let Some(block_id) = str_at(value, "block_id") {
-        return Some(LayoutTree::Leaf {
-            block_id: block_id.to_string(),
-        });
+        return Some(LayoutTree::Leaf { block_id: block_id.to_string() });
     }
     if let Some(split) = value.get("split") {
         let before = parse_layout_tree(split.get("before")?)?;
         let after = parse_layout_tree(split.get("after")?)?;
-        return Some(LayoutTree::Split {
-            before: Box::new(before),
-            after: Box::new(after),
-        });
+        return Some(LayoutTree::Split { before: Box::new(before), after: Box::new(after) });
     }
     None
 }
@@ -1117,12 +1090,8 @@ fn parse_layout_tree(value: &Value) -> Option<LayoutTree> {
 pub fn parse_session_view(value: &Value) -> Option<SessionNode> {
     let view = value.get("view").unwrap_or(value);
     let session_id = str_at(view, "session_id")?.to_string();
-    let label = str_at(view, "label")
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&session_id)
-        .to_string();
-    let active_window_id = str_at(view, "active_window_id")
-        .map(ToString::to_string);
+    let label = str_at(view, "label").filter(|s| !s.is_empty()).unwrap_or(&session_id).to_string();
+    let active_window_id = str_at(view, "active_window_id").map(ToString::to_string);
 
     let mut windows = Vec::new();
     if let Some(win_arr) = array_at(view, "windows") {
@@ -1130,39 +1099,28 @@ pub fn parse_session_view(value: &Value) -> Option<SessionNode> {
             let Some(window_id) = str_at(win, "window_id") else {
                 continue;
             };
-            let window_label = str_at(win, "label")
-                .filter(|s| !s.is_empty())
-                .unwrap_or(window_id)
-                .to_string();
-            let focused_block_id = str_at(win, "focused_block_id")
-                .map(ToString::to_string);
+            let window_label =
+                str_at(win, "label").filter(|s| !s.is_empty()).unwrap_or(window_id).to_string();
+            let focused_block_id = str_at(win, "focused_block_id").map(ToString::to_string);
 
             let mut layers = Vec::new();
             if let Some(layer_arr) = array_at(win, "layers") {
                 for (li, layer) in layer_arr.iter().enumerate() {
                     let layer_id = str_at(layer, "layer_id")
                         .map_or_else(|| format!("{window_id}:layer:{li}"), ToString::to_string);
-                    let kind = str_at(layer, "kind")
-                        .unwrap_or("tiled")
-                        .to_string();
+                    let kind = str_at(layer, "kind").unwrap_or("tiled").to_string();
                     let layout = layer.get("layout").and_then(parse_layout_tree);
 
                     let mut blocks = Vec::new();
                     if let Some(block_arr) = array_at(layer, "blocks") {
                         for block in block_arr {
-                            let Some(block_id) = str_at(block, "block_id")
-                            else {
+                            let Some(block_id) = str_at(block, "block_id") else {
                                 continue;
                             };
-                            let creator_name = str_at(block, "creator_name")
-                                .unwrap_or_default()
-                                .to_string();
-                            let flavor = str_at(block, "flavor")
-                                .unwrap_or_default()
-                                .to_string();
-                            let title = block_title(block)
-                                .unwrap_or(&window_label)
-                                .to_string();
+                            let creator_name =
+                                str_at(block, "creator_name").unwrap_or_default().to_string();
+                            let flavor = str_at(block, "flavor").unwrap_or_default().to_string();
+                            let title = block_title(block).unwrap_or(&window_label).to_string();
                             blocks.push(BlockNode {
                                 block_id: block_id.to_string(),
                                 title,
@@ -1177,12 +1135,7 @@ pub fn parse_session_view(value: &Value) -> Option<SessionNode> {
                         }
                     }
 
-                    layers.push(LayerNode {
-                        layer_id,
-                        kind,
-                        layout,
-                        blocks,
-                    });
+                    layers.push(LayerNode { layer_id, kind, layout, blocks });
                 }
             }
 
@@ -1196,12 +1149,7 @@ pub fn parse_session_view(value: &Value) -> Option<SessionNode> {
         }
     }
 
-    Some(SessionNode {
-        session_id,
-        label,
-        active_window_id,
-        windows,
-    })
+    Some(SessionNode { session_id, label, active_window_id, windows })
 }
 
 fn scoped_row_id(server_id: &str, local_id: &str) -> String {
@@ -1246,7 +1194,12 @@ fn ordered_blocks(win: &WindowNode) -> Vec<&BlockNode> {
     out
 }
 
-fn pane_entry(server_id: &str, session: &SessionNode, win: &WindowNode, block: &BlockNode) -> PaneEntry {
+fn pane_entry(
+    server_id: &str,
+    session: &SessionNode,
+    win: &WindowNode,
+    block: &BlockNode,
+) -> PaneEntry {
     PaneEntry {
         server_id: server_id.to_string(),
         session_id: session.session_id.clone(),
@@ -1311,7 +1264,12 @@ fn tag_of(tags: &[PaneTag], server_id: &str, block_id: &str) -> Option<u8> {
 }
 
 /// The row of a block, without its place and its key.
-fn block_row(server_id: &str, session: &SessionNode, win: &WindowNode, block: &BlockNode) -> PickerRow {
+fn block_row(
+    server_id: &str,
+    session: &SessionNode,
+    win: &WindowNode,
+    block: &BlockNode,
+) -> PickerRow {
     let pane = pane_entry(server_id, session, win, block);
     if block.is_terminal {
         return pane_row(pane, PickerRowKind::Pane);
@@ -1372,7 +1330,8 @@ pub fn build_picker_rows(servers: &[ServerNode], collapsed_ids: &[String]) -> Ve
 
     // The server itself, and then the machines that it is connected to.
     let all = servers.iter().flat_map(|srv| {
-        core::iter::once((srv, None)).chain(srv.machines.iter().map(move |machine| (srv, Some(machine))))
+        core::iter::once((srv, None))
+            .chain(srv.machines.iter().map(move |machine| (srv, Some(machine))))
     });
     for (srv, machine) in all {
         let server_id = srv.server_id.as_str();
@@ -1403,7 +1362,8 @@ pub fn build_picker_rows(servers: &[ServerNode], collapsed_ids: &[String]) -> Ve
                 ServerConnState::Connected if sessions.is_empty() => text::NO_SESSIONS.into(),
                 ServerConnState::Connected if server_collapsed => {
                     // What is in no session is not one.
-                    let is_one = |session: &&&SessionNode| is_session(server_id, &session.session_id);
+                    let is_one =
+                        |session: &&&SessionNode| is_session(server_id, &session.session_id);
                     count_label(sessions.iter().filter(is_one).count(), text::sessions)
                 }
                 ServerConnState::Connected => String::new(),
@@ -1476,7 +1436,8 @@ pub fn build_picker_rows(servers: &[ServerNode], collapsed_ids: &[String]) -> Ve
                             alloc::vec![!last_session, !last_tab]
                         },
                         is_last: if is_first { is_last } else { at + 1 == total },
-                        tab: is_first.then(|| TabStart { label: win.label.clone(), goes_on: in_tab > 1 }),
+                        tab: is_first
+                            .then(|| TabStart { label: win.label.clone(), goes_on: in_tab > 1 }),
                         ..block_row(server_id, session, win, block)
                     });
                 }
@@ -1513,16 +1474,12 @@ fn build_filtered_rows(servers: &[ServerNode], query: &str) -> Vec<PickerRow> {
 /// first focused terminal pane -> first terminal pane -> row 0.
 #[must_use]
 pub fn default_picker_selection(rows: &[PickerRow]) -> usize {
-    if let Some(i) = rows
-        .iter()
-        .position(|r| matches!(&r.kind, PickerRowKind::Pane(p) if p.focused))
+    if let Some(i) =
+        rows.iter().position(|r| matches!(&r.kind, PickerRowKind::Pane(p) if p.focused))
     {
         return i;
     }
-    if let Some(i) = rows
-        .iter()
-        .position(|r| matches!(&r.kind, PickerRowKind::Pane(_)))
-    {
+    if let Some(i) = rows.iter().position(|r| matches!(&r.kind, PickerRowKind::Pane(_))) {
         return i;
     }
     0
@@ -1645,15 +1602,23 @@ impl TreePickerState {
         let server_id = row.server_id.clone();
         let session_id = row.session_id.clone().unwrap_or_default();
         Some(match &row.kind {
-            PickerRowKind::Server { state, .. } if *state != ServerConnState::Connected => return None,
+            PickerRowKind::Server { state, .. } if *state != ServerConnState::Connected => {
+                return None;
+            }
             PickerRowKind::AddServer => New::Server,
-            PickerRowKind::Session if is_session(&server_id, &session_id) => New::Tab { server_id, session_id },
-            PickerRowKind::Pane(pane) | PickerRowKind::Block(pane) if !pane.window_id.is_empty() => New::Pane {
-                server_id,
-                session_id,
-                window_id: pane.window_id.clone(),
-                block_id: pane.block_id.clone(),
-            },
+            PickerRowKind::Session if is_session(&server_id, &session_id) => {
+                New::Tab { server_id, session_id }
+            }
+            PickerRowKind::Pane(pane) | PickerRowKind::Block(pane)
+                if !pane.window_id.is_empty() =>
+            {
+                New::Pane {
+                    server_id,
+                    session_id,
+                    window_id: pane.window_id.clone(),
+                    block_id: pane.block_id.clone(),
+                }
+            }
             // What is in no session gets one.
             _ => New::Session { server_id, near: session_id },
         })
@@ -1694,15 +1659,14 @@ impl TreePickerState {
         };
         let at = self.ordered_panes.iter().position(is_open).map_or(0, |at| at + 1);
         let (before, after) = self.ordered_panes.split_at(at);
-        let waits = |p: &&PaneEntry| p.agent_status() == Some(ProgramStatus::Blocked) && !is_open(p);
+        let waits =
+            |p: &&PaneEntry| p.agent_status() == Some(ProgramStatus::Blocked) && !is_open(p);
         after.iter().chain(before).find(waits)
     }
 
     #[must_use]
     pub fn find_pane(&self, server_id: &str, block_id: &str) -> Option<&PaneEntry> {
-        self.ordered_panes
-            .iter()
-            .find(|p| p.server_id == server_id && p.block_id == block_id)
+        self.ordered_panes.iter().find(|p| p.server_id == server_id && p.block_id == block_id)
     }
 
     /// Returns whether that is news about a pane in the list.
@@ -1710,7 +1674,8 @@ impl TreePickerState {
         let Some(server) = self.servers.iter_mut().find(|s| s.server_id == change.server_id) else {
             return false;
         };
-        let Some(block) = blocks_mut(&mut server.sessions).find(|b| b.block_id == change.block_id) else {
+        let Some(block) = blocks_mut(&mut server.sessions).find(|b| b.block_id == change.block_id)
+        else {
             return false;
         };
         let status = Some(change.status);
@@ -1775,13 +1740,17 @@ impl TreePickerState {
             // The last one of its machine.
             let machine = machine_of(&pane.server_id, &pane.session_id);
             let is_there = |s: &SessionNode| machine_of(&pane.server_id, &s.session_id) == machine;
-            let at = srv.sessions.iter().rposition(is_there).map_or(srv.sessions.len(), |at| at + 1);
-            srv.sessions.insert(at, SessionNode {
-                session_id: pane.session_id.clone(),
-                label: pane.session_label.clone(),
-                active_window_id: None,
-                windows: Vec::new(),
-            });
+            let at =
+                srv.sessions.iter().rposition(is_there).map_or(srv.sessions.len(), |at| at + 1);
+            srv.sessions.insert(
+                at,
+                SessionNode {
+                    session_id: pane.session_id.clone(),
+                    label: pane.session_label.clone(),
+                    active_window_id: None,
+                    windows: Vec::new(),
+                },
+            );
             at
         });
         let block = BlockNode {
@@ -1985,19 +1954,15 @@ pub fn parse_bootstrap_response(value: &Value) -> (Vec<SessionSummary>, Vec<Pane
 /// Extracts all terminal blocks from a `session.view` or `session.attach` (`{"view": ...}`) JSON object.
 pub fn extract_panes_from_view(server_id: &str, value: &Value, out: &mut Vec<PaneEntry>) {
     let view = value.get("view").unwrap_or(value);
-    let session_id = str_at(view, "session_id")
-        .unwrap_or_default();
-    let session_label = str_at(view, "label")
-        .unwrap_or(session_id);
+    let session_id = str_at(view, "session_id").unwrap_or_default();
+    let session_label = str_at(view, "label").unwrap_or(session_id);
     let Some(windows) = array_at(view, "windows") else {
         return;
     };
 
     for win in windows {
-        let window_id = str_at(win, "window_id")
-            .unwrap_or_default();
-        let window_label = str_at(win, "label")
-            .unwrap_or(window_id);
+        let window_id = str_at(win, "window_id").unwrap_or_default();
+        let window_label = str_at(win, "label").unwrap_or(window_id);
         let focused_block_id = str_at(win, "focused_block_id");
 
         let Some(layers) = array_at(win, "layers") else {
@@ -2008,16 +1973,14 @@ pub fn extract_panes_from_view(server_id: &str, value: &Value, out: &mut Vec<Pan
                 continue;
             };
             for block in blocks {
-                let creator_name = str_at(block, "creator_name")
-                    .unwrap_or_default();
+                let creator_name = str_at(block, "creator_name").unwrap_or_default();
                 if creator_name != TERMINAL_CREATOR {
                     continue;
                 }
                 let Some(block_id) = str_at(block, "block_id") else {
                     continue;
                 };
-                let title = block_title(block)
-                    .unwrap_or(window_label);
+                let title = block_title(block).unwrap_or(window_label);
                 out.push(PaneEntry {
                     server_id: server_id.to_string(),
                     session_id: session_id.to_string(),
@@ -2047,9 +2010,8 @@ pub struct DataWelcome {
 
 /// Encodes the 17-byte `/api/data` HELLO frame (`[0x01, ticket[16]]`).
 pub fn encode_data_hello(ticket_b64url: &str) -> Result<[u8; 17], ProtocolError> {
-    let decoded = URL_SAFE_NO_PAD
-        .decode(ticket_b64url)
-        .map_err(|_| ProtocolError::InvalidTicket)?;
+    let decoded =
+        URL_SAFE_NO_PAD.decode(ticket_b64url).map_err(|_| ProtocolError::InvalidTicket)?;
     if decoded.len() != 16 {
         return Err(ProtocolError::InvalidTicket);
     }
@@ -2086,11 +2048,7 @@ pub fn decode_data_welcome(bytes: &[u8]) -> Result<DataWelcome, ProtocolError> {
     if nonce == 0 {
         return Err(ProtocolError::InvalidWelcome);
     }
-    Ok(DataWelcome {
-        token,
-        retention_ms,
-        nonce,
-    })
+    Ok(DataWelcome { token, retention_ms, nonce })
 }
 
 /// Runs on the board. See `scripts/test.sh`.
@@ -2142,7 +2100,8 @@ pub mod tests {
         };
         let wrapped = serde_json::json!({ "pid": 1, "name": ".claude-wrapped", "argv0": "claude" });
         assert_eq!(parse(wrapped), (String::from("claude"), Some(Agent::Claude)));
-        let script = serde_json::json!({ "name": "node", "argv0": "node", "script": "/usr/bin/gemini" });
+        let script =
+            serde_json::json!({ "name": "node", "argv0": "node", "script": "/usr/bin/gemini" });
         assert_eq!(parse(script), (String::from("gemini"), Some(Agent::Gemini)));
         let shell = serde_json::json!({ "name": "zsh", "argv0": "-zsh" });
         assert_eq!(parse(shell), (String::from("zsh"), None));
@@ -2236,15 +2195,10 @@ pub mod tests {
         let shown = |rows: &[PickerRow]| -> Vec<(usize, String, String)> {
             rows.iter().map(|r| (r.depth, r.label.clone(), r.badge.clone())).collect()
         };
-        let row = |depth, label: &str, badge: &str| (depth, String::from(label), String::from(badge));
-        let server = |name| {
-            [
-                row(0, name, ""),
-                row(1, "work", ""),
-                row(2, "shell", ""),
-                row(2, "vim", ""),
-            ]
-        };
+        let row =
+            |depth, label: &str, badge: &str| (depth, String::from(label), String::from(badge));
+        let server =
+            |name| [row(0, name, ""), row(1, "work", ""), row(2, "shell", ""), row(2, "vim", "")];
         let mut expected = server("MacBook").to_vec();
         expected.extend(server("Home Lab"));
         expected.push(row(0, "Offline", "Offline"));
@@ -2260,7 +2214,9 @@ pub mod tests {
         windows[1].label.clear();
         let lines = |tabs: &[ServerNode]| {
             let rows = build_picker_rows(tabs, &[]).split_off(2);
-            let line = |row: PickerRow| (row.ancestor_cont, row.is_last, row.tab.map(|tab| (tab.label, tab.goes_on)));
+            let line = |row: PickerRow| {
+                (row.ancestor_cont, row.is_last, row.tab.map(|tab| (tab.label, tab.goes_on)))
+            };
             rows.into_iter().map(line).collect::<Vec<_>>()
         };
         let start = |label: &str, goes_on| Some((String::from(label), goes_on));
@@ -2272,7 +2228,10 @@ pub mod tests {
         windows.truncate(1);
         windows[0].window_id.clear();
         windows[0].label.clear();
-        assert_eq!(lines(&tabs), [false, true].map(|is_last| (alloc::vec![false], is_last, start("", false))));
+        assert_eq!(
+            lines(&tabs),
+            [false, true].map(|is_last| (alloc::vec![false], is_last, start("", false)))
+        );
 
         assert_eq!(build_picker_rows(&servers[..2], &[String::from("srv:0")]).len(), 5);
         // What is folded says how many there are of what is right below it.
@@ -2362,7 +2321,8 @@ pub mod tests {
         let server_id = || String::from("srv:1");
         let session_id = || String::from("session:s1");
         let (window_id, block_id) = (String::from("window:w1"), String::from("block:aaaa1111"));
-        let pane = New::Pane { server_id: server_id(), session_id: session_id(), window_id, block_id };
+        let pane =
+            New::Pane { server_id: server_id(), session_id: session_id(), window_id, block_id };
         let tab = New::Tab { server_id: server_id(), session_id: session_id() };
         let session = New::Session { server_id: server_id(), near: String::new() };
         for (at, new) in [(3, pane), (2, tab.clone()), (1, session.clone())] {
@@ -2372,7 +2332,9 @@ pub mod tests {
         // What is empty has nothing to fold.
         let mut empty = node;
         empty.windows.clear();
-        for (sessions, badge, new) in [(alloc::vec![empty], "0 tabs", tab), (Vec::new(), "No sessions", session)] {
+        for (sessions, badge, new) in
+            [(alloc::vec![empty], "0 tabs", tab), (Vec::new(), "No sessions", session)]
+        {
             st.set_server_sessions("srv:1", sessions, None);
             st.selected = st.rows.len() - 1;
             assert_eq!((st.rows[st.selected].badge.as_str(), st.new_here()), (badge, Some(new)));
@@ -2424,10 +2386,7 @@ pub mod tests {
                 }
             ]
         });
-        assert_eq!(
-            parse_other_app_client_ids(&list),
-            alloc::vec![String::from("client:rex-mac")]
-        );
+        assert_eq!(parse_other_app_client_ids(&list), alloc::vec![String::from("client:rex-mac")]);
     }
 
     fn parse_rex_notifications_for_desktop_and_program_status() {
@@ -2501,10 +2460,14 @@ pub mod tests {
                 "payload": {"block_id": "block:def", "name": name, "payload": payload}
             }}});
             let change = parse_rex_status("srv:0", &event)?;
-            assert_eq!((change.server_id.as_str(), change.block_id.as_str()), ("srv:0", "block:def"));
+            assert_eq!(
+                (change.server_id.as_str(), change.block_id.as_str()),
+                ("srv:0", "block:def")
+            );
             Some(change.status)
         };
-        let report = |record: Value| parse("program_status_changed", serde_json::json!({"record": record}));
+        let report =
+            |record: Value| parse("program_status_changed", serde_json::json!({"record": record}));
         let removed = |ids: Value| parse("program_status_removed", serde_json::json!({"ids": ids}));
         assert_eq!(report(serde_json::json!({"state": "working"})), Some(ProgramStatus::Working));
         assert_eq!(report(serde_json::json!({"state": "napping"})), Some(ProgramStatus::Idle));
@@ -2513,7 +2476,8 @@ pub mod tests {
         assert_eq!(removed(serde_json::json!(["sub", ""])), Some(ProgramStatus::Silent));
         assert_eq!(parse("title_changed", Value::Null), None);
 
-        let answer = |records: Value| parse_program_status_resp(&serde_json::json!({"records": records}));
+        let answer =
+            |records: Value| parse_program_status_resp(&serde_json::json!({"records": records}));
         let sub = serde_json::json!({"id": "sub", "state": "done"});
         assert_eq!(answer(serde_json::json!([sub, {"state": "blocked"}])), ProgramStatus::Blocked);
         assert_eq!(answer(serde_json::json!([sub])), ProgramStatus::Silent);

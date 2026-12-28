@@ -19,8 +19,8 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 pub use allocator::{memory_stats, reset_peak_memory};
-pub use store::{HistoryPage, PsramStore};
 use store::{Context, History};
+pub use store::{HistoryPage, PsramStore};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VtError {
@@ -56,11 +56,7 @@ pub struct Rgb {
 
 impl Rgb {
     pub const BLACK: Self = Self { r: 0, g: 0, b: 0 };
-    pub const WHITE: Self = Self {
-        r: 230,
-        g: 235,
-        b: 245,
-    };
+    pub const WHITE: Self = Self { r: 230, g: 235, b: 245 };
 
     #[inline]
     #[must_use]
@@ -88,11 +84,7 @@ impl From<Rgb> for ffi::GhosttyColorRgb {
 impl From<ffi::GhosttyColorRgb> for Rgb {
     #[inline]
     fn from(c: ffi::GhosttyColorRgb) -> Self {
-        Self {
-            r: c.r,
-            g: c.g,
-            b: c.b,
-        }
+        Self { r: c.r, g: c.g, b: c.b }
     }
 }
 
@@ -164,12 +156,7 @@ impl Terminal {
     }
 
     fn from_raw(raw: ffi::GhosttyTerminal) -> Self {
-        Self {
-            raw,
-            bell_pending: Box::new(AtomicBool::new(false)),
-            changed: true,
-            history: None,
-        }
+        Self { raw, bell_pending: Box::new(AtomicBool::new(false)), changed: true, history: None }
     }
 
     /// Restores a terminal from a `GHOSTSNP` binary snapshot.
@@ -237,10 +224,7 @@ impl Terminal {
         let mut context = Context::new(psram, parked, None);
         let store = context.as_page_store();
         let mut source = Source { psram, read };
-        let reader = ffi::GhosttyReader {
-            read: call::<P, F>,
-            userdata: (&raw mut source).cast(),
-        };
+        let reader = ffi::GhosttyReader { read: call::<P, F>, userdata: (&raw mut source).cast() };
         let mut decoder: ffi::GhosttySnapshotDecoder = ptr::null_mut();
         VtError::check(unsafe {
             ffi::ghostty_snapshot_decoder_new(
@@ -367,8 +351,7 @@ impl Terminal {
     /// [`VtError::OutOfSpace`] if the snapshot takes more than `max_bytes`.
     pub fn encode_snapshot(&self, max_bytes: usize) -> Result<Vec<u8>, VtError> {
         let mut buf = Vec::new();
-        buf.try_reserve_exact(max_bytes)
-            .map_err(|_| VtError::OutOfMemory)?;
+        buf.try_reserve_exact(max_bytes).map_err(|_| VtError::OutOfMemory)?;
         buf.resize(max_bytes, 0);
         let mut len = 0usize;
         VtError::check(unsafe {
@@ -605,9 +588,7 @@ impl<'a> Screen<'a> {
         let colors_hash = [default_fg, default_bg]
             .into_iter()
             .chain(palette.iter().map(|&color| color.into()))
-            .fold(0, |hash, Rgb { r, g, b }| {
-                mix(hash, u32::from_be_bytes([0, r, g, b]).into())
-            });
+            .fold(0, |hash, Rgb { r, g, b }| mix(hash, u32::from_be_bytes([0, r, g, b]).into()));
         Self {
             term,
             cols: term.get(ffi::GHOSTTY_TERMINAL_DATA_COLS, 0),
@@ -676,16 +657,10 @@ impl<'a> Screen<'a> {
     }
 
     fn grid_ref(&self, tag: ffi::GhosttyPointTag, y: u32) -> Result<ffi::GhosttyGridRef, VtError> {
-        let mut at = ffi::GhosttyGridRef {
-            node: ptr::null_mut(),
-            x: 0,
-            y: 0,
-        };
+        let mut at = ffi::GhosttyGridRef { node: ptr::null_mut(), x: 0, y: 0 };
         let point = ffi::GhosttyPoint {
             tag,
-            value: ffi::GhosttyPointValue {
-                coordinate: ffi::GhosttyPointCoordinate { x: 0, y },
-            },
+            value: ffi::GhosttyPointValue { coordinate: ffi::GhosttyPointCoordinate { x: 0, y } },
         };
         VtError::check(unsafe {
             ffi::ghostty_terminal_grid_ref(self.term.raw, point, &raw mut at)
@@ -695,10 +670,7 @@ impl<'a> Screen<'a> {
 
     /// `at` is the start of a row, whose page has to stay while `self` is borrowed.
     fn cells(&self, at: ffi::GhosttyGridRef) -> Result<RowCells<'_>, VtError> {
-        let mut view = ffi::GhosttyCellsView {
-            ptr: ptr::null(),
-            len: 0,
-        };
+        let mut view = ffi::GhosttyCellsView { ptr: ptr::null(), len: 0 };
         VtError::check(unsafe { ffi::ghostty_grid_ref_row_cells(&raw const at, &raw mut view) })?;
         Ok(RowCells {
             screen: self,
@@ -922,7 +894,10 @@ pub mod tests {
     }
 
     fn colored(i: usize) -> alloc::string::String {
-        alloc::format!("\x1b[38;5;{}mline {i} 中\x1b[0m e\u{301} \x1b]8;;http://x/{i}\x1b\\L\x1b]8;;\x1b\\", i % 200)
+        alloc::format!(
+            "\x1b[38;5;{}mline {i} 中\x1b[0m e\u{301} \x1b]8;;http://x/{i}\x1b\\L\x1b]8;;\x1b\\",
+            i % 200
+        )
     }
 
     fn assert_same_rows(a: &Terminal, b: &Terminal, case: &str) {
@@ -957,7 +932,13 @@ pub mod tests {
             let grown = memory_stats().0 - start;
             // `both` has a second screen now.
             write(&mut term, &mut both, &colored(7));
-            for text in ["\x1b[?1049l\x1b[1mshell", "\x1b[?47h", "\x1b[5;5Hx", "\x1b[?47l\r\n", "\x1b[?1047h"] {
+            for text in [
+                "\x1b[?1049l\x1b[1mshell",
+                "\x1b[?47h",
+                "\x1b[5;5Hx",
+                "\x1b[?47l\r\n",
+                "\x1b[?1047h",
+            ] {
                 write(&mut term, &mut both, text);
             }
             assert_eq!(grown < 32 * 1024, frees, "{grown} bytes");
@@ -1002,11 +983,18 @@ pub mod tests {
             if i % 97 == 0 || i == 999 {
                 for line in lines.clone().step_by(7).chain([(i as u32)]) {
                     let text = history_text(&term, &mut ram, line);
-                    let expected =
-                        if line as usize <= i { alloc::format!("line {line} 中") } else { alloc::string::String::new() };
+                    let expected = if line as usize <= i {
+                        alloc::format!("line {line} 中")
+                    } else {
+                        alloc::string::String::new()
+                    };
                     assert!(text.starts_with(&expected), "line {line} of {i}: {text:?}");
                 }
-                assert!(term.load_history(&mut ram, lines.start.wrapping_sub(1)).is_ok_and(|page| page.is_none()) || lines.start > 0);
+                assert!(
+                    term.load_history(&mut ram, lines.start.wrapping_sub(1))
+                        .is_ok_and(|page| page.is_none())
+                        || lines.start > 0
+                );
             }
         }
         assert!(most < 400);
@@ -1174,7 +1162,8 @@ pub mod tests {
         for y in 0..12 {
             let screen = term.screen();
             let mut row = screen.row(y).expect("read row");
-            let count = core::iter::from_fn(|| row.next_cell()).filter(|cell| cell.ch == 'x').count();
+            let count =
+                core::iter::from_fn(|| row.next_cell()).filter(|cell| cell.ch == 'x').count();
             assert_eq!(count, if y == 11 { 600 % 53 } else { 53 }, "row {y}");
         }
 
@@ -1202,11 +1191,31 @@ pub mod tests {
         let screen = term.screen();
         let mut row = screen.row(0).expect("read row");
         let cells = core::iter::from_fn(|| row.next_cell()).map(|cell| (cell.ch, cell.width));
-        let expected =
-            [('a', 1), ('中', 2), (' ', 0), ('⏱', 1), ('⚪', 2), (' ', 0), ('①', 1), ('e', 1), ('😀', 2), (' ', 0), (' ', 1)];
+        let expected = [
+            ('a', 1),
+            ('中', 2),
+            (' ', 0),
+            ('⏱', 1),
+            ('⚪', 2),
+            (' ', 0),
+            ('①', 1),
+            ('e', 1),
+            ('😀', 2),
+            (' ', 0),
+            (' ', 1),
+        ];
         assert_eq!(cells.take(expected.len()).collect::<Vec<_>>(), expected);
         // Joined characters, measured as the terminal does it.
-        for text in ["❤\u{FE0F}", "👨\u{200D}👩\u{200D}👧", "👍\u{1F3FD}", "1\u{FE0F}\u{20E3}", "🇨🇳", "e\u{301}", "❤", "中"] {
+        for text in [
+            "❤\u{FE0F}",
+            "👨\u{200D}👩\u{200D}👧",
+            "👍\u{1F3FD}",
+            "1\u{FE0F}\u{20E3}",
+            "🇨🇳",
+            "e\u{301}",
+            "❤",
+            "中",
+        ] {
             let mut term = Terminal::new(20, 4).expect("create terminal");
             term.vt_write(b"\x1b[?2027h");
             assert!(term.joins_characters());
@@ -1222,7 +1231,10 @@ pub mod tests {
         assert_eq!(grapheme_width(""), (0, 0));
         assert_eq!(grapheme_width(&"e\u{301}".repeat(40)), (3, 1));
 
-        assert_eq!(['a', '中', '⏱', '⚪', '\u{301}', '\u{FE0F}'].map(char_width), [1, 2, 1, 2, 0, 0]);
+        assert_eq!(
+            ['a', '中', '⏱', '⚪', '\u{301}', '\u{FE0F}'].map(char_width),
+            [1, 2, 1, 2, 0, 0]
+        );
     }
 
     fn screen_resolves_colors_and_cursor() {

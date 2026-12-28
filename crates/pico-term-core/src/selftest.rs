@@ -60,10 +60,7 @@ impl Board {
     #[must_use]
     pub fn psram(&self, capacity: usize) -> BoardPsram {
         assert!(capacity <= self.psram.borrow().capacity(), "PSRAM not found");
-        BoardPsram {
-            store: self.psram.clone(),
-            capacity,
-        }
+        BoardPsram { store: self.psram.clone(), capacity }
     }
 }
 

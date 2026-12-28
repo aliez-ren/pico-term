@@ -173,12 +173,12 @@ impl<D: DictSource> PicoTermApp<D> {
             let known = known.map(PaneRef::entry);
             Some(known.unwrap_or_else(|| PaneEntry {
                 server_id: notice.server_id,
-                session_id: notice.session_id.clone(),
+                session_id: notice.session_id.as_str().into(),
                 session_label: String::new(),
                 window_id: String::new(),
                 window_label: String::new(),
-                block_id: notice.block_id.clone(),
-                title: notice.summary.clone(),
+                block_id: notice.block_id.as_str().into(),
+                title: notice.summary.as_str().into(),
                 folder_len: 0,
                 agent: None,
                 status: None,

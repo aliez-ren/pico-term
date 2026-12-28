@@ -11,13 +11,13 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use crate::agent::{Agent, program_name};
 use crate::config::{ServerId, ThemeMode};
 use crate::events::{
-    ProgramStatus, RexNotification, SizeChange, StatusChange, status_summary, truncate_summary,
+    ProgramStatus, RexNotification, SizeChange, StatusChange, status_summary, summarize,
 };
 use crate::fixed::{cut, whole};
 use crate::json::{Array, Json, Object, Quoted, Str, array_at, number_at, str_at, string_at};
-use crate::panes::{MAX_ID, MAX_TITLE, NewBlock, Panes, Title};
+use crate::panes::{Id, MAX_ID, MAX_TITLE, NewBlock, Panes, Title};
 use crate::text;
-use crate::tree::PaneEntry;
+use crate::tree::{PaneEntry, RowId};
 
 pub const CONTROL_PATH: &str = "/api/control";
 pub const CONTROL_SUBPROTOCOL: &str = "rex.control.v1";
@@ -190,8 +190,8 @@ impl TerminalSetThemeArgs {
 
 /// An event of a block, from a `rex.control.v1` `ControlIncoming::Event.payload`.
 struct BlockEvent<'a> {
-    session_id: String,
-    block_id: String,
+    session_id: Id,
+    block_id: Id,
     name: Str<'a>,
     payload: Json<'a>,
 }
@@ -201,15 +201,15 @@ impl<'a> BlockEvent<'a> {
         let kind = str_at(event, "type")?;
         let (session_id, event) = if kind == "session_event" {
             let payload = event.get("payload")?;
-            (string_at(payload, "session_id"), payload.get("event")?)
+            (str_at(payload, "session_id").map_or(Some(Id::new()), whole)?, payload.get("event")?)
         } else {
-            (String::new(), event)
+            (Id::new(), event)
         };
         str_at(event, "type").filter(|kind| *kind == "block_event")?;
         let payload = event.get("payload")?;
         Some(Self {
             session_id,
-            block_id: str_at(payload, "block_id")?.to_string(),
+            block_id: whole(str_at(payload, "block_id")?)?,
             name: str_at(payload, "name")?,
             payload: payload.get("payload").unwrap_or(Json::NULL),
         })
@@ -221,7 +221,7 @@ impl<'a> BlockEvent<'a> {
 #[must_use]
 pub fn parse_program_status_resp(answer: Json<'_>) -> ProgramStatus {
     let root = array_at(answer, "records").find(|record| record.get("id").is_none());
-    ProgramStatus::of(&root.map_or_default(|record| string_at(record, "state")))
+    root.and_then(|record| str_at(record, "state")).map_or(ProgramStatus::Silent, ProgramStatus::of)
 }
 
 /// Reads a [`ControlIncoming::Event`] for what a program says that it does.
@@ -230,7 +230,7 @@ pub fn parse_rex_status(server_id: ServerId, event: Json<'_>) -> Option<StatusCh
     let BlockEvent { block_id, name, payload, .. } = BlockEvent::parse(event)?;
     let status = if name == "program_status_changed" {
         let record = payload.get("record").filter(|record| record.get("id").is_none())?;
-        ProgramStatus::of(&str_at(record, "state")?.to_string())
+        ProgramStatus::of(str_at(record, "state")?)
     } else if name == "program_status_removed" {
         // The program took it back, or ended.
         let is_root = |id: Json<'_>| id.as_str().is_some_and(Str::is_empty);
@@ -238,7 +238,7 @@ pub fn parse_rex_status(server_id: ServerId, event: Json<'_>) -> Option<StatusCh
     } else {
         return None;
     };
-    Some(StatusChange { server_id, block_id, status })
+    Some(StatusChange { pane: RowId::new(server_id, &block_id), status })
 }
 
 /// Reads a [`ControlIncoming::Event`] for the new size of a terminal.
@@ -246,10 +246,9 @@ pub fn parse_rex_status(server_id: ServerId, event: Json<'_>) -> Option<StatusCh
 pub fn parse_rex_size(server_id: ServerId, event: Json<'_>) -> Option<SizeChange> {
     let event = BlockEvent::parse(event).filter(|event| event.name == "size_changed")?;
     Some(SizeChange {
-        server_id,
+        pane: RowId::new(server_id, &event.block_id),
         cols: number_at(event.payload, "columns")?,
         rows: number_at(event.payload, "rows")?,
-        block_id: event.block_id,
     })
 }
 
@@ -259,20 +258,13 @@ pub fn parse_rex_size(server_id: ServerId, event: Json<'_>) -> Option<SizeChange
 pub fn parse_rex_notification(server_id: ServerId, event: Json<'_>) -> Option<RexNotification> {
     let BlockEvent { session_id, block_id, name, payload } = BlockEvent::parse(event)?;
     let summary = if name == "desktop_notification" {
-        let (title, body) = (string_at(payload, "title"), string_at(payload, "body"));
-        match (body.trim(), title.trim()) {
-            ("", "") => text::NOTICE_DONE.into(),
-            ("", title) => truncate_summary(title, 40),
-            (body, _) => truncate_summary(body, 40),
-        }
+        let given = |key| str_at(payload, key).map(summarize).filter(|text| !text.is_empty());
+        given("body").or_else(|| given("title")).unwrap_or_else(|| cut(text::NOTICE_DONE.get()))
     } else if name == "program_status_changed" {
         if str_at(payload, "reason").is_some_and(|reason| reason == "clear") {
             return None;
         }
-        let record = payload.get("record")?;
-        let [state, kind, title, msg] =
-            ["state", "kind", "title", "msg"].map(|key| string_at(record, key));
-        status_summary(&state, &kind, &title, &msg)?
+        status_summary(payload.get("record")?)?
     } else {
         return None;
     };
@@ -811,7 +803,7 @@ pub mod tests {
         let size = serde_json::json!({"columns": 132, "rows": 50, "owner": "client:1"});
         let change =
             sent(&block_event("size_changed", &size), |event| parse_rex_size(SRV, event)).unwrap();
-        assert_eq!((change.server_id, change.block_id.as_str()), (SRV, "block:def"));
+        assert_eq!(change.pane, RowId::new(SRV, "block:def"));
         assert_eq!((change.cols, change.rows), (132, 50));
         assert_eq!(
             sent(&block_event("title_changed", &size), |event| parse_rex_size(SRV, event)),
@@ -822,7 +814,7 @@ pub mod tests {
     fn program_status_is_that_of_the_root_record() {
         let parse = |name: &str, payload: Value| {
             let change = sent(&block_event(name, &payload), |event| parse_rex_status(SRV, event))?;
-            assert_eq!((change.server_id, change.block_id.as_str()), (SRV, "block:def"));
+            assert_eq!(change.pane, RowId::new(SRV, "block:def"));
             Some(change.status)
         };
         let report =

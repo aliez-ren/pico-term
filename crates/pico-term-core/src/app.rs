@@ -57,7 +57,7 @@ fn notice_text(tree: &TreePickerState, notice: &RexNotification) -> String {
     match tree.find_pane(notice.server_id, &notice.block_id) {
         Some(pane) if notice.summary.is_empty() => String::from(pane.title()),
         Some(pane) => format!("{}: {}", pane.title(), notice.summary),
-        None => notice.summary.clone(),
+        None => String::from(notice.summary.as_str()),
     }
 }
 
@@ -274,21 +274,20 @@ impl<D: DictSource> PicoTermApp<D> {
         self.ime_bar_dirty = true;
     }
 
-    fn ingest_notifications<H: PlatformHal>(&mut self, hal: &mut H, new: Vec<RexNotification>) {
-        if new.is_empty() {
+    fn ingest_notifications<H: PlatformHal>(&mut self, hal: &mut H) {
+        let mut is_any = false;
+        while let Some(notice) = hal.next_notification() {
+            is_any = true;
+            // What is on the screen is no news.
+            if !matches!(&self.mode, AppMode::Terminal(open) if notice.is_about(open.pane())) {
+                self.notice = Some((notice, hal.now_us() + NOTICE_US));
+            }
+        }
+        if !is_any {
             return;
         }
         if self.sound {
             hal.notify_sound();
-        }
-        // What is on the screen is no news.
-        let open = match &self.mode {
-            AppMode::Terminal(open) => Some(open.pane()),
-            _ => None,
-        };
-        let is_news = |notice: &RexNotification| !open.is_some_and(|pane| notice.is_about(pane));
-        if let Some(notice) = new.into_iter().rfind(is_news) {
-            self.notice = Some((notice, hal.now_us() + NOTICE_US));
         }
         self.redraw_status();
     }
@@ -365,14 +364,13 @@ impl<D: DictSource> PicoTermApp<D> {
             }
             return false;
         }
-        let notices = hal.poll_notifications();
-        self.ingest_notifications(hal, notices);
-        for change in hal.poll_statuses() {
+        self.ingest_notifications(hal);
+        while let Some(change) = hal.next_status() {
             if self.tree.set_status(&change) {
                 self.redraw_status();
             }
         }
-        for change in hal.poll_sizes() {
+        while let Some(change) = hal.next_size() {
             if let AppMode::Terminal(open) = &mut self.mode {
                 self.ime_bar_dirty |= open.note_size(&change);
             }

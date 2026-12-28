@@ -348,20 +348,16 @@ impl PlatformHal for MultiServerHal<'_> {
         second
     }
 
-    fn poll_notifications(&mut self) -> Vec<RexNotification> {
-        let mut out = Vec::new();
-        for slot in &self.pool.slots {
-            out.extend(slot.take_notifications());
-        }
-        out
+    fn next_notification(&mut self) -> Option<RexNotification> {
+        self.pool.news.borrow_mut().next_notification()
     }
 
-    fn poll_statuses(&mut self) -> Vec<StatusChange> {
-        self.pool.slots.iter().flat_map(ServerSlot::take_statuses).collect()
+    fn next_status(&mut self) -> Option<StatusChange> {
+        self.pool.news.borrow_mut().next_status()
     }
 
-    fn poll_sizes(&mut self) -> Vec<SizeChange> {
-        self.pool.slots.iter().flat_map(ServerSlot::take_sizes).collect()
+    fn next_size(&mut self) -> Option<SizeChange> {
+        self.pool.news.borrow_mut().next_size()
     }
 
     async fn open_data_stream(&mut self, server_id: ServerId, request: &str) -> Result<(), ()> {

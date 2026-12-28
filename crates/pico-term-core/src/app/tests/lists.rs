@@ -10,12 +10,13 @@ use crate::agents::pane_tone;
 use crate::app::{AppMode, HalServerInfo, NOTICE_US};
 use crate::config::{RexServerProfile, ServerId};
 use crate::events::{ProgramStatus, RexNotification, StatusChange};
+use crate::fixed::cut;
 use crate::font::FontSize;
 use crate::ime::InputMethod;
 use crate::key::Key;
 use crate::selftest::Board;
 use crate::text;
-use crate::tree::{MAX_PANES, PaneRef, PickerRowKind, ServerConnState};
+use crate::tree::{MAX_PANES, PaneRef, PickerRowKind, RowId, ServerConnState};
 use crate::ui::{Row, Tone};
 
 use super::fakes::{REX, blob, herdr_line, test_hal};
@@ -176,17 +177,17 @@ fn panes_are_opened_closed_and_found(board: &Board) {
     }
     let news = |block: &str| RexNotification {
         server_id: REX,
-        session_id: String::from("s"),
-        block_id: String::from(block),
-        summary: String::from("Done"),
+        session_id: cut("s"),
+        block_id: cut(block),
+        summary: cut("Done"),
     };
-    hal.news = alloc::vec![news("one"), news("two"), news("one")];
+    hal.news = [news("one"), news("two"), news("one")].into();
     press(&mut app, &mut hal, []);
     assert_eq!((app.notice.as_ref().unwrap().0.block_id.as_str(), hal.chimes), ("one", 1));
     press(&mut app, &mut hal, [Key::F(5)]);
     assert_eq!((open_block(&app), &app.notice), (Some("one"), &None));
     // It is only said for a while.
-    hal.news = alloc::vec![news("two")];
+    hal.news = [news("two")].into();
     press(&mut app, &mut hal, []);
     assert!(app.notice.is_some());
     hal.display.clock_us += NOTICE_US;
@@ -353,19 +354,16 @@ fn panes_show_what_programs_do(board: &Board) {
     assert_eq!(hal.rex.asked, 3);
 
     // Events keep it up to date, also in the rows and when the list is read again.
-    let change = |block: &str, status| StatusChange {
-        server_id: REX,
-        block_id: String::from(block),
-        status,
-    };
-    hal.statuses = alloc::vec![
+    let change = |block: &str, status| StatusChange { pane: RowId::new(REX, block), status };
+    hal.statuses = [
         change("one", ProgramStatus::Error),
         change("two", ProgramStatus::Done),
         // Not an agent.
         change("three", ProgramStatus::Working),
         // Not a pane.
         change("gone", ProgramStatus::Working),
-    ];
+    ]
+    .into();
     press(&mut app, &mut hal, []);
     let want = [(true, Tone::Bad), (true, Tone::Session), (false, Tone::Good)];
     assert_eq!(looks(&app), want);
@@ -393,7 +391,7 @@ fn panes_show_what_programs_do(board: &Board) {
 
     // `F5` goes round those that wait, and only then to the pane before.
     hal.statuses =
-        alloc::vec![change("two", ProgramStatus::Idle), change("four", ProgramStatus::Blocked)];
+        [change("two", ProgramStatus::Idle), change("four", ProgramStatus::Blocked)].into();
     press(&mut app, &mut hal, []);
     assert_eq!(looks(&app), [WAITING, RESTING, SHELL, WAITING]);
     open_from_list(&mut app, &mut hal, "two");
@@ -401,7 +399,7 @@ fn panes_show_what_programs_do(board: &Board) {
         press(&mut app, &mut hal, [Key::F(5)]);
         assert_eq!(open_block(&app), Some(block));
     }
-    hal.statuses = alloc::vec![change("one", ProgramStatus::Silent)];
+    hal.statuses = [change("one", ProgramStatus::Silent)].into();
     press(&mut app, &mut hal, [Key::F(1)]);
     assert_eq!(looks(&app)[0], (true, Tone::Group));
     open_from_list(&mut app, &mut hal, "two");
@@ -443,17 +441,14 @@ fn agents_are_listed_by_what_they_do(board: &Board) {
     );
     assert_eq!(app.toast.as_ref().unwrap().0, text::SELECT_TO_TAG.get());
 
-    let change = |block: &str, status| StatusChange {
-        server_id: REX,
-        block_id: String::from(block),
-        status,
-    };
+    let change = |block: &str, status| StatusChange { pane: RowId::new(REX, block), status };
     hal.rex.agents = alloc::vec![("one", "working"), ("two", "blocked"), ("four", "working")];
-    hal.statuses = alloc::vec![
+    hal.statuses = [
         change("one", ProgramStatus::Working),
         change("two", ProgramStatus::Blocked),
         change("four", ProgramStatus::Working),
-    ];
+    ]
+    .into();
     press(&mut app, &mut hal, [Key::Char('r')]);
     settle(&mut app, &mut hal);
     let row = |tone, label: &str, badge: &str| (tone, label.into(), badge.into());
@@ -471,7 +466,7 @@ fn agents_are_listed_by_what_they_do(board: &Board) {
     // The selection goes along into another group.
     press(&mut app, &mut hal, [Key::Down, Key::F(8)]);
     hal.statuses =
-        alloc::vec![change("one", ProgramStatus::Idle), change("two", ProgramStatus::Silent)];
+        [change("one", ProgramStatus::Idle), change("two", ProgramStatus::Silent)].into();
     press(&mut app, &mut hal, []);
     let want = alloc::vec![
         row(Tone::Good, "Working", "1"),

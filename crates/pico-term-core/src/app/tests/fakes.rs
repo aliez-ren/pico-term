@@ -150,9 +150,9 @@ pub(super) struct BlobHal {
     pub(super) herdr: FakeHerdr,
     pub(super) servers: Vec<HalServerInfo>,
     pub(super) rex: FakeRex,
-    pub(super) news: Vec<RexNotification>,
-    pub(super) statuses: Vec<StatusChange>,
-    pub(super) sizes: Vec<SizeChange>,
+    pub(super) news: VecDeque<RexNotification>,
+    pub(super) statuses: VecDeque<StatusChange>,
+    pub(super) sizes: VecDeque<SizeChange>,
     pub(super) chimes: usize,
     pub(super) standby: bool,
     pub(super) network_lost: bool,
@@ -436,11 +436,11 @@ impl PlatformHal for BlobHal {
     fn is_network_lost(&mut self) -> bool {
         self.network_lost
     }
-    fn poll_notifications(&mut self) -> Vec<RexNotification> {
-        core::mem::take(&mut self.news)
+    fn next_notification(&mut self) -> Option<RexNotification> {
+        self.news.pop_front()
     }
-    fn poll_statuses(&mut self) -> Vec<StatusChange> {
-        core::mem::take(&mut self.statuses)
+    fn next_status(&mut self) -> Option<StatusChange> {
+        self.statuses.pop_front()
     }
     fn notify_sound(&mut self) {
         self.chimes += 1;
@@ -492,8 +492,8 @@ impl PlatformHal for BlobHal {
         (self.blob.reset_heap_peak)();
         Ok(range)
     }
-    fn poll_sizes(&mut self) -> Vec<SizeChange> {
-        core::mem::take(&mut self.sizes)
+    fn next_size(&mut self) -> Option<SizeChange> {
+        self.sizes.pop_front()
     }
     async fn write_data_stream(&mut self, input: &[u8]) -> Result<(), ()> {
         if self.unreachable {
@@ -565,9 +565,9 @@ pub(super) fn test_hal(blob: Blob) -> BlobHal {
         herdr: FakeHerdr::default(),
         servers: Vec::new(),
         rex: FakeRex::default(),
-        news: Vec::new(),
-        statuses: Vec::new(),
-        sizes: Vec::new(),
+        news: VecDeque::new(),
+        statuses: VecDeque::new(),
+        sizes: VecDeque::new(),
         chimes: 0,
         standby: false,
         network_lost: false,

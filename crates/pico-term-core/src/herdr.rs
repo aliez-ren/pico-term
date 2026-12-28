@@ -22,7 +22,7 @@ use crate::panes::{Id, MAX_ID, MachineState, NewBlock, Panes, Title};
 use crate::protocol::{TerminalBlockMeta, TerminalSetThemeArgs, format_pane_display_title};
 use crate::psram::{HISTORY_PSRAM_AREA, PsramStore, SNAPSHOT_PSRAM_AREA};
 use crate::spaces;
-use crate::tree::{New, PaneEntry};
+use crate::tree::{New, PaneEntry, RowId};
 
 /// The first line to send. Frames follow the line that answers it.
 pub const HELLO: &str = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"hello\",\"params\":{\"framed\":true,\"generation\":1}}\n";
@@ -192,7 +192,10 @@ pub fn parse_event(server_id: ServerId, line: Json<'_>) -> Event {
     let Some(params) = line.get("params").filter(|_| is_event) else {
         return event;
     };
-    let block_id = string_at(params, "terminal");
+    let Some(block_id) = str_at(params, "terminal").map_or(Some(Id::new()), whole) else {
+        return event;
+    };
+    let pane = RowId::new(server_id, &block_id);
     let data = params.get("data").unwrap_or(Json::NULL);
     match string_at(params, "type").as_str() {
         "created" | "restarted" | "finished" | "removed" => event.refresh = Refresh::Now,
@@ -200,25 +203,20 @@ pub fn parse_event(server_id: ServerId, line: Json<'_>) -> Event {
         "title" | "foreground" | "labels" | "doc" => event.refresh = Refresh::Soon,
         "size" => {
             if let (Some(cols), Some(rows)) = (number_at(data, "cols"), number_at(data, "rows")) {
-                event.size = Some(SizeChange { server_id, block_id, cols, rows });
+                event.size = Some(SizeChange { pane, cols, rows });
             }
         }
         "status" => {
             let status = data.get("status").unwrap_or(Json::NULL);
-            let [state, kind, title, msg] =
-                ["state", "kind", "title", "msg"].map(|key| string_at(status, key));
-            event.status = Some(StatusChange {
+            event.notification = status_summary(status).map(|summary| RexNotification {
                 server_id,
-                block_id: block_id.clone(),
-                status: ProgramStatus::of(&state),
-            });
-            let summary = status_summary(&state, &kind, &title, &msg);
-            event.notification = summary.map(|summary| RexNotification {
-                server_id,
-                session_id: spaces::session_id(spaces::machine(&block_id), ""),
+                session_id: cut(format_args!("{}/", spaces::machine(&block_id))),
                 block_id,
                 summary,
             });
+            let state = str_at(status, "state");
+            let status = state.map_or(ProgramStatus::Silent, ProgramStatus::of);
+            event.status = Some(StatusChange { pane, status });
         }
         _ => {}
     }
@@ -283,14 +281,14 @@ fn add_terminal(panes: &mut Panes, server_id: ServerId, info: Json<'_>) -> bool 
     let script = script.filter(|arg| is_interpreter && !arg.starts_with('-'));
     meta.set_program([script.as_deref(), command.as_deref(), Some(&program)]);
     let (title, folder_len) = format_pane_display_title(&string_at(info, "name"), &meta);
-    let status = info.get("status").map_or_default(|status| string_at(status, "state"));
+    let state = info.get("status").and_then(|status| str_at(status, "state"));
     let short: Title = cut(&title);
     let new = NewBlock {
         id: &address,
         title: &short,
         folder_len: folder_len.saturating_sub(title.len() - short.len()),
         agent: meta.agent,
-        status: Some(ProgramStatus::of(&status)),
+        status: Some(state.map_or(ProgramStatus::Silent, ProgramStatus::of)),
         listed_at: info.place(),
         ..NewBlock::default()
     };
@@ -719,8 +717,7 @@ pub mod tests {
         let doc = br#"{"jsonrpc":"2.0","method":"event","params":{"seq":43,"type":"doc","data":{"name":"herdr-app","version":2}}}"#;
         assert_eq!(parse_event(SRV, json(doc)).refresh, Refresh::Soon);
         let resized = event("size", r#"{"cols":120,"rows":40}"#);
-        let want =
-            SizeChange { server_id: SRV, block_id: String::from("rohan/t7"), cols: 120, rows: 40 };
+        let want = SizeChange { pane: RowId::new(SRV, "rohan/t7"), cols: 120, rows: 40 };
         assert_eq!(resized.size, Some(want));
         assert_eq!(resized.refresh, Refresh::No);
 
@@ -729,13 +726,12 @@ pub mod tests {
         let blocked = status(r#"{"state":"blocked","kind":"question","msg":"Go on?"}"#);
         let want = RexNotification {
             server_id: SRV,
-            session_id: String::from("rohan/"),
-            block_id: String::from("rohan/t7"),
-            summary: String::from("Go on?"),
+            session_id: cut("rohan/"),
+            block_id: cut("rohan/t7"),
+            summary: cut("Go on?"),
         };
         assert_eq!(blocked.notification, Some(want));
-        let want =
-            |status| StatusChange { server_id: SRV, block_id: String::from("rohan/t7"), status };
+        let want = |status| StatusChange { pane: RowId::new(SRV, "rohan/t7"), status };
         assert_eq!(blocked.status, Some(want(ProgramStatus::Blocked)));
         let working = status(r#"{"state":"working"}"#);
         assert_eq!(

@@ -737,7 +737,7 @@ impl TreePickerState {
 
     /// Returns whether that is news about a pane in the list.
     pub fn set_status(&mut self, change: &StatusChange) -> bool {
-        let Some(at) = self.all().find(change.server_id, &change.block_id) else {
+        let Some(at) = self.pane_by_id(change.pane).map(PaneRef::at) else {
             return false;
         };
         let status = Some(change.status);

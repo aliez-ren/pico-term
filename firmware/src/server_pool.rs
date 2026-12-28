@@ -21,7 +21,7 @@ use embassy_time::{Duration, Instant, Timer, with_timeout};
 
 use pico_term_core::app::DataPoll;
 use pico_term_core::config::{RexServerProfile, ServerId, ServerKind};
-use pico_term_core::events::{RexNotification, SizeChange, StatusChange};
+use pico_term_core::events::News;
 use pico_term_core::i18n::Text;
 use pico_term_core::inbox::{self, Inbox, Spare};
 use pico_term_core::json::Json;
@@ -100,11 +100,6 @@ pub struct SlotStatus {
     pub label: String,
     pub conn_state: ServerConnState,
     pub has_event: bool,
-    pub notifications: Vec<RexNotification>,
-    /// The last one of each pane.
-    pub statuses: Vec<StatusChange>,
-    /// The last one of each terminal.
-    pub sizes: Vec<SizeChange>,
     pub last_used: u64,
     pub data_open: bool,
 }
@@ -116,9 +111,6 @@ impl SlotStatus {
             label: String::new(),
             conn_state: ServerConnState::Disconnected,
             has_event: false,
-            notifications: Vec::new(),
-            statuses: Vec::new(),
-            sizes: Vec::new(),
             last_used: 0,
             data_open: false,
         }
@@ -172,58 +164,22 @@ impl ServerSlot {
         ev
     }
 
-    pub fn record_control_event(&self, event: Json<'_>) {
+    pub fn record_control_event(&self, event: Json<'_>, news: &RefCell<News>) {
         let mut st = self.status.borrow_mut();
         st.has_event = true;
         let Some(server_id) = st.server_id else {
             return;
         };
-        let notif = parse_rex_notification(server_id, event);
-        let status = parse_rex_status(server_id, event);
-        let size = parse_rex_size(server_id, event);
-        drop(st);
-        if let Some(status) = status {
-            self.push_status(status);
+        let mut news = news.borrow_mut();
+        if let Some(status) = parse_rex_status(server_id, event) {
+            news.add_status(status);
         }
-        if let Some(size) = size {
-            self.push_size(size);
+        if let Some(size) = parse_rex_size(server_id, event) {
+            news.add_size(size);
         }
-        if let Some(notif) = notif {
-            self.push_notification(notif);
+        if let Some(notification) = parse_rex_notification(server_id, event) {
+            news.add_notification(notification);
         }
-    }
-
-    pub fn push_notification(&self, notif: RexNotification) {
-        let mut st = self.status.borrow_mut();
-        if st.notifications.len() >= 4 {
-            st.notifications.remove(0);
-        }
-        st.notifications.push(notif);
-    }
-
-    pub fn push_status(&self, change: StatusChange) {
-        let mut st = self.status.borrow_mut();
-        st.statuses
-            .retain(|old| old.block_id != change.block_id || old.server_id != change.server_id);
-        st.statuses.push(change);
-    }
-
-    pub fn take_statuses(&self) -> Vec<StatusChange> {
-        core::mem::take(&mut self.status.borrow_mut().statuses)
-    }
-
-    pub fn push_size(&self, change: SizeChange) {
-        let mut st = self.status.borrow_mut();
-        st.sizes.retain(|old| old.block_id != change.block_id || old.server_id != change.server_id);
-        st.sizes.push(change);
-    }
-
-    pub fn take_sizes(&self) -> Vec<SizeChange> {
-        core::mem::take(&mut self.status.borrow_mut().sizes)
-    }
-
-    pub fn take_notifications(&self) -> Vec<RexNotification> {
-        core::mem::take(&mut self.status.borrow_mut().notifications)
     }
 
     /// Notes that the app waits for an answer. Returns the number of the call.
@@ -272,6 +228,8 @@ impl ServerSlot {
 
 pub struct ServerPool {
     pub slots: [ServerSlot; MAX_CONCURRENT_SERVERS],
+    /// Of all servers.
+    pub news: RefCell<News>,
     /// Bytes of the open terminal stream that the app took and herdr-core does not know of yet.
     pub live_consumed: Cell<u32>,
     /// Set when they reach [`LIVE_CREDIT_STEP`].
@@ -287,6 +245,7 @@ impl ServerPool {
     pub const fn new() -> Self {
         Self {
             slots: [const { ServerSlot::new() }; MAX_CONCURRENT_SERVERS],
+            news: RefCell::new(News::new()),
             live_consumed: Cell::new(0),
             live_credit: Signal::new(),
             use_counter: RefCell::new(0),
@@ -412,6 +371,7 @@ impl ServerPool {
 /// The control stream of a Rex server.
 struct Control<'a, 'c> {
     slot: &'a ServerSlot,
+    news: &'a RefCell<News>,
     ws: WsClient<'c>,
     inbox: &'a mut Inbox<SharedPsram>,
 }
@@ -457,7 +417,9 @@ impl Control<'_, '_> {
                     let message = if failed { Err(()) } else { Ok(message) };
                     return Ok(Some(Received::Response { id, message }));
                 }
-                Some(ControlIncoming::Event(event)) => self.slot.record_control_event(event),
+                Some(ControlIncoming::Event(event)) => {
+                    self.slot.record_control_event(event, self.news);
+                }
                 Some(ControlIncoming::Unknown) | None => {}
             }
         }
@@ -884,7 +846,12 @@ async fn run_server(
             Either::Second(interrupt) => return Ok(Some(interrupt)),
         };
         let opener = DataOpener::Tcp { dialer, endpoint, host_header: String::from(ws_addr) };
-        return serve_connected_slot(pool, Control { slot, ws: ctrl_ws, inbox }, opener).await;
+        return serve_connected_slot(
+            pool,
+            Control { slot, news: &pool.news, ws: ctrl_ws, inbox },
+            opener,
+        )
+        .await;
     }
 
     let endpoint = parse_ipv4_endpoint_with_default_port(profile.host.trim(), 22)
@@ -917,7 +884,7 @@ async fn run_server(
             NetError::HandshakeTimeout | NetError::Timeout => SshFailReason::WsHandshakeTimeout,
             _ => SshFailReason::WsHandshakeFailed,
         })?;
-        let control = Control { slot, ws: ctrl_ws, inbox };
+        let control = Control { slot, news: &pool.news, ws: ctrl_ws, inbox };
         serve_connected_slot(pool, control, DataOpener::Ssh(&tunnel)).await
     })
     .await

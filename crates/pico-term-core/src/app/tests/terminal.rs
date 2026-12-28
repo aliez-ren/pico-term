@@ -14,6 +14,7 @@ use crate::app::terminal::{FRAME_MAX_US, FRAME_SILENCE_US, LIVE_DRAW_PAUSE_MAX_U
 use crate::app::{AppMode, NOTICE_US};
 use crate::backend;
 use crate::events::RexNotification;
+use crate::fixed::cut;
 use crate::font::FontSize;
 use crate::key::Key;
 use crate::open_pane::{OpenPane, PREVIEW_ECHO_US, PREVIEW_PAUSE_US};
@@ -283,11 +284,11 @@ fn nothing_is_drawn_in_standby_but_the_news_are_heard(board: &Board) {
 
     hal.standby = true;
     hal.output = (0..100).map(|i| format!("line {i}\r\n").into_bytes()).collect();
-    hal.news.push(RexNotification {
+    hal.news.push_back(RexNotification {
         server_id: REX,
-        session_id: String::from("s"),
-        block_id: String::from("other"),
-        summary: String::from("Done"),
+        session_id: cut("s"),
+        block_id: cut("other"),
+        summary: cut("Done"),
     });
     while !hal.output.is_empty() {
         assert!(block_on(app.step(&mut hal)));

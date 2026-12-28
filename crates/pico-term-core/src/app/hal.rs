@@ -88,21 +88,19 @@ pub trait PlatformHal {
     /// Plays a distinct non-blocking chime for Rex server task/desktop notifications.
     fn notify_sound(&mut self) {}
 
-    /// Drains any newly arrived Rex server notifications across all connected servers (non-blocking).
-    fn poll_notifications(&mut self) -> Vec<RexNotification> {
-        Vec::new()
+    /// The next notification of any server that arrived, if there is one.
+    fn next_notification(&mut self) -> Option<RexNotification> {
+        None
     }
 
-    /// Drains what programs said that they are doing since the last call, on all servers. Only the
-    /// last of each pane matters.
-    fn poll_statuses(&mut self) -> Vec<StatusChange> {
-        Vec::new()
+    /// The same for what a program said that it is doing. Only the last of each pane matters.
+    fn next_status(&mut self) -> Option<StatusChange> {
+        None
     }
 
-    /// Drains the sizes that terminals got since the last call, on all servers. Only the last of each
-    /// pane matters.
-    fn poll_sizes(&mut self) -> Vec<SizeChange> {
-        Vec::new()
+    /// The same for the size that a terminal got.
+    fn next_size(&mut self) -> Option<SizeChange> {
+        None
     }
 
     /// Calls a method of the server, with JSON as the parameters. Returns where in the PSRAM the

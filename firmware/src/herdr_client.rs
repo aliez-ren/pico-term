@@ -342,18 +342,19 @@ impl<C: Read + Write> Connection<'_, C> {
                 self.events.refresh_at = Some(next.unwrap_or(Instant::MIN));
             }
         }
+        let mut news = self.pool.news.borrow_mut();
         if let Some(size) = event.size {
-            self.slot.push_size(size);
+            news.add_size(size);
         }
         if let Some(status) = event.status {
-            self.slot.push_status(status);
+            news.add_status(status);
         }
         // Programs that report several things at once cause the same event again and again.
         if let Some(notification) = event.notification
             && self.events.last_notification.as_ref() != Some(&notification)
         {
             self.events.last_notification = Some(notification.clone());
-            self.slot.push_notification(notification);
+            news.add_notification(notification);
         }
     }
 

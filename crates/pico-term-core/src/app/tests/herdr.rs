@@ -15,12 +15,13 @@ use crate::app::{AppMode, HalServerInfo};
 use crate::backend;
 use crate::config::{RexServerProfile, ServerId, ServerKind, ThemeMode};
 use crate::events::{RexNotification, SizeChange};
+use crate::fixed::cut;
 use crate::font::FontSize;
 use crate::ime::InputMethod;
 use crate::key::Key;
 use crate::scrollback::Scrollback;
 use crate::selftest::Board;
-use crate::tree::{New, PaneEntry, PaneRef, ServerConnState};
+use crate::tree::{New, PaneEntry, PaneRef, RowId, ServerConnState};
 use crate::ui::Tone;
 
 use super::fakes::{BlobHal, HERDR, REX, blob, herdr_line, test_hal};
@@ -315,8 +316,7 @@ fn take_size_back(board: &Board, pane: &PaneEntry) {
             + &String::from_utf8(core::mem::take(&mut hal.herdr.input)).unwrap()
     };
     let resized = |block_id: &str, cols, rows| SizeChange {
-        server_id: pane.server_id,
-        block_id: String::from(block_id),
+        pane: RowId::new(pane.server_id, block_id),
         cols,
         rows,
     };
@@ -325,19 +325,19 @@ fn take_size_back(board: &Board, pane: &PaneEntry) {
 
     block_on(app.open_pane(&mut hal, pane.clone())).unwrap();
     // Of taking it over.
-    hal.sizes.push(ours.clone());
+    hal.sizes.push_back(ours);
     draw_all(&mut app, &mut hal);
     assert_eq!(count(&hal), (1, 1));
 
     // Other panes may have any size.
     let before = hal.display.strips;
-    hal.sizes.push(resized("other", 132, 50));
+    hal.sizes.push_back(resized("other", 132, 50));
     draw_all(&mut app, &mut hal);
     assert!(!opened(&app).has_foreign_size());
     assert_eq!(hal.display.strips, before);
 
     // Only the bar is drawn, once, and nothing is taken back without a key.
-    hal.sizes.push(foreign.clone());
+    hal.sizes.push_back(foreign);
     draw_all(&mut app, &mut hal);
     assert!(opened(&app).has_foreign_size());
     assert_eq!(hal.display.strips - before, 1);
@@ -348,7 +348,7 @@ fn take_size_back(board: &Board, pane: &PaneEntry) {
     assert!(block_on(app.step(&mut hal)));
     assert_eq!(count(&hal), (2, 2));
     assert_eq!(input(&mut hal), "");
-    hal.sizes.push(ours.clone());
+    hal.sizes.push_back(ours);
     draw_all(&mut app, &mut hal);
     assert!(!opened(&app).has_foreign_size());
     assert_eq!(input(&mut hal), "ls");
@@ -360,7 +360,7 @@ fn take_size_back(board: &Board, pane: &PaneEntry) {
     hal.keys = [Key::Ctrl(' ')].into();
     hal.keys.extend("neko ".chars().map(Key::Char));
     assert!(block_on(app.step(&mut hal)));
-    hal.sizes.push(foreign.clone());
+    hal.sizes.push_back(foreign);
     hal.keys = [Key::Enter].into();
     assert!(block_on(app.step(&mut hal)));
     assert_eq!(input(&mut hal), "猫");
@@ -368,9 +368,9 @@ fn take_size_back(board: &Board, pane: &PaneEntry) {
     draw_all(&mut app, &mut hal);
 
     // If the size comes back by itself, only the screen is read again.
-    hal.sizes.push(foreign.clone());
+    hal.sizes.push_back(foreign);
     draw_all(&mut app, &mut hal);
-    hal.sizes.push(ours);
+    hal.sizes.push_back(ours);
     draw_all(&mut app, &mut hal);
     assert!(!opened(&app).has_foreign_size());
     assert_eq!(count(&hal).0, 4);
@@ -378,7 +378,7 @@ fn take_size_back(board: &Board, pane: &PaneEntry) {
     assert!(hal.rex.sizes.iter().all(|size| *size == (80, 39)));
 
     // The keys that leave the pane still do.
-    hal.sizes.push(foreign);
+    hal.sizes.push_back(foreign);
     hal.keys = [Key::F(1)].into();
     assert!(block_on(app.step(&mut hal)));
     assert!(matches!(app.mode, AppMode::Picker));
@@ -490,11 +490,11 @@ fn use_pane(board: &Board, server_id: ServerId) -> Vec<Noticed> {
 
     let news = |block_id: &str| RexNotification {
         server_id,
-        session_id: String::new(),
-        block_id: String::from(block_id),
-        summary: String::from("done"),
+        session_id: cut(""),
+        block_id: cut(block_id),
+        summary: cut("done"),
     };
-    hal.news = alloc::vec![news("t7"), news("t8")];
+    hal.news = [news("t7"), news("t8")].into();
     look("notifications", &mut app, &mut hal, &[]);
 
     // Without history, the program gets the key.

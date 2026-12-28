@@ -160,7 +160,7 @@ impl OpenPane {
 
     /// Returns whether that is news.
     pub(crate) fn note_size(&mut self, change: &SizeChange) -> bool {
-        if change.server_id != self.pane.server_id || change.block_id != self.pane.block_id {
+        if change.pane != self.pane.id() {
             return false;
         }
         let is_foreign = (change.cols, change.rows) != (self.font.cols(), self.font.rows());

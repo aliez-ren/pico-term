@@ -79,6 +79,8 @@ pico-term-core = { path = "../crates/pico-term-core" }
 cyw43 = { path = "vendor/cyw43" }
 cyw43-pio = { path = "vendor/cyw43-pio" }
 wirefeather = { path = "vendor/tailfeather/crates/wirefeather" }
+embassy-net = { path = "vendor/tailfeather/embassy-net" }
+smoltcp = { path = "vendor/tailfeather/third_party/smoltcp" }
 
 [patch."https://github.com/pawelchcki/embedded-tls"]
 embedded-tls = { path = "vendor/tailfeather/embedded-tls" }

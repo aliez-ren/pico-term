@@ -24,8 +24,10 @@ pub const HISTORY_PSRAM_AREA: Range<usize> = SNAPSHOT_PSRAM_AREA.start..SCROLLBA
 /// The tasks that are not in the memory, see [`crate::stage`]. An update takes all that is before, while
 /// some of them may still be there.
 pub const STAGE_PSRAM_AREA: Range<usize> = 4096 * KIB..4416 * KIB;
+/// What arrived over TCP and nobody has read yet, also during an update.
+pub const RECEIVE_PSRAM_AREA: Range<usize> = 4416 * KIB..5184 * KIB;
 /// Pages of the Rime dictionary from the SD card, see [`crate::ime::PsramCachedDict`].
-pub const DICTIONARY_PSRAM_AREA: Range<usize> = STAGE_PSRAM_AREA.end..PICOCALC_PSRAM_BYTES;
+pub const DICTIONARY_PSRAM_AREA: Range<usize> = RECEIVE_PSRAM_AREA.end..PICOCALC_PSRAM_BYTES;
 const _: () = assert!(STAGE_PSRAM_AREA.start >= crate::update::FLASH_BYTES);
 
 pub use pico_term_vt::PsramStore;

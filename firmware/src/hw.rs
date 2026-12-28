@@ -5,6 +5,7 @@ use core::cell::RefCell;
 use core::pin::pin;
 
 use embassy_net::Stack;
+use embassy_net::tcp::FarMemory;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use heapless::Vec;
 use pico_term_core::app::{MAX_SCANNED, PicoTermApp};
@@ -42,7 +43,18 @@ impl PsramStore for SharedPsram {
     }
 }
 
-/// `RIME.BIN` on the SD card, with a cache in the upper 4 MB of the PSRAM.
+impl FarMemory for SharedPsram {
+    fn write(&self, at: usize, from: &[u8]) -> bool {
+        self.0.borrow_mut().write(at, from)
+    }
+
+    fn read(&self, at: usize, to: &mut [u8]) {
+        // Only what was written is read.
+        self.0.borrow_mut().read(at, to);
+    }
+}
+
+/// `RIME.BIN` on the SD card, with a cache in the PSRAM.
 pub(crate) type FirmwareDictSource = PsramCachedDict<SdRimeSource, SharedPsram>;
 
 async fn scan_cyw43_aps(control: &mut cyw43::Control<'_>) -> Vec<WifiAp, MAX_SCANNED> {

@@ -43,6 +43,7 @@ use cyw43::aligned_bytes;
 use cyw43_pio::{PioSpi, RM2_CLOCK_DIVIDER};
 use embassy_executor::Spawner;
 use embassy_futures::join::join;
+use embassy_net::tcp::FarMemory;
 use embassy_net::{Config as NetConfig, StackResources};
 use embassy_rp::block::ImageDef;
 use embassy_rp::flash::Flash;
@@ -132,9 +133,9 @@ fn init_server_pool() -> &'static ServerPool {
 }
 
 #[inline(never)]
-fn init_tailscale() -> &'static Tailscale {
+fn init_tailscale(far: &'static dyn FarMemory) -> &'static Tailscale {
     static TAILSCALE: StaticCell<Tailscale> = StaticCell::new();
-    TAILSCALE.init_with(Tailscale::new)
+    TAILSCALE.init_with(|| Tailscale::new(far))
 }
 
 type Card = &'static RefCell<SdCardStorage>;
@@ -158,7 +159,7 @@ fn init_ime_and_app(
 
     let userdb = sd.map_or_else(|| UserDb::new(USERDB_ENTRIES), |sd| sd.borrow_mut().load_userdb());
 
-    // A cache of 4 KiB pages in the PSRAM (944 slots, 2 KiB of SRAM for their tags).
+    // A cache of 4 KiB pages in the PSRAM (752 slots, 1.5 KiB of SRAM for their tags).
     // With half the slots, familiar words need about twice as many SD card reads.
     let dict = sd.and_then(|sd| {
         let source = SdRimeSource::new(sd)?;
@@ -271,10 +272,14 @@ async fn main(spawner: Spawner) {
 
     // Spawn the persistent multi-server worker tasks once.
     let pool: &'static ServerPool = init_server_pool();
-    let tailscale = init_tailscale();
+    let far: &'static dyn FarMemory = {
+        static FAR: StaticCell<SharedPsram> = StaticCell::new();
+        FAR.init(psram)
+    };
+    let tailscale = init_tailscale(far);
     tailscale.configure(cfg);
     spawner.spawn(tailscale_task(tailscale, stack, sd_storage, stage).unwrap());
-    let dialer = Dialer { stack, tailscale, stage };
+    let dialer = Dialer { stack, tailscale, stage, far };
     for slot_idx in 0..MAX_CONCURRENT_SERVERS {
         spawner.spawn(server_worker_task(pool, slot_idx, psram, dialer).unwrap());
     }

@@ -50,6 +50,17 @@
             patches = patchesIn ./patches/embedded-tls;
           };
 
+          # The sources of TCP/IP for Embassy, with patches/embassy-net/*.patch.
+          embassy-net = pkgs.applyPatches {
+            name = "embassy-net";
+            src = pkgs.fetchCrate {
+              pname = "embassy-net";
+              version = "0.9.1";
+              hash = "sha256-KsUlADOpW/WV2s+0BhNzptVy4syZLCkLEvTktwpCgDQ=";
+            };
+            patches = patchesIn ./patches/embassy-net;
+          };
+
           # libghostty-vt for the RP2350, with patches/libghostty-vt/*.patch. On macOS its build
           # runs /usr/bin/xcrun, so it needs Nix's sandbox off, which is the default there.
           libghostty-vt = stdenv.mkDerivation (finalAttrs: {
@@ -135,8 +146,11 @@
             name = "tailfeather";
             src = tailfeather-src;
             patches = patchesIn ./patches/tailfeather;
-            # In place of the one that it depends on, see firmware/Cargo.toml.
-            postPatch = "cp -r ${embedded-tls} embedded-tls";
+            # In place of those that it depends on, see firmware/Cargo.toml.
+            postPatch = ''
+              cp -r ${embedded-tls} embedded-tls
+              cp -r ${embassy-net} embassy-net
+            '';
           };
 
           # An instruction-level RP2350 and PicoCalc emulator, with patches/picocalc-sim/*.patch.

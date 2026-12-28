@@ -464,7 +464,10 @@ where
 
             if self.has_credit() {
                 let ioctl = self.ioctl_state.wait_pending();
-                let wifi_tx = self.ch.tx_buf();
+                // Packets wait in the chip until there is room for them, instead of being lost.
+                let has_room = self.ch.try_rx_buf().is_some();
+                let (_, mut rx, mut tx) = self.ch.borrow_split();
+                let wifi_tx = tx.tx_buf();
                 #[cfg(feature = "bluetooth")]
                 let bt_tx = async {
                     match &mut self.bt {
@@ -481,7 +484,13 @@ where
                 #[cfg(feature = "bluetooth")]
                 let ev = core::future::ready(());
                 #[cfg(not(feature = "bluetooth"))]
-                let ev = self.bus.wait_for_event();
+                let ev = async {
+                    if has_room {
+                        self.bus.wait_for_event().await;
+                    } else {
+                        rx.rx_buf().await;
+                    }
+                };
 
                 match select4(ioctl, wifi_tx, bt_tx, ev).await {
                     Either4::First(PendingIoctl {
@@ -491,7 +500,7 @@ where
                         iface,
                     }) => {
                         self.send_ioctl(kind, cmd, iface, unsafe { &*iobuf }, &mut buf).await;
-                        self.check_status(&mut buf).await;
+                        self.check_status(&mut buf, false).await;
                     }
                     Either4::Second(packet) => {
                         trace!("tx pkt {:02x}", Bytes(&packet[..packet.len().min(48)]));
@@ -545,14 +554,18 @@ where
 
                         self.bus.wlan_write(&aligned_ref(&buf)[..total_len]).await;
                         self.ch.tx_done();
-                        self.check_status(&mut buf).await;
+                        self.check_status(&mut buf, false).await;
                     }
                     Either4::Third(_) => {
                         #[cfg(feature = "bluetooth")]
                         self.bt.as_mut().unwrap().hci_write(&mut self.bus).await;
                     }
                     Either4::Fourth(()) => {
-                        self.handle_irq(&mut buf).await;
+                        if has_room {
+                            self.handle_irq(&mut buf, false).await;
+                        } else {
+                            self.check_status(&mut buf, false).await;
+                        }
 
                         // If we do busy-polling, make sure to yield.
                         // `handle_irq` will only do a 32bit read if there's no work to do, which is really fast.
@@ -574,17 +587,19 @@ where
                     BusType::Spi => {}
                 }
                 self.bus.wait_for_event().await;
-                self.handle_irq(&mut buf).await;
+                // Whether we may send again is in the packets, and nobody makes room for them while it cannot
+                // send.
+                self.handle_irq(&mut buf, true).await;
             }
         }
     }
 
     /// Wait for IRQ on F2 packet available
-    async fn handle_irq(&mut self, buf: &mut [u32; 512]) {
+    async fn handle_irq(&mut self, buf: &mut [u32; 512], drop: bool) {
         match BUS::TYPE {
             BusType::Sdio => {
                 // TODO: get irqs working
-                self.check_status(buf).await;
+                self.check_status(buf, drop).await;
 
                 // whd_bus_sdio_packet_available_to_read
                 let irq = self.bus.bp_read32(CHIP.sdiod_core_base_address + SDIO_INT_STATUS).await;
@@ -621,7 +636,7 @@ where
                 }
 
                 if irq & IRQ_F2_PACKET_AVAILABLE != 0 {
-                    self.check_status(buf).await;
+                    self.check_status(buf, drop).await;
                 }
 
                 if irq & IRQ_DATA_UNAVAILABLE != 0 {
@@ -639,8 +654,9 @@ where
     }
 
     /// Handle F2 events while status register is set
-    async fn check_status(&mut self, buf: &mut [u32; 512]) {
-        loop {
+    /// Without room for more packets, leaves them in the chip, or drops them.
+    async fn check_status(&mut self, buf: &mut [u32; 512], drop: bool) {
+        while drop || self.ch.try_rx_buf().is_some() {
             match BUS::TYPE {
                 BusType::Spi => {
                     let status = self.bus.read32(FUNC_BUS, SPI_STATUS_REGISTER).await;

@@ -1,6 +1,6 @@
 //! One TCP connection, over Wi-Fi directly or through Tailscale.
 
-use embassy_net::tcp::{TcpReader, TcpSocket, TcpWriter};
+use embassy_net::tcp::{FarMemory, TcpReader, TcpSocket, TcpWriter};
 use embassy_net::{IpAddress, IpEndpoint, Stack};
 use embassy_time::{Duration, Timer, with_timeout};
 use embedded_io_async::{Error as _, ErrorKind, ErrorType, Read, Write};
@@ -28,6 +28,8 @@ pub struct Dialer {
     pub stack: Stack<'static>,
     pub tailscale: &'static Tailscale,
     pub stage: SharedStage,
+    /// Where it puts what it receives.
+    pub far: &'static dyn FarMemory,
 }
 
 impl Dialer {
@@ -36,7 +38,7 @@ impl Dialer {
         self.dial_with(endpoint, TcpBuffers::one).await
     }
 
-    /// The same for the only connection that there is, which gets more memory.
+    /// The same for the only connection that there is, which can receive more at once.
     pub async fn dial_alone(&self, endpoint: IpEndpoint) -> Result<Socket, DialError> {
         self.dial_with(endpoint, TcpBuffers::alone).await
     }
@@ -61,7 +63,7 @@ impl Dialer {
             }
         };
         let buffers = with_timeout(CLOSING, free).await.map_err(|_| DialError::NoMemory)?;
-        let mut wifi = WifiSocket::new(self.stack, buffers);
+        let mut wifi = WifiSocket::new(self.stack, self.far, buffers);
         let sock = &mut wifi.sock;
         // Keep-alive MUST be set whenever `set_timeout` is enabled in smoltcp/embassy-net,
         // otherwise idle connections are forcibly closed after the timeout expires!
@@ -84,17 +86,14 @@ pub struct WifiSocket {
 
 impl WifiSocket {
     #[expect(unsafe_code, reason = "the socket borrows from the same struct")]
-    fn new(stack: Stack<'static>, mut buffers: TcpBuffers) -> Self {
-        let (rx, tx) = buffers.both();
-        // SAFETY: only the socket uses them, nobody gets it out of the `WifiSocket`, and they are freed
-        // after it, as the fields are dropped in order. Moving `buffers` leaves them where they are.
-        let (rx_slice, tx_slice): (&'static mut [u8], &'static mut [u8]) = unsafe {
-            (
-                core::slice::from_raw_parts_mut(rx.as_mut_ptr(), rx.len()),
-                core::slice::from_raw_parts_mut(tx.as_mut_ptr(), tx.len()),
-            )
-        };
-        let sock = TcpSocket::new(stack, rx_slice, tx_slice);
+    fn new(stack: Stack<'static>, far: &'static dyn FarMemory, mut buffers: TcpBuffers) -> Self {
+        let receive = buffers.receive(far);
+        let send = buffers.send();
+        // SAFETY: only the socket uses it, nobody gets it out of the `WifiSocket`, and it is freed
+        // after it, as the fields are dropped in order. Moving `buffers` leaves it where it is.
+        let send: &'static mut [u8] =
+            unsafe { core::slice::from_raw_parts_mut(send.as_mut_ptr(), send.len()) };
+        let sock = TcpSocket::new(stack, receive, send);
         Self { sock, _buffers: buffers }
     }
 }

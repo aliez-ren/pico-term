@@ -15,6 +15,7 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use embassy_futures::select::{Either, select};
 use embassy_net::Stack;
 use embassy_net::dns::DnsQueryType;
+use embassy_net::tcp::FarMemory;
 use embassy_net::udp::{PacketMetadata, UdpSocket};
 use embassy_rp::clocks::RoscRng;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
@@ -90,6 +91,8 @@ pub struct Tailscale {
     syncs: Cell<u32>,
     synced_at: Cell<Instant>,
     tcp: &'static TcpStack,
+    /// Where connections put what they receive.
+    far: &'static dyn FarMemory,
 }
 
 /// Connections, whose buffers are in the room for those of all connections. It is here also while Tailscale is off.
@@ -97,11 +100,12 @@ static TCP: StaticCell<TcpStack> = StaticCell::new();
 
 impl Tailscale {
     /// To be called once.
-    pub fn new() -> Self {
+    pub fn new(far: &'static dyn FarMemory) -> Self {
         static STORAGE: StaticCell<[SocketStorage<'static>; SOCKETS]> = StaticCell::new();
         let storage = STORAGE.init_with(|| [const { SocketStorage::EMPTY }; SOCKETS]);
         Self {
-            tcp: TCP.init_with(|| Tcp::new(NetStack::with_lender(1, storage, room::LENDER))),
+            tcp: TCP.init_with(|| Tcp::new(NetStack::with_lender(1, storage, room::lender(far)))),
+            far,
             on: Cell::new(false),
             on_web: Cell::new(false),
             wanted: RefCell::new(heapless::Vec::new()),
@@ -301,7 +305,7 @@ async fn session(
     starting(text::TS_CONNECTING);
     let mut space = room::alone().await;
     let (mut udp_buffers, mut space) = space.place(UdpBuffers::new);
-    let network = udp_buffers.open(stack)?;
+    let network = udp_buffers.open(stack, this.far)?;
     let identity = Identity { card, this };
     let config = config();
     let (mut node, mut space) = space.place(|| runtime::fresh(&config, &network));
@@ -427,11 +431,15 @@ impl UdpBuffers {
         }
     }
 
-    fn open<'a>(&'a mut self, stack: Stack<'a>) -> Result<Net<'a>, Text> {
+    fn open<'a>(
+        &'a mut self,
+        stack: Stack<'a>,
+        far: &'static dyn FarMemory,
+    ) -> Result<Net<'a>, Text> {
         let mut udp =
             UdpSocket::new(stack, &mut self.rx_meta, &mut self.rx, &mut self.tx_meta, &mut self.tx);
         udp.bind(41641).map_err(|_| text::TS_PORT_IN_USE)?;
-        Ok(EmbassyNetwork::new(stack, udp, || Rng, room::TAILSCALE_LENDER))
+        Ok(EmbassyNetwork::new(stack, udp, || Rng, room::tailscale_lender(far)))
     }
 }
 

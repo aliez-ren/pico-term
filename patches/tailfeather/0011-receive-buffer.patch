@@ -1,0 +1,479 @@
+Receive into memory outside of the address space
+
+A TCP connection can only be as fast as its receive buffer per round trip. With `FarBuffer` it can be in
+a PSRAM that has pins of its own, which has more room than the memory.
+
+diff --git a/crates/tailfeather-reactor/src/embassy.rs b/crates/tailfeather-reactor/src/embassy.rs
+index 19bb039..f1abd35 100644
+--- a/crates/tailfeather-reactor/src/embassy.rs
++++ b/crates/tailfeather-reactor/src/embassy.rs
+@@ -90,7 +90,7 @@ impl<'a> LentSocket<'a> {
+             receive,
+             send,
+             which,
+-        } = (lender.lend)()?;
++        } = (lender.lend)(lender.far)?;
+         Some(Self {
+             socket: TcpSocket::new(stack, receive, send),
+             _buffers: GiveBack(lender, which),
+diff --git a/crates/tailfeather-reactor/src/tcp.rs b/crates/tailfeather-reactor/src/tcp.rs
+index 59204e6..5f008f3 100644
+--- a/crates/tailfeather-reactor/src/tcp.rs
++++ b/crates/tailfeather-reactor/src/tcp.rs
+@@ -9,6 +9,7 @@ use core::net::{IpAddr, Ipv4Addr, SocketAddr};
+ use heapless::Vec;
+ pub use heapless::Deque;
+ pub use smoltcp::iface::SocketStorage;
++pub use smoltcp::socket::tcp::{FarBuffer, FarMemory, ReceiveBuffer};
+ 
+ use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+ use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+@@ -329,7 +330,7 @@ fn zeroed(len: usize) -> Result<alloc::vec::Vec<u8>, &'static str> {
+ 
+ /// The buffers of one connection, and what [`Lender::give_back`] knows them by.
+ pub struct Lent {
+-    pub receive: &'static mut [u8],
++    pub receive: tcp::ReceiveBuffer<'static>,
+     pub send: &'static mut [u8],
+     pub which: usize,
+ }
+@@ -337,7 +338,9 @@ pub struct Lent {
+ /// Has the buffers of connections, which others may use in turn.
+ #[derive(Clone, Copy)]
+ pub struct Lender {
+-    pub lend: fn() -> Option<Lent>,
++    /// For the [`FarBuffer`]s.
++    pub far: &'static dyn FarMemory,
++    pub lend: fn(&'static dyn FarMemory) -> Option<Lent>,
+     /// Called once for each, when nothing refers to them any more.
+     pub give_back: fn(usize),
+ }
+@@ -439,10 +442,10 @@ impl<'a, const N: usize, const Q: usize, B: PacketQueue<Q>> NetStack<'a, N, Q, B
+         let mut socket = match &mut self.pool {
+             Pool::Borrowed(free) => free.pop().ok_or("TCP session capacity reached")?,
+             Pool::Lent(lender, _) => {
+-                let lent = (lender.lend)().ok_or("no buffers for TCP")?;
++                let lent = (lender.lend)(lender.far).ok_or("no buffers for TCP")?;
+                 which = lent.which;
+                 tcp::Socket::new(
+-                    tcp::SocketBuffer::new(lent.receive),
++                    lent.receive,
+                     tcp::SocketBuffer::new(lent.send),
+                 )
+             }
+diff --git a/third_party/smoltcp/README.tailfeather.md b/third_party/smoltcp/README.tailfeather.md
+index 8610c31..cf51770 100644
+--- a/third_party/smoltcp/README.tailfeather.md
++++ b/third_party/smoltcp/README.tailfeather.md
+@@ -36,6 +36,9 @@ Local changes, all in `src/socket/tcp.rs` and
+   coalesce segments send stretch ACKs, and RFC 3465's two-segment cap made
+   the ramp additive. The initial window is RFC 6928's.
+ 
++- What a socket received can be in memory outside of the address space: see
++  `src/socket/tcp/receive.rs`.
++
+ `test_fast_retransmit_after_triple_duplicate_ack` now expects one
+ retransmitted segment. `test_fast_retransmit_partial_ack_retransmits_next_hole`
+ covers NewReno recovery. The `netsim` snapshot covers the build without a
+diff --git a/third_party/smoltcp/src/socket/tcp.rs b/third_party/smoltcp/src/socket/tcp.rs
+index a5e58a7..257839d 100644
+--- a/third_party/smoltcp/src/socket/tcp.rs
++++ b/third_party/smoltcp/src/socket/tcp.rs
+@@ -18,6 +18,9 @@ use crate::wire::{
+ };
+ 
+ mod congestion;
++mod receive;
++
++pub use receive::{FarBuffer, FarMemory, ReceiveBuffer};
+ 
+ macro_rules! tcp_trace {
+     ($($arg:expr),*) => (net_log!(trace, $($arg),*));
+@@ -480,7 +483,7 @@ pub struct Socket<'a> {
+     timer: Timer,
+     rtte: RttEstimator,
+     assembler: Assembler,
+-    rx_buffer: SocketBuffer<'a>,
++    rx_buffer: ReceiveBuffer<'a>,
+     rx_fin_received: bool,
+     tx_buffer: SocketBuffer<'a>,
+     /// Interval after which, if no inbound packets are received, the connection is aborted.
+@@ -574,8 +577,9 @@ const DEFAULT_MSS: usize = 536;
+ impl<'a> Socket<'a> {
+     #[allow(unused_comparisons)] // small usize platforms always pass rx_capacity check
+     /// Create a socket using the given buffers.
+-    pub fn new<T>(rx_buffer: T, tx_buffer: T) -> Socket<'a>
++    pub fn new<R, T>(rx_buffer: R, tx_buffer: T) -> Socket<'a>
+     where
++        R: Into<ReceiveBuffer<'a>>,
+         T: Into<SocketBuffer<'a>>,
+     {
+         let (rx_buffer, tx_buffer) = (rx_buffer.into(), tx_buffer.into());
+@@ -1323,7 +1327,7 @@ impl<'a> Socket<'a> {
+ 
+     fn recv_impl<'b, F, R>(&'b mut self, f: F) -> Result<R, RecvError>
+     where
+-        F: FnOnce(&'b mut SocketBuffer<'a>) -> (usize, R),
++        F: FnOnce(&'b mut ReceiveBuffer<'a>) -> (usize, R),
+     {
+         self.recv_error_check()?;
+ 
+@@ -1391,7 +1395,7 @@ impl<'a> Socket<'a> {
+     ///
+     /// This function otherwise behaves identically to [recv_slice](#method.recv_slice).
+     pub fn peek_slice(&mut self, data: &mut [u8]) -> Result<usize, RecvError> {
+-        Ok(self.rx_buffer.read_allocated(0, data))
++        Ok(self.rx_buffer.read_allocated(data))
+     }
+ 
+     /// Return the amount of octets queued in the transmit buffer.
+@@ -4507,7 +4511,7 @@ mod test {
+         let mut s = socket_established();
+         // Update our scaling parameters for a TCP with a scaled buffer.
+         assert_eq!(s.rx_buffer.len(), 0);
+-        s.rx_buffer = SocketBuffer::new(vec![0; 262143]);
++        s.rx_buffer = SocketBuffer::new(vec![0; 262143]).into();
+         s.assembler = Assembler::new();
+         s.remote_win_scale = Some(0);
+         s.remote_last_win = 65535;
+@@ -7232,7 +7236,7 @@ mod test {
+     #[test]
+     fn test_zero_window_ack() {
+         let mut s = socket_established();
+-        s.rx_buffer = SocketBuffer::new(vec![0; 6]);
++        s.rx_buffer = SocketBuffer::new(vec![0; 6]).into();
+         s.assembler = Assembler::new();
+         send!(
+             s,
+@@ -7272,7 +7276,7 @@ mod test {
+     #[test]
+     fn test_zero_window_fin() {
+         let mut s = socket_established();
+-        s.rx_buffer = SocketBuffer::new(vec![0; 6]);
++        s.rx_buffer = SocketBuffer::new(vec![0; 6]).into();
+         s.assembler = Assembler::new();
+         s.ack_delay = None;
+ 
+@@ -7323,7 +7327,7 @@ mod test {
+     #[test]
+     fn test_zero_window_ack_on_window_growth() {
+         let mut s = socket_established();
+-        s.rx_buffer = SocketBuffer::new(vec![0; 6]);
++        s.rx_buffer = SocketBuffer::new(vec![0; 6]).into();
+         s.assembler = Assembler::new();
+         send!(
+             s,
+@@ -7459,7 +7463,7 @@ mod test {
+     #[test]
+     fn test_announce_window_after_read() {
+         let mut s = socket_established();
+-        s.rx_buffer = SocketBuffer::new(vec![0; 6]);
++        s.rx_buffer = SocketBuffer::new(vec![0; 6]).into();
+         s.assembler = Assembler::new();
+         send!(
+             s,
+@@ -8178,7 +8182,7 @@ mod test {
+     #[test]
+     fn test_buffer_wraparound_rx() {
+         let mut s = socket_established();
+-        s.rx_buffer = SocketBuffer::new(vec![0; 6]);
++        s.rx_buffer = SocketBuffer::new(vec![0; 6]).into();
+         s.assembler = Assembler::new();
+         send!(
+             s,
+@@ -8728,7 +8732,7 @@ mod test {
+     #[test]
+     fn test_doesnt_accept_wrong_port() {
+         let mut s = socket_established();
+-        s.rx_buffer = SocketBuffer::new(vec![0; 6]);
++        s.rx_buffer = SocketBuffer::new(vec![0; 6]).into();
+         s.assembler = Assembler::new();
+ 
+         let tcp_repr = TcpRepr {
+diff --git a/third_party/smoltcp/src/socket/tcp/receive.rs b/third_party/smoltcp/src/socket/tcp/receive.rs
+new file mode 100644
+index 0000000..0dd1825
+--- /dev/null
++++ b/third_party/smoltcp/src/socket/tcp/receive.rs
+@@ -0,0 +1,281 @@
++use super::SocketBuffer;
++
++/// Memory that is not in the address space of the processor, such as a PSRAM on pins of its own.
++pub trait FarMemory {
++    /// Whether that worked. If not, the bytes count as lost, and the remote endpoint sends them again.
++    fn write(&self, at: usize, from: &[u8]) -> bool;
++    /// Reads what was written there.
++    fn read(&self, at: usize, to: &mut [u8]);
++}
++
++/// A ring of received octets in a [`FarMemory`].
++pub struct FarBuffer<'a> {
++    memory: &'a dyn FarMemory,
++    start: usize,
++    capacity: usize,
++    read_at: usize,
++    length: usize,
++}
++
++impl core::fmt::Debug for FarBuffer<'_> {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
++        write!(f, "{} of {} octets at {:#x}", self.length, self.capacity, self.start)
++    }
++}
++
++impl<'a> FarBuffer<'a> {
++    /// The memory from `start` on, which nothing else may use.
++    pub fn new(memory: &'a dyn FarMemory, start: usize, capacity: usize) -> Self {
++        Self {
++            memory,
++            start,
++            capacity,
++            read_at: 0,
++            length: 0,
++        }
++    }
++
++    /// Where the octet `offset` after the first one is, and how many of `size` follow until the end of
++    /// the ring.
++    fn place(&self, offset: usize, size: usize) -> (usize, usize) {
++        let at = (self.read_at + offset) % self.capacity;
++        (self.start + at, size.min(self.capacity - at))
++    }
++
++    fn write_unallocated(&self, offset: usize, data: &[u8]) -> usize {
++        let size = data
++            .len()
++            .min((self.capacity - self.length).saturating_sub(offset));
++        if size == 0 {
++            return 0;
++        }
++        let (at, until_end) = self.place(self.length + offset, size);
++        let (first, second) = data[..size].split_at(until_end);
++        if !self.memory.write(at, first) {
++            return 0;
++        }
++        if !second.is_empty() && !self.memory.write(self.start, second) {
++            return first.len();
++        }
++        size
++    }
++
++    fn read_allocated(&self, data: &mut [u8]) -> usize {
++        let size = data.len().min(self.length);
++        if size == 0 {
++            return 0;
++        }
++        let (at, until_end) = self.place(0, size);
++        let (first, second) = data[..size].split_at_mut(until_end);
++        self.memory.read(at, first);
++        if !second.is_empty() {
++            self.memory.read(self.start, second);
++        }
++        size
++    }
++
++    fn dequeue_slice(&mut self, data: &mut [u8]) -> usize {
++        let size = self.read_allocated(data);
++        if size > 0 {
++            self.read_at = (self.read_at + size) % self.capacity;
++            self.length -= size;
++        }
++        size
++    }
++}
++
++/// Where a socket keeps what it received.
++#[derive(Debug)]
++pub enum ReceiveBuffer<'a> {
++    Near(SocketBuffer<'a>),
++    /// [`recv`](super::Socket::recv) and [`peek`](super::Socket::peek) find nothing in it, as there is no
++    /// slice to give out: use [`recv_slice`](super::Socket::recv_slice).
++    Far(FarBuffer<'a>),
++}
++
++impl<'a> From<SocketBuffer<'a>> for ReceiveBuffer<'a> {
++    fn from(buffer: SocketBuffer<'a>) -> Self {
++        Self::Near(buffer)
++    }
++}
++
++impl<'a> From<&'a mut [u8]> for ReceiveBuffer<'a> {
++    fn from(buffer: &'a mut [u8]) -> Self {
++        Self::Near(SocketBuffer::new(buffer))
++    }
++}
++
++impl<'a, const N: usize> From<&'a mut [u8; N]> for ReceiveBuffer<'a> {
++    fn from(buffer: &'a mut [u8; N]) -> Self {
++        Self::from(&mut buffer[..])
++    }
++}
++
++impl<'a> From<FarBuffer<'a>> for ReceiveBuffer<'a> {
++    fn from(buffer: FarBuffer<'a>) -> Self {
++        Self::Far(buffer)
++    }
++}
++
++/// The same as those of [`SocketBuffer`].
++impl ReceiveBuffer<'_> {
++    pub(super) fn capacity(&self) -> usize {
++        match self {
++            Self::Near(buffer) => buffer.capacity(),
++            Self::Far(buffer) => buffer.capacity,
++        }
++    }
++
++    pub(super) fn len(&self) -> usize {
++        match self {
++            Self::Near(buffer) => buffer.len(),
++            Self::Far(buffer) => buffer.length,
++        }
++    }
++
++    pub(super) fn is_empty(&self) -> bool {
++        self.len() == 0
++    }
++
++    pub(super) fn window(&self) -> usize {
++        self.capacity() - self.len()
++    }
++
++    pub(super) fn clear(&mut self) {
++        match self {
++            Self::Near(buffer) => buffer.clear(),
++            Self::Far(buffer) => (buffer.read_at, buffer.length) = (0, 0),
++        }
++    }
++
++    pub(super) fn dequeue_many_with<'b, R>(
++        &'b mut self,
++        f: impl FnOnce(&'b mut [u8]) -> (usize, R),
++    ) -> (usize, R) {
++        match self {
++            Self::Near(buffer) => buffer.dequeue_many_with(f),
++            Self::Far(_) => (0, f(&mut []).1),
++        }
++    }
++
++    pub(super) fn dequeue_slice(&mut self, data: &mut [u8]) -> usize {
++        match self {
++            Self::Near(buffer) => buffer.dequeue_slice(data),
++            Self::Far(buffer) => buffer.dequeue_slice(data),
++        }
++    }
++
++    pub(super) fn get_allocated(&self, offset: usize, size: usize) -> &[u8] {
++        match self {
++            Self::Near(buffer) => buffer.get_allocated(offset, size),
++            Self::Far(_) => &[],
++        }
++    }
++
++    pub(super) fn read_allocated(&mut self, data: &mut [u8]) -> usize {
++        match self {
++            Self::Near(buffer) => buffer.read_allocated(0, data),
++            Self::Far(buffer) => buffer.read_allocated(data),
++        }
++    }
++
++    pub(super) fn write_unallocated(&mut self, offset: usize, data: &[u8]) -> usize {
++        match self {
++            Self::Near(buffer) => buffer.write_unallocated(offset, data),
++            Self::Far(buffer) => buffer.write_unallocated(offset, data),
++        }
++    }
++
++    pub(super) fn enqueue_unallocated(&mut self, count: usize) {
++        match self {
++            Self::Near(buffer) => buffer.enqueue_unallocated(count),
++            Self::Far(buffer) => {
++                assert!(count <= buffer.capacity - buffer.length);
++                buffer.length += count;
++            }
++        }
++    }
++}
++
++/// For the tests of the sockets.
++#[cfg(test)]
++impl<'a> ReceiveBuffer<'a> {
++    fn near(&mut self) -> &mut SocketBuffer<'a> {
++        match self {
++            Self::Near(buffer) => buffer,
++            Self::Far(_) => unreachable!(),
++        }
++    }
++
++    pub(super) fn dequeue_many(&mut self, size: usize) -> &mut [u8] {
++        self.near().dequeue_many(size)
++    }
++
++    pub(super) fn enqueue_slice(&mut self, data: &[u8]) -> usize {
++        self.near().enqueue_slice(data)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::cell::RefCell;
++    use std::vec::Vec;
++
++    struct Memory(RefCell<Vec<u8>>);
++
++    impl FarMemory for Memory {
++        fn write(&self, at: usize, from: &[u8]) -> bool {
++            match self.0.borrow_mut().get_mut(at..at + from.len()) {
++                Some(to) => to.copy_from_slice(from),
++                None => return false,
++            }
++            true
++        }
++        fn read(&self, at: usize, to: &mut [u8]) {
++            to.copy_from_slice(&self.0.borrow()[at..at + to.len()]);
++        }
++    }
++
++    #[test]
++    fn far_buffer_does_the_same_as_a_near_one() {
++        let memory = Memory(RefCell::new(std::vec![0xee; 200]));
++        let mut far = ReceiveBuffer::from(FarBuffer::new(&memory, 50, 100));
++        let mut near = ReceiveBuffer::from(SocketBuffer::new(std::vec![0; 100]));
++        let mut random = 1u32;
++        let mut next = |below: usize| {
++            random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++            (random >> 8) as usize % below
++        };
++        for round in 0..5000 {
++            let data: Vec<u8> = (0..next(130)).map(|i| (round + i) as u8).collect();
++            let offset = if next(3) == 0 { next(40) } else { 0 };
++            let written = far.write_unallocated(offset, &data);
++            assert_eq!(written, near.write_unallocated(offset, &data));
++            if offset == 0 {
++                far.enqueue_unallocated(written);
++                near.enqueue_unallocated(written);
++            }
++            let (mut a, mut b) = ([0; 90], [0; 90]);
++            let size = next(91);
++            assert_eq!(far.read_allocated(&mut a[..size]), near.read_allocated(&mut b[..size]));
++            assert_eq!(a, b);
++            assert_eq!(far.dequeue_slice(&mut a[..size]), near.dequeue_slice(&mut b[..size]));
++            assert_eq!(a, b);
++            assert_eq!((far.len(), far.window()), (near.len(), near.window()));
++        }
++        drop(far);
++        let memory = memory.0.into_inner();
++        assert!(memory[..50].iter().chain(&memory[150..]).all(|&byte| byte == 0xee));
++    }
++
++    #[test]
++    fn what_a_far_memory_does_not_take_is_lost() {
++        let memory = Memory(RefCell::new(std::vec![0; 80]));
++        let mut far = ReceiveBuffer::from(FarBuffer::new(&memory, 0, 100));
++        assert_eq!(far.write_unallocated(0, &[1; 60]), 60);
++        far.enqueue_unallocated(60);
++        assert_eq!(far.write_unallocated(0, &[2; 40]), 0);
++        assert_eq!(far.window(), 40);
++    }
++}

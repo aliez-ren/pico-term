@@ -1,0 +1,36 @@
+Receive into memory outside of the address space
+
+`smoltcp::socket::tcp::ReceiveBuffer` is from patches/tailfeather.
+
+diff --git a/src/tcp.rs b/src/tcp.rs
+index 74672df..80bcc7d 100644
+--- a/src/tcp.rs
++++ b/src/tcp.rs
+@@ -15,7 +15,7 @@ use core::task::{Context, Poll};
+ use embassy_time::Duration;
+ use smoltcp::iface::{Interface, SocketHandle};
+ use smoltcp::socket::tcp;
+-pub use smoltcp::socket::tcp::State;
++pub use smoltcp::socket::tcp::{FarBuffer, FarMemory, ReceiveBuffer, State};
+ use smoltcp::wire::{IpEndpoint, IpListenEndpoint};
+ 
+ use crate::Stack;
+@@ -175,12 +175,15 @@ impl<'a> TcpWriter<'a> {
+ 
+ impl<'a> TcpSocket<'a> {
+     /// Create a new TCP socket on the given stack, with the given buffers.
+-    pub fn new(stack: Stack<'a>, rx_buffer: &'a mut [u8], tx_buffer: &'a mut [u8]) -> Self {
++    ///
++    /// With a [`FarBuffer`] for what it receives, [`read_with`](Self::read_with) finds nothing.
++    pub fn new(stack: Stack<'a>, rx_buffer: impl Into<ReceiveBuffer<'a>>, tx_buffer: &'a mut [u8]) -> Self {
++        let rx_buffer = rx_buffer.into();
+         let handle = stack.with_mut(|i| {
+-            let rx_buffer: &'static mut [u8] = unsafe { mem::transmute(rx_buffer) };
++            let rx_buffer: ReceiveBuffer<'static> = unsafe { mem::transmute(rx_buffer) };
+             let tx_buffer: &'static mut [u8] = unsafe { mem::transmute(tx_buffer) };
+             i.sockets.add(tcp::Socket::new(
+-                tcp::SocketBuffer::new(rx_buffer),
++                rx_buffer,
+                 tcp::SocketBuffer::new(tx_buffer),
+             ))
+         });

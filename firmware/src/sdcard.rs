@@ -10,7 +10,7 @@
 //! Stores (strict FAT32 8.3 short filenames required by `embedded-sdmmc`):
 //! - `/PICOTERM/CONFIG.JSN` (Wi-Fi & Rex server profiles JSON)
 //! - `/PICOTERM/SSH.KEY`    (optional OpenSSH Ed25519 private key)
-//! - `/PICOTERM/RIME.BIN`   (optional full Rime `rime-ice` PRDB v1 dictionary, cached in upper 4 MB PSRAM)
+//! - `/PICOTERM/RIME.BIN`   (optional full Rime `rime-ice` PRDB v1 dictionary, cached in the PSRAM)
 //! - `/PICOTERM/USERDB.BIN` (persistent user frequency & learned phrases, PRUD v1)
 
 use core::cell::RefCell;

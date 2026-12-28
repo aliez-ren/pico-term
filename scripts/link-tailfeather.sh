@@ -21,6 +21,7 @@ if [[ "$(readlink "$LINK")" != "$before" ]]; then
   # it did not make itself.
   for target in "$ROOT_DIR"/firmware/target{,/tailscale,/tailscale-relay}; do
     [[ ! -d "$target" ]] || (cd "$ROOT_DIR/firmware" && CARGO_TARGET_DIR="$target" cargo clean --quiet --release \
-      -p tailfeather -p tailfeather-reactor -p wirefeather -p embedded-tls)
+      -p tailfeather -p tailfeather-reactor -p wirefeather -p embedded-tls \
+      -p embassy-net -p smoltcp)
   done
 fi

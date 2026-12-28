@@ -110,9 +110,14 @@ async fn get_update(
             update::Step::Got(..) => {}
         }
     };
+    // Not each frame, as drawing takes a quarter of the time then.
+    let mut drawn = 0;
     let wave = |ms| {
-        let (app, display) = &mut *screen.borrow_mut();
-        app.draw_splash_name(*display, ms);
+        if ms >= drawn + 4 * splash::FRAME_MS {
+            drawn = ms;
+            let (app, display) = &mut *screen.borrow_mut();
+            app.draw_splash_name(*display, ms);
+        }
     };
     while_waving(pin!(update::download(dialer, psram, buffers, progress)), wave).await?;
     let sectors = buffers.leave_out(&mut hw.flash);

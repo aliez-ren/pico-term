@@ -2,13 +2,11 @@
 //! carries calls, events and terminal streams at once (see `pico_term_core::herdr`).
 
 use alloc::collections::VecDeque;
-use alloc::string::String;
 use alloc::vec::Vec;
 
 use embassy_futures::select::{Either4, select, select4};
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use embedded_io_async::{Read, Write};
-use serde_json::Value;
 
 use pico_term_core::app::DataPoll;
 use pico_term_core::herdr::{
@@ -49,16 +47,7 @@ fn fail<T>(reason: Text) -> Res<T> {
 enum Call {
     Subscribe,
     Rpc,
-    OpenData { terminal: String, size: (u16, u16) },
-}
-
-struct Live {
-    channel: u32,
-    terminal: String,
-    /// The columns and rows we asked for.
-    size: (u16, u16),
-    /// Another client gave the terminal its own size, so its output does not fit our screen.
-    foreign_size: bool,
+    OpenData,
 }
 
 #[derive(Default)]
@@ -78,7 +67,8 @@ struct Connection<'a, C> {
     io: C,
     last_id: u32,
     call: Option<(u32, Instant, Call)>,
-    live: Option<Live>,
+    /// The channel of the open terminal stream.
+    live: Option<u32>,
     events: Events,
     pending_data: VecDeque<DataPoll>,
 }
@@ -199,19 +189,10 @@ impl<C: Read + Write> Connection<'_, C> {
             }
             WorkerCmd::OpenData { request } => {
                 self.close_live().await?;
-                let params: Value = serde_json::from_str(&request).unwrap_or_default();
-                let terminal = String::from(params["terminal"].as_str().unwrap_or(""));
-                let number =
-                    |name| params[name].as_u64().and_then(|n| n.try_into().ok()).unwrap_or(0);
-                let size = (number("cols"), number("rows"));
-                self.start_call(Call::OpenData { terminal, size }, "terminal.attach", &request)
-                    .await
+                self.start_call(Call::OpenData, "terminal.attach", &request).await
             }
-            WorkerCmd::Write(input) => match &self.live {
-                Some(live) => {
-                    let frame = encode_frame(live.channel, DATA, &input);
-                    self.send(&frame).await
-                }
+            WorkerCmd::Write(input) => match self.live {
+                Some(channel) => self.send(&encode_frame(channel, DATA, &input)).await,
                 None => Ok(()),
             },
             WorkerCmd::CloseData => {
@@ -230,7 +211,7 @@ impl<C: Read + Write> Connection<'_, C> {
         self.slot.status.borrow_mut().data_open = false;
         self.pool.live_consumed.set(0);
         match self.live.take() {
-            Some(live) => self.send(&encode_frame(live.channel, CLOSE, &[])).await,
+            Some(channel) => self.send(&encode_frame(channel, CLOSE, &[])).await,
             None => Ok(()),
         }
     }
@@ -270,13 +251,8 @@ impl<C: Read + Write> Connection<'_, C> {
                 st.has_event = true;
                 st.data_open = false;
             }
-            Call::OpenData { terminal, size } if head.channel().is_some() => {
-                self.live = head.channel().map(|channel| Live {
-                    channel,
-                    terminal,
-                    size,
-                    foreign_size: false,
-                });
+            Call::OpenData if head.channel().is_some() => {
+                self.live = head.channel();
                 self.slot.status.borrow_mut().data_open = true;
                 self.slot.open_data_resp.signal(Ok(()));
             }
@@ -291,7 +267,7 @@ impl<C: Read + Write> Connection<'_, C> {
     fn fail_call(&mut self) -> Res<()> {
         match self.call.take() {
             Some((.., Call::Subscribe)) => return fail(text::HC_NO_EVENTS),
-            Some((.., Call::OpenData { .. })) => self.slot.open_data_resp.signal(Err(())),
+            Some((.., Call::OpenData)) => self.slot.open_data_resp.signal(Err(())),
             Some((.., Call::Rpc)) => self.slot.rpc_resp.signal(Err(())),
             None => {}
         }
@@ -299,7 +275,7 @@ impl<C: Read + Write> Connection<'_, C> {
     }
 
     async fn on_stream(&mut self, channel: u32, bytes: &[u8]) -> Res<()> {
-        if self.live.as_ref().is_some_and(|live| live.channel == channel) {
+        if self.live == Some(channel) {
             match self.pending_data.back_mut() {
                 Some(DataPoll::Chunk(last)) if last.len() + bytes.len() <= CHUNK => {
                     last.extend_from_slice(bytes);
@@ -327,7 +303,7 @@ impl<C: Read + Write> Connection<'_, C> {
     }
 
     fn on_close(&mut self, channel: u32) -> Res<()> {
-        if self.live.take_if(|live| live.channel == channel).is_some() {
+        if self.live.take_if(|live| *live == channel).is_some() {
             self.pending_data.push_back(DataPoll::Closed);
             self.slot.status.borrow_mut().data_open = false;
         } else if self.events.channel == Some(channel) {
@@ -351,15 +327,8 @@ impl<C: Read + Write> Connection<'_, C> {
                 self.events.refresh_at = Some(next.unwrap_or(Instant::MIN));
             }
         }
-        if let Some((terminal, cols, rows)) = event.size
-            && let Some(live) = self.live.as_mut().filter(|live| live.terminal == terminal)
-        {
-            let was_foreign = live.foreign_size;
-            live.foreign_size = (cols, rows) != live.size;
-            // The output is for our size again, but the screen it goes on from is not.
-            if was_foreign && !live.foreign_size {
-                self.slot.data_lost.set(true);
-            }
+        if let Some(size) = event.size {
+            self.slot.push_size(size);
         }
         if let Some(status) = event.status {
             self.slot.push_status(status);
@@ -409,10 +378,10 @@ impl<C: Read + Write> Connection<'_, C> {
     }
 
     async fn send_live_credit(&mut self) -> Res<()> {
-        match &self.live {
-            Some(live) if self.pool.live_consumed.get() >= LIVE_CREDIT_STEP => {
+        match self.live {
+            Some(channel) if self.pool.live_consumed.get() >= LIVE_CREDIT_STEP => {
                 let consumed = self.pool.live_consumed.take();
-                self.send_credit(live.channel, consumed).await
+                self.send_credit(channel, consumed).await
             }
             _ => Ok(()),
         }

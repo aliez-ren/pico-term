@@ -64,7 +64,7 @@ use pico_term_core::config::{PicoConfig, RexServerProfile, WifiAp};
 use pico_term_core::i18n::Text;
 use pico_term_core::ime::{Ime, PrdbDict, PsramCachedDict, UserDb};
 use pico_term_core::key::Key;
-use pico_term_core::protocol::{RexNotification, ServerConnState, StatusChange};
+use pico_term_core::protocol::{RexNotification, ServerConnState, SizeChange, StatusChange};
 use pico_term_core::psram::{LIVE_DATA_PSRAM_AREA, PsramQueue, PsramStore};
 use pico_term_core::renderer::StripRenderer;
 use pico_term_core::splash;
@@ -722,6 +722,10 @@ impl PlatformHal for MultiServerHal<'_> {
 
     fn poll_statuses(&mut self) -> Vec<StatusChange> {
         self.pool.slots.iter().flat_map(ServerSlot::take_statuses).collect()
+    }
+
+    fn poll_sizes(&mut self) -> Vec<SizeChange> {
+        self.pool.slots.iter().flat_map(ServerSlot::take_sizes).collect()
     }
 
     async fn open_data_stream(&mut self, server_id: &str, request: &str) -> Result<(), ()> {

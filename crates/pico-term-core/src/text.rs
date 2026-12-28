@@ -187,6 +187,7 @@ texts! {
     BAR_GO: "F5 Go", "F5 前往", "F5 前往", "F5 移動";
     HISTORY: "History", "历史", "歷史", "履歴";
     HISTORY_KEYS: "↑↓ PgUp PgDn  Esc Live", "↑↓ PgUp PgDn  Esc 实时", "↑↓ PgUp PgDn  Esc 即時", "↑↓ PgUp PgDn  Esc 最新";
+    FOREIGN_SIZE: "Another client set the size. Any key takes it back", "尺寸被其他客户端占用，按任意键取回", "尺寸被其他用戶端佔用，按任意鍵取回", "他のクライアントがサイズを変更。何かキーで戻します";
     LOST_CONNECTION: "Lost the connection", "连接已断开", "連線已中斷", "接続が切れました";
     CLOSED: "Closed", "已关闭", "已關閉", "閉じられました";
     NO_ANSWER: "No answer", "没有响应", "沒有回應", "応答がありません";

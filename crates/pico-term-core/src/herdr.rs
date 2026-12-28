@@ -20,8 +20,8 @@ use crate::config::ThemeMode;
 use crate::font::FontSize;
 use crate::protocol::{
     BlockNode, MachineNode, New, PaneEntry, ProgramStatus, RexNotification, ServerConnState,
-    SessionNode, StatusChange, TerminalBlockMeta, TerminalSetThemeArgs, collect_ordered_panes,
-    format_pane_display_title, status_summary,
+    SessionNode, SizeChange, StatusChange, TerminalBlockMeta, TerminalSetThemeArgs,
+    collect_ordered_panes, format_pane_display_title, status_summary,
 };
 use crate::psram::{HISTORY_PSRAM_AREA, PsramStore};
 use crate::spaces::{self, Document, Labels};
@@ -217,8 +217,7 @@ pub struct Event {
     pub refresh: Refresh,
     pub notification: Option<RexNotification>,
     pub status: Option<StatusChange>,
-    /// `(terminal, cols, rows)` of a terminal that changed size.
-    pub size: Option<(String, u16, u16)>,
+    pub size: Option<SizeChange>,
 }
 
 /// Parses a line of the stream that `events.subscribe` opens.
@@ -272,7 +271,12 @@ pub fn parse_event(server_id: &str, line: &[u8]) -> Event {
         // The document has the spaces of the Herdr app.
         "title" | "foreground" | "labels" | "doc" => event.refresh = Refresh::Soon,
         "size" => {
-            event.size = params.data.map(|data| (params.terminal, data.cols, data.rows));
+            event.size = params.data.map(|data| SizeChange {
+                server_id: server_id.to_string(),
+                block_id: params.terminal,
+                cols: data.cols,
+                rows: data.rows,
+            });
         }
         "status" => {
             let status = params.data.and_then(|data| data.status).unwrap_or_default();
@@ -806,7 +810,13 @@ pub mod tests {
         let doc = br#"{"jsonrpc":"2.0","method":"event","params":{"seq":43,"type":"doc","data":{"name":"herdr-app","version":2}}}"#;
         assert_eq!(parse_event("srv", doc).refresh, Refresh::Soon);
         let resized = event("size", r#"{"cols":120,"rows":40}"#);
-        assert_eq!(resized.size, Some((String::from("rohan/t7"), 120, 40)));
+        let want = SizeChange {
+            server_id: String::from("srv"),
+            block_id: String::from("rohan/t7"),
+            cols: 120,
+            rows: 40,
+        };
+        assert_eq!(resized.size, Some(want));
         assert_eq!(resized.refresh, Refresh::No);
 
         let status =

@@ -23,9 +23,9 @@ use pico_term_core::config::{RexServerProfile, ServerKind};
 use pico_term_core::i18n::Text;
 use pico_term_core::protocol::{
     CONTROL_PATH, CONTROL_SUBPROTOCOL, ControlIncoming, DATA_PATH, DATA_SUBPROTOCOL,
-    RexNotification, ServerConnState, StatusChange, decode_control_incoming, decode_data_welcome,
-    encode_control_hello, encode_control_request, encode_data_hello, parse_rex_notification,
-    parse_rex_status,
+    RexNotification, ServerConnState, SizeChange, StatusChange, decode_control_incoming,
+    decode_data_welcome, encode_control_hello, encode_control_request, encode_data_hello,
+    parse_rex_notification, parse_rex_size, parse_rex_status,
 };
 use pico_term_core::rex_output::Inflater;
 use pico_term_core::text;
@@ -99,6 +99,8 @@ pub struct SlotStatus {
     pub notifications: Vec<RexNotification>,
     /// The last one of each pane.
     pub statuses: Vec<StatusChange>,
+    /// The last one of each terminal.
+    pub sizes: Vec<SizeChange>,
     pub last_error: Option<String>,
     pub last_used: u64,
     pub data_open: bool,
@@ -113,6 +115,7 @@ impl SlotStatus {
             has_event: false,
             notifications: Vec::new(),
             statuses: Vec::new(),
+            sizes: Vec::new(),
             last_error: None,
             last_used: 0,
             data_open: false,
@@ -160,9 +163,13 @@ impl ServerSlot {
         st.has_event = true;
         let notif = parse_rex_notification(&st.server_id, payload);
         let status = parse_rex_status(&st.server_id, payload);
+        let size = parse_rex_size(&st.server_id, payload);
         drop(st);
         if let Some(status) = status {
             self.push_status(status);
+        }
+        if let Some(size) = size {
+            self.push_size(size);
         }
         if let Some(notif) = notif {
             self.push_notification(notif);
@@ -186,6 +193,16 @@ impl ServerSlot {
 
     pub fn take_statuses(&self) -> Vec<StatusChange> {
         core::mem::take(&mut self.status.borrow_mut().statuses)
+    }
+
+    pub fn push_size(&self, change: SizeChange) {
+        let mut st = self.status.borrow_mut();
+        st.sizes.retain(|old| old.block_id != change.block_id || old.server_id != change.server_id);
+        st.sizes.push(change);
+    }
+
+    pub fn take_sizes(&self) -> Vec<SizeChange> {
+        core::mem::take(&mut self.status.borrow_mut().sizes)
     }
 
     pub fn take_notifications(&self) -> Vec<RexNotification> {

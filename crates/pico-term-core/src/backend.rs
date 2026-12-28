@@ -114,6 +114,11 @@ pub(crate) async fn claim_pane<H: PlatformHal>(
     }
 }
 
+/// Whether opening the pane's output gives it our size, without [`claim_pane`].
+pub(crate) fn opening_takes_size(server_id: &str) -> bool {
+    ServerKind::of_server_id(server_id) == ServerKind::HerdrCore
+}
+
 /// Gives the pane back.
 pub(crate) async fn release_pane<H: PlatformHal>(hal: &mut H, pane: &PaneEntry) {
     match ServerKind::of_server_id(&pane.server_id) {

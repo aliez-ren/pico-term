@@ -433,6 +433,15 @@ pub struct StatusChange {
     pub status: ProgramStatus,
 }
 
+/// A terminal that got another size, from us or from another client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SizeChange {
+    pub server_id: String,
+    pub block_id: String,
+    pub cols: u16,
+    pub rows: u16,
+}
+
 impl RexNotification {
     #[must_use]
     pub fn is_about(&self, pane: &PaneEntry) -> bool {
@@ -545,6 +554,19 @@ pub fn parse_rex_status(server_id: &str, event_payload: &Value) -> Option<Status
         server_id: server_id.to_string(),
         block_id: event.block_id.to_string(),
         status,
+    })
+}
+
+/// Parses a `rex.control.v1` `ControlIncoming::Event.payload` for the new size of a terminal.
+#[must_use]
+pub fn parse_rex_size(server_id: &str, event_payload: &Value) -> Option<SizeChange> {
+    let event = BlockEvent::parse(event_payload).filter(|event| event.name == "size_changed")?;
+    let number = |key| u16::try_from(event.payload?.get(key)?.as_u64()?).ok();
+    Some(SizeChange {
+        server_id: server_id.to_string(),
+        block_id: event.block_id.to_string(),
+        cols: number("columns")?,
+        rows: number("rows")?,
     })
 }
 
@@ -2081,6 +2103,7 @@ pub mod tests {
         theme_payload_and_app_client_filter,
         parse_rex_notifications_for_desktop_and_program_status,
         program_status_is_that_of_the_root_record,
+        size_changes_name_the_terminal,
     ];
 
     fn data_hello_and_welcome_roundtrip() {
@@ -2469,13 +2492,24 @@ pub mod tests {
         assert!(parse_rex_notification("srv:0", &working).is_none());
     }
 
+    fn block_event(name: &str, payload: &Value) -> Value {
+        serde_json::json!({"type": "session_event", "payload": {"session_id": "session:1", "event": {
+            "type": "block_event",
+            "payload": {"block_id": "block:def", "name": name, "payload": payload}
+        }}})
+    }
+
+    fn size_changes_name_the_terminal() {
+        let size = serde_json::json!({"columns": 132, "rows": 50, "owner": "client:1"});
+        let change = parse_rex_size("srv:0", &block_event("size_changed", &size)).unwrap();
+        assert_eq!((change.server_id.as_str(), change.block_id.as_str()), ("srv:0", "block:def"));
+        assert_eq!((change.cols, change.rows), (132, 50));
+        assert_eq!(parse_rex_size("srv:0", &block_event("title_changed", &size)), None);
+    }
+
     fn program_status_is_that_of_the_root_record() {
         let parse = |name: &str, payload: Value| {
-            let event = serde_json::json!({"type": "session_event", "payload": {"session_id": "session:1", "event": {
-                "type": "block_event",
-                "payload": {"block_id": "block:def", "name": name, "payload": payload}
-            }}});
-            let change = parse_rex_status("srv:0", &event)?;
+            let change = parse_rex_status("srv:0", &block_event(name, &payload))?;
             assert_eq!(
                 (change.server_id.as_str(), change.block_id.as_str()),
                 ("srv:0", "block:def")

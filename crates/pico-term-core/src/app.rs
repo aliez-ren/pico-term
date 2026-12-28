@@ -30,7 +30,7 @@ use crate::pages::{
 use crate::prediction::Prediction;
 use crate::protocol::{
     New, PaneEntry, PickerRow, PickerRowKind, RexNotification, ServerConnState, ServerNode,
-    StatusChange, TreePickerState,
+    SizeChange, StatusChange, TreePickerState,
 };
 use crate::psram::{PARKED_PSRAM_AREA, PsramStore, SNAPSHOT_PSRAM_AREA};
 use crate::renderer::{DisplaySink, StripRenderer, scroll_thumb};
@@ -121,6 +121,12 @@ pub trait PlatformHal {
     /// Drains what programs said that they are doing since the last call, on all servers. Only the
     /// last of each pane matters.
     fn poll_statuses(&mut self) -> Vec<StatusChange> {
+        Vec::new()
+    }
+
+    /// Drains the sizes that terminals got since the last call, on all servers. Only the last of each
+    /// pane matters.
+    fn poll_sizes(&mut self) -> Vec<SizeChange> {
         Vec::new()
     }
 
@@ -594,6 +600,10 @@ pub struct PicoTermApp<D: DictSource> {
     /// Since when the program is in the middle of a frame.
     frame_since_us: Option<u64>,
     last_output_us: u64,
+    /// Another client gave the open terminal its own size, so its output does not fit our screen.
+    foreign_size: bool,
+    /// The output fits again, but the screen that it goes on from does not.
+    size_returned: bool,
     ime_bar_dirty: bool,
     last_battery: Option<Battery>,
     /// For the strength of the signal.
@@ -633,6 +643,8 @@ impl<D: DictSource> PicoTermApp<D> {
             next_live_draw_us: 0,
             frame_since_us: None,
             last_output_us: 0,
+            foreign_size: false,
+            size_returned: false,
             ime_bar_dirty: false,
             last_battery: None,
             wifi_icon: None,
@@ -926,6 +938,7 @@ impl<D: DictSource> PicoTermApp<D> {
     async fn open_pane<H: PlatformHal>(&mut self, hal: &mut H, pane: PaneEntry) -> Result<(), ()> {
         self.notice = self.notice.take().filter(|(notice, _)| !notice.is_about(&pane));
         self.toast = None;
+        self.foreign_size = false;
         self.draw_opening_bar(hal, &pane);
         backend::claim_pane(hal, &pane, self.theme, self.renderer.font()).await;
         let id = Some((pane.server_id.clone(), pane.block_id.clone()));
@@ -938,6 +951,29 @@ impl<D: DictSource> PicoTermApp<D> {
         Ok(())
     }
 
+    /// Takes the size back that another client gave the open pane.
+    async fn take_size<H: PlatformHal>(&mut self, hal: &mut H, pane: PaneEntry) {
+        if self.open_pane(hal, pane.clone()).await.is_err() {
+            self.leave_pane(hal, pane, Some(text::CLOSED.get())).await;
+        }
+    }
+
+    fn note_size(&mut self, change: &SizeChange) {
+        let AppMode::Terminal { pane, .. } = &self.mode else {
+            return;
+        };
+        if change.server_id != pane.server_id || change.block_id != pane.block_id {
+            return;
+        }
+        let font = self.renderer.font();
+        let is_foreign = (change.cols, change.rows) != (font.cols(), font.rows());
+        if self.foreign_size != is_foreign {
+            self.foreign_size = is_foreign;
+            self.size_returned = !is_foreign;
+            self.ime_bar_dirty = true;
+        }
+    }
+
     /// Opens the pane's output, which starts with what is on its screen. `history` is how many lines
     /// from before that the terminal should get, if it keeps them.
     async fn open_stream<H: PlatformHal>(
@@ -948,6 +984,8 @@ impl<D: DictSource> PicoTermApp<D> {
     ) -> Result<(), ()> {
         self.release_terminal_resources();
         self.prediction.reset();
+        self.foreign_size &= !backend::opening_takes_size(&pane.server_id);
+        self.size_returned = false;
         let font = self.renderer.font();
         let (term, first_paint) =
             backend::open_stream(hal, &pane, self.theme, font, history).await?.unzip();
@@ -1305,6 +1343,16 @@ impl<D: DictSource> PicoTermApp<D> {
             self.renderer.draw_bar(hal.display_mut(), &bar);
             return;
         }
+        if self.foreign_size {
+            let bar = Bar {
+                chip: &own_chip,
+                chip_tone: Tone::Warn,
+                text: text::FOREIGN_SIZE.get(),
+                right: &[],
+            };
+            self.renderer.draw_bar(hal.display_mut(), &bar);
+            return;
+        }
         // Another pane waits for the user.
         let waiting = self.tree.next_waiting(Some(pane));
         let key = waiting
@@ -1397,6 +1445,9 @@ impl<D: DictSource> PicoTermApp<D> {
             let is_news = self.tree.set_status(&change);
             self.need_full_redraw |= is_news && matches!(self.mode, AppMode::Picker);
             self.ime_bar_dirty |= is_news;
+        }
+        for change in hal.poll_sizes() {
+            self.note_size(&change);
         }
         let now = hal.now_us();
         let standby = hal.is_standby();
@@ -2334,6 +2385,12 @@ impl<D: DictSource> PicoTermApp<D> {
                 }
             }
 
+            // The program does not get the key, as nobody can tell from this screen what it would do.
+            if self.foreign_size && typed.is_empty() && !self.ime.is_composing() {
+                Box::pin(self.take_size(hal, pane_clone)).await;
+                return true;
+            }
+
             // PageUp outside IME composition opens the history
             if key == Key::PageUp && !self.ime.is_composing() {
                 match self.open_history(hal, &pane_clone).await {
@@ -2374,14 +2431,19 @@ impl<D: DictSource> PicoTermApp<D> {
             };
             typed.extend(to_send);
         }
+        let was_composed = self.foreign_size && !typed.is_empty();
         if !self.send_typed(hal, &pane_clone, &mut typed).await {
+            return true;
+        }
+        if was_composed {
+            Box::pin(self.take_size(hal, pane_clone)).await;
             return true;
         }
 
         // 2. Drain available `/api/data` binary chunks (even while viewing scrollback!)
         let mut close_reason: Option<String> = None;
         let mut got_chunk = false;
-        let mut lost = false;
+        let mut lost = self.size_returned;
         let mut bell_rang = false;
         let max_chunks =
             if matches!(self.mode, AppMode::Terminal { assembler: Some(_), .. }) { 64 } else { 32 };
@@ -2686,6 +2748,7 @@ pub mod tests {
         herdr_core_terminals_are_listed_as_in_the_herdr_app,
         herdr_core_sessions_are_made_and_closed_as_in_the_herdr_app,
         herdr_core_pane_shows_output_and_takes_input,
+        size_is_taken_back_with_a_key,
         herdr_core_history_is_that_of_the_terminal,
         homepage_switches_the_font,
         herdr_core_pane_stays_within_heap_budget,
@@ -2810,6 +2873,7 @@ pub mod tests {
         rex: FakeRex,
         news: Vec<RexNotification>,
         statuses: Vec<StatusChange>,
+        sizes: Vec<SizeChange>,
         chimes: usize,
         standby: bool,
         network_lost: bool,
@@ -2832,6 +2896,12 @@ pub mod tests {
         asked: usize,
         /// Sessions that were closed.
         closed: Vec<String>,
+        /// What a stream starts with, and how many were opened.
+        snapshot: Vec<u8>,
+        opened: usize,
+        /// The sizes that were set after taking the pane over.
+        sizes: Vec<(u64, u64)>,
+        owned: bool,
     }
 
     impl FakeRex {
@@ -3003,6 +3073,9 @@ pub mod tests {
             let result = self.herdr.answer(method, params)?;
             Ok(serde_json::json!({"id": 1, "result": result}).to_string().into_bytes())
         }
+        fn poll_sizes(&mut self) -> Vec<SizeChange> {
+            core::mem::take(&mut self.sizes)
+        }
         async fn write_data_stream(&mut self, input: &[u8]) -> Result<(), ()> {
             self.herdr.input.extend_from_slice(input);
             Ok(())
@@ -3047,6 +3120,16 @@ pub mod tests {
                     Ok(
                         serde_json::json!({"records": [{"id": "sub", "state": "done"}, {"state": state}]}),
                     )
+                }
+                "session.own_block" => {
+                    self.rex.owned = payload["mode"] == "take";
+                    Ok(Value::Null)
+                }
+                "com.superlogical.terminal.resize" => {
+                    assert!(core::mem::take(&mut self.rex.owned));
+                    let number = |name| payload["args"][name].as_u64().unwrap();
+                    self.rex.sizes.push((number("columns"), number("rows")));
+                    Ok(Value::Null)
                 }
                 "session.bootstrap" => Ok(Value::Null),
                 "session.list" => {
@@ -3104,6 +3187,9 @@ pub mod tests {
                 return Ok(());
             }
             if server_id == REX {
+                self.rex.opened += 1;
+                self.output = [self.rex.snapshot.clone()].into();
+                self.output.retain(|snapshot| !snapshot.is_empty());
                 return Ok(());
             }
             self.output = [self.snapshot_after_loss.take().ok_or(())?].into();
@@ -3200,6 +3286,7 @@ pub mod tests {
             rex: FakeRex::default(),
             news: Vec::new(),
             statuses: Vec::new(),
+            sizes: Vec::new(),
             chimes: 0,
             standby: false,
             network_lost: false,
@@ -4577,6 +4664,110 @@ pub mod tests {
         };
         let cell = term.screen().row(0).unwrap().next_cell().unwrap();
         assert_eq!((cell.fg.r, cell.fg.g, cell.fg.b), (0xe0, 0x60, 0x60));
+    }
+
+    /// Goes on until there is nothing more to draw.
+    fn draw_all(app: &mut TestApp, hal: &mut BlobHal) {
+        for _ in 0..50 {
+            assert!(block_on(app.step(hal)));
+        }
+        assert!(hal.output.is_empty());
+    }
+
+    /// It is the same on both kinds of servers.
+    fn size_is_taken_back_with_a_key(board: &Board) {
+        for pane in [herdr_pane(), PaneEntry { server_id: String::from(REX), ..herdr_pane() }] {
+            take_size_back(board, &pane);
+        }
+    }
+
+    fn take_size_back(board: &Board, pane: &PaneEntry) {
+        let mut app = test_app();
+        let mut hal = test_hal(blob(board, [""]));
+        let font = app.renderer.font();
+        hal.herdr.lines = 3;
+        let mut live = Terminal::new(font.cols(), font.rows()).unwrap();
+        live.vt_write(b"line 0");
+        hal.rex.snapshot = live.encode_snapshot(64 * 1024).unwrap();
+        drop(live);
+        // How often the output was opened, and the size taken.
+        let count = |hal: &BlobHal| match ServerKind::of_server_id(&pane.server_id) {
+            ServerKind::Rex => (hal.rex.opened, hal.rex.sizes.len()),
+            // One does the other.
+            ServerKind::HerdrCore => (hal.herdr.attached.len(), hal.herdr.attached.len()),
+        };
+        let input = |hal: &mut BlobHal| {
+            core::mem::take(&mut hal.typed)
+                + &String::from_utf8(core::mem::take(&mut hal.herdr.input)).unwrap()
+        };
+        let resized = |block_id: &str, cols, rows| SizeChange {
+            server_id: pane.server_id.clone(),
+            block_id: String::from(block_id),
+            cols,
+            rows,
+        };
+        let foreign = resized(&pane.block_id, 132, 50);
+        let ours = resized(&pane.block_id, font.cols(), font.rows());
+
+        block_on(app.open_pane(&mut hal, pane.clone())).unwrap();
+        // Of taking it over.
+        hal.sizes.push(ours.clone());
+        draw_all(&mut app, &mut hal);
+        assert_eq!(count(&hal), (1, 1));
+
+        // Other panes may have any size.
+        let before = hal.display.strips;
+        hal.sizes.push(resized("other", 132, 50));
+        draw_all(&mut app, &mut hal);
+        assert!(!app.foreign_size);
+        assert_eq!(hal.display.strips, before);
+
+        // Only the bar is drawn, once, and nothing is taken back without a key.
+        hal.sizes.push(foreign.clone());
+        draw_all(&mut app, &mut hal);
+        assert!(app.foreign_size);
+        assert_eq!(hal.display.strips - before, 1);
+        assert_eq!(count(&hal), (1, 1));
+
+        // The key itself does not get to the program, but the next ones do.
+        hal.keys = [Key::Enter, Key::Char('l'), Key::Char('s')].into();
+        assert!(block_on(app.step(&mut hal)));
+        assert_eq!(count(&hal), (2, 2));
+        assert_eq!(input(&mut hal), "");
+        hal.sizes.push(ours.clone());
+        draw_all(&mut app, &mut hal);
+        assert!(!app.foreign_size);
+        assert_eq!(input(&mut hal), "ls");
+        assert_eq!(count(&hal), (2, 2));
+        assert_eq!(row_text(&app, 0), "line 0");
+
+        // What was being composed is still finished, and gets to the program.
+        app.ime.set_methods(alloc::vec![InputMethod::Japanese]);
+        hal.keys = [Key::Ctrl(' ')].into();
+        hal.keys.extend("neko ".chars().map(Key::Char));
+        assert!(block_on(app.step(&mut hal)));
+        hal.sizes.push(foreign.clone());
+        hal.keys = [Key::Enter].into();
+        assert!(block_on(app.step(&mut hal)));
+        assert_eq!(input(&mut hal), "猫");
+        assert_eq!(count(&hal), (3, 3));
+        draw_all(&mut app, &mut hal);
+
+        // If the size comes back by itself, only the screen is read again.
+        hal.sizes.push(foreign.clone());
+        draw_all(&mut app, &mut hal);
+        hal.sizes.push(ours);
+        draw_all(&mut app, &mut hal);
+        assert!(!app.foreign_size);
+        assert_eq!(count(&hal).0, 4);
+        assert_eq!(hal.rex.sizes.len(), if pane.server_id == REX { 3 } else { 0 });
+        assert!(hal.rex.sizes.iter().all(|size| *size == (80, 39)));
+
+        // The keys that leave the pane still do.
+        hal.sizes.push(foreign);
+        hal.keys = [Key::F(1)].into();
+        assert!(block_on(app.step(&mut hal)));
+        assert!(matches!(app.mode, AppMode::Picker));
     }
 
     fn homepage_switches_the_font(board: &Board) {

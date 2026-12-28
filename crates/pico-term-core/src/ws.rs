@@ -1,14 +1,12 @@
-//! Minimal `#![no_std]` + `alloc` RFC 6455 WebSocket client framing & handshake.
+//! Minimal `#![no_std]` RFC 6455 WebSocket client framing & handshake.
 //!
 //! Transport-agnostic: the caller moves the bytes.
 
-use alloc::format;
-use alloc::string::String;
-use alloc::vec::Vec;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use pico_term_vt::num::{to_u8, to_u16};
 
-use crate::rex_output::RexOutput;
+use crate::fixed::cut;
+use crate::rex_output::{InflaterMemory, Out, RexOutput};
 
 pub const OP_CONT: u8 = 0x0;
 pub const OP_TEXT: u8 = 0x1;
@@ -60,6 +58,9 @@ impl Short {
     }
 }
 
+/// The longest request for a WebSocket, with the longest address.
+pub type UpgradeRequest = heapless::String<640>;
+
 /// Builds an HTTP/1.1 WebSocket upgrade request with a caller-supplied 16-byte nonce.
 #[must_use]
 pub fn build_upgrade_request(
@@ -68,15 +69,17 @@ pub fn build_upgrade_request(
     subprotocol: &str,
     nonce: &[u8; 16],
     compress: bool,
-) -> String {
-    let key = STANDARD.encode(nonce);
+) -> UpgradeRequest {
+    let mut key = [0; 24];
+    let len = STANDARD.encode_slice(nonce, &mut key).unwrap_or(0);
+    let key = core::str::from_utf8(&key[..len]).unwrap_or_default();
     let extensions = if compress {
         // Each message by itself, so that nothing has to be kept in between.
         "Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover\r\n"
     } else {
         ""
     };
-    format!(
+    cut(format_args!(
         "GET {path} HTTP/1.1\r\n\
          Host: {host_header}\r\n\
          Upgrade: websocket\r\n\
@@ -85,7 +88,7 @@ pub fn build_upgrade_request(
          Sec-WebSocket-Version: 13\r\n\
          Sec-WebSocket-Protocol: {subprotocol}\r\n\
          {extensions}\r\n"
-    )
+    ))
 }
 
 /// Whether the server agreed to compress, given its HTTP response header.
@@ -120,53 +123,33 @@ pub fn parse_upgrade_response(buf: &[u8]) -> Result<Option<usize>, WsError> {
     Ok(Some(pos + 4))
 }
 
-/// Encodes a single masked RFC 6455 client-to-server frame.
+/// What goes before a payload of this length, which has to be [masked](apply_mask).
 #[must_use]
-pub fn encode_client_frame(opcode: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
-    let len = payload.len();
-    let header_len = if len < 126 {
-        2 + 4
-    } else if len <= 65535 {
-        4 + 4
-    } else {
-        10 + 4
+pub fn frame_header(opcode: u8, len: usize, mask: [u8; 4]) -> heapless::Vec<u8, 14> {
+    let mut header = heapless::Vec::new();
+    let mut add = |bytes: &[u8]| {
+        // This is the most that there can be.
+        let _ = header.extend_from_slice(bytes);
     };
-    let mut out = Vec::with_capacity(header_len + len);
-    out.push(0x80 | (opcode & 0x0F));
+    add(&[0x80 | (opcode & 0x0F)]);
     if len < 126 {
-        out.push(0x80 | to_u8(len));
+        add(&[0x80 | to_u8(len)]);
     } else if len <= 65535 {
-        out.push(0x80 | 0x7E);
-        out.extend_from_slice(&to_u16(len).to_be_bytes());
+        add(&[0x80 | 0x7E]);
+        add(&to_u16(len).to_be_bytes());
     } else {
-        out.push(0x80 | 0x7F);
-        out.extend_from_slice(&(len as u64).to_be_bytes());
+        add(&[0x80 | 0x7F]);
+        add(&(len as u64).to_be_bytes());
     }
-    out.extend_from_slice(&mask);
-    for (i, &b) in payload.iter().enumerate() {
-        out.push(b ^ mask[i & 3]);
+    add(&mask);
+    header
+}
+
+/// Masks a part of a payload, before which there are `at` bytes.
+pub fn apply_mask(part: &mut [u8], at: usize, mask: [u8; 4]) {
+    for (i, byte) in part.iter_mut().enumerate() {
+        *byte ^= mask[(at + i) & 3];
     }
-    out
-}
-
-#[must_use]
-pub fn encode_text(text: &str, mask: [u8; 4]) -> Vec<u8> {
-    encode_client_frame(OP_TEXT, text.as_bytes(), mask)
-}
-
-#[must_use]
-pub fn encode_binary(data: &[u8], mask: [u8; 4]) -> Vec<u8> {
-    encode_client_frame(OP_BINARY, data, mask)
-}
-
-#[must_use]
-pub fn encode_pong(payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
-    encode_client_frame(OP_PONG, payload, mask)
-}
-
-#[must_use]
-pub fn encode_close(code: u16, mask: [u8; 4]) -> Vec<u8> {
-    encode_client_frame(OP_CLOSE, &code.to_be_bytes(), mask)
 }
 
 /// Takes the frames of RFC 6455 apart as they arrive, without keeping any of the messages.
@@ -290,38 +273,51 @@ impl WsDecoder {
         Ok(Some(len))
     }
 
-    /// Like [`Self::next`] for a stream of terminal output, which goes through `output`.
+    /// The last bytes of the part that [`Self::next`] returned come again.
+    fn give_back(&mut self, len: usize) {
+        self.left = Some(self.left.unwrap_or(0) + len);
+    }
+
+    /// Like [`Self::next`] for a stream of terminal output, which goes through `output` to `out`.
     ///
     /// # Errors
-    /// If the server breaks the protocol, or there is not enough memory.
-    pub fn next_output(
+    /// If the server breaks the protocol.
+    pub fn next_output<M: InflaterMemory>(
         &mut self,
-        output: &mut RexOutput,
+        output: &mut RexOutput<M>,
         input: &mut &[u8],
+        out: &mut Out<'_>,
     ) -> Result<Option<StreamEvent>, WsError> {
         loop {
-            if let Some(chunk) = output.next_chunk().map_err(|_| WsError::Protocol)? {
-                return Ok(Some(StreamEvent::Output(chunk)));
+            output.go_on(out).map_err(|_| WsError::Protocol)?;
+            if out.is_full() {
+                return Ok(Some(StreamEvent::Full));
             }
+            let before = *input;
             match self.next(input)? {
                 None => return Ok(None),
                 Some(WsEvent::Ping(ping)) => return Ok(Some(StreamEvent::Ping(ping))),
                 Some(WsEvent::Close) => return Ok(Some(StreamEvent::Close)),
                 Some(WsEvent::Part(Part { bytes, compressed, ends })) => {
-                    let mut part = Vec::new();
-                    part.try_reserve_exact(bytes.len()).map_err(|_| WsError::FrameTooLarge)?;
-                    part.extend_from_slice(bytes);
-                    output.push(part, compressed, ends);
+                    let taken = output.take(bytes, compressed, out);
+                    let left = bytes.len() - taken.map_err(|_| WsError::Protocol)?;
+                    if left > 0 {
+                        self.give_back(left);
+                        *input = &before[before.len() - input.len() - left..];
+                    } else if ends && compressed {
+                        output.end_message();
+                    }
                 }
             }
         }
     }
 }
 
-/// What arrived next on a stream of terminal output.
+/// What a stream of terminal output needs next.
 #[derive(Debug, PartialEq, Eq)]
 pub enum StreamEvent {
-    Output(Vec<u8>),
+    /// More room for output.
+    Full,
     Ping(Short),
     Close,
 }
@@ -329,6 +325,9 @@ pub enum StreamEvent {
 /// Runs on the board. See `scripts/test.sh`.
 #[cfg(feature = "selftest")]
 pub mod tests {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
     use super::*;
     use pico_term_vt::{Test, test_list};
 
@@ -432,13 +431,17 @@ pub mod tests {
         let mask = [0x12, 0x34, 0x56, 0x78];
         for len in [0, 5, 125, 126, 300] {
             let text: String = ('a'..='z').cycle().take(len).collect();
-            let mut frame = encode_text(&text, mask);
+            let header = frame_header(OP_TEXT, len, mask);
             let at = if len < 126 { 2 } else { 4 };
-            assert_eq!((frame[0], frame[1] & 0x80, &frame[at..at + 4]), (0x81, 0x80, &mask[..]));
-            for (i, byte) in frame[at + 4..].iter_mut().enumerate() {
+            assert_eq!((header[0], header[1] & 0x80, &header[at..]), (0x81, 0x80, &mask[..]));
+            let mut payload = text.clone().into_bytes();
+            for (i, part) in payload.chunks_mut(7).enumerate() {
+                apply_mask(part, 7 * i, mask);
+            }
+            for (i, byte) in payload.iter_mut().enumerate() {
                 *byte ^= mask[i % 4];
             }
-            assert_eq!(&frame[at + 4..], text.as_bytes());
+            assert_eq!(payload, text.as_bytes());
         }
     }
 }

@@ -1,20 +1,23 @@
 //! The Tailscale page: turning it on, logging in with a QR code, and picking one of the devices as
 //! the host of a server.
 
-use alloc::borrow::Cow;
-use alloc::boxed::Box;
-use alloc::string::{String, ToString};
-use alloc::vec;
-use alloc::vec::Vec;
 use core::net::Ipv4Addr;
 
+use heapless::{String, Vec};
 use qrcodegen_no_heap::{QrCode, QrCodeEcc, Version};
 
-use crate::config::RexServerProfile;
+use crate::config::{RexServerProfile, Typed};
+use crate::fixed::{Line, Words};
+use crate::i18n::Text;
 use crate::key::Key;
 use crate::pages::Selection;
-use crate::text;
-use crate::ui::{Hint, Row, Tone, View};
+use crate::ui::{Hint, Row, Rows, Tone, View};
+use crate::{text, words};
+
+/// More are not shown.
+pub const MAX_DEVICES: usize = 32;
+/// To log in with. Longer ones make no QR code.
+pub type Link = String<256>;
 
 /// Whether Tailscale gives out this address (100.64.0.0/10).
 #[must_use]
@@ -28,19 +31,19 @@ pub enum TailscaleState {
     #[default]
     Off,
     /// What it is doing.
-    Starting(String),
+    Starting(Text),
     /// Someone has to open this link, and approve this device.
-    Login(String),
+    Login(Link),
     /// Logged in, but an administrator has to approve this device, too.
     Approval,
     /// Connected, with this address.
-    Ready(String),
-    Failed(String),
+    Ready(Ipv4Addr),
+    Failed(Line),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TailscaleDevice {
-    pub name: String,
+    pub name: Typed,
     pub address: Ipv4Addr,
     pub online: bool,
 }
@@ -49,9 +52,14 @@ pub struct TailscaleDevice {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TailscaleView {
     pub state: TailscaleState,
-    pub devices: Vec<TailscaleDevice>,
+    pub devices: Vec<TailscaleDevice, MAX_DEVICES>,
     /// What went wrong last, though Tailscale goes on.
-    pub note: String,
+    pub note: Line,
+}
+
+impl TailscaleView {
+    pub const EMPTY: Self =
+        Self { state: TailscaleState::Off, devices: Vec::new(), note: Line::new() };
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,8 +91,7 @@ pub enum TailscaleAction {
 
 pub struct TailscalePage {
     pub on: bool,
-    pub view: TailscaleView,
-    /// Of `view`; see `PlatformHal::tailscale_revision`.
+    /// Of the [`TailscaleView`] that is shown; see `PlatformHal::tailscale_revision`.
     pub revision: Option<u32>,
     pub qr: Option<Qr>,
     pub selection: Selection,
@@ -94,31 +101,28 @@ pub struct TailscalePage {
 
 impl TailscalePage {
     #[must_use]
-    pub fn new(on: bool) -> Self {
+    pub const fn new(on: bool) -> Self {
         Self {
             on,
-            view: TailscaleView::default(),
             revision: None,
             qr: None,
-            selection: Selection::default(),
+            selection: Selection { at: 0, top: 0 },
             confirming: false,
         }
     }
 
-    pub fn update(&mut self, view: TailscaleView, revision: u32) {
+    /// To be called when the [`TailscaleView`] is another one.
+    pub fn update(&mut self, view: &TailscaleView, revision: u32) {
         self.revision = Some(revision);
-        if view.state != self.view.state {
-            self.qr = match &view.state {
-                TailscaleState::Login(url) => Qr::new(url),
-                _ => None,
-            };
-        }
-        self.view = view;
-        self.selection.at = self.selection.at.min(self.total_items() - 1);
+        self.qr = match &view.state {
+            TailscaleState::Login(url) => Qr::new(url),
+            _ => None,
+        };
+        self.selection.at = self.selection.at.min(self.total_items(view) - 1);
     }
 
-    fn total_items(&self) -> usize {
-        if self.on { TS_LIST_START + self.view.devices.len() } else { TS_ACTION_TOGGLE + 1 }
+    fn total_items(&self, view: &TailscaleView) -> usize {
+        if self.on { TS_LIST_START + view.devices.len() } else { TS_ACTION_TOGGLE + 1 }
     }
 
     fn toggle(&mut self) -> TailscaleAction {
@@ -129,16 +133,16 @@ impl TailscalePage {
 
     /// The QR code to log in with and its link. It has the screen for itself.
     #[must_use]
-    pub fn login(&self) -> Option<(&Qr, &str)> {
-        match (&self.view.state, &self.qr) {
+    pub fn login<'a>(&'a self, view: &'a TailscaleView) -> Option<(&'a Qr, &'a str)> {
+        match (&view.state, &self.qr) {
             (TailscaleState::Login(url), Some(qr)) if self.on => Some((qr, url)),
             _ => None,
         }
     }
 
-    pub fn handle_key(&mut self, key: Key) -> TailscaleAction {
+    pub fn handle_key(&mut self, key: Key, view: &TailscaleView) -> TailscaleAction {
         let confirming = core::mem::take(&mut self.confirming);
-        if self.login().is_some() {
+        if self.login(view).is_some() {
             return match key {
                 Key::Esc | Key::F(1) => TailscaleAction::Back,
                 Key::Char('x' | 'X') => self.toggle(),
@@ -154,7 +158,7 @@ impl TailscalePage {
                 _ => TailscaleAction::Redraw,
             };
         }
-        if let Some(moved) = self.selection.handle_key(key, self.total_items()) {
+        if let Some(moved) = self.selection.handle_key(key, self.total_items(view)) {
             return if moved { TailscaleAction::Redraw } else { TailscaleAction::None };
         }
         match key {
@@ -168,7 +172,7 @@ impl TailscalePage {
                 self.confirming = true;
                 TailscaleAction::Redraw
             }
-            Key::Enter => match self.view.devices.get(at - TS_LIST_START) {
+            Key::Enter => match view.devices.get(at - TS_LIST_START) {
                 Some(device) => TailscaleAction::UseDevice(device.clone()),
                 None => TailscaleAction::None,
             },
@@ -176,61 +180,58 @@ impl TailscalePage {
         }
     }
 
-    #[must_use]
-    pub fn view(&self) -> View<'_> {
-        let failed = matches!(self.view.state, TailscaleState::Failed(_));
-        let (status, status_tone) = match &self.view.state {
-            _ if !self.on => (text::OFF.get(), Tone::Dim),
+    pub fn view<'a>(&self, view: &'a TailscaleView, rows: Rows<'_, 'a>) -> View<'a> {
+        let failed = matches!(view.state, TailscaleState::Failed(_));
+        let (status, status_tone): (Words<'_>, _) = match &view.state {
+            _ if !self.on => (text::OFF.into(), Tone::Dim),
             TailscaleState::Off | TailscaleState::Starting(_) => {
-                (text::CONNECTING.get(), Tone::Session)
+                (text::CONNECTING.into(), Tone::Session)
             }
-            TailscaleState::Login(_) => (text::TS_LOG_IN.get(), Tone::Warn),
-            TailscaleState::Approval => (text::TS_WAITING_FOR_APPROVAL.get(), Tone::Warn),
-            TailscaleState::Ready(address) => (address.as_str(), Tone::Good),
-            TailscaleState::Failed(_) => (text::FAILED.get(), Tone::Warn),
+            TailscaleState::Login(_) => (text::TS_LOG_IN.into(), Tone::Warn),
+            TailscaleState::Approval => (text::TS_WAITING_FOR_APPROVAL.into(), Tone::Warn),
+            TailscaleState::Ready(address) => (words!("{address}").into(), Tone::Good),
+            TailscaleState::Failed(_) => (text::FAILED.into(), Tone::Warn),
         };
-        let mut rows =
-            vec![Row::new(text::TAILSCALE).value(if self.on { text::ON } else { text::OFF })];
+        rows(Row::new(text::TAILSCALE).value(if self.on { text::ON } else { text::OFF }));
         if self.on {
-            rows.push(
+            rows(
                 Row::new(if failed { text::TS_TRY_AGAIN } else { text::TS_REFRESH_DEVICES })
                     .tone(Tone::Session),
             );
-            rows.push(Row::new(text::TS_NEW_LOGIN).tone(Tone::Session));
-            rows.push(Row::default());
-            rows.push(Row::heading(text::TS_DEVICES));
-            for device in &self.view.devices {
+            rows(Row::new(text::TS_NEW_LOGIN).tone(Tone::Session));
+            rows(Row::default());
+            rows(Row::heading(text::TS_DEVICES));
+            for device in &view.devices {
                 let (icon, tone, text) = if device.online {
                     ('◆', Tone::Good, Tone::Text)
                 } else {
                     ('◇', Tone::Dim, Tone::Dim)
                 };
-                let row = Row::new(device.name.as_str()).icon(icon, tone).tone(text);
-                rows.push(row.badge(device.address.to_string(), Tone::Dim));
+                let row = Row::new(&device.name).icon(icon, tone).tone(text);
+                rows(row.badge(words!("{}", device.address), Tone::Dim));
             }
-            if self.view.devices.is_empty() {
-                rows.push(Row::new(text::TS_NONE_YET).tone(Tone::Dim));
+            if view.devices.is_empty() {
+                rows(Row::new(text::TS_NONE_YET).tone(Tone::Dim));
             }
         }
         let at = self.selection.at;
-        let (info, info_tone) = match &self.view.state {
+        let (info, info_tone): (&str, _) = match &view.state {
             _ if self.confirming => (text::TS_FORGET.get(), Tone::Warn),
             _ if !self.on => (text::TS_INFO.get(), Tone::Dim),
             TailscaleState::Failed(error) => (error.as_str(), Tone::Warn),
-            TailscaleState::Starting(doing) => (doing.as_str(), Tone::Dim),
+            TailscaleState::Starting(doing) => (doing.get(), Tone::Dim),
             TailscaleState::Approval => (text::TS_ADMIN.get(), Tone::Warn),
-            _ if !self.view.note.is_empty() => (self.view.note.as_str(), Tone::Warn),
+            _ if !view.note.is_empty() => (view.note.as_str(), Tone::Warn),
             _ if at >= TS_LIST_START => (text::TS_DEVICE_INFO.get(), Tone::Dim),
             _ => ("", Tone::Dim),
         };
         View {
             title: text::TAILSCALE.into(),
-            status: Cow::Borrowed(status),
+            status,
             status_tone,
             battery: None,
-            rows,
             selected: Some(if at >= TS_LIST_START { at + 2 } else { at }),
-            info: Cow::Borrowed(info),
+            info: info.into(),
             info_tone,
             hints: match at {
                 _ if self.confirming => &[("↲", text::LOG_IN_AGAIN), ("Esc", text::KEEP)],
@@ -258,17 +259,18 @@ impl RexServerProfile {
 /// A QR code's modules, one bit each.
 pub struct Qr {
     pub size: usize,
-    bits: Box<[u8]>,
+    bits: [u8; Self::BYTES],
 }
 
 impl Qr {
     /// Enough for 271 bytes.
     const MAX: Version = Version::new(10);
+    const BYTES: usize = Self::MAX.buffer_len();
 
     #[must_use]
     pub fn new(text: &str) -> Option<Self> {
-        let mut work = vec![0; Self::MAX.buffer_len()];
-        let mut out = vec![0; Self::MAX.buffer_len()];
+        let mut work = [0; Self::BYTES];
+        let mut out = [0; Self::BYTES];
         let code = QrCode::encode_text(
             text,
             &mut work,
@@ -282,7 +284,7 @@ impl Qr {
         .ok()?;
         let modules = code.size();
         let size = usize::try_from(modules).ok()?;
-        let mut bits = vec![0; (size * size).div_ceil(8)].into_boxed_slice();
+        let mut bits = [0; Self::BYTES];
         let places = (0..modules).flat_map(|row| (0..modules).map(move |col| (col, row)));
         for (at, (col, row)) in places.enumerate() {
             if code.get_module(col, row) {
@@ -304,6 +306,7 @@ impl Qr {
 #[cfg(feature = "selftest")]
 pub mod tests {
     use super::*;
+    use crate::fixed::cut;
     use pico_term_vt::{Test, test_list};
 
     pub const TESTS: &[Test] = &test_list![
@@ -313,46 +316,55 @@ pub mod tests {
     ];
 
     fn device(name: &str, last: u8) -> TailscaleDevice {
-        TailscaleDevice {
-            name: name.into(),
-            address: Ipv4Addr::new(100, 100, 1, last),
-            online: true,
-        }
+        TailscaleDevice { name: cut(name), address: Ipv4Addr::new(100, 100, 1, last), online: true }
     }
 
     fn tailscale_page_logs_in_and_picks_a_device() {
         let mut page = TailscalePage::new(false);
-        assert_eq!(page.view().rows.len(), 1);
-        assert_eq!(page.handle_key(Key::Down), TailscaleAction::None);
-        assert_eq!(page.handle_key(Key::Enter), TailscaleAction::Toggle);
+        let mut view = TailscaleView::EMPTY;
+        let mut count = 0;
+        page.view(&view, &mut |_| count += 1);
+        assert_eq!(count, 1);
+        assert_eq!(page.handle_key(Key::Down, &view), TailscaleAction::None);
+        assert_eq!(page.handle_key(Key::Enter, &view), TailscaleAction::Toggle);
         assert!(page.on);
 
-        let state = TailscaleState::Login("https://login.tailscale.com/a/0123456789ab".into());
-        page.update(TailscaleView { state, ..Default::default() }, 1);
-        assert!(page.login().is_some());
-        assert_eq!(page.handle_key(Key::Enter), TailscaleAction::None);
+        view.state = TailscaleState::Login(cut("https://login.tailscale.com/a/0123456789ab"));
+        page.update(&view, 1);
+        assert!(page.login(&view).is_some());
+        assert_eq!(page.handle_key(Key::Enter, &view), TailscaleAction::None);
 
-        let view = TailscaleView {
-            state: TailscaleState::Ready("100.100.1.1".into()),
-            devices: vec![device("laptop", 2), device("desktop", 3)],
-            note: String::new(),
+        view = TailscaleView {
+            state: TailscaleState::Ready(Ipv4Addr::new(100, 100, 1, 1)),
+            devices: [device("laptop", 2), device("desktop", 3)].into_iter().collect(),
+            note: Line::new(),
         };
-        page.update(view, 2);
-        assert!(page.login().is_none() && page.qr.is_none());
+        page.update(&view, 2);
+        assert!(page.login(&view).is_none() && page.qr.is_none());
         for (answer, action) in [
             (Key::Esc, TailscaleAction::Redraw),
             (Key::Enter, TailscaleAction::Request(TailscaleRequest::NewLogin)),
         ] {
             page.selection.at = TS_ACTION_NEW_LOGIN;
-            assert_eq!(page.handle_key(Key::Enter), TailscaleAction::Redraw);
-            assert_eq!(page.handle_key(answer), action);
+            assert_eq!(page.handle_key(Key::Enter, &view), TailscaleAction::Redraw);
+            assert_eq!(page.handle_key(answer, &view), action);
         }
 
         page.selection.at = TS_LIST_START + 1;
-        assert_eq!(page.handle_key(Key::Enter), TailscaleAction::UseDevice(device("desktop", 3)));
-        let shown = page.view();
-        assert_eq!(shown.rows[shown.selected.unwrap()].label, "desktop");
-        page.update(TailscaleView::default(), 3);
+        assert_eq!(
+            page.handle_key(Key::Enter, &view),
+            TailscaleAction::UseDevice(device("desktop", 3))
+        );
+        let mut at = 0;
+        let mut selected = None;
+        let shown = page.view(&view, &mut |row| {
+            if row.label == "desktop" {
+                selected = Some(at);
+            }
+            at += 1;
+        });
+        assert!(selected.is_some() && shown.selected == selected);
+        page.update(&TailscaleView::EMPTY, 3);
         assert_eq!(page.selection.at, TS_LIST_START - 1);
     }
 
@@ -366,7 +378,7 @@ pub mod tests {
             ("192.168.1.50", false),
             ("desktop", false),
         ] {
-            let profile = RexServerProfile { host: host.into(), ..Default::default() };
+            let profile = RexServerProfile { host: cut(host), ..Default::default() };
             assert_eq!(profile.tailscale_address().is_some(), expected, "{host}");
         }
     }
@@ -382,6 +394,6 @@ pub mod tests {
             }
         }
         assert!(!qr.dark(qr.size, 0) && !qr.dark(usize::MAX, 0));
-        assert!(Qr::new(&"x".repeat(300)).is_none());
+        assert!(Qr::new(core::str::from_utf8(&[b'x'; 300]).unwrap()).is_none());
     }
 }

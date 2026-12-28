@@ -1,9 +1,7 @@
 //! Rex control (`rex.control.v1`) and terminal data (`rex.data.terminal.v1`)
-//! wire protocol codecs, `#![no_std]` + `alloc`.
+//! wire protocol codecs.
 
-use alloc::format;
-use alloc::string::{String, ToString};
-use alloc::vec::Vec;
+use core::fmt::Display;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -13,11 +11,12 @@ use crate::config::{ServerId, ThemeMode};
 use crate::events::{
     ProgramStatus, RexNotification, SizeChange, StatusChange, status_summary, summarize,
 };
-use crate::fixed::{cut, whole};
-use crate::json::{Array, Json, Object, Quoted, Str, array_at, number_at, str_at, string_at};
+use crate::fixed::{Line, cut, whole};
+use crate::json::{Array, Json, Members, Object, Quoted, Str, array_at, cut_at, number_at, str_at};
 use crate::panes::{Id, MAX_ID, MAX_TITLE, NewBlock, Panes, Title};
 use crate::text;
 use crate::tree::{PaneEntry, RowId};
+use crate::words;
 
 pub const CONTROL_PATH: &str = "/api/control";
 pub const CONTROL_SUBPROTOCOL: &str = "rex.control.v1";
@@ -50,7 +49,7 @@ pub enum ControlIncoming<'a> {
 
 /// Encodes the initial `rex.control.v1` HELLO frame.
 #[must_use]
-pub fn encode_control_hello(platform: &str, label: &str) -> String {
+pub fn encode_control_hello(platform: &str, label: &str) -> impl Display {
     let client = Object::new()
         .text("kind", "app")
         .text("platform", platform)
@@ -63,19 +62,15 @@ pub fn encode_control_hello(platform: &str, label: &str) -> String {
         .with("api_revision", 37)
         .with("api_min_revision", 0)
         .with("client", client)
-        .end()
 }
 
-/// Encodes a `rex.control.v1` JSON RPC request frame. `payload` is JSON.
+/// What goes before the parameters of a call, which are JSON. [`REQUEST_END`] goes after them.
 #[must_use]
-pub fn encode_control_request(id: u64, method: &str, payload: &str) -> String {
-    Object::new()
-        .text("type", "request")
-        .with("id", format_args!("\"{id}\""))
-        .text("method", method)
-        .with("payload", payload)
-        .end()
+pub fn request_start(id: u64, method: &str) -> Line {
+    words!("{{\"type\":\"request\",\"id\":\"{id}\",\"method\":\"{method}\",\"payload\":")
 }
+
+pub const REQUEST_END: &str = "}";
 
 /// The title of a block, or else its label.
 fn block_title(block: Json<'_>) -> Option<Str<'_>> {
@@ -90,7 +85,7 @@ pub fn decode_control_incoming(message: Json<'_>) -> Option<ControlIncoming<'_>>
     Some(if kind == "welcome" {
         ControlIncoming::Welcome
     } else if kind == "response" {
-        let id = string_at(message, "id").parse().ok()?;
+        let id = cut_at::<24>(message, "id").parse().ok()?;
         let failed = message.get("error").is_some_and(|error| !error.is_null());
         ControlIncoming::Response { id, failed }
     } else if kind == "event" {
@@ -108,7 +103,7 @@ pub fn response_payload(message: Json<'_>) -> Json<'_> {
 
 /// What the shell of a new pane, tab or session is made from.
 #[must_use]
-pub fn shell_layout() -> Object {
+pub fn shell_layout() -> Object<impl Members> {
     Object::new().with("block", Object::new().text("flavor", TERMINAL_SHELL_FLAVOR))
 }
 
@@ -123,7 +118,7 @@ pub struct TerminalSetThemeArgs {
 
 impl TerminalSetThemeArgs {
     #[must_use]
-    pub fn to_json(&self) -> Object {
+    pub fn to_json(&self) -> Object<impl Members> {
         let palette = self.palette.iter().map(|color| Quoted(Some(color)));
         Object::new()
             .text("background", self.background)
@@ -271,10 +266,13 @@ pub fn parse_rex_notification(server_id: ServerId, event: Json<'_>) -> Option<Re
     Some(RexNotification { server_id, session_id, block_id, summary })
 }
 
+/// The most of them that a theme is sent to.
+const MAX_APPS: usize = 16;
+
 /// Extracts connected non-`pico-term` Rex app client IDs from a `client.list` response
 /// so appearance changes (`client.appearance.switch_mode`) can be synced to desktop/mobile Rex apps.
 #[must_use]
-pub fn parse_other_app_client_ids(clients: Json<'_>) -> Vec<String> {
+pub fn parse_other_app_client_ids(clients: Json<'_>) -> heapless::Vec<Id, MAX_APPS> {
     let is = |value: Json<'_>, key, text: &str| str_at(value, key).is_some_and(|it| it == text);
     array_at(clients, "clients")
         .filter(|client| is(*client, "connection_state", "connected"))
@@ -282,19 +280,23 @@ pub fn parse_other_app_client_ids(clients: Json<'_>) -> Vec<String> {
             let info = client.get("info").unwrap_or(Json::NULL);
             is(info, "kind", "app") && !is(info, "name", "pico-term")
         })
-        .filter_map(|client| Some(str_at(client, "client_id")?.to_string()))
+        .filter_map(|client| whole(str_at(client, "client_id")?))
+        .take(MAX_APPS)
         .collect()
 }
+
+/// A path, or what a program is called. Longer ones are cut.
+pub type Path = heapless::String<256>;
 
 /// Extracted metadata from `com.superlogical.terminal.title` and `com.superlogical.terminal.process`.
 #[derive(Debug, Clone, Default)]
 pub struct TerminalBlockMeta {
-    pub osc_title: String,
+    pub osc_title: Title,
     pub title_owner_pid: Option<u32>,
-    pub fg_name: String,
+    pub fg_name: Title,
     pub agent: Option<Agent>,
     pub fg_pid: Option<u32>,
-    pub cwd: String,
+    pub cwd: Path,
 }
 
 impl TerminalBlockMeta {
@@ -302,7 +304,7 @@ impl TerminalBlockMeta {
     pub fn set_program<'a>(&mut self, names: impl IntoIterator<Item = Option<&'a str>>) {
         for name in names.into_iter().flatten().map(program_name).filter(|name| !name.is_empty()) {
             if self.fg_name.is_empty() {
-                self.fg_name = name.to_string();
+                self.fg_name = cut(name);
             }
             self.agent = self.agent.or_else(|| Agent::of(name));
         }
@@ -310,7 +312,7 @@ impl TerminalBlockMeta {
 }
 
 pub fn parse_terminal_title_resp(answer: Json<'_>, meta: &mut TerminalBlockMeta) {
-    meta.osc_title = string_at(answer, "title").trim().to_string();
+    meta.osc_title = cut(cut_at::<MAX_TITLE>(answer, "title").trim());
     meta.title_owner_pid = answer.get("owner").and_then(|owner| number_at(owner, "pid"));
 }
 
@@ -319,23 +321,18 @@ pub fn parse_terminal_process_resp(answer: Json<'_>, meta: &mut TerminalBlockMet
         return;
     };
     // The script that an interpreter runs says the most.
-    let names = ["script", "argv0", "name"].map(|key| string_at(foreground, key));
+    let names = ["script", "argv0", "name"].map(|key| cut_at::<256>(foreground, key));
     meta.set_program(names.iter().map(|name| Some(name.as_str())));
     meta.fg_pid = number_at(foreground, "pid");
-    meta.cwd = shorten_home(&string_at(foreground, "cwd"), &string_at(answer, "home"));
+    meta.cwd = shorten_home(&cut_at::<256>(foreground, "cwd"), &cut_at::<256>(answer, "home"));
 }
 
-fn shorten_home(path: &str, home: &str) -> String {
-    if !home.is_empty() && path.starts_with(home) {
-        let rest = &path[home.len()..];
-        if rest.is_empty() {
-            return String::from("~");
-        }
-        if rest.starts_with('/') {
-            return format!("~{rest}");
-        }
+fn shorten_home(path: &str, home: &str) -> Path {
+    let below_home = path.strip_prefix(home).filter(|_| !home.is_empty());
+    match below_home.filter(|rest| rest.is_empty() || rest.starts_with('/')) {
+        Some(rest) => cut(format_args!("~{rest}")),
+        None => cut(path),
     }
-    path.to_string()
 }
 
 /// Returns true if `window.label` is Rex's auto-generated placeholder `"Window <id_suffix>"`.
@@ -353,55 +350,46 @@ fn is_default_window_label(window_id: &str, label: &str) -> bool {
 /// Formats a human-friendly pane title from its Rex block label + live OSC title + foreground process.
 /// Also returns how many bytes at its end are the folder, which is there if nothing better is.
 #[must_use]
-pub fn format_pane_display_title(raw_label: &str, meta: &TerminalBlockMeta) -> (String, usize) {
+pub fn format_pane_display_title(raw_label: &str, meta: &TerminalBlockMeta) -> (Title, usize) {
     let is_path = |text: &str| text.starts_with('~') || text.starts_with('/');
-    let alone = |text: &str| (text.to_string(), if is_path(text) { text.len() } else { 0 });
+    let folder = |text: &str| if is_path(text) { text.len() } else { 0 };
     let custom_label = !raw_label.is_empty() && raw_label != "shell";
-    if custom_label {
-        return (raw_label.to_string(), 0);
-    }
 
     let fg = meta.fg_name.trim();
     let osc = meta.osc_title.trim();
     let fg_set_title = meta.fg_pid.is_some() && meta.fg_pid == meta.title_owner_pid;
+    let ctx = if osc.is_empty() { meta.cwd.as_str() } else { osc };
 
-    if !osc.is_empty() && fg_set_title {
+    let (first, gap, last, folder_len) = if custom_label {
+        (raw_label, "", "", 0)
+    } else if !osc.is_empty() && fg_set_title {
         // Foreground process itself set the OSC title (e.g. `claude`, `vim foo.rs`, or `zsh` -> `~/Projects/pico-term`)
         if !fg.is_empty() && is_path(osc) {
-            return (format!("{fg} {osc}"), osc.len());
-        }
-        return alone(osc);
-    }
-
-    if !fg.is_empty() {
-        let ctx = if !osc.is_empty() {
-            osc
-        } else if !meta.cwd.is_empty() {
-            meta.cwd.as_str()
+            (fg, " ", osc, osc.len())
         } else {
-            ""
-        };
+            (osc, "", "", folder(osc))
+        }
+    } else if !fg.is_empty() {
         if is_path(ctx) {
-            return (format!("{fg} {ctx}"), ctx.len());
+            (fg, " ", ctx, ctx.len())
+        } else if !ctx.is_empty() && !ctx.contains(fg) {
+            (fg, " · ", ctx, 0)
+        } else {
+            (fg, "", "", 0)
         }
-        if !ctx.is_empty() && !ctx.contains(fg) {
-            return (format!("{fg} · {ctx}"), 0);
-        }
-        return (fg.to_string(), 0);
-    }
-
-    if !osc.is_empty() {
-        return alone(osc);
-    }
-    if !meta.cwd.is_empty() {
-        return alone(&meta.cwd);
-    }
-    (String::from("shell"), 0)
+    } else if !ctx.is_empty() {
+        (ctx, "", "", folder(ctx))
+    } else {
+        ("shell", "", "", 0)
+    };
+    let title: Title = cut(format_args!("{first}{gap}{last}"));
+    let missing = first.len() + gap.len() + last.len() - title.len();
+    (title, folder_len.saturating_sub(missing))
 }
 
 /// The name that someone gave the window, or nothing.
-fn window_name(window_id: &str, label: &str) -> String {
-    String::from(if is_default_window_label(window_id, label) { "" } else { label })
+fn window_name<'a>(window_id: &str, label: &'a str) -> &'a str {
+    if is_default_window_label(window_id, label) { "" } else { label }
 }
 
 /// Returns true if `com.superlogical.terminal.modes` reports the alternate screen
@@ -487,7 +475,7 @@ pub(crate) fn read_session_view(
         let focused = str_at(win, "focused_block_id");
         let mut tab = None;
         for_each_block(win, &mut |block, id| {
-            let module: Title = cut(string_at(block, "creator_name"));
+            let module: Title = cut_at(block, "creator_name");
             let title = first_title(block, label);
             let new = NewBlock {
                 id,
@@ -497,7 +485,7 @@ pub(crate) fn read_session_view(
                 ..NewBlock::default()
             };
             // Without a block, the window is not there.
-            tab = tab.or_else(|| panes.add_tab(session, window_id, &window_name(window_id, label)));
+            tab = tab.or_else(|| panes.add_tab(session, window_id, window_name(window_id, label)));
             if tab.and_then(|tab| panes.add_block(tab, &new)).is_none() {
                 hidden += 1;
             }
@@ -518,9 +506,9 @@ pub(crate) fn find_in_session_view(
     block: Option<&str>,
 ) -> Option<PaneEntry> {
     let view = session_view(answer);
-    let session_id = str_at(view, "session_id")?.to_string();
-    let label = Some(string_at(view, "label")).filter(|label| !label.is_empty());
-    let session_label = label.unwrap_or_else(|| session_id.clone());
+    let session_id: Id = whole(str_at(view, "session_id")?)?;
+    let label = Some(cut_at(view, "label")).filter(|label: &Title| !label.is_empty());
+    let session_label = label.unwrap_or_else(|| cut(&session_id));
     let mut pane = None;
     for_each_window(view, &mut |win, window_id, label| {
         if window.is_some_and(|window| window != window_id) {
@@ -536,10 +524,10 @@ pub(crate) fn find_in_session_view(
                 server_id,
                 session_id: session_id.clone(),
                 session_label: session_label.clone(),
-                window_id: window_id.to_string(),
-                window_label: window_name(window_id, label),
-                block_id: id.to_string(),
-                title: first_title(found, label).as_str().to_string(),
+                window_id: cut(window_id),
+                window_label: cut(window_name(window_id, label)),
+                block_id: cut(id),
+                title: first_title(found, label),
                 folder_len: 0,
                 agent: None,
                 status: None,
@@ -563,14 +551,15 @@ pub struct DataWelcome {
 /// # Errors
 /// If the ticket is not 16 bytes in Base64.
 pub fn encode_data_hello(ticket_b64url: &str) -> Result<[u8; 17], ProtocolError> {
-    let decoded =
-        URL_SAFE_NO_PAD.decode(ticket_b64url).map_err(|_| ProtocolError::InvalidTicket)?;
-    if decoded.len() != 16 {
-        return Err(ProtocolError::InvalidTicket);
+    // `decode_slice` wants room for what may be there, by the length of the text.
+    let mut ticket = [0; 18];
+    match URL_SAFE_NO_PAD.decode_slice(ticket_b64url, &mut ticket) {
+        Ok(16) => {}
+        _ => return Err(ProtocolError::InvalidTicket),
     }
     let mut out = [0u8; 17];
     out[0] = 0x01;
-    out[1..17].copy_from_slice(&decoded);
+    out[1..17].copy_from_slice(&ticket[..16]);
     Ok(out)
 }
 
@@ -600,6 +589,8 @@ pub fn decode_data_welcome(bytes: &[u8]) -> Result<DataWelcome, ProtocolError> {
 /// Runs on the board. See `scripts/test.sh`.
 #[cfg(feature = "selftest")]
 pub mod tests {
+    use alloc::string::{String, ToString};
+
     use super::*;
     use crate::config::ServerKind;
     use pico_term_vt::{Test, test_list};
@@ -642,7 +633,7 @@ pub mod tests {
     }
 
     fn control_hello_is_compact() {
-        let h = encode_control_hello("other", "picocalc");
+        let h = encode_control_hello("other", "picocalc").to_string();
         assert!(h.len() < 512);
         assert!(h.contains("\"type\":\"hello\""));
     }
@@ -652,7 +643,7 @@ pub mod tests {
             let mut meta = TerminalBlockMeta::default();
             let resp = serde_json::json!({ "home": "/home/me", "foreground": foreground });
             sent(&resp, |resp| parse_terminal_process_resp(resp, &mut meta));
-            (meta.fg_name, meta.agent)
+            (String::from(meta.fg_name.as_str()), meta.agent)
         };
         let wrapped = serde_json::json!({ "pid": 1, "name": ".claude-wrapped", "argv0": "claude" });
         assert_eq!(parse(wrapped), (String::from("claude"), Some(Agent::Claude)));
@@ -667,9 +658,9 @@ pub mod tests {
     fn titles_end_with_the_folder() {
         let title = |fg: &str, osc: &str, cwd: &str, label: &str| {
             let meta = TerminalBlockMeta {
-                osc_title: osc.to_string(),
-                fg_name: fg.to_string(),
-                cwd: cwd.to_string(),
+                osc_title: cut(osc),
+                fg_name: cut(fg),
+                cwd: cut(cwd),
                 ..Default::default()
             };
             let (title, folder_len) = format_pane_display_title(label, &meta);
@@ -688,7 +679,7 @@ pub mod tests {
 
     fn theme_payload_and_app_client_filter() {
         let args = |mode| -> Value {
-            let args = TerminalSetThemeArgs::for_mode(mode).to_json().end();
+            let args = TerminalSetThemeArgs::for_mode(mode).to_json().to_string();
             serde_json::from_str(&args).unwrap()
         };
         let (dark, light) = (args(ThemeMode::Dark), args(ThemeMode::Light));
@@ -721,10 +712,7 @@ pub mod tests {
                 }
             ]
         });
-        assert_eq!(
-            sent(&list, parse_other_app_client_ids),
-            alloc::vec![String::from("client:rex-mac")]
-        );
+        assert_eq!(sent(&list, parse_other_app_client_ids)[..], ["client:rex-mac"]);
     }
 
     fn parse_rex_notifications_for_desktop_and_program_status() {

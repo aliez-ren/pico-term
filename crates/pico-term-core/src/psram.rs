@@ -2,8 +2,6 @@
 //! large `GHOSTSNP` records, scrollback text, and dictionary pages outside the
 //! RP2350's 520 KB on-chip SRAM.
 
-use alloc::vec;
-use alloc::vec::Vec;
 use core::ops::Range;
 
 pub const PICOCALC_PSRAM_BYTES: usize = 8 * 1024 * 1024;
@@ -23,7 +21,12 @@ pub const SNAPSHOT_PSRAM_AREA: Range<usize> = 1280 * KIB..3072 * KIB;
 pub const SCROLLBACK_PSRAM_AREA: Range<usize> = 3072 * KIB..4096 * KIB;
 /// What scrolled out of a herdr-core pane, which needs neither of the two before.
 pub const HISTORY_PSRAM_AREA: Range<usize> = SNAPSHOT_PSRAM_AREA.start..SCROLLBACK_PSRAM_AREA.end;
-// The other 4 MiB are for `crate::ime::PsramCachedDict`, the Rime dictionary from the SD card.
+/// The tasks that are not in the memory, see [`crate::stage`]. An update takes all that is before, while
+/// some of them may still be there.
+pub const STAGE_PSRAM_AREA: Range<usize> = 4096 * KIB..4416 * KIB;
+/// Pages of the Rime dictionary from the SD card, see [`crate::ime::PsramCachedDict`].
+pub const DICTIONARY_PSRAM_AREA: Range<usize> = STAGE_PSRAM_AREA.end..PICOCALC_PSRAM_BYTES;
+const _: () = assert!(STAGE_PSRAM_AREA.start >= crate::update::FLASH_BYTES);
 
 pub use pico_term_vt::PsramStore;
 
@@ -64,23 +67,22 @@ impl PsramQueue {
         psram.write(self.area.start + at, first) && psram.write(self.area.start, wrapped)
     }
 
-    /// Takes up to `max` of the oldest bytes. Returns `None` if the queue is empty.
-    pub fn pop<P: PsramStore>(&mut self, psram: &mut P, max: usize) -> Option<Vec<u8>> {
-        let n = max.min(self.len).min(self.area.len() - self.head);
-        if n == 0 {
-            return None;
-        }
-        let mut out = vec![0u8; n];
-        psram.read(self.area.start + self.head, &mut out);
+    /// Moves the oldest bytes to `out`, as many as fit. Returns how many.
+    pub fn pop<P: PsramStore>(&mut self, psram: &mut P, out: &mut [u8]) -> usize {
+        let n = out.len().min(self.len).min(self.area.len() - self.head);
+        psram.read(self.area.start + self.head, &mut out[..n]);
         self.head = (self.head + n) % self.area.len();
         self.len -= n;
-        Some(out)
+        n
     }
 }
 
 /// Runs on the board. See `scripts/test.sh`.
 #[cfg(feature = "selftest")]
 pub mod tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
     use super::*;
     use crate::selftest::Board;
     use pico_term_vt::num::to_u8;
@@ -97,6 +99,15 @@ pub mod tests {
         psram.write(0, &[0xEE; 300]);
         let mut queue = PsramQueue::new(100..200);
         let (mut next_in, mut next_out) = (0u8, 0u8);
+        let mut check = |queue: &mut PsramQueue, psram: &mut _| {
+            let mut out = [0; 17];
+            let len = queue.pop(psram, &mut out);
+            for &b in &out[..len] {
+                assert_eq!(b, next_out);
+                next_out = next_out.wrapping_add(1);
+            }
+            len
+        };
         for round in 0..200 {
             let bytes: Vec<u8> = (0..round % 41).map(|i| next_in.wrapping_add(i)).collect();
             if queue.push(&mut psram, &bytes) {
@@ -104,17 +115,9 @@ pub mod tests {
             } else {
                 assert!(bytes.len() > queue.free(&psram));
             }
-            for b in queue.pop(&mut psram, 17).into_iter().flatten() {
-                assert_eq!(b, next_out);
-                next_out = next_out.wrapping_add(1);
-            }
+            check(&mut queue, &mut psram);
         }
-        while let Some(rest) = queue.pop(&mut psram, 17) {
-            for b in rest {
-                assert_eq!(b, next_out);
-                next_out = next_out.wrapping_add(1);
-            }
-        }
+        while check(&mut queue, &mut psram) > 0 {}
         assert_eq!(next_in, next_out);
         let mut outside = [0u8; 200];
         psram.read(0, &mut outside[..100]);
@@ -148,6 +151,6 @@ pub mod tests {
         let mut queue = PsramQueue::new(100..200);
         assert_eq!(queue.free(&psram), 0);
         assert!(!queue.push(&mut psram, b"x"));
-        assert!(queue.pop(&mut psram, 10).is_none());
+        assert_eq!(queue.pop(&mut psram, &mut [0; 10]), 0);
     }
 }

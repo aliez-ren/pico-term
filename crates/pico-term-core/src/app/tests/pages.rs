@@ -1,12 +1,11 @@
 //! The pages over the list.
 
-use alloc::string::String;
-
 use pico_term_vt::{Test, test_list};
 
 use crate::app::pages::Page;
 use crate::app::{AppMode, HalServerInfo};
 use crate::config::RexServerProfile;
+use crate::fixed::cut;
 use crate::i18n;
 use crate::i18n::Language;
 use crate::ime::InputMethod;
@@ -15,7 +14,7 @@ use crate::selftest::Board;
 use crate::tree::ServerConnState;
 
 use super::fakes::{BlobHal, blob, test_hal};
-use super::{TestApp, block_on, press, settle, test_app};
+use super::{TestApp, block_on, methods, press, settle, test_app};
 
 pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
     config_pages_let_other_tasks_run,
@@ -72,13 +71,13 @@ fn settings_are_saved_when_leaving(board: &Board) {
     assert_eq!(hal.saved.servers[0].endpoint_label(), "m@10.0.0.5");
     assert!(matches!(app.mode, AppMode::Picker));
 
-    let light = hal.saved.screen_light;
+    let (light, saves) = (hal.saved.screen_light, hal.saves);
     hal.keys = [Key::Char('s'), Key::Down, Key::Down, Key::Down, Key::Right, Key::Right].into();
     (0..2).for_each(|_| assert!(block_on(app.step(&mut hal))));
-    assert_eq!(hal.saved.screen_light, light);
+    assert_eq!((hal.saved.screen_light, hal.saves), (light + 4, saves));
     hal.keys.push_back(Key::Esc);
     assert!(block_on(app.step(&mut hal)));
-    assert_eq!(hal.saved.screen_light, light + 4);
+    assert_eq!((hal.saved.screen_light, hal.saves), (light + 4, saves + 1));
 
     // The input method is that of the language until others are chosen.
     let next = |app: &mut TestApp| {
@@ -91,7 +90,7 @@ fn settings_are_saved_when_leaving(board: &Board) {
     assert_eq!((next(&mut app), next(&mut app)), (Some(InputMethod::PinyinHant), None));
     assert_eq!(hal.saved.inputs, None);
     press(&mut app, &mut hal, [Key::Down, Key::Down, Key::Down, Key::Down, Key::Enter, Key::Esc]);
-    assert_eq!(hal.saved.inputs, Some(alloc::vec![InputMethod::Pinyin, InputMethod::PinyinHant]));
+    assert_eq!(hal.saved.inputs, Some(methods(&[InputMethod::Pinyin, InputMethod::PinyinHant])));
     assert_eq!(
         [(); 3].map(|()| next(&mut app)),
         [Some(InputMethod::Pinyin), Some(InputMethod::PinyinHant), None]
@@ -117,7 +116,7 @@ fn first_start_asks_for_the_language(board: &Board) {
 
     // From then on, the Wi-Fi page comes first, as it does if there was a network already.
     for (language, ssid) in [(Some(Language::En), ""), (None, "Home")] {
-        (hal.saved.language, hal.saved.wifi_ssid) = (language, String::from(ssid));
+        (hal.saved.language, hal.saved.wifi_ssid) = (language, cut(ssid));
         app.init_wifi_config(&mut hal, "", false);
         assert!(matches!(&app.mode, AppMode::Pages(pages) if matches!(pages[..], [Page::Wifi(_)])));
         assert_eq!(i18n::language(), Language::En);
@@ -150,8 +149,8 @@ fn new_host_keys_are_asked_about(board: &Board) {
     let mut app = test_app();
     let mut hal = test_hal(blob(board, [""]));
     for host in ["10.0.0.5", "10.0.0.6"] {
-        let host = String::from(host);
-        hal.saved.servers.push(RexServerProfile { host, ..RexServerProfile::default() });
+        let host = cut(host);
+        hal.saved.servers.push(RexServerProfile { host, ..RexServerProfile::default() }).unwrap();
     }
     let servers = hal.saved.servers.iter().enumerate();
     let info = |(idx, server): (usize, &RexServerProfile)| HalServerInfo {
@@ -168,7 +167,7 @@ fn new_host_keys_are_asked_about(board: &Board) {
 
     // It comes by itself for the selected server, and only once.
     press(&mut app, &mut hal, [Key::Home]);
-    hal.servers[0].state = ServerConnState::NewKey(String::from("SHA256:a"));
+    hal.servers[0].state = ServerConnState::NewKey(cut("SHA256:a"));
     settle(&mut app, &mut hal);
     assert!(asks(&app));
     press(&mut app, &mut hal, [Key::Enter]);
@@ -179,7 +178,7 @@ fn new_host_keys_are_asked_about(board: &Board) {
     assert_eq!(keys(&hal), ["", ""]);
 
     // The others wait until they are selected.
-    hal.servers[1].state = ServerConnState::NewKey(String::from("SHA256:b"));
+    hal.servers[1].state = ServerConnState::NewKey(cut("SHA256:b"));
     settle(&mut app, &mut hal);
     assert!(!asks(&app));
     press(&mut app, &mut hal, [Key::Down, Key::Enter]);

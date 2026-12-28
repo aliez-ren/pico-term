@@ -1,6 +1,6 @@
 //! Platform-independent key events and VT escape sequence encoder.
 
-use alloc::string::String;
+use heapless::String;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
@@ -70,8 +70,9 @@ impl Key {
     /// Encodes a key press into UTF-8 VT escape sequence bytes suitable for
     /// `com.superlogical.terminal.write`. `app_cursor` is `Terminal::app_cursor_keys`.
     #[must_use]
-    pub fn to_vt_string(self, app_cursor: bool) -> Option<String> {
+    pub fn to_vt_string(self, app_cursor: bool) -> Option<String<8>> {
         let mut s = String::new();
+        // The longest are of 6 bytes.
         match self {
             Key::Char(c) => s.push(c),
             Key::Ctrl(c) => {
@@ -86,18 +87,18 @@ impl Key {
                     b' ' | b'2' => 0x00,
                     _ => return None,
                 };
-                s.push(ctrl as char);
+                s.push(ctrl as char)
             }
             Key::Alt(c) => {
-                s.push('\x1b');
-                s.push(c);
+                s.push('\x1b').ok()?;
+                s.push(c)
             }
             Key::Enter => s.push('\r'),
             Key::Backspace => s.push('\x7f'),
             Key::Tab => s.push('\t'),
             Key::Esc => s.push('\x1b'),
             Key::Up | Key::Down | Key::Right | Key::Left | Key::Home | Key::End => {
-                s.push_str(if app_cursor { "\x1bO" } else { "\x1b[" });
+                s.push_str(if app_cursor { "\x1bO" } else { "\x1b[" }).ok()?;
                 s.push(match self {
                     Key::Up => 'A',
                     Key::Down => 'B',
@@ -105,7 +106,7 @@ impl Key {
                     Key::Left => 'D',
                     Key::Home => 'H',
                     _ => 'F',
-                });
+                })
             }
             Key::PageUp => s.push_str("\x1b[5~"),
             Key::PageDown => s.push_str("\x1b[6~"),
@@ -115,6 +116,7 @@ impl Key {
             Key::Sequence(sequence) => s.push_str(sequence),
             Key::F(n) => s.push_str(function_key(n)?),
         }
+        .ok()?;
         Some(s)
     }
 }

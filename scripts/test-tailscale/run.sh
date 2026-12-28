@@ -278,17 +278,13 @@ login_link() { # reads the QR code from the screen
   bad "no QR code"; link=none
 }
 approve() { hs auth register --auth-id "${link##*/}" --user test >>approve.log 2>&1 || bad "cannot approve"; }
-memory() { # WHAT: prints how much of the stacks and the heap was in use at most so far
-  local size peak heap memory core1
+memory() { # WHAT: prints how much of the stacks was in use at most so far
+  local size core1
   [[ -z "${FIRMWARE:-}" ]] || return 0
   size=$((16#$(llvm-nm fw.elf | awk '$3 == "_stack_start" { print $1 }') - 0x20000000))
-  peak="0x$(llvm-nm fw.elf | awk '$3 ~ /4heap9HEAP_PEAK/ { print $1 }')"
-  heap="0x$(llvm-nm fw.elf | awk '$3 ~ /4heap4HEAP$/ { print $1 }')"
-  memory="$(llvm-nm -S fw.elf | awk '$4 ~ /4heap6MEMORY$/ { print "0x" $1, "0x" $2 }')"
-  say "debug halt" "debug dump peak.txt $peak 16" "debug dump heap.txt $heap 32" "debug dump memory.txt $memory" \
-    "debug dump stack.txt 0x20000000 $size" "debug stops" "debug run" "debug dump done.txt $peak 16"
+  say "debug halt" "debug dump stack.txt 0x20000000 $size" "debug stops" "debug run" "debug dump done.txt 0x20000000 16"
   for _ in $(seq 60); do [[ -s done.txt ]] && break; sleep 0.1; done
-  python3 -I "$HERE/memory.py" "$1" peak.txt heap.txt memory.txt stack0.txt stack.txt
+  python3 -I "$HERE/memory.py" "$1" stack0.txt stack.txt
   # From 0x20082000 down.
   core1="$(grep -oE 'core 1 has been [0-9]+' sim.log | tail -1)" core1="${core1##* }"
   if ((${core1:-0} > 10240)); then bad "$1: Core 1 used $core1 bytes of stack, but has 10240"

@@ -5,19 +5,20 @@
 //! WebSockets — matching official Rex SSH transport without needing `--allow-anonymous`
 //! or any plain HTTP listener on the host.
 
-use alloc::format;
-use alloc::string::{String, ToString};
 use core::cell::{Cell, RefCell};
 
 use embassy_futures::select::{Either3, select3};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Timer, with_timeout};
-use pico_term_core::text;
-use sunset::{CliEvent, SignKey};
+use pico_term_core::config::{self, Typed};
+use pico_term_core::fixed::{Line, cut};
+use pico_term_core::{text, words};
+use sunset::CliEvent;
 use sunset_async::{ChanInOut, ProgressHolder, SSHClient};
 
 use crate::net::{DialError, Socket};
+use crate::server_pool::SshKey;
 use crate::ws_client::NetError;
 
 /// Exact connection stage failure reported back to the Server Config UI.
@@ -25,7 +26,7 @@ use crate::ws_client::NetError;
 pub enum SshFailReason {
     MissingUser,
     /// The user has not seen this fingerprint yet.
-    NewHostKey(String),
+    NewHostKey(Typed),
     HostKeyChanged,
     TcpTimeout,
     TcpRefused,
@@ -39,11 +40,11 @@ pub enum SshFailReason {
     WsHandshakeTimeout,
     WsHandshakeFailed,
     RexHelloFailed,
-    Detail(String),
+    Detail(Line),
 }
 
 impl SshFailReason {
-    pub fn message(&self) -> String {
+    pub fn message(&self) -> Line {
         match self {
             Self::MissingUser => text::SSH_NEEDS_USER.into(),
             Self::NewHostKey(_) => text::CHECK_KEY.into(),
@@ -65,21 +66,21 @@ impl SshFailReason {
     }
 }
 
-fn format_sunset_err(stage: &'static str, err: &sunset::Error) -> String {
+fn format_sunset_err(stage: &'static str, err: &sunset::Error) -> Line {
     match err {
-        sunset::Error::AlgoNoMatch { algo } => format!("SSH[{stage}]: no {algo} match"),
-        sunset::Error::BigPacket { size } => format!("SSH[{stage}]: big pkt {size}B"),
-        sunset::Error::NoAuthMethods => format!("SSH[{stage}]: no supported auth method"),
-        sunset::Error::NotSSH => format!("SSH[{stage}]: peer is not SSH-2.0"),
-        sunset::Error::BadKex => format!("SSH[{stage}]: bad KEX"),
-        sunset::Error::BadSig => format!("SSH[{stage}]: bad hostkey sig"),
-        sunset::Error::BadDecrypt => format!("SSH[{stage}]: bad decrypt"),
-        sunset::Error::BadKey => format!("SSH[{stage}]: bad key"),
-        sunset::Error::NoRoom { .. } => format!("SSH[{stage}]: SSH buf full"),
-        sunset::Error::SSHProto { .. } => format!("SSH[{stage}]: SSH proto err"),
-        sunset::Error::SSHProtoUnsupported => format!("SSH[{stage}]: unsupported SSH proto"),
-        sunset::Error::Custom { msg } => format!("SSH[{stage}]: {msg}"),
-        other => format!("SSH[{stage}]: {other}"),
+        sunset::Error::AlgoNoMatch { algo } => words!("SSH[{stage}]: no {algo} match"),
+        sunset::Error::BigPacket { size } => words!("SSH[{stage}]: big pkt {size}B"),
+        sunset::Error::NoAuthMethods => words!("SSH[{stage}]: no supported auth method"),
+        sunset::Error::NotSSH => words!("SSH[{stage}]: peer is not SSH-2.0"),
+        sunset::Error::BadKex => words!("SSH[{stage}]: bad KEX"),
+        sunset::Error::BadSig => words!("SSH[{stage}]: bad hostkey sig"),
+        sunset::Error::BadDecrypt => words!("SSH[{stage}]: bad decrypt"),
+        sunset::Error::BadKey => words!("SSH[{stage}]: bad key"),
+        sunset::Error::NoRoom { .. } => words!("SSH[{stage}]: SSH buf full"),
+        sunset::Error::SSHProto { .. } => words!("SSH[{stage}]: SSH proto err"),
+        sunset::Error::SSHProtoUnsupported => words!("SSH[{stage}]: unsupported SSH proto"),
+        sunset::Error::Custom { msg } => words!("SSH[{stage}]: {msg}"),
+        other => words!("SSH[{stage}]: {other}"),
     }
 }
 
@@ -102,10 +103,9 @@ pub const HC_CONNECT_CMD: &str = concat!(
 pub struct SshConfig<'a> {
     pub user: &'a str,
     pub pass: &'a str,
-    pub key: &'a str,
+    pub key: &'a RefCell<SshKey>,
     /// The fingerprint of the server's key, or empty if it is not known yet.
     pub host_key: &'a str,
-    pub sd_mounted: bool,
     pub cmd: &'a str,
 }
 
@@ -181,20 +181,20 @@ where
             SshFailReason::KeyParseFailed
         } else if pubkey_tried.get() || pass_tried.get() {
             SshFailReason::AuthRejected(st)
-        } else if cfg.pass.is_empty() && cfg.key.trim().is_empty() {
-            if cfg.sd_mounted {
+        } else if cfg.pass.is_empty() && cfg.key.borrow().key.is_none() {
+            if cfg.key.borrow().sd_mounted {
                 SshFailReason::NoCredentials
             } else {
                 SshFailReason::NoCredentialsNoSd
             }
         } else {
-            SshFailReason::Detail(format!("SSH[{st}]: {otherwise}"))
+            SshFailReason::Detail(words!("SSH[{st}]: {otherwise}"))
         }
     };
 
     let classify_eof = || {
         if authenticated.get() {
-            SshFailReason::Detail(format!("SSH[{}]: closed after auth", stage.get()))
+            SshFailReason::Detail(words!("SSH[{}]: closed after auth", stage.get()))
         } else {
             not_let_in("TCP EOF / closed")
         }
@@ -225,7 +225,7 @@ where
                 Ok(CliEvent::Hostkey(r)) => {
                     stage.set("Hostkey");
                     let fingerprint = match r.hostkey().and_then(|key| key.fingerprint()) {
-                        Ok(fingerprint) => fingerprint.to_string(),
+                        Ok(fingerprint) => cut::<{ config::MAX_TEXT }>(fingerprint),
                         Err(e) => {
                             set_fail(SshFailReason::Detail(format_sunset_err("Hostkey", &e)));
                             return;
@@ -255,9 +255,11 @@ where
                 }
                 Ok(CliEvent::Pubkey(r)) => {
                     stage.set("Pubkey");
-                    if !pubkey_tried.get() && !cfg.key.trim().is_empty() {
+                    if !pubkey_tried.get()
+                        && let Some(key) = &cfg.key.borrow().key
+                    {
                         pubkey_tried.set(true);
-                        match SignKey::from_openssh(cfg.key.trim()) {
+                        match key.clone() {
                             Ok(sign_key) => {
                                 if let Err(e) = r.pubkey(sign_key) {
                                     set_fail(SshFailReason::Detail(format_sunset_err(
@@ -267,7 +269,7 @@ where
                                 }
                                 continue;
                             }
-                            Err(_) => {
+                            Err(()) => {
                                 key_parse_failed.set(true);
                             }
                         }
@@ -308,10 +310,10 @@ where
                     let code = d.reason_code();
                     let desc = d.desc().unwrap_or("").trim();
                     let msg = if desc.is_empty() {
-                        format!("SSH[{st}]: disc({code})")
+                        words!("SSH[{st}]: disc({code})")
                     } else {
-                        let short: String = desc.chars().take(34).collect();
-                        format!("SSH[{st}]: disc({code}) {short}")
+                        let short = cut::<34>(desc);
+                        words!("SSH[{st}]: disc({code}) {short}")
                     };
                     set_fail(SshFailReason::Detail(msg));
                     return;

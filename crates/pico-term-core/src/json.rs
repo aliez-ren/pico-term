@@ -2,11 +2,11 @@
 //! only little of it matters. It may be in the PSRAM, see [`Reader`]. To write some, there is
 //! [`Object`].
 
-use alloc::string::{String, ToString};
 use core::cell::RefCell;
 use core::fmt::{self, Debug, Display, Write};
 use core::ops::Range;
 
+use crate::fixed::cut;
 use crate::psram::PsramStore;
 
 /// Where a message is.
@@ -288,9 +288,9 @@ pub(crate) fn str_at<'a>(value: Json<'a>, key: &str) -> Option<Str<'a>> {
     value.get(key)?.as_str()
 }
 
-/// The same, or an empty one.
-pub(crate) fn string_at(value: Json<'_>, key: &str) -> String {
-    str_at(value, key).map_or_default(|text| text.to_string())
+/// As much of the same as fits, or an empty one.
+pub(crate) fn cut_at<const N: usize>(value: Json<'_>, key: &str) -> heapless::String<N> {
+    str_at(value, key).map_or_default(cut)
 }
 
 /// The elements of the array at `key` of an object.
@@ -433,33 +433,42 @@ fn unescape(byte: impl Fn(usize) -> Option<u8>) -> (char, usize) {
     (simple, 2)
 }
 
-/// An object to write. It has all but the last brace.
-pub struct Object(String);
+/// An object to write. It is only text once it is written.
+#[derive(Clone, Copy)]
+pub struct Object<T = ()>(T);
+
+/// The members of an [`Object`].
+pub trait Members: Clone {
+    /// Writes them, with commas between them. Returns whether there are any.
+    ///
+    /// # Errors
+    /// If `f` has one.
+    fn write(&self, f: &mut fmt::Formatter<'_>) -> Result<bool, fmt::Error>;
+}
+
+impl Members for () {
+    fn write(&self, _: &mut fmt::Formatter<'_>) -> Result<bool, fmt::Error> {
+        Ok(false)
+    }
+}
+
+/// Those before, a key and its value, if it has one.
+impl<T: Members, V: Display + Clone> Members for (T, &str, Option<V>) {
+    fn write(&self, f: &mut fmt::Formatter<'_>) -> Result<bool, fmt::Error> {
+        let (before, key, value) = self;
+        let is_any = before.write(f)?;
+        let Some(value) = value else {
+            return Ok(is_any);
+        };
+        write!(f, "{}\"{key}\":{value}", if is_any { "," } else { "" })?;
+        Ok(true)
+    }
+}
 
 impl Object {
     #[must_use]
     pub const fn new() -> Self {
-        Self(String::new())
-    }
-
-    /// Adds a member. `value` has to be JSON: a number, a `bool`, or one of the types here.
-    #[must_use]
-    pub fn with(mut self, key: &str, value: impl Display) -> Self {
-        let before = if self.0.is_empty() { '{' } else { ',' };
-        // It only fails if `value` does.
-        let _ = write!(self.0, "{before}\"{key}\":{value}");
-        self
-    }
-
-    #[must_use]
-    pub fn text(self, key: &str, text: &str) -> Self {
-        self.with(key, Quoted(Some(text)))
-    }
-
-    #[must_use]
-    pub fn end(mut self) -> String {
-        self.0 += if self.0.is_empty() { "{}" } else { "}" };
-        self.0
+        Self(())
     }
 }
 
@@ -469,14 +478,36 @@ impl Default for Object {
     }
 }
 
-impl Display for Object {
+impl<T: Members> Object<T> {
+    /// Adds a member. `value` has to be JSON: a number, a `bool`, or one of the types here.
+    pub fn with<V: Display>(self, key: &str, value: V) -> Object<(T, &str, Option<V>)> {
+        self.maybe(key, Some(value))
+    }
+
+    /// The same, if there is a value.
+    pub fn maybe<V: Display>(self, key: &str, value: Option<V>) -> Object<(T, &str, Option<V>)> {
+        Object((self.0, key, value))
+    }
+
+    pub fn text<'a>(
+        self,
+        key: &'a str,
+        text: &'a str,
+    ) -> Object<(T, &'a str, Option<Quoted<&'a str>>)> {
+        self.with(key, Quoted(Some(text)))
+    }
+}
+
+impl<T: Members> Display for Object<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)?;
-        f.write_str(if self.0.is_empty() { "{}" } else { "}" })
+        f.write_char('{')?;
+        self.0.write(f)?;
+        f.write_char('}')
     }
 }
 
 /// An array to write.
+#[derive(Clone)]
 pub struct Array<I>(pub I);
 
 impl<I: Iterator<Item: Display> + Clone> Display for Array<I> {
@@ -490,21 +521,31 @@ impl<I: Iterator<Item: Display> + Clone> Display for Array<I> {
 }
 
 /// A string to write into JSON, or `null`.
-pub struct Quoted<'a>(pub Option<&'a str>);
+#[derive(Clone, Copy)]
+pub struct Quoted<T>(pub Option<T>);
 
-impl Display for Quoted<'_> {
+impl<T: Display> Display for Quoted<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Some(text) = self.0 else {
+        struct Escaped<'a, 'f>(&'a mut fmt::Formatter<'f>);
+
+        impl Write for Escaped<'_, '_> {
+            fn write_str(&mut self, text: &str) -> fmt::Result {
+                for c in text.chars() {
+                    match c {
+                        '"' | '\\' => write!(self.0, "\\{c}")?,
+                        '\0'..' ' => write!(self.0, "\\u{:04x}", u32::from(c))?,
+                        _ => self.0.write_char(c)?,
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let Some(text) = &self.0 else {
             return f.write_str("null");
         };
         f.write_char('"')?;
-        for c in text.chars() {
-            match c {
-                '"' | '\\' => write!(f, "\\{c}")?,
-                '\0'..' ' => write!(f, "\\u{:04x}", u32::from(c))?,
-                _ => f.write_char(c)?,
-            }
-        }
+        write!(Escaped(f), "{text}")?;
         f.write_char('"')
     }
 }
@@ -569,6 +610,7 @@ impl LongText<'_> {
 #[cfg(feature = "selftest")]
 pub mod tests {
     use alloc::format;
+    use alloc::string::{String, ToString};
     use alloc::vec::Vec;
 
     use super::*;
@@ -658,8 +700,8 @@ pub mod tests {
     }
 
     fn what_is_written_is_json() {
-        assert_eq!((Object::new().end(), Object::new().to_string()), ("{}".into(), "{}".into()));
-        let inner = Object::new().text("a", "\"").with("b", Quoted(None));
+        assert_eq!(Object::new().to_string(), "{}");
+        let inner = Object::new().text("a", "\"").with("b", Quoted(None::<&str>));
         let outer = Object::new()
             .with("numbers", Array([1, 2].iter()))
             .with("none", Array([0; 0].iter()))
@@ -670,7 +712,6 @@ pub mod tests {
             "numbers": [1, 2], "none": [], "texts": ["x", "y"], "inner": {"a": "\"", "b": null}, "yes": true,
         });
         assert_eq!(serde_json::from_str::<serde_json::Value>(&outer.to_string()).unwrap(), want);
-        assert_eq!(outer.to_string(), outer.end());
     }
 
     /// Cut anywhere, or with another byte anywhere, it is not read as more than there is.

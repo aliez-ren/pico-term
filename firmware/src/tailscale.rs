@@ -1,19 +1,12 @@
 //! Tailscale: servers at its addresses (100.64.0.0/10) are reached through WireGuard, directly or
 //! over one of Tailscale's relays.
 //!
-//! It takes about 50 KiB of the heap, and only while it is on. The connections to relays are in the
-//! room (`room.rs`), as is logging in and reading the list of devices: for the few seconds that this
-//! takes there is no relay. After that the control server is not needed to reach a device, so the
-//! connection to it ends, and this device looks offline to others.
+//! What it needs all the time is in a room of its own (`room.rs`). The connections to relays are on the
+//! stage (`stage.rs`), as is logging in and reading the list of devices. After that the control server is
+//! not needed to reach a device, so the connection to it ends, and this device looks offline to others.
 
 mod web;
 
-use alloc::boxed::Box;
-use alloc::format;
-use alloc::rc::Rc;
-use alloc::string::{String, ToString};
-use alloc::vec;
-use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use core::convert::Infallible;
 use core::net::Ipv4Addr;
@@ -28,6 +21,7 @@ use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use static_cell::StaticCell;
+use tailfeather::netmap::Listed;
 use tailfeather::node::PersistState;
 use tailfeather::state::{SLOT_SIZE, SlotStorage, TwoSlot};
 use tailfeather_reactor::embassy::EmbassyNetwork;
@@ -36,18 +30,21 @@ use tailfeather_reactor::runtime::{self, Config, Phase, State};
 use tailfeather_reactor::tcp::{Deque, NetStack, Packet, SocketStorage};
 use tailfeather_reactor::tcp_async::{self, Tcp};
 
-use pico_term_core::config::PicoConfig;
+use pico_term_core::config::{MAX_SERVERS, PicoConfig, RexServerProfile};
+use pico_term_core::fixed::{Line, cut};
 use pico_term_core::i18n::Text;
 use pico_term_core::tailscale::{
-    TailscaleDevice, TailscaleRequest, TailscaleState, TailscaleView, is_tailscale_address,
+    Link, MAX_DEVICES, TailscaleDevice, TailscaleRequest, TailscaleState, TailscaleView,
+    is_tailscale_address,
 };
-use pico_term_core::text;
+use pico_term_core::{text, words};
 
 use crate::core1;
-use crate::net::{KEEP_ALIVE, TIMEOUT, try_boxed};
+use crate::net::{KEEP_ALIVE, TIMEOUT};
 use crate::random::Rng;
 use crate::room;
 use crate::sdcard::SdCardStorage;
+use crate::stage::SharedStage;
 
 /// Devices that can be reached: those of the saved servers, and some more while there is room.
 const PEERS: usize = 8;
@@ -56,10 +53,6 @@ const QUEUE: usize = 4;
 /// One per server, and one more for the terminal of a `ws://` server.
 const SOCKETS: usize = 8;
 const DATAGRAM: usize = tailfeather::tunnel::MAX_DATAGRAM_LEN;
-
-/// In one piece each, so that what else is on the heap is not left without any.
-const ROOM_TO_RUN: usize = 40 * 1024;
-const ROOM_TO_SYNC: usize = 12 * 1024;
 
 const CONTROL_URL: &str = match option_env!("CONTROL") {
     Some(url) => url,
@@ -77,20 +70,22 @@ type Net<'a> = EmbassyNetwork<'a, fn() -> Rng, WallClock>;
 type Node = tailfeather::Node<PEERS>;
 type Runtime<'a> = runtime::Runtime<'a, Net<'a>, Identity, PEERS, QUEUE>;
 
+type Card = &'static RefCell<SdCardStorage>;
+
 /// Shared by the pages, the connections to servers and [`tailscale_task`].
 pub struct Tailscale {
     on: Cell<bool>,
     /// See [`web`].
     on_web: Cell<bool>,
     /// Addresses of saved servers.
-    wanted: RefCell<Vec<Ipv4Addr>>,
+    wanted: RefCell<heapless::Vec<Ipv4Addr, MAX_SERVERS>>,
     request: Cell<Option<TailscaleRequest>>,
     /// `on` or `request` changed.
     changed: Signal<NoopRawMutex, ()>,
-    view: RefCell<TailscaleView>,
+    pub view: RefCell<TailscaleView>,
     revision: Cell<u32>,
     /// Addresses that can be reached now.
-    peers: RefCell<Vec<Ipv4Addr>>,
+    peers: RefCell<heapless::Vec<Ipv4Addr, PEERS>>,
     /// How many times the devices were read, or could not be, and when that was.
     syncs: Cell<u32>,
     synced_at: Cell<Instant>,
@@ -109,35 +104,31 @@ impl Tailscale {
             tcp: TCP.init_with(|| Tcp::new(NetStack::with_lender(1, storage, room::LENDER))),
             on: Cell::new(false),
             on_web: Cell::new(false),
-            wanted: RefCell::new(Vec::new()),
+            wanted: RefCell::new(heapless::Vec::new()),
             request: Cell::new(None),
             changed: Signal::new(),
             view: RefCell::new(TailscaleView::default()),
             revision: Cell::new(0),
-            peers: RefCell::new(Vec::new()),
+            peers: RefCell::new(heapless::Vec::new()),
             syncs: Cell::new(0),
             synced_at: Cell::new(Instant::MIN),
         }
     }
 
     pub fn configure(&self, cfg: &PicoConfig) {
-        *self.wanted.borrow_mut() = cfg
-            .servers
-            .iter()
-            .filter_map(pico_term_core::config::RexServerProfile::tailscale_address)
-            .collect();
+        *self.wanted.borrow_mut() =
+            cfg.servers.iter().filter_map(RexServerProfile::tailscale_address).collect();
         self.on_web.set(cfg.web);
         if self.on.replace(cfg.tailscale) != cfg.tailscale {
             self.changed.signal(());
         }
     }
 
-    /// Gives its memory to an update, until it is configured again.
-    pub async fn stop(&self) {
+    /// Has it give its memory back, until it is configured again.
+    pub fn stop(&self) {
         if self.on.replace(false) {
             self.changed.signal(());
         }
-        room::without_tailscale().await;
     }
 
     pub fn request(&self, request: TailscaleRequest) {
@@ -147,10 +138,6 @@ impl Tailscale {
 
     pub fn revision(&self) -> u32 {
         self.revision.get()
-    }
-
-    pub fn view(&self) -> TailscaleView {
-        self.view.borrow().clone()
     }
 
     fn change(&self, change: impl FnOnce(&mut TailscaleView)) {
@@ -166,7 +153,7 @@ impl Tailscale {
 
     fn note(&self, note: &str) {
         if self.view.borrow().note != note {
-            self.change(|view| view.note = note.to_string());
+            self.change(|view| view.note = cut(note));
         }
     }
 
@@ -179,8 +166,8 @@ impl Tailscale {
         &'static self,
         address: Ipv4Addr,
         port: u16,
-    ) -> Result<TailscaleStream, String> {
-        let error = |text: Text| Err(format!("Tailscale: {text}"));
+    ) -> Result<TailscaleStream, Line> {
+        let error = |text: Text| Err(words!("Tailscale: {text}"));
         let reactor = Reactor::with_clock(SystemClock);
         for attempt in 0..2 {
             if attempt == 0 && matches!(self.view.borrow().state, TailscaleState::Failed(_)) {
@@ -216,7 +203,7 @@ impl Tailscale {
         error(text::TS_NO_ANSWER)
     }
 
-    async fn until_ready(&self) -> Result<(), String> {
+    async fn until_ready(&self) -> Result<(), Line> {
         let ready = async {
             loop {
                 match &self.view.borrow().state {
@@ -233,11 +220,11 @@ impl Tailscale {
             Ok(result) => result,
             Err(_) => Err(text::TS_NO_CONTROL.into()),
         }
-        .map_err(|error| format!("Tailscale: {error}"))
+        .map_err(|error: Line| words!("Tailscale: {error}"))
     }
 
     /// Has the devices read again, and waits for it.
-    async fn sync(&self) -> Result<(), String> {
+    async fn sync(&self) -> Result<(), Line> {
         let before = self.syncs.get();
         self.request(TailscaleRequest::Refresh);
         let done = async {
@@ -254,17 +241,17 @@ impl Tailscale {
 pub async fn tailscale_task(
     this: &'static Tailscale,
     stack: Stack<'static>,
-    card: Option<Rc<RefCell<SdCardStorage>>>,
+    card: Option<Card>,
+    stage: SharedStage,
 ) -> ! {
     loop {
-        room::give_to_tailscale(this.on.get() && !this.on_web.get());
         if !this.on.get() {
             this.change(|view| *view = TailscaleView::default());
             this.changed.wait().await;
             continue;
         }
         if this.request.take() == Some(TailscaleRequest::NewLogin)
-            && let Some(card) = &card
+            && let Some(card) = card
         {
             forget(card);
         }
@@ -273,17 +260,10 @@ pub async fn tailscale_task(
                 Timer::after_millis(100).await;
             }
         };
-        let no_memory = Either::First(Err(text::TS_NO_MEMORY.into()));
         let result = if this.on_web.get() {
-            match try_boxed(|| web::session(this, stack)) {
-                Some(session) => select(session, off).await,
-                None => no_memory,
-            }
+            select(web::session(this, stack), off).await
         } else {
-            match try_boxed(|| session(this, stack, card.as_ref())) {
-                Some(session) => select(session, off).await,
-                None => no_memory,
-            }
+            select(session(this, stack, card, stage), off).await
         };
         this.peers.borrow_mut().clear();
         if let Either::First(Err(error)) = result {
@@ -304,18 +284,14 @@ pub async fn tailscale_task(
     }
 }
 
-/// Whether the heap has a free piece of this size.
-fn has_room(bytes: usize) -> bool {
-    core::hint::black_box(Vec::<u8>::new()).try_reserve_exact(core::hint::black_box(bytes)).is_ok()
-}
-
 /// Runs Tailscale until something breaks, a new login is asked for, or this is dropped.
 async fn session(
     this: &'static Tailscale,
     stack: Stack<'static>,
-    card: Option<&Rc<RefCell<SdCardStorage>>>,
-) -> Result<(), String> {
-    let starting = |doing: Text| this.show(TailscaleState::Starting(doing.into()));
+    card: Option<Card>,
+    stage: SharedStage,
+) -> Result<(), Line> {
+    let starting = |doing: Text| this.show(TailscaleState::Starting(doing));
     starting(text::TS_WAITING_FOR_WIFI);
     stack.wait_config_up().await;
     if <WallClock as embedded_tls::TlsClock>::now().is_none() {
@@ -323,24 +299,22 @@ async fn session(
         set_clock(stack).await?;
     }
     starting(text::TS_CONNECTING);
-    if !has_room(ROOM_TO_RUN) {
-        return Err(text::TS_NO_MEMORY.into());
-    }
-    let mut udp_buffers = UdpBuffers::new();
+    let space = room::alone().await;
+    let mut udp_buffers = space.place(UdpBuffers::new).ok_or(text::TS_NO_MEMORY)?;
     let network = udp_buffers.open(stack)?;
-    let identity = Identity(card.cloned());
+    let identity = Identity { card, this };
     let config = config();
-    let mut node: Box<Node> =
-        runtime::restore(&config, &network, &identity).map_err(|error| match error {
-            DAMAGED => text::TS_LOGIN_DAMAGED.into(),
-            error => text::ts_failed(error),
-        })?;
-    let runtime = try_boxed(|| Runtime::new(config, &mut node, &network, &identity));
-    let runtime = runtime.ok_or(text::TS_NO_MEMORY.get())?;
-    let runtime = runtime.as_ref().get_ref().as_ref().map_err(|error| text::ts_failed(error))?;
-    let run =
-        try_boxed(|| runtime.run_in(this.tcp, &room::Shared)).ok_or(text::TS_NO_MEMORY.get())?;
-    match select(run, follow(this, stack, runtime, card.is_some())).await {
+    let mut node = space.place(|| runtime::fresh(&config, &network)).ok_or(text::TS_NO_MEMORY)?;
+    let node: &mut Node = &mut node;
+    runtime::restore_into(node, &config, &identity).map_err(|error| match error {
+        DAMAGED => text::TS_LOGIN_DAMAGED.into(),
+        error => text::ts_failed(error),
+    })?;
+    let runtime = space.place(|| Runtime::unprepared(config, node, &network, &identity));
+    let runtime = &*runtime.ok_or(text::TS_NO_MEMORY)?;
+    runtime.prepare().map_err(text::ts_failed)?;
+    let run = space.place(|| runtime.run_in(this.tcp, &stage)).ok_or(text::TS_NO_MEMORY)?;
+    match select(run, follow(this, stack, runtime, stage)).await {
         Either::First(Err(error)) => Err(text::ts_failed(error)),
         Either::First(Ok(())) => Err(text::TS_STOPPED.into()),
         Either::Second(result) => result,
@@ -352,45 +326,25 @@ async fn follow(
     this: &Tailscale,
     stack: Stack<'static>,
     runtime: &Runtime<'_>,
-    has_card: bool,
-) -> Result<(), String> {
+    stage: SharedStage,
+) -> Result<(), Line> {
     loop {
         runtime.set_wanted(&this.wanted.borrow());
-        let result = if has_room(ROOM_TO_SYNC) {
-            select(sync(runtime), show_progress(this, runtime)).await
-        } else {
-            Either::First(Err(text::TS_NO_MEMORY.get()))
-        };
-        let Either::First(result) = result;
+        let sync = select(runtime.sync_in(&stage), show_progress(this, runtime));
+        let Either::First(result) = sync.await;
         let own = runtime.status().address;
         if let Err(error) = result {
             let refusal = runtime.refusal.borrow();
             let error = if refusal.is_empty() { error } else { refusal.as_str() };
             if own.is_none() || !refusal.is_empty() {
-                // What the library says is in English.
-                let is_ours = error == text::TS_NO_MEMORY.get();
-                return Err(if is_ours { error.to_string() } else { text::ts_failed(error) });
+                return Err(text::ts_failed(error));
             }
             this.note(&text::ts_cannot_refresh(error));
         } else {
-            let mut devices: Vec<_> = runtime.directory.take();
-            devices.retain(|device| Some(device.address) != own);
-            devices.sort_by(|a, b| (!a.online, &a.name).cmp(&(!b.online, &b.name)));
-            *this.peers.borrow_mut() = runtime.peer_addresses().iter().copied().collect();
-            this.change(|view| {
-                view.devices = devices
-                    .iter()
-                    .map(|device| TailscaleDevice {
-                        name: device.name.to_string(),
-                        address: device.address,
-                        online: device.online,
-                    })
-                    .collect();
-                view.note = if has_card { String::new() } else { text::TS_NO_CARD.into() };
-            });
+            *this.peers.borrow_mut() = runtime.peer_addresses();
         }
         if let Some(own) = own {
-            this.show(TailscaleState::Ready(own.to_string()));
+            this.show(TailscaleState::Ready(own));
         }
         this.synced_at.set(Instant::now());
         this.syncs.set(this.syncs.get().wrapping_add(1));
@@ -421,15 +375,15 @@ async fn follow(
 async fn show_progress(this: &Tailscale, runtime: &Runtime<'_>) -> Infallible {
     let known = runtime.status().address.is_some();
     loop {
-        let url = runtime.login_url.borrow().to_string();
+        let url: Link = runtime.login_url.borrow().clone();
         match runtime.phase.get() {
             Phase::Login if !url.is_empty() => this.show(TailscaleState::Login(url)),
             Phase::Approval => this.show(TailscaleState::Approval),
             _ if known => {}
-            Phase::Map => this.show(TailscaleState::Starting(text::TS_READING_DEVICES.into())),
+            Phase::Map => this.show(TailscaleState::Starting(text::TS_READING_DEVICES)),
             // It asks again every now and then whether the device is approved.
             _ if !matches!(this.view.borrow().state, TailscaleState::Login(_)) => {
-                this.show(TailscaleState::Starting(text::TS_CONNECTING.into()));
+                this.show(TailscaleState::Starting(text::TS_CONNECTING));
             }
             _ => {}
         }
@@ -439,10 +393,6 @@ async fn show_progress(this: &Tailscale, runtime: &Runtime<'_>) -> Infallible {
         }
         Timer::after_millis(100).await;
     }
-}
-
-async fn sync(runtime: &Runtime<'_>) -> Result<(), &'static str> {
-    runtime.sync_in(&room::Shared).await
 }
 
 fn config() -> Config<'static> {
@@ -460,27 +410,27 @@ fn config() -> Config<'static> {
 }
 
 struct UdpBuffers {
-    rx: Vec<u8>,
-    tx: Vec<u8>,
+    rx: [u8; 2 * DATAGRAM],
+    tx: [u8; DATAGRAM],
     rx_meta: [PacketMetadata; 4],
     tx_meta: [PacketMetadata; 2],
 }
 
 impl UdpBuffers {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
-            rx: vec![0; 2 * DATAGRAM],
-            tx: vec![0; DATAGRAM],
+            rx: [0; 2 * DATAGRAM],
+            tx: [0; DATAGRAM],
             rx_meta: [PacketMetadata::EMPTY; 4],
             tx_meta: [PacketMetadata::EMPTY; 2],
         }
     }
 
-    fn open<'a>(&'a mut self, stack: Stack<'a>) -> Result<Net<'a>, &'static str> {
+    fn open<'a>(&'a mut self, stack: Stack<'a>) -> Result<Net<'a>, Text> {
         let mut udp =
             UdpSocket::new(stack, &mut self.rx_meta, &mut self.rx, &mut self.tx_meta, &mut self.tx);
-        udp.bind(41641).map_err(|_| text::TS_PORT_IN_USE.get())?;
-        Ok(EmbassyNetwork::new(stack, udp, || Rng))
+        udp.bind(41641).map_err(|_| text::TS_PORT_IN_USE)?;
+        Ok(EmbassyNetwork::new(stack, udp, || Rng, room::TAILSCALE_LENDER))
     }
 }
 
@@ -528,7 +478,7 @@ const fn number(text: &str) -> u64 {
 }
 
 /// Certificates need the time.
-pub async fn need_clock(stack: Stack<'static>) -> Result<(), &'static str> {
+pub async fn need_clock(stack: Stack<'static>) -> Result<(), Text> {
     if <WallClock as embedded_tls::TlsClock>::now().is_some() {
         return Ok(());
     }
@@ -536,12 +486,12 @@ pub async fn need_clock(stack: Stack<'static>) -> Result<(), &'static str> {
 }
 
 /// Asks one time server after another until one answers.
-async fn set_clock(stack: Stack<'static>) -> Result<(), &'static str> {
+async fn set_clock(stack: Stack<'static>) -> Result<(), Text> {
     let (mut rx_meta, mut tx_meta) = ([PacketMetadata::EMPTY; 1], [PacketMetadata::EMPTY; 1]);
     let (mut rx, mut tx) = ([0; 128], [0; 64]);
     let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);
-    socket.bind(0).map_err(|_| text::TS_NO_CLOCK_PORT.get())?;
-    let mut error = text::TS_NO_TIME_ADDRESS.get();
+    socket.bind(0).map_err(|_| text::TS_NO_CLOCK_PORT)?;
+    let mut error = text::TS_NO_TIME_ADDRESS;
     for host in
         ["time.cloudflare.com", "time.google.com", "pool.ntp.org", "ntp.nict.jp", "time.apple.com"]
     {
@@ -552,7 +502,7 @@ async fn set_clock(stack: Stack<'static>) -> Result<(), &'static str> {
         let Some(address) = addresses.first() else {
             continue;
         };
-        error = text::TS_NO_TIME_ANSWER.get();
+        error = text::TS_NO_TIME_ANSWER;
         let mut nonce = [0; 8];
         rand_core::RngCore::fill_bytes(&mut Rng, &mut nonce);
         if socket.send_to(&tailfeather::time::request(nonce), (*address, 123)).await.is_err() {
@@ -580,14 +530,14 @@ async fn set_clock(stack: Stack<'static>) -> Result<(), &'static str> {
 }
 
 /// The identity in two files, of which at least one is whole whenever the power fails.
-struct Files(Rc<RefCell<SdCardStorage>>);
+struct Files(Card);
 
 const FILE_NAMES: [&str; 2] = ["TS0.KEY", "TS1.KEY"];
 
 impl Files {
-    fn slot(&self, slot: usize) -> Vec<u8> {
-        let mut bytes = self.0.borrow_mut().load_file(FILE_NAMES[slot], SLOT_SIZE);
-        bytes.resize(SLOT_SIZE, 0xFF);
+    fn slot(&self, slot: usize) -> [u8; SLOT_SIZE] {
+        let mut bytes = [0xFF; SLOT_SIZE];
+        self.0.borrow_mut().load_file(FILE_NAMES[slot], &mut bytes);
         bytes
     }
 
@@ -609,7 +559,7 @@ impl SlotStorage for Files {
     }
 
     fn erase(&mut self, slot: usize) -> Result<(), Self::Error> {
-        self.store(slot, &vec![0xFF; SLOT_SIZE])
+        self.store(slot, &[0xFF; SLOT_SIZE])
     }
 
     fn write(&mut self, slot: usize, offset: usize, bytes: &[u8]) -> Result<(), Self::Error> {
@@ -628,12 +578,15 @@ fn forget(card: &RefCell<SdCardStorage>) {
 }
 
 /// Who this device is: its private keys. Without an SD card nothing is kept.
-struct Identity(Option<Rc<RefCell<SdCardStorage>>>);
+struct Identity {
+    card: Option<Card>,
+    this: &'static Tailscale,
+}
 
 impl State for Identity {
     fn load(&self, out: &mut [u8]) -> Result<Option<usize>, &'static str> {
-        let Some(card) = &self.0 else { return Ok(None) };
-        let Some(state) = TwoSlot::new(Files(card.clone())).load().map_err(|_| DAMAGED)? else {
+        let Some(card) = self.card else { return Ok(None) };
+        let Some(state) = TwoSlot::new(Files(card)).load().map_err(|_| DAMAGED)? else {
             return Ok(None);
         };
         let bytes = state.as_bytes();
@@ -642,9 +595,9 @@ impl State for Identity {
     }
 
     fn save(&self, bytes: &[u8]) -> Result<(), &'static str> {
-        let Some(card) = &self.0 else { return Ok(()) };
+        let Some(card) = self.card else { return Ok(()) };
         let state = PersistState::from_bytes(bytes).map_err(|_| "identity format")?;
-        TwoSlot::new(Files(card.clone())).save(&state).map_err(|_| text::TS_CANNOT_SAVE.get())
+        TwoSlot::new(Files(card)).save(&state).map_err(|_| text::TS_CANNOT_SAVE.get())
     }
 
     // Handshake timestamps come from the time servers, so they grow across restarts by themselves.
@@ -654,5 +607,22 @@ impl State for Identity {
 
     fn save_timestamp(&self, _: &[u8; 12]) -> Result<(), &'static str> {
         Ok(())
+    }
+
+    fn listed(&self, own: Option<Ipv4Addr>, devices: &mut [Listed]) {
+        devices.sort_unstable_by(|a, b| (!a.online, &a.name).cmp(&(!b.online, &b.name)));
+        self.this.change(|view| {
+            view.devices = devices
+                .iter()
+                .filter(|device| Some(device.address) != own)
+                .take(MAX_DEVICES)
+                .map(|device| TailscaleDevice {
+                    name: cut(&device.name),
+                    address: device.address,
+                    online: device.online,
+                })
+                .collect();
+            view.note = if self.card.is_some() { Line::new() } else { text::TS_NO_CARD.into() };
+        });
     }
 }

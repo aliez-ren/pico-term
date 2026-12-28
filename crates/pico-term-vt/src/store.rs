@@ -5,12 +5,13 @@
 
 #![expect(unsafe_code, reason = "callbacks for a library with a C interface")]
 
-use alloc::collections::VecDeque;
 use core::cell::RefCell;
 use core::ffi::{c_int, c_void};
 use core::marker::PhantomData;
 use core::ops::Range;
 use core::slice;
+
+use heapless::Deque;
 
 use crate::memory::Page;
 use crate::num::{to_u16, to_u32};
@@ -141,7 +142,7 @@ const NODE_BLOCKS: usize = 24;
 pub(crate) struct History {
     area: Range<usize>,
     /// The number of the first row of each page, and its address. Oldest first.
-    pages: VecDeque<(u32, u32)>,
+    pages: Deque<(u32, u32), MAX_PAGES>,
     /// Where the next page goes.
     end: usize,
     /// The number of the row that scrolls out next.
@@ -149,10 +150,8 @@ pub(crate) struct History {
 }
 
 impl History {
-    pub(crate) fn new(area: Range<usize>) -> Result<Self, VtError> {
-        let mut pages = VecDeque::new();
-        pages.try_reserve_exact(MAX_PAGES).map_err(|_| VtError::OutOfMemory)?;
-        Ok(Self { end: area.start, area, pages, next_row: 0 })
+    pub(crate) const fn new(area: Range<usize>) -> Self {
+        Self { end: area.start, area, pages: Deque::new(), next_row: 0 }
     }
 
     /// The rows that are here.
@@ -169,7 +168,7 @@ impl History {
     fn push<P: PsramStore>(&mut self, psram: &mut P, node: &[u8], memory: &[u8], rows: u32) {
         let packed_len: usize = parts(memory).map(|(_, part)| PART_HEADER_LEN + part.len()).sum();
         let len = (HEADER_LEN + node.len() + packed_len).next_multiple_of(4);
-        if self.pages.len() == MAX_PAGES {
+        if self.pages.is_full() {
             self.pages.pop_front();
         }
         if self.end + len > self.area.end {
@@ -199,7 +198,8 @@ impl History {
                     && write(part)
             });
         if stored {
-            self.pages.push_back((self.next_row, to_u32(taken.start)));
+            // There is room for it, see above.
+            let _ = self.pages.push_back((self.next_row, to_u32(taken.start)));
             self.end = taken.end;
         } else {
             // There must not be a gap.
@@ -217,8 +217,9 @@ impl History {
         if !self.rows().contains(&row) {
             return Err(VtError::NoValue);
         }
-        let next = self.pages.partition_point(|&(first, _)| first <= row);
-        let (first, addr) = self.pages[next - 1];
+        let next = self.pages.iter().position(|&(first, _)| first > row);
+        let next = next.unwrap_or(self.pages.len());
+        let &(first, addr) = self.pages.get(next - 1).ok_or(VtError::NoValue)?;
         let end = self.pages.get(next).map_or(self.next_row, |&(first, _)| first);
         let mut at = addr as usize;
         let mut read = |to: &mut [u8]| {

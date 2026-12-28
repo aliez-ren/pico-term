@@ -1,14 +1,12 @@
 //! What the app asks of a server, whichever kind it is.
 
-use alloc::string::String;
-
 use pico_term_vt::{Rgb, Terminal};
 
 use crate::app::PlatformHal;
 use crate::config::{ServerId, ServerKind, ThemeMode};
 use crate::font::FontSize;
 use crate::herdr::FirstPaint;
-use crate::panes::Panes;
+use crate::panes::{Id, Panes};
 use crate::protocol::TerminalSetThemeArgs;
 use crate::scrollback::PsramScrollback;
 use crate::tree::{New, PaneEntry};
@@ -47,7 +45,7 @@ pub(crate) fn machine_of(server_id: ServerId, session_id: &str) -> &str {
 }
 
 /// The session that stands for a new one on the machine.
-pub(crate) fn new_session_on(machine: &str) -> String {
+pub(crate) fn new_session_on(machine: &str) -> Id {
     spaces::session_id(machine, "")
 }
 

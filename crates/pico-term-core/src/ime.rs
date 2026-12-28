@@ -20,37 +20,95 @@ pub mod tests;
 mod userdb;
 pub mod zhuyin;
 
-use alloc::string::{String, ToString};
-use alloc::vec::Vec;
-use alloc::{format, vec};
 use core::ops::Range;
 
+use pico_term_vt::num::{to_u8, to_u16};
+
+use crate::config::InputMethods;
+use crate::fixed::{Line, cut, whole};
 use crate::font::FontSize;
 use crate::i18n::{Language, Text};
 use crate::key::Key;
+use crate::room::{Held, Room};
+use crate::words;
 
-use dict::sort_by_weight;
+use dict::Heaviest;
+use pinyin::MAX_LETTERS;
 
 pub use dict::{DictSource, PrdbDict, PsramCachedDict, SliceDictSource};
 pub use pinyin::segment_pinyin;
 pub use userdb::{UserDb, UserDbEntry};
 
-/// One candidate item shown in the 8px status bar.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImeCandidate {
-    pub text: String,
+/// A word to choose, whose text is in [`Candidates`].
+#[derive(Debug, Clone, Copy)]
+struct Candidate {
+    start: u16,
+    len: u8,
     /// Number of leading bytes of `preedit` consumed if this candidate is picked.
-    pub consumed_bytes: usize,
-    /// What it is recorded under in the `UserDb`: Pinyin or Hiragana.
-    pub key: String,
+    consumed: u8,
     /// What the next word has to go with, in Japanese.
     class: u8,
 }
 
+/// More are too many to look through.
+const MAX_CANDIDATES: usize = 128;
+
+/// The words to choose from, the best ones first.
+struct Candidates {
+    all: heapless::Vec<Candidate, MAX_CANDIDATES>,
+    texts: heapless::String<3072>,
+}
+
+/// There is one app, but the tests make the next one before the last one is gone.
+const APPS: usize = if cfg!(feature = "selftest") { 2 } else { 1 };
+static CANDIDATES: Room<{ size_of::<Candidates>().next_multiple_of(16) * APPS }, APPS> =
+    Room::new();
+
+impl Candidates {
+    const fn new() -> Self {
+        Self { all: heapless::Vec::new(), texts: heapless::String::new() }
+    }
+
+    fn clear(&mut self) {
+        self.all.clear();
+        self.texts.clear();
+    }
+
+    fn len(&self) -> usize {
+        self.all.len()
+    }
+
+    fn text(&self, candidate: Candidate) -> &str {
+        let start = usize::from(candidate.start);
+        &self.texts[start..start + usize::from(candidate.len)]
+    }
+
+    #[cfg(feature = "selftest")]
+    fn texts(&self) -> impl Iterator<Item = &str> {
+        self.all.iter().map(|candidate| self.text(*candidate))
+    }
+
+    /// Adds a word, unless the same is there already, or there is no more room.
+    fn push(&mut self, text: &str, consumed: usize, class: u8) {
+        let consumed = to_u8(consumed);
+        let is_it = |other: &Candidate| other.consumed == consumed && self.text(*other) == text;
+        if text.len() > usize::from(u8::MAX) || self.all.iter().any(is_it) || self.all.is_full() {
+            return;
+        }
+        let start = to_u16(self.texts.len());
+        if self.texts.push_str(text).is_ok() {
+            let _ = self.all.push(Candidate { start, len: to_u8(text.len()), consumed, class });
+        }
+    }
+}
+
+/// The most candidates on a page.
+const PAGE: usize = 5;
+
 /// View snapshot rendered inside the shared 320x8 bottom status bar when composing.
 pub struct ImeBarView<'a> {
-    pub preedit_display: String,
-    pub candidates: &'a [ImeCandidate],
+    pub preedit_display: Line,
+    pub candidates: heapless::Vec<&'a str, PAGE>,
     /// `None` if `Enter` takes what was typed.
     pub highlighted: Option<usize>,
     /// Whether the digits choose a candidate.
@@ -64,7 +122,7 @@ pub struct ImeBarView<'a> {
 pub enum ImeAction {
     PassThrough,
     Consumed,
-    Commit(String),
+    Commit(Line),
 }
 
 /// What the letters stand for.
@@ -140,24 +198,24 @@ pub struct Ime<S: DictSource> {
     dict: Option<PrdbDict<S>>,
     userdb: UserDb,
     /// Those that `Ctrl+Space` goes through.
-    methods: Vec<InputMethod>,
+    methods: InputMethods,
     enabled: bool,
     method: InputMethod,
     /// Text already chosen for earlier segments of a multi-segment sentence.
-    committed_prefix: String,
+    committed_prefix: Line,
     /// The keys of that text.
-    committed_key: String,
+    committed_key: Line,
     /// What the next word has to go with, in Japanese.
     committed_class: u8,
     /// What is being typed: Pinyin (`a-z` and `'`), Zhuyin, or Hiragana with letters at the end.
-    preedit: String,
+    preedit: Line,
     /// All ranked candidates for current `preedit`.
-    candidates: Vec<ImeCandidate>,
+    candidates: Held<'static, (), Candidates>,
     /// Whether the user went on from typing to the candidates. In Zhuyin and Japanese, some keys do
     /// something else then.
     choosing: bool,
     /// Start index of each pixel-fitted page in `candidates`.
-    page_starts: Vec<usize>,
+    page_starts: heapless::Vec<u8, MAX_CANDIDATES>,
     current_page: usize,
     /// Highlight index within the current page (`0..page_len`).
     page_cursor: usize,
@@ -170,50 +228,121 @@ pub struct Ime<S: DictSource> {
 /// Chinese syllables that were typed.
 struct Syllables {
     /// Where each one ends in the `preedit`, and its Pinyin.
-    all: Vec<(usize, String)>,
+    all: heapless::Vec<(usize, heapless::String<8>), MAX_LETTERS>,
     /// If these may be the initials of a word.
-    initials: Option<String>,
+    initials: Option<Line>,
     /// How the Pinyin of a longer word would start.
-    prefix: String,
+    prefix: Line,
 }
 
 impl Syllables {
     /// The Pinyin of the syllables in the range.
-    fn key(&self, range: Range<usize>) -> String {
+    fn key(&self, range: Range<usize>) -> Line {
         self.all[range].iter().map(|(_, pinyin)| pinyin.as_str()).collect()
     }
 }
 
-/// Adds it, unless the same is there already.
-fn push_unique(out: &mut Vec<ImeCandidate>, candidate: ImeCandidate) {
-    if !out.iter().any(|c| c.text == candidate.text && c.consumed_bytes == candidate.consumed_bytes)
-    {
-        out.push(candidate);
+/// Words of the firmware with their weight, as `PrdbDict` has them.
+fn weighed(words: table::Words, max_out: usize, found: &mut dyn FnMut(&str, u16)) {
+    for word in words.take(max_out) {
+        found(&table::decoded(word.text), u16::from(u8::MAX - word.cost));
     }
 }
 
-/// Words with their weight, as `PrdbDict` has them.
-fn weighed(words: table::Words, max_out: usize) -> impl Iterator<Item = (String, u16)> {
-    words.take(max_out).map(|word| (table::decoded(word.text), u16::from(u8::MAX - word.cost)))
+/// Where Chinese words come from.
+struct Chinese<'a, S: DictSource> {
+    dict: Option<&'a mut PrdbDict<S>>,
+    userdb: &'a UserDb,
+    is_traditional: bool,
+}
+
+impl<S: DictSource> Chinese<'_, S> {
+    /// Calls `found` with the word from the dictionary as the input method writes it, maybe in several
+    /// ways.
+    fn forms(is_traditional: bool, word: &str, found: &mut dyn FnMut(&str)) {
+        if is_traditional { hant::forms(word, found) } else { found(word) }
+    }
+
+    fn lookup_full(&mut self, key: &str, max_out: usize, found: &mut dyn FnMut(&str)) {
+        let is_traditional = self.is_traditional;
+        let mut found = |word: &str, _| Self::forms(is_traditional, word, found);
+        match &mut self.dict {
+            Some(dict) => dict.lookup_full(key, max_out, &mut found),
+            None => weighed(table::ZH.find(key.as_bytes()), max_out, &mut found),
+        }
+    }
+
+    fn lookup_abbr(&mut self, key: &str, max_out: usize, found: &mut dyn FnMut(&str)) {
+        let is_traditional = self.is_traditional;
+        let mut found = |word: &str, _| Self::forms(is_traditional, word, found);
+        match &mut self.dict {
+            Some(dict) => dict.lookup_abbr(key, max_out, &mut found),
+            None => weighed(table::ZH_ABBR.find(key.as_bytes()), max_out, &mut found),
+        }
+    }
+
+    /// Up to three words for each of eight longer keys, the heaviest first.
+    fn lookup_prefix(&mut self, prefix: &str) -> Heaviest {
+        const KEYS: usize = 8;
+        const PER_KEY: usize = 3;
+        let mut heaviest = Heaviest::default();
+        let mut add = |word: &str, weight| heaviest.add(word, weight);
+        if let Some(dict) = &mut self.dict {
+            dict.lookup_prefix(prefix, KEYS, PER_KEY, &mut add);
+        } else {
+            table::ZH
+                .starting_with(prefix.as_bytes())
+                .filter(|(key, _)| key.len() > prefix.len())
+                .take(KEYS)
+                .for_each(|(_, words)| weighed(words, PER_KEY, &mut add));
+        }
+        heaviest
+    }
+
+    /// Those that were chosen before.
+    fn user_words(&self, key: &str, max_out: usize, found: &mut dyn FnMut(&str)) {
+        let known = self.userdb.lookup(&user_key(self.is_traditional, key));
+        known.iter().take(max_out).for_each(|entry| found(entry.word));
+    }
+
+    fn best_word_for_key(&mut self, key: &str) -> Option<Line> {
+        let mut best = None;
+        let mut take = |word: &str| best = best.take().or_else(|| whole(word));
+        self.user_words(key, 1, &mut take);
+        if best.is_none() {
+            let mut take = |word: &str| best = best.take().or_else(|| whole(word));
+            self.lookup_full(key, 1, &mut take);
+        }
+        best
+    }
+}
+
+/// Chosen words are Traditional or Simplified, and only come back as such.
+fn user_key(is_traditional: bool, key: &str) -> Line {
+    words!("{}{key}", if is_traditional { "+" } else { "" })
 }
 
 impl<S: DictSource> Ime<S> {
     /// Without `dict`, Chinese words come from the firmware.
+    ///
+    /// # Panics
+    /// If there are more of them than apps.
     #[must_use]
     pub fn new(dict: Option<PrdbDict<S>>, userdb: UserDb) -> Self {
+        let candidates = CANDIDATES.any().and_then(|space| space.hold(|| (), Candidates::new));
         Self {
             dict,
             userdb,
-            methods: vec![InputMethod::default()],
+            methods: [InputMethod::default()].into_iter().collect(),
             enabled: false,
             method: InputMethod::default(),
-            committed_prefix: String::new(),
-            committed_key: String::new(),
+            committed_prefix: Line::new(),
+            committed_key: Line::new(),
             committed_class: kana::EDGE,
-            preedit: String::new(),
-            candidates: Vec::new(),
+            preedit: Line::new(),
+            candidates: candidates.expect("there is only one app"),
             choosing: false,
-            page_starts: vec![0],
+            page_starts: [0].into_iter().collect(),
             current_page: 0,
             page_cursor: 0,
             open_quotes: [false; 2],
@@ -228,7 +357,7 @@ impl<S: DictSource> Ime<S> {
 
     /// Those that `Ctrl+Space` goes through. Without any, programs get that key. If the one that is on
     /// is not there any more, it is turned off, and what is being typed is dropped.
-    pub fn set_methods(&mut self, methods: Vec<InputMethod>) {
+    pub fn set_methods(&mut self, methods: InputMethods) {
         if !methods.contains(&self.method) {
             self.clear();
             self.enabled = false;
@@ -273,45 +402,12 @@ impl<S: DictSource> Ime<S> {
         self.committed_key.clear();
         self.committed_class = kana::EDGE;
         self.preedit.clear();
-        self.candidates.clear();
+        self.candidates.both().1.clear();
         self.choosing = false;
         self.page_starts.clear();
-        self.page_starts.push(0);
+        let _ = self.page_starts.push(0);
         self.current_page = 0;
         self.page_cursor = 0;
-    }
-
-    fn lookup_full(&mut self, key: &str, max_out: usize) -> Vec<(String, u16)> {
-        match &mut self.dict {
-            Some(dict) => dict.lookup_full(key, max_out),
-            None => weighed(table::ZH.find(key.as_bytes()), max_out).collect(),
-        }
-    }
-
-    fn lookup_abbr(&mut self, key: &str, max_out: usize) -> Vec<(String, u16)> {
-        match &mut self.dict {
-            Some(dict) => dict.lookup_abbr(key, max_out),
-            None => weighed(table::ZH_ABBR.find(key.as_bytes()), max_out).collect(),
-        }
-    }
-
-    fn lookup_prefix(
-        &mut self,
-        prefix: &str,
-        max_keys: usize,
-        max_per_key: usize,
-    ) -> Vec<(String, u16)> {
-        if let Some(dict) = &mut self.dict {
-            return dict.lookup_prefix(prefix, max_keys, max_per_key);
-        }
-        let mut out: Vec<_> = table::ZH
-            .starting_with(prefix.as_bytes())
-            .filter(|(key, _)| key.len() > prefix.len())
-            .take(max_keys)
-            .flat_map(|(_, words)| weighed(words, max_per_key))
-            .collect();
-        sort_by_weight(&mut out);
-        out
     }
 
     /// Splits the `preedit`, if it is Chinese.
@@ -321,7 +417,9 @@ impl<S: DictSource> Ime<S> {
             let is_initials = typed.len() >= 2 && typed.iter().all(zhuyin::Syllable::is_initial);
             let initials =
                 || typed.iter().filter_map(|syllable| syllable.initial().chars().next()).collect();
-            let mut prefix: String = typed.iter().map(zhuyin::Syllable::pinyin).collect();
+            let pinyin: heapless::Vec<_, MAX_LETTERS> =
+                typed.iter().map(zhuyin::Syllable::pinyin).collect();
+            let mut prefix: Line = pinyin.iter().map(heapless::String::as_str).collect();
             if let Some(last) = typed.last().filter(|last| last.is_initial()) {
                 prefix.truncate(prefix.len() - last.pinyin().len() + last.initial().len());
             }
@@ -331,11 +429,11 @@ impl<S: DictSource> Ime<S> {
                 prefix,
             };
         }
-        let letters: String = self.preedit.chars().filter(char::is_ascii_lowercase).collect();
+        let letters: Line = self.preedit.chars().filter(char::is_ascii_lowercase).collect();
         Syllables {
             all: segment_pinyin(&self.preedit)
                 .into_iter()
-                .map(|(start, end)| (end, self.preedit[start..end].to_string()))
+                .map(|(start, end)| (end, cut(&self.preedit[start..end])))
                 .collect(),
             initials: Some(letters.clone()).filter(|letters| letters.len() >= 2),
             prefix: letters,
@@ -344,43 +442,41 @@ impl<S: DictSource> Ime<S> {
 
     /// Formats `committed_prefix + segmented preedit` (e.g. `"zhong'wen"`),
     /// trimmed from the left so that the candidates keep most of the status bar.
-    fn format_preedit_display(&self) -> String {
+    fn format_preedit_display(&self) -> Line {
         let max_cells = usize::from(self.font.cols()) * 3 / 10;
         let mut out = self.committed_prefix.clone();
+        // There is room for more than can be typed.
+        let mut add = |text: &str| {
+            let _ = out.push_str(text);
+        };
         match self.method {
             InputMethod::Pinyin | InputMethod::PinyinHant => {
                 for (i, (s, e)) in segment_pinyin(&self.preedit).into_iter().enumerate() {
                     if i > 0 {
-                        out.push('\'');
+                        add("'");
                     }
-                    out.push_str(&self.preedit[s..e]);
+                    add(&self.preedit[s..e]);
                 }
             }
             InputMethod::Japanese if self.preedit.ends_with("nn") => {
-                out += &kana::finished(&self.preedit);
+                add(&kana::finished(&self.preedit));
             }
-            InputMethod::Zhuyin | InputMethod::Japanese => out += &self.preedit,
+            InputMethod::Zhuyin | InputMethod::Japanese => add(&self.preedit),
         }
         if self.font.text_cells(&out) <= max_cells {
             return out;
         }
-        let chars: Vec<char> = out.chars().collect();
-        let mut start = 0usize;
-        while start + 1 < chars.len() {
-            let tail: String = chars[start..].iter().collect();
-            if self.font.text_cells(&tail) <= max_cells - 2 {
-                return format!("..{tail}");
-            }
-            start += 1;
-        }
-        out
+        let tails = out.char_indices().map(|(at, _)| &out[at..]);
+        let fits = |tail: &&str| self.font.text_cells(tail) <= max_cells - 2;
+        words!("..{}", tails.clone().find(fits).unwrap_or_default())
     }
 
     /// Computes the pages of up to 5 candidates that fit in the status bar.
     fn compute_pages(&mut self) {
         self.page_starts.clear();
-        self.page_starts.push(0);
-        if self.candidates.is_empty() {
+        let _ = self.page_starts.push(0);
+        let candidates = self.candidates.second();
+        if candidates.len() == 0 {
             return;
         }
 
@@ -390,11 +486,12 @@ impl<S: DictSource> Ime<S> {
         let room = usize::from(self.font.cols()).saturating_sub(around);
 
         let mut idx = 0usize;
-        while idx < self.candidates.len() {
+        while idx < candidates.len() {
             let mut used = 0usize;
             let mut on_page = 0usize;
-            while idx + on_page < self.candidates.len() && on_page < 5 {
-                let label = format!("{}{}", on_page + 1, self.candidates[idx + on_page].text);
+            while idx + on_page < candidates.len() && on_page < PAGE {
+                let text = candidates.text(candidates.all[idx + on_page]);
+                let label = words!("{}{text}", on_page + 1);
                 let cells = self.font.text_cells(&label) + 1; // with the blank after it
                 if on_page > 0 && used + cells > room {
                     break;
@@ -404,16 +501,17 @@ impl<S: DictSource> Ime<S> {
             }
             let step = on_page.max(1);
             idx += step;
-            if idx < self.candidates.len() {
-                self.page_starts.push(idx);
+            if idx < candidates.len() {
+                let _ = self.page_starts.push(to_u8(idx));
             }
         }
     }
 
-    fn current_page_slice(&self) -> &[ImeCandidate] {
-        let start = *self.page_starts.get(self.current_page).unwrap_or(&0);
-        let end = *self.page_starts.get(self.current_page + 1).unwrap_or(&self.candidates.len());
-        &self.candidates[start.min(self.candidates.len())..end.min(self.candidates.len())]
+    fn current_page_slice(&self) -> &[Candidate] {
+        let all = &self.candidates.second().all;
+        let start = |page: usize| self.page_starts.get(page).map(|&start| usize::from(start));
+        let end = start(self.current_page + 1).unwrap_or(all.len());
+        all.get(start(self.current_page).unwrap_or(0)..end).unwrap_or_default()
     }
 
     /// Returns the live status-bar view when composing (`None` when idle).
@@ -425,7 +523,7 @@ impl<S: DictSource> Ime<S> {
         let highlighted = self.page_cursor.min(slice.len().saturating_sub(1));
         Some(ImeBarView {
             preedit_display: self.format_preedit_display(),
-            candidates: slice,
+            candidates: slice.iter().map(|it| self.candidates.second().text(*it)).collect(),
             highlighted: (self.method != InputMethod::Japanese || self.choosing)
                 .then_some(highlighted),
             numbered: self.method != InputMethod::Zhuyin || self.choosing,
@@ -434,163 +532,121 @@ impl<S: DictSource> Ime<S> {
         })
     }
 
-    /// Chosen words are Traditional or Simplified, and only come back as such.
-    fn user_key(&self, key: &str) -> String {
-        if self.method.is_traditional() { format!("+{key}") } else { key.to_string() }
-    }
-
-    fn user_words(&self, key: &str, max_out: usize) -> Vec<String> {
-        self.userdb
-            .lookup(&self.user_key(key))
-            .into_iter()
-            .take(max_out)
-            .map(|e| e.word.clone())
-            .collect()
-    }
-
-    /// The word from the dictionary as the input method writes it, maybe in several ways.
-    fn forms(&self, word: String) -> Vec<String> {
-        if self.method.is_traditional() { hant::forms(&word) } else { vec![word] }
-    }
-
-    fn best_word_for_key(&mut self, key: &str) -> Option<String> {
-        if let Some(word) = self.user_words(key, 1).pop() {
-            return Some(word);
-        }
-        let (word, _) = self.lookup_full(key, 1).pop()?;
-        self.forms(word).into_iter().next()
+    /// Whether the user chose a word for that before.
+    fn has_user_word(&self, key: &str) -> bool {
+        !self.userdb.lookup(&user_key(self.method.is_traditional(), key)).is_empty()
     }
 
     /// Rebuilds the ranked candidate list for the current `preedit`.
     fn refresh_candidates(&mut self) {
         self.current_page = 0;
         self.page_cursor = 0;
-        self.candidates = match self.method {
-            _ if self.preedit.is_empty() => Vec::new(),
+        self.candidates.both().1.clear();
+        match self.method {
+            _ if self.preedit.is_empty() => {}
             InputMethod::Japanese => self.japanese_candidates(),
             _ => self.chinese_candidates(),
-        };
+        }
         self.compute_pages();
     }
 
-    fn chinese_candidates(&mut self) -> Vec<ImeCandidate> {
+    fn chinese_candidates(&mut self) {
         let typed = self.syllables();
         let count = typed.all.len();
         let norm = typed.key(0..count);
         if norm.is_empty() {
-            return Vec::new();
+            return;
         }
         let total_len = self.preedit.len();
-        let mut cands = Vec::new();
-        let candidate = |text: String, consumed_bytes: usize, key: &str| ImeCandidate {
-            text,
-            consumed_bytes,
-            key: key.to_string(),
-            class: kana::EDGE,
+        let mut words = Chinese {
+            dict: self.dict.as_mut(),
+            userdb: &self.userdb,
+            is_traditional: self.method.is_traditional(),
         };
+        let ((), cands) = self.candidates.both();
 
         // 1. User-learned exact matches (highest priority!)
-        for w in self.user_words(&norm, usize::MAX) {
-            push_unique(&mut cands, candidate(w, total_len, &norm));
-        }
+        words.user_words(&norm, usize::MAX, &mut |word| cands.push(word, total_len, kana::EDGE));
 
         // 2. Exact full-pinyin dictionary matches
-        for (w, _) in self.lookup_full(&norm, 48) {
-            for w in self.forms(w) {
-                push_unique(&mut cands, candidate(w, total_len, &norm));
-            }
-        }
+        words.lookup_full(&norm, 48, &mut |word| cands.push(word, total_len, kana::EDGE));
 
         // 3. Greedy multi-syllable sentence composition (for multi-word input not in dict)
-        if count >= 2 && cands.is_empty() {
-            let mut sentence = String::new();
+        if count >= 2 && cands.len() == 0 {
+            let mut sentence = Line::new();
             let mut i = 0usize;
             while i < count {
                 let found = (1..=(count - i).min(6)).rev().find_map(|span| {
-                    self.best_word_for_key(&typed.key(i..i + span)).map(|word| (span, word))
+                    words.best_word_for_key(&typed.key(i..i + span)).map(|word| (span, word))
                 });
                 let Some((span, word)) = found else {
                     sentence.clear();
                     break;
                 };
-                sentence.push_str(&word);
+                let _ = sentence.push_str(&word);
                 i += span;
             }
             if !sentence.is_empty() {
-                push_unique(&mut cands, candidate(sentence, total_len, &norm));
+                cands.push(&sentence, total_len, kana::EDGE);
             }
         }
 
         // 4. Initial abbreviation (简拼) exact matches (e.g. "zw" -> "中文", "nh" -> "你好")
         if let Some(initials) = typed.initials.as_ref().filter(|initials| initials.len() <= 5) {
-            for (w, _) in self.lookup_abbr(initials, 12) {
-                for w in self.forms(w) {
-                    push_unique(&mut cands, candidate(w, total_len, &norm));
-                }
-            }
+            words.lookup_abbr(initials, 12, &mut |word| cands.push(word, total_len, kana::EDGE));
         }
 
         // 5. Prefix-phrase candidates for partial selection (e.g. pick "我是" from "woshizhongguoren")
         for span in (1..count.min(6)).rev() {
-            let end_byte = typed.all[span - 1].0;
-            let k = typed.key(0..span);
-            for w in self.user_words(&k, 2) {
-                push_unique(&mut cands, candidate(w, end_byte, &k));
-            }
+            let end = typed.all[span - 1].0;
+            let key = typed.key(0..span);
+            words.user_words(&key, 2, &mut |word| cands.push(word, end, kana::EDGE));
             let limit = if span == 1 { 12 } else { 4 };
-            for (w, _) in self.lookup_full(&k, limit) {
-                for w in self.forms(w) {
-                    push_unique(&mut cands, candidate(w, end_byte, &k));
-                }
-            }
+            words.lookup_full(&key, limit, &mut |word| cands.push(word, end, kana::EDGE));
         }
 
         // 6. Prefix completion in full table (e.g. "zhongg" -> "中国", "中共")
         if cands.len() < 10 {
-            for (w, _) in self.lookup_prefix(&typed.prefix, 8, 3) {
-                for w in self.forms(w) {
-                    push_unique(&mut cands, candidate(w, total_len, &norm));
-                }
+            for word in words.lookup_prefix(&typed.prefix).words() {
+                let add = &mut |word: &str| cands.push(word, total_len, kana::EDGE);
+                Chinese::<S>::forms(words.is_traditional, word, add);
                 if cands.len() >= 25 {
                     break;
                 }
             }
         }
-        cands
     }
 
-    fn japanese_candidates(&self) -> Vec<ImeCandidate> {
+    fn japanese_candidates(&mut self) {
         let reading = kana::Reading::new(&self.preedit);
         let kana = reading.kana.as_slice();
         if kana.is_empty() {
-            return Vec::new();
+            return;
         }
-        let mut out = Vec::new();
-        let mut push = |(text, class): (String, u8), len: usize| {
-            let key = kana[..len].iter().collect();
-            push_unique(
-                &mut out,
-                ImeCandidate { text, consumed_bytes: reading.ends[len - 1], key, class },
-            );
+        let ((), cands) = self.candidates.both();
+        let mut push = |text: &str, class: u8, len: usize| {
+            cands.push(text, reading.ends[len - 1], class);
         };
+        let userdb = &self.userdb;
+        let user_words = |len: usize| userdb.lookup(&kana[..len].iter().collect::<Line>());
 
         // 1. All of it: what was chosen before, the best sentence, words, and as it is
         let all = kana.len();
-        let sentence = kana::convert(kana, self.committed_class, &self.userdb);
-        for word in self.user_words(&kana.iter().collect::<String>(), usize::MAX) {
-            push((word, sentence.class), all);
+        let sentence = kana::convert(kana, self.committed_class, userdb);
+        for entry in user_words(all) {
+            push(entry.word, sentence.class, all);
         }
-        push((sentence.text, sentence.class), all);
-        for word in kana::words(kana) {
-            push(word, all);
+        push(&sentence.text, sentence.class, all);
+        for (word, class) in kana::words(kana) {
+            push(&word, class, all);
         }
-        push((kana.iter().collect(), sentence.class), all);
-        push((kana::katakana(kana), sentence.class), all);
+        push(&kana.iter().collect::<Line>(), sentence.class, all);
+        push(&kana::katakana(kana), sentence.class, all);
 
         // 2. Longer words that start like that
         if all >= 2 {
-            for word in kana::completions(kana, 4) {
-                push(word, all);
+            for (word, class) in kana::completions(kana) {
+                push(&word, class, all);
             }
         }
 
@@ -601,32 +657,43 @@ impl<S: DictSource> Ime<S> {
             if len >= all {
                 continue;
             }
-            for word in self.user_words(&kana[..len].iter().collect::<String>(), 2) {
-                push((word, sentence.class), len);
+            for entry in user_words(len).iter().take(2) {
+                push(entry.word, sentence.class, len);
             }
             let limit = if len == first { 16 } else { 4 };
-            for word in kana::words(&kana[..len]).into_iter().take(limit) {
-                push(word, len);
+            for (word, class) in kana::words(&kana[..len]).take(limit) {
+                push(&word, class, len);
             }
         }
-        out
+    }
+
+    /// What a candidate is recorded under in the `UserDb`: Pinyin or Hiragana.
+    fn key_of(&self, candidate: Candidate) -> Line {
+        let is_in = |end: usize| end <= usize::from(candidate.consumed);
+        if self.method == InputMethod::Japanese {
+            let reading = kana::Reading::new(&self.preedit);
+            let len = reading.ends.partition_point(|&end| is_in(end));
+            return reading.kana[..len].iter().collect();
+        }
+        let typed = self.syllables();
+        typed.key(0..typed.all.partition_point(|(end, _)| is_in(*end)))
     }
 
     /// Everything as it was typed.
     fn commit_typed(&mut self) -> ImeAction {
         let mut typed = core::mem::take(&mut self.committed_prefix);
-        if self.method == InputMethod::Japanese {
-            typed += &kana::finished(&self.preedit);
-        } else {
-            typed += &self.preedit;
-        }
+        let rest = match self.method {
+            InputMethod::Japanese => kana::finished(&self.preedit),
+            _ => self.preedit.clone(),
+        };
+        let _ = typed.push_str(&rest);
         self.clear();
         ImeAction::Commit(typed)
     }
 
     /// The highlighted candidate, or what was typed if there is none.
     fn commit_highlighted(&mut self) -> ImeAction {
-        if self.candidates.is_empty() {
+        if self.candidates.second().len() == 0 {
             self.commit_typed()
         } else {
             self.commit_candidate_at_page_slot(self.page_cursor)
@@ -634,38 +701,39 @@ impl<S: DictSource> Ime<S> {
     }
 
     fn record(&mut self, key: &str, word: &str) {
-        let key = self.user_key(key);
-        self.userdb.record(&key, word);
+        self.userdb.record(&user_key(self.method.is_traditional(), key), word);
     }
 
     fn commit_candidate_at_page_slot(&mut self, slot: usize) -> ImeAction {
-        let Some(chosen) = self.current_page_slice().get(slot).cloned() else {
+        let Some(&chosen) = self.current_page_slice().get(slot) else {
             return ImeAction::Consumed;
         };
+        let text: Line = cut(self.candidates.second().text(chosen));
+        let key = self.key_of(chosen);
+        let consumed = usize::from(chosen.consumed);
         // Japanese sentences that were right at once would fill it in no time.
         let is_news = self.method != InputMethod::Japanese || self.current_page > 0 || slot > 0;
-        if is_news || !self.user_words(&chosen.key, 1).is_empty() {
-            self.record(&chosen.key, &chosen.text);
+        if is_news || self.has_user_word(&key) {
+            self.record(&key, &text);
         }
 
-        if chosen.consumed_bytes >= self.preedit.len() {
+        if consumed >= self.preedit.len() {
             let mut full_word = core::mem::take(&mut self.committed_prefix);
-            full_word.push_str(&chosen.text);
+            let _ = full_word.push_str(&text);
             let mut full_key = core::mem::take(&mut self.committed_key);
-            full_key.push_str(&chosen.key);
+            let _ = full_key.push_str(&key);
             // Also learn the complete multi-segment phrase in UserDb!
-            if full_key != chosen.key {
+            if full_key != key {
                 self.record(&full_key, &full_word);
             }
             self.clear();
             ImeAction::Commit(full_word)
         } else {
-            self.committed_prefix.push_str(&chosen.text);
-            self.committed_key.push_str(&chosen.key);
+            let _ = self.committed_prefix.push_str(&text);
+            let _ = self.committed_key.push_str(&key);
             self.committed_class = chosen.class;
             self.choosing = true;
-            let rest = self.preedit[chosen.consumed_bytes..].trim_start_matches('\'').to_string();
-            self.preedit = rest;
+            self.preedit = cut(self.preedit[consumed..].trim_start_matches('\''));
             self.refresh_candidates();
             ImeAction::Consumed
         }
@@ -762,7 +830,7 @@ impl<S: DictSource> Ime<S> {
         if let Key::Char(c) = key
             && let Some(mark) = self.map_punctuation(c)
         {
-            return ImeAction::Commit(mark.to_string());
+            return ImeAction::Commit(cut(mark));
         }
         ImeAction::PassThrough
     }
@@ -777,7 +845,7 @@ impl<S: DictSource> Ime<S> {
                     return None;
                 }
                 if !is_full {
-                    self.preedit.push(c);
+                    let _ = self.preedit.push(c);
                 }
             }
             InputMethod::Zhuyin => {
@@ -796,10 +864,10 @@ impl<S: DictSource> Ime<S> {
                 if zhuyin::is_tone(symbol) {
                     let last = last.filter(|_| is_composing)?;
                     if !last.has_tone {
-                        self.preedit.push(symbol);
+                        let _ = self.preedit.push(symbol);
                     }
                 } else if !is_full {
-                    self.preedit.push(symbol);
+                    let _ = self.preedit.push(symbol);
                 }
             }
             InputMethod::Japanese => {
@@ -810,14 +878,14 @@ impl<S: DictSource> Ime<S> {
                 }
                 if self.choosing {
                     // What was chosen is done.
-                    let mut text = String::new();
+                    let mut text = Line::new();
                     while self.is_composing() {
                         if let ImeAction::Commit(done) = self.commit_highlighted() {
                             text = done;
                         }
                     }
                     if let Some(mark) = mark {
-                        text += mark;
+                        let _ = text.push_str(mark);
                     } else if c != '\'' {
                         self.type_char(c);
                     }
@@ -826,7 +894,7 @@ impl<S: DictSource> Ime<S> {
                 if is_full {
                     // A letter could only make it longer, or a syllable of the letters before it.
                 } else if let Some(mark) = mark {
-                    self.preedit = kana::finished(&self.preedit) + mark;
+                    self.preedit = words!("{}{mark}", kana::finished(&self.preedit));
                 } else {
                     kana::type_letter(&mut self.preedit, c);
                 }
@@ -859,7 +927,7 @@ impl<S: DictSource> Ime<S> {
                 return self.commit_highlighted();
             }
             Key::Enter => return self.commit_typed(),
-            Key::Char(' ') if is_japanese && !self.candidates.is_empty() => {
+            Key::Char(' ') if is_japanese && self.candidates.second().len() > 0 => {
                 if core::mem::replace(&mut self.choosing, true) && !self.step_right() {
                     self.current_page = 0;
                     self.page_cursor = 0;
@@ -873,7 +941,7 @@ impl<S: DictSource> Ime<S> {
             Key::Down | Key::PageDown | Key::Up | Key::PageUp | Key::Left | Key::Right
                 if is_japanese && !self.choosing =>
             {
-                self.choosing = !self.candidates.is_empty();
+                self.choosing = self.candidates.second().len() > 0;
             }
             Key::Char('=' | '.') | Key::Down | Key::PageDown => {
                 self.choosing = true;

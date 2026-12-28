@@ -14,14 +14,10 @@ mod terminal;
 #[cfg(feature = "selftest")]
 pub mod tests;
 
-use alloc::boxed::Box;
-use alloc::format;
-use alloc::string::String;
-use alloc::vec::Vec;
-
 use crate::agents::AgentList;
-use crate::config::{PicoConfig, RexServerProfile, ServerId, ThemeMode};
+use crate::config::{MAX_SERVERS, PicoConfig, RexServerProfile, ServerId, ThemeMode};
 use crate::events::RexNotification;
+use crate::fixed::{Line, Words, cut};
 use crate::font::FontSize;
 use crate::i18n::Language;
 use crate::ime::{DictSource, Ime};
@@ -32,12 +28,12 @@ use crate::renderer::{DisplaySink, StripRenderer};
 use crate::tailscale::TailscalePage;
 use crate::tree::{RowId, TreePickerState};
 use crate::ui::{Battery, Tone, wifi_icon};
-use crate::{backend, i18n, text};
+use crate::{backend, i18n, text, words};
 
-use pages::Page;
+use pages::{Page, PageStack};
 use picker::Closing;
 
-pub use hal::{DataPoll, HalServerInfo, PlatformHal};
+pub use hal::{DataPoll, HalServerInfo, MAX_SCANNED, PlatformHal};
 
 /// How long the app says what it did, and what is new in another pane.
 const TOAST_US: u64 = 4_000_000;
@@ -48,16 +44,22 @@ enum AppMode {
     /// The list of panes, or that of agents.
     Picker,
     /// The last one is visible, and returns to the one before.
-    Pages(Vec<Page>),
+    Pages(PageStack),
     Terminal(OpenPane),
 }
 
+impl AppMode {
+    fn pages(page: Page) -> Self {
+        Self::Pages([page].into_iter().collect())
+    }
+}
+
 /// What a notice says, and about which pane.
-fn notice_text(tree: &TreePickerState, notice: &RexNotification) -> String {
+fn notice_text(tree: &TreePickerState, notice: &RexNotification) -> Line {
     match tree.find_pane(notice.server_id, &notice.block_id) {
-        Some(pane) if notice.summary.is_empty() => String::from(pane.title()),
-        Some(pane) => format!("{}: {}", pane.title(), notice.summary),
-        None => String::from(notice.summary.as_str()),
+        Some(pane) if notice.summary.is_empty() => cut(pane.title()),
+        Some(pane) => words!("{}: {}", pane.title(), notice.summary),
+        None => cut(&notice.summary),
     }
 }
 
@@ -71,8 +73,8 @@ pub struct PicoTermApp<D: DictSource> {
     /// What another pane just reported, and until when to say so.
     notice: Option<(RexNotification, u64)>,
     /// What the app did, and until when to say so.
-    toast: Option<(String, Tone, u64)>,
-    closing: Option<Box<Closing>>,
+    toast: Option<(Line, Tone, u64)>,
+    closing: Option<Closing>,
     /// The pane that was opened last, and of the one before.
     last_pane: Option<RowId>,
     previous_pane: Option<RowId>,
@@ -81,7 +83,7 @@ pub struct PicoTermApp<D: DictSource> {
     /// The pane that a lost network closed.
     resume: Option<RowId>,
     /// Servers whose sessions changed since they were read.
-    stale_servers: Vec<ServerId>,
+    stale_servers: heapless::Vec<ServerId, MAX_SERVERS>,
     next_refresh_us: u64,
     /// Attempts to read a server that connected.
     bootstraps: usize,
@@ -91,7 +93,7 @@ pub struct PicoTermApp<D: DictSource> {
     agents: AgentList,
     /// Whether [`AppMode::Picker`] has the list of agents instead of that of all panes.
     shows_agents: bool,
-    bootstrapped_servers: Vec<ServerId>,
+    bootstrapped_servers: heapless::Vec<ServerId, MAX_SERVERS>,
     mode: AppMode,
     need_full_redraw: bool,
     prediction: Prediction,
@@ -123,7 +125,7 @@ impl<D: DictSource> PicoTermApp<D> {
             previous_pane: None,
             new_key: None,
             resume: None,
-            stale_servers: Vec::new(),
+            stale_servers: heapless::Vec::new(),
             next_refresh_us: 0,
             bootstraps: 0,
             last_key_us: 0,
@@ -131,7 +133,7 @@ impl<D: DictSource> PicoTermApp<D> {
             tree: TreePickerState::new(),
             agents: AgentList::default(),
             shows_agents: false,
-            bootstrapped_servers: Vec::new(),
+            bootstrapped_servers: heapless::Vec::new(),
             mode: AppMode::Picker,
             need_full_redraw: true,
             prediction: Prediction::default(),
@@ -197,14 +199,14 @@ impl<D: DictSource> PicoTermApp<D> {
     pub fn init_wifi_config<H: PlatformHal>(
         &mut self,
         hal: &mut H,
-        message: impl Into<String>,
+        message: &str,
         wrong_password: bool,
     ) {
         self.release_terminal_resources();
         self.ime.clear();
         self.ime_bar_dirty = false;
-        let cfg = hal.load_config();
-        self.apply_config(&cfg);
+        let cfg = hal.config();
+        self.apply_config(cfg);
         let page = if cfg.language.is_none() && !cfg.has_wifi() {
             Page::Language(LanguagePage::default())
         } else {
@@ -214,7 +216,7 @@ impl<D: DictSource> PicoTermApp<D> {
             }
             Page::Wifi(page)
         };
-        self.mode = AppMode::Pages(alloc::vec![page]);
+        self.mode = AppMode::pages(page);
         self.need_full_redraw = true;
     }
 
@@ -226,15 +228,15 @@ impl<D: DictSource> PicoTermApp<D> {
         self.notice = None;
         self.ime.clear();
         self.ime_bar_dirty = false;
-        let cfg = hal.load_config();
-        self.apply_config(&cfg);
+        let cfg = hal.config();
+        self.apply_config(cfg);
         self.mode = if cfg.servers.is_empty() && cfg.web {
             // They are all in the Tailscale network.
-            AppMode::Pages(alloc::vec![Page::Tailscale(TailscalePage::new(cfg.tailscale))])
+            AppMode::pages(Page::Tailscale(TailscalePage::new(cfg.tailscale)))
         } else if cfg.servers.is_empty() {
             // Without one there is nothing else to do.
             let form = ServerForm::new(None, RexServerProfile::default());
-            AppMode::Pages(alloc::vec![Page::Server(form)])
+            AppMode::pages(Page::Server(form))
         } else {
             AppMode::Picker
         };
@@ -247,17 +249,17 @@ impl<D: DictSource> PicoTermApp<D> {
         self.close_terminal(hal).await;
         self.bootstrapped_servers.clear();
         self.tree.set_filter(None);
-        self.tree.sync_servers(Vec::new(), None);
+        self.tree.sync_servers([], None);
     }
 
     /// Says what was done, for a while.
-    fn say<H: PlatformHal>(&mut self, hal: &H, text: impl Into<String>, tone: Tone) {
-        self.toast = Some((text.into(), tone, hal.now_us() + TOAST_US));
+    fn say<'a, H: PlatformHal>(&mut self, hal: &H, text: impl Into<Words<'a>>, tone: Tone) {
+        self.toast = Some((text.into().into_line(), tone, hal.now_us() + TOAST_US));
         self.redraw_toast();
     }
 
     /// Says at once what is being done, before something that takes a while.
-    fn say_now<H: PlatformHal>(&mut self, hal: &mut H, text: impl Into<String>) {
+    fn say_now<'a, H: PlatformHal>(&mut self, hal: &mut H, text: impl Into<Words<'a>>) {
         self.say(hal, text, Tone::Dim);
         self.draw_list(hal);
     }
@@ -304,9 +306,8 @@ impl<D: DictSource> PicoTermApp<D> {
     fn toggle_font<H: PlatformHal>(&mut self, hal: &mut H) {
         let next = self.renderer.font().toggle();
         self.set_font(next);
-        let mut cfg = hal.load_config();
-        cfg.font = next;
-        let _ = hal.save_config(&cfg);
+        hal.config_mut().font = next;
+        let _ = hal.save_config();
         let text = text::text_size(next.label(), next.cols(), next.rows());
         self.say(hal, text, Tone::Dim);
     }
@@ -320,9 +321,8 @@ impl<D: DictSource> PicoTermApp<D> {
         self.set_theme(next);
 
         // Persist theme preference to SD card / host config.
-        let mut cfg = hal.load_config();
-        cfg.theme = next;
-        let _ = hal.save_config(&cfg);
+        hal.config_mut().theme = next;
+        let _ = hal.save_config();
 
         if self.tree.panes().next().is_none() {
             self.say(hal, text::theme(next.label()), Tone::Dim);

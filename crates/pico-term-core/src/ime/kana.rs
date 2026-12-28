@@ -3,15 +3,16 @@
 //! The words of a sentence are those that cost the least together, with what it costs to put each one
 //! after the one before it. Words are in classes for that, such as nouns and endings of verbs.
 
-use alloc::string::String;
-use alloc::vec;
-use alloc::vec::Vec;
 use core::ops::Range;
 
-use pico_term_vt::num::{to_u8, to_u16};
+use heapless::Vec;
+use pico_term_vt::num::to_u8;
+
+use crate::fixed::{Line, cut};
+use crate::work::{self, WORK};
 
 use super::UserDb;
-use super::table::{JA, Word, asset, decode, encode, encoded};
+use super::table::{JA, Key, Word, asset, decode, encode, encoded};
 
 const CLASSES: usize = 160;
 /// See `scripts/build-ime-dicts.py`.
@@ -29,6 +30,8 @@ const CHOSEN_COST: i32 = 3000;
 const CHOSEN_BONUS: i32 = 1500;
 /// Characters of the longest reading in the dictionary.
 const MAX_WORD: usize = 16;
+/// Characters of the longest reading, as no more can be typed.
+pub const MAX_KANA: usize = 36;
 
 /// The Hiragana for the letters before a vowel, with each of `aiueo`.
 type Row = (&'static str, [&'static str; 5]);
@@ -98,25 +101,27 @@ fn letters_at(typed: &str) -> usize {
 }
 
 /// Types a letter, or a `'`, which only ends an ん. `nn` stays, as it may be one or the start of んな.
-pub fn type_letter(typed: &mut String, letter: char) {
+pub fn type_letter(typed: &mut Line, letter: char) {
     let is_after_n = matches!(letter, 'a' | 'i' | 'u' | 'e' | 'o' | 'y');
     let before = typed[letters_at(typed)..].chars().last();
-    if typed.ends_with("nn") {
-        typed.truncate(typed.len() - 2);
-        typed.push_str(if is_after_n { "んn" } else { "ん" });
+    let (kept, first) = if typed.ends_with("nn") {
+        (typed.len() - 2, if is_after_n { "んn" } else { "ん" })
     } else if before == Some('n') && !is_after_n && letter != 'n' {
-        typed.pop();
-        typed.push('ん');
+        (typed.len() - 1, "ん")
     } else if letter != 'n'
         && before.is_some_and(|before| before == letter || (before, letter) == ('t', 'c'))
     {
-        typed.pop();
-        typed.push('っ');
-    }
+        (typed.len() - 1, "っ")
+    } else {
+        (typed.len(), "")
+    };
+    typed.truncate(kept);
+    // There is room for far more than can be typed.
+    let _ = typed.push_str(first);
     if letter == '\'' {
         return;
     }
-    typed.push(letter);
+    let _ = typed.push(letter);
     let Some(vowel) = "aiueo".find(letter) else {
         return;
     };
@@ -127,7 +132,7 @@ pub fn type_letter(typed: &mut String, letter: char) {
             ROWS.iter().find(|(letters, row)| *letters == before && !row[vowel].is_empty())
         {
             typed.truncate(at);
-            typed.push_str(row[vowel]);
+            let _ = typed.push_str(row[vowel]);
             return;
         }
     }
@@ -136,8 +141,8 @@ pub fn type_letter(typed: &mut String, letter: char) {
 /// What was typed as Hiragana, and where each character ends there.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Reading {
-    pub kana: Vec<char>,
-    pub ends: Vec<usize>,
+    pub kana: Vec<char, MAX_KANA>,
+    pub ends: Vec<usize, MAX_KANA>,
 }
 
 impl Reading {
@@ -146,13 +151,13 @@ impl Reading {
     pub fn new(typed: &str) -> Self {
         let done = letters_at(typed);
         let mut reading = Self::default();
-        for (at, ch) in typed[..done].char_indices() {
-            reading.kana.push(if ch == 'ヴ' { 'ゔ' } else { ch });
-            reading.ends.push(at + ch.len_utf8());
-        }
-        if matches!(&typed[done..], "n" | "nn") {
-            reading.kana.push('ん');
-            reading.ends.push(typed.len());
+        let kana = typed[..done]
+            .char_indices()
+            .map(|(at, ch)| (if ch == 'ヴ' { 'ゔ' } else { ch }, at + ch.len_utf8()));
+        let last = matches!(&typed[done..], "n" | "nn").then_some(('ん', typed.len()));
+        for (ch, end) in kana.chain(last).take(MAX_KANA) {
+            let _ = reading.kana.push(ch);
+            let _ = reading.ends.push(end);
         }
         reading
     }
@@ -160,15 +165,15 @@ impl Reading {
 
 /// What was typed, to take it as it is.
 #[must_use]
-pub fn finished(typed: &str) -> String {
+pub fn finished(typed: &str) -> Line {
     match typed.strip_suffix("nn").or_else(|| typed.strip_suffix('n')) {
-        Some(rest) => String::from(rest) + "ん",
-        None => String::from(typed),
+        Some(rest) => cut(format_args!("{rest}ん")),
+        None => cut(typed),
     }
 }
 
 #[must_use]
-pub fn katakana(kana: &[char]) -> String {
+pub fn katakana(kana: &[char]) -> Line {
     let katakana = |&ch: &char| match ch {
         'ぁ'..='ゖ' => char::from_u32(ch as u32 + 0x60).unwrap_or(ch),
         _ => ch,
@@ -176,52 +181,61 @@ pub fn katakana(kana: &[char]) -> String {
     kana.iter().map(katakana).collect()
 }
 
-fn text_of(word: &Word, kana: &[char]) -> String {
-    if word.text.is_empty() { katakana(kana) } else { decode(word.text).collect() }
+/// The text that a table has, which may be none for Katakana.
+fn text_of(text: &[u8], kana: &[char]) -> Line {
+    if text.is_empty() { katakana(kana) } else { decode(text).collect() }
 }
 
 /// The words that are read like that, with their classes for what comes next. The most frequent ones
 /// come first.
-#[must_use]
-pub fn words(kana: &[char]) -> Vec<(String, u8)> {
-    let mut out: Vec<(String, u8)> = Vec::new();
-    let key = encoded(&kana.iter().collect::<String>());
-    for word in key.iter().flat_map(|key| JA.find(key)) {
-        let text = text_of(&word, kana);
-        if !out.iter().any(|(other, _)| *other == text) {
-            out.push((text, word.right));
-        }
-    }
-    out
+pub fn words(kana: &[char]) -> impl Iterator<Item = (Line, u8)> {
+    let key = encoded(kana.iter().copied());
+    let all = move || key.clone().into_iter().flat_map(|key| JA.find(&key));
+    let again = all.clone();
+    let is_new =
+        move |(at, word): &(usize, Word)| again().take(*at).all(|other| other.text != word.text);
+    all().enumerate().filter(is_new).map(|(_, word)| (text_of(word.text, kana), word.right))
 }
+
+/// The most words that [`completions`] finds.
+const MAX_COMPLETIONS: usize = 4;
 
 /// The most frequent words whose reading goes on after `kana`.
 #[must_use]
-pub fn completions(kana: &[char], count: usize) -> Vec<(String, u8)> {
-    let mut best: Vec<(u8, String, u8)> = Vec::new();
-    let Some(prefix) = encoded(&kana.iter().collect::<String>()) else {
+pub fn completions(kana: &[char]) -> Vec<(Line, u8), MAX_COMPLETIONS> {
+    let mut best: Vec<(Word, Key), MAX_COMPLETIONS> = Vec::new();
+    let Some(prefix) = encoded(kana.iter().copied()) else {
         return Vec::new();
     };
     for (key, words) in JA.starting_with(&prefix).filter(|(key, _)| key.len() > prefix.len()) {
         for word in words {
-            if best.len() == count && best.last().is_some_and(|worst| worst.0 <= word.cost) {
+            if best.is_full() && best.last().is_some_and(|(worst, _)| worst.cost <= word.cost) {
                 break;
             }
-            let text = text_of(&word, &decode(&key).collect::<Vec<_>>());
-            if best.iter().any(|(_, other, _)| *other == text) {
+            // Without a text, it is its own reading.
+            let is_it = |(other, read): &(Word, Key)| {
+                other.text == word.text && (!word.text.is_empty() || *read == key)
+            };
+            if best.iter().any(is_it) {
                 continue;
             }
-            let at = best.partition_point(|other| other.0 <= word.cost);
-            best.insert(at, (word.cost, text, word.right));
-            best.truncate(count);
+            let at = best.partition_point(|(other, _)| other.cost <= word.cost);
+            if best.is_full() {
+                best.pop();
+            }
+            let _ = best.insert(at, (word, key.clone()));
         }
     }
-    best.into_iter().map(|(_, text, class)| (text, class)).collect()
+    let text = |(word, key): &(Word, Key)| {
+        let kana: Vec<char, MAX_KANA> = decode(key).take(MAX_KANA).collect();
+        (text_of(word.text, &kana), word.right)
+    };
+    best.iter().map(text).collect()
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Sentence {
-    pub text: String,
+    pub text: Line,
     /// Of the last word.
     pub class: u8,
     /// Characters of the first word's reading.
@@ -231,75 +245,101 @@ pub struct Sentence {
 /// Where a word comes from.
 #[derive(Clone, Copy)]
 enum Source<'a> {
-    Dictionary(Word),
+    /// See [`Word::text`].
+    Dictionary(&'a [u8]),
     Chosen(&'a str),
     /// The character itself.
     Unknown,
 }
 
+/// A word that a sentence could have.
 #[derive(Clone, Copy)]
 struct Node<'a> {
     source: Source<'a>,
-    kana: (u8, u8),
+    /// Where it starts in the reading.
+    start: u8,
     /// The class for the word after it.
     right: u8,
+    /// Which of the nodes that end where this one starts comes before it.
+    before: u8,
     /// Of all words up to here.
     cost: i32,
-    before: Option<u16>,
+}
+
+/// The nodes that end at each character: the best one of each class, and only the best of those.
+struct Lattice<'a>([Vec<Node<'a>, WAYS, u8>; MAX_KANA]);
+
+/// More classes than that, of which each costs less than the next, make no difference.
+const WAYS: usize = 12;
+const _: () = assert!(size_of::<Lattice<'_>>() <= work::SIZE);
+
+impl<'a> Lattice<'a> {
+    /// The nodes that end before the character.
+    fn before(&self, start: usize) -> &[Node<'a>] {
+        start.checked_sub(1).map_or(&[], |last| &self.0[last])
+    }
+
+    /// Adds a word, after what makes the best sentence with it. `after` is the class before the first one.
+    fn add(
+        &mut self,
+        range: Range<usize>,
+        source: Source<'a>,
+        (right, left): (u8, u8),
+        cost: i32,
+        after: u8,
+    ) {
+        let ways = self.before(range.start).iter().zip(0..);
+        let ways = ways.map(|(node, at)| (node.cost + join(node.right, left), at));
+        let first = (range.start == 0).then(|| (join(after, left), 0));
+        let Some((so_far, before)) = ways.chain(first).min_by_key(|(cost, _)| *cost) else {
+            return;
+        };
+        let node = Node { source, start: to_u8(range.start), right, before, cost: so_far + cost };
+        // Nothing goes on from any of them yet.
+        let same = &mut self.0[range.end - 1];
+        let place = match same.iter().position(|other| other.right == right) {
+            None if !same.is_full() => {
+                let _ = same.push(node);
+                return;
+            }
+            None => {
+                same.iter().zip(0..).max_by_key(|(other, _)| other.cost).map_or(0, |(_, at)| at)
+            }
+            Some(at) => at,
+        };
+        if node.cost < same[place].cost {
+            same[place] = node;
+        }
+    }
 }
 
 fn join(before: u8, after: u8) -> i32 {
     (i32::from(JOINS[usize::from(before) * CLASSES + usize::from(after)]) - JOIN_ZERO) * JOIN_STEP
 }
 
-/// The best sentence for a reading of up to 255 characters, after a word of the class `after`.
+/// The best sentence for a reading, after a word of the class `after`.
 #[must_use]
 pub fn convert(kana: &[char], after: u8, chosen: &UserDb) -> Sentence {
+    let kana = &kana[..kana.len().min(MAX_KANA)];
+    let as_it_is = || Sentence { text: kana.iter().collect(), class: after, first: kana.len() };
+    let Some(space) = WORK.all() else {
+        return as_it_is();
+    };
+    let Some(mut lattice) = space.place(|| Lattice([const { Vec::new() }; MAX_KANA])) else {
+        return as_it_is();
+    };
     // For the word after it, and for the one before.
     let noun = (JOINS[CLASSES * CLASSES], JOINS[CLASSES * CLASSES + 1]);
-    let mut nodes: Vec<Node<'_>> = Vec::with_capacity(8 * kana.len());
-    // The nodes that end before each character: the best one of each class.
-    let mut ends: Vec<Vec<u16>> = vec![Vec::new(); kana.len() + 1];
-    let text: String = kana.iter().collect();
+    let text: Line = kana.iter().collect();
     let mut rest = text.as_str();
     for start in 0..kana.len() {
-        let mut add = |range: Range<usize>, source, (right, left): (u8, u8), cost: i32| {
-            let before = ends[range.start].iter().copied().map(|i| {
-                let node: &Node<'_> = &nodes[usize::from(i)];
-                (node.cost + join(node.right, left), Some(i))
-            });
-            let first = (range.start == 0).then(|| (join(after, left), None));
-            let Some((so_far, before)) = before.chain(first).min_by_key(|(cost, _)| *cost) else {
-                return;
-            };
-            let node = Node {
-                source,
-                kana: (to_u8(range.start), to_u8(range.end)),
-                right,
-                cost: so_far + cost,
-                before,
-            };
-            let same = ends[range.end].iter_mut().find(|i| nodes[usize::from(**i)].right == right);
-            match same {
-                Some(i) if nodes[usize::from(*i)].cost <= node.cost => {}
-                Some(i) => {
-                    // Nothing goes on from there yet.
-                    nodes[usize::from(*i)] = node;
-                }
-                None => {
-                    ends[range.end].push(to_u16(nodes.len()));
-                    nodes.push(node);
-                }
-            }
-        };
-
-        let mut chosen_here: Vec<_> = chosen
-            .entries
-            .iter()
-            .filter(|entry| rest.starts_with(entry.key.as_str()))
+        let mut chosen_here: Vec<_, 16> = chosen
+            .entries()
+            .filter(|entry| rest.starts_with(entry.key))
             .map(|entry| (start + entry.key.chars().count(), entry, false))
+            .take(16)
             .collect();
-        let mut key = Vec::with_capacity(2 * MAX_WORD);
+        let mut key = Key::new();
         for end in start + 1..=kana.len().min(start + MAX_WORD) {
             if !encode(kana[end - 1], &mut key) {
                 break;
@@ -307,55 +347,67 @@ pub fn convert(kana: &[char], after: u8, chosen: &UserDb) -> Sentence {
             for word in JA.find(&key) {
                 let mut cost = i32::from(word.cost) * COST_STEP;
                 for (chosen_end, entry, is_known) in &mut chosen_here {
-                    if *chosen_end == end && is_text(&word, &kana[start..end], &entry.word) {
+                    if *chosen_end == end && is_text(&word, &kana[start..end], entry.word) {
                         cost -= CHOSEN_BONUS + CHOSEN_BONUS / 4 * entry.count.min(4).cast_signed();
                         *is_known = true;
                     }
                 }
-                add(start..end, Source::Dictionary(word), (word.right, word.left), cost);
+                let source = Source::Dictionary(word.text);
+                lattice.add(start..end, source, (word.right, word.left), cost, after);
             }
         }
         for (end, entry, is_known) in chosen_here {
             if !is_known {
-                add(start..end, Source::Chosen(&entry.word), noun, CHOSEN_COST);
+                lattice.add(start..end, Source::Chosen(entry.word), noun, CHOSEN_COST, after);
             }
         }
         let is_kana = matches!(kana[start], 'ぁ'..='ゖ' | 'ー');
         let cost = if is_kana { UNKNOWN_COST } else { 0 };
-        add(start..start + 1, Source::Unknown, (EDGE, EDGE), cost);
+        lattice.add(start..start + 1, Source::Unknown, (EDGE, EDGE), cost, after);
         rest = &rest[kana[start].len_utf8()..];
     }
 
-    let last = ends[kana.len()].iter().copied().min_by_key(|&i| {
-        let node = &nodes[usize::from(i)];
-        node.cost + join(node.right, EDGE)
-    });
-    let path: Vec<_> = core::iter::successors(last, |&i| nodes[usize::from(i)].before)
-        .map(|i| nodes[usize::from(i)])
-        .collect();
+    // From the last word to the first one.
+    let ends = lattice.before(kana.len());
+    let last = ends.iter().copied().min_by_key(|node| node.cost + join(node.right, EDGE));
+    let mut path: Vec<(Node<'_>, usize), MAX_KANA> = Vec::new();
+    let mut next = last.map(|node| (node, kana.len()));
+    while let Some((node, end)) = next {
+        let _ = path.push((node, end));
+        let start = usize::from(node.start);
+        next = lattice.before(start).get(usize::from(node.before)).map(|node| (*node, start));
+    }
     let mut sentence = Sentence {
-        text: String::new(),
-        class: path.first().map_or(after, |node| node.right),
-        first: path.last().map_or(0, |node| node.kana.1.into()),
+        text: Line::new(),
+        class: path.first().map_or(after, |(node, _)| node.right),
+        first: path.last().map_or(0, |(_, end)| *end),
     };
-    for node in path.iter().rev() {
-        let kana = &kana[node.kana.0.into()..node.kana.1.into()];
-        match node.source {
-            Source::Dictionary(word) => sentence.text += &text_of(&word, kana),
-            Source::Chosen(text) => sentence.text += text,
-            Source::Unknown => sentence.text.extend(kana),
-        }
+    for (node, end) in path.iter().rev() {
+        let kana = &kana[node.start.into()..*end];
+        let text = match node.source {
+            Source::Dictionary(text) => text_of(text, kana),
+            Source::Chosen(text) => cut(text),
+            Source::Unknown => kana.iter().collect(),
+        };
+        let _ = sentence.text.push_str(&text);
     }
     sentence
 }
 
 fn is_text(word: &Word, kana: &[char], text: &str) -> bool {
-    if word.text.is_empty() { katakana(kana) == text } else { decode(word.text).eq(text.chars()) }
+    if word.text.is_empty() {
+        katakana(kana).as_str() == text
+    } else {
+        decode(word.text).eq(text.chars())
+    }
 }
 
 /// Runs on the board. See `scripts/test.sh`.
 #[cfg(feature = "selftest")]
 pub mod tests {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
     use super::*;
     use crate::font::{FontSize, has_glyph};
     use pico_term_vt::{Test, test_list};
@@ -367,8 +419,8 @@ pub mod tests {
         words_go_on,
     ];
 
-    fn typed(letters: &str) -> String {
-        let mut out = String::new();
+    fn typed(letters: &str) -> Line {
+        let mut out = Line::new();
         letters.chars().for_each(|letter| type_letter(&mut out, letter));
         out
     }
@@ -397,7 +449,10 @@ pub mod tests {
         }
         assert_eq!([finished("しんぶn"), finished("ほnn")], ["しんぶん", "ほん"]);
         let reading = Reading::new("しんn");
-        assert_eq!((reading.kana, reading.ends), (vec!['し', 'ん', 'ん'], vec![3, 6, 7]));
+        assert_eq!(
+            (&reading.kana[..], &reading.ends[..]),
+            (&['し', 'ん', 'ん'][..], &[3, 6, 7][..])
+        );
         assert_eq!(Reading::new("しky").kana, ['し']);
         for ch in ROWS.iter().flat_map(|(_, row)| row).flat_map(|kana| kana.chars()) {
             assert!(FontSize::ALL.iter().all(|&font| has_glyph(ch, font)), "{ch}");
@@ -405,7 +460,7 @@ pub mod tests {
     }
 
     fn sentence(reading: &str, chosen: &UserDb) -> String {
-        convert(&reading.chars().collect::<Vec<_>>(), EDGE, chosen).text
+        convert(&reading.chars().collect::<Vec<_>>(), EDGE, chosen).text.as_str().into()
     }
 
     fn sentences_become_words() {
@@ -440,10 +495,10 @@ pub mod tests {
 
     fn words_go_on() {
         let kana: Vec<_> = "ありが".chars().collect();
-        let found = completions(&kana, 4);
+        let found = completions(&kana);
         assert!(found.iter().any(|(text, _)| text.starts_with("ありがと")), "{found:?}");
         assert!(found.len() <= 4);
-        assert_eq!(words(&['ね', 'こ'])[0].0, "猫");
-        assert!(words(&['て', 'す', 'と']).iter().any(|(text, _)| text == "テスト"));
+        assert_eq!(words(&['ね', 'こ']).next().unwrap().0, "猫");
+        assert!(words(&['て', 'す', 'と']).any(|(text, _)| text == "テスト"));
     }
 }

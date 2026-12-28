@@ -1,15 +1,14 @@
 //! Opening, leaving, making and closing panes.
 
-use alloc::format;
-use alloc::string::String;
-
 use crate::config::RexServerProfile;
+use crate::fixed::cut;
 use crate::ime::DictSource;
 use crate::open_pane::OpenPane;
 use crate::pages::ServerForm;
+use crate::panes::{Id, MAX_ID, Title};
 use crate::tree::{New, PaneEntry, PaneRef, PickerRow, PickerRowKind, RowId};
 use crate::ui::Tone;
-use crate::{backend, text};
+use crate::{backend, text, words};
 
 use super::pages::Page;
 use super::picker::Closing;
@@ -94,7 +93,7 @@ impl<D: DictSource> PicoTermApp<D> {
             self.agents.select(pane.id());
         }
         if let Some(problem) = problem {
-            self.say(hal, format!("{}: {problem}", pane.title), Tone::Warn);
+            self.say(hal, words!("{}: {problem}", pane.title), Tone::Warn);
         }
         self.sync_servers(hal);
         self.draw_list(hal);
@@ -173,12 +172,12 @@ impl<D: DictSource> PicoTermApp<D> {
             let known = known.map(PaneRef::entry);
             Some(known.unwrap_or_else(|| PaneEntry {
                 server_id: notice.server_id,
-                session_id: notice.session_id.as_str().into(),
-                session_label: String::new(),
-                window_id: String::new(),
-                window_label: String::new(),
-                block_id: notice.block_id.as_str().into(),
-                title: notice.summary.as_str().into(),
+                session_id: cut(&notice.session_id),
+                session_label: Title::new(),
+                window_id: Id::new(),
+                window_label: Title::new(),
+                block_id: cut(&notice.block_id),
+                title: cut(&notice.summary),
                 folder_len: 0,
                 agent: None,
                 status: None,
@@ -214,7 +213,7 @@ impl<D: DictSource> PicoTermApp<D> {
         };
         let near =
             self.tree.selected_row().filter(has_folder).and_then(|_| self.tree.selected_pane());
-        let near = near.map(|pane| String::from(pane.block_id()));
+        let near = near.map(|pane| cut::<{ MAX_ID }>(pane.block_id()));
         let what = new.name();
         self.say_now(hal, text::starting(what));
         let font = self.renderer.font();

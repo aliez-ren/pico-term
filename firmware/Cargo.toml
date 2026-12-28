@@ -19,6 +19,7 @@ cortex-m-rt = { version = "0.7", features = ["set-msplim"] }
 critical-section = "1.2"
 embedded-alloc = "0.6"
 static_cell = "2.1"
+heapless = "0.9"
 fixed = "1.29"
 embedded-io-async = "0.7"
 embedded-hal-bus = "0.3"
@@ -29,6 +30,8 @@ embassy-executor = "0.10"
 embassy-futures = "0.1"
 embassy-sync = "0.8"
 embassy-time = "0.5"
+# Its timers take any waker, as those of `pico_term_core::stage` are not embassy's.
+embassy-time-queue-utils = { version = "0.3", features = ["generic-queue-32"] }
 embassy-rp = { version = "0.10", features = [
     "rp235xa",
     "time-driver",
@@ -64,7 +67,7 @@ miniz_oxide = { version = "0.9", default-features = false }
 
 # The build scripts link this folder to the patched sources, `nix build .#tailfeather`.
 tailfeather = { path = "vendor/tailfeather/crates/tailfeather", default-features = false, features = ["small-policy", "ascii-names"] }
-tailfeather-reactor = { path = "vendor/tailfeather/crates/tailfeather-reactor", default-features = false, features = ["alloc", "embassy", "peer-names"] }
+tailfeather-reactor = { path = "vendor/tailfeather/crates/tailfeather-reactor", default-features = false, features = ["embassy", "peer-names"] }
 # The same one as tailfeather's.
 embedded-tls = { git = "https://github.com/pawelchcki/embedded-tls", rev = "48fef49e6e7cbdaa44e9003a45078656f8955d3d", default-features = false }
 rand_core = { version = "0.6", default-features = false }
@@ -93,6 +96,9 @@ pedantic = { level = "warn", priority = -1 }
 allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
 undocumented_unsafe_blocks = "warn"
+# There is no heap to put them in.
+large_enum_variant = "allow"
+result_large_err = "allow"
 
 # Speed matters more than size for everything. What makes that fit is in .cargo/config.toml.
 [profile.release]

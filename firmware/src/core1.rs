@@ -70,6 +70,11 @@ pub fn start(core1: Peri<'static, CORE1>) {
     });
 }
 
+/// Whether it still works with what [`run`] got.
+pub fn is_working() -> bool {
+    JOB.state.load(Ordering::Acquire) == POSTED
+}
+
 /// Resets Core 1, which then waits in the boot ROM. No [`run`] may follow.
 pub fn stop() {
     let force_off = pac::PSM.frce_off();

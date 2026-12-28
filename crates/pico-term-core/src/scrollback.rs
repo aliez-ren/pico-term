@@ -1,13 +1,11 @@
 //! Browsing the history of a terminal.
 
-use alloc::format;
-use alloc::string::String;
-use alloc::vec::Vec;
 use core::ops::Range;
 
 use pico_term_vt::Rgb;
 use pico_term_vt::num::to_u32;
 
+use crate::fixed::{Short, cut};
 use crate::font::FontSize;
 use crate::psram::{PsramStore, SCROLLBACK_PSRAM_AREA};
 use crate::text;
@@ -22,10 +20,12 @@ pub(crate) const SCROLLBACK_INDEX_BYTES: usize = SCROLLBACK_MAX_LINES * SCROLLBA
 /// History text fetched at a time, going back from the newest line.
 pub(crate) const SCROLLBACK_SEGMENT_BYTES: usize = 8 * 1024;
 /// Limit for one response, measured as JSON: dense SGR text grows by ~1.4x.
-/// Decoding a response briefly needs ~3.5x this much heap.
 pub(crate) const SCROLLBACK_MAX_RESPONSE: usize = 12 * 1024;
 /// Lines above the visible ones that carry multi-line ANSI styles into the view.
 pub(crate) const SCROLLBACK_CONTEXT_LINES: usize = 4;
+/// Bytes of a line that are shown, enough for one where each character has its own color.
+pub(crate) const MAX_LINE: usize = 4096;
+pub(crate) type LineBuf = [u8; MAX_LINE];
 /// Older lines are fetched in the background while fewer than this many pages remain above the view.
 const SCROLLBACK_LOOKAHEAD_PAGES: usize = 4;
 
@@ -119,17 +119,17 @@ impl LineView {
 
 /// `L1-39/200` for lines 1 to 39, `-39/200+` if there are older ones than these 200: line numbers
 /// count from the oldest one.
-pub(crate) fn position_label(shown: Range<usize>, count: usize, complete: bool) -> String {
+pub(crate) fn position_label(shown: Range<usize>, count: usize, complete: bool) -> Short {
     if complete {
-        format!("L{}-{}/{count}", shown.start + 1, shown.end)
+        cut(format_args!("L{}-{}/{count}", shown.start + 1, shown.end))
     } else {
-        format!("-{}/{count}+", count - shown.end)
+        cut(format_args!("-{}/{count}+", count - shown.end))
     }
 }
 
 /// Scrollback text fetched on demand, newest part first: `PageUp` shows a screen after a few KiB
 /// however long the history is, and older text follows as the user scrolls towards it. Both the
-/// text and its line index live in PSRAM, so browsing costs no heap beyond the lines on screen.
+/// text and its line index live in PSRAM, so browsing costs no memory beyond the lines on screen.
 #[expect(clippy::struct_excessive_bools, reason = "independent facts about the history")]
 pub struct PsramScrollback {
     pub(crate) base_addr: usize,
@@ -317,50 +317,32 @@ impl PsramScrollback {
         usize::try_from(lines).unwrap_or(usize::MAX).clamp(self.line_count, SCROLLBACK_MAX_LINES)
     }
 
-    pub(crate) fn position_label(&self) -> String {
+    pub(crate) fn position_label(&self) -> Short {
         let last = (self.top_line + usize::from(self.font.rows())).min(self.line_count);
         if self.to_oldest && !self.complete {
             // Loading ends when either the line index or the text area is full.
             let loaded = (self.total - self.loaded_from) * 100 / (self.total - self.window_start);
             let lines = self.line_count * 100 / SCROLLBACK_MAX_LINES;
-            text::history_loading(loaded.max(lines))
+            cut(text::history_loading(loaded.max(lines)))
         } else {
             position_label(self.top_line..last, self.line_count, self.complete)
         }
     }
 
-    pub(crate) fn read_line_range<P: PsramStore>(
+    /// Reads a line into `buf`, as much as fits. It is blank if there is no such line.
+    pub(crate) fn read_line<'b, P: PsramStore>(
         &self,
         psram: &mut P,
-        start: usize,
-        end: usize,
-    ) -> Vec<String> {
-        let end = end.min(self.line_count);
-        let start = start.min(end);
-        let mut out = Vec::with_capacity(end - start);
-        let mut buf = Vec::new();
-        for line in start..end {
-            let (off, len) = self.line(psram, line);
-            // Allow up to 4 KiB per line so TrueColor ANSI SGR rows render untruncated.
-            let n = len.min(4096);
-            buf.resize(n, 0);
-            if n > 0 {
-                psram.read(self.base_addr + off, &mut buf);
-                out.push(String::from_utf8_lossy(&buf).into_owned());
-            } else {
-                out.push(String::new());
-            }
+        line: usize,
+        buf: &'b mut LineBuf,
+    ) -> &'b str {
+        if line >= self.line_count {
+            return "";
         }
-        out
-    }
-
-    /// Reads the lines immediately preceding `top_line` to carry multi-line ANSI styles.
-    pub(crate) fn read_context_lines<P: PsramStore>(&self, psram: &mut P) -> Vec<String> {
-        let start = self.top_line.saturating_sub(SCROLLBACK_CONTEXT_LINES);
-        self.read_line_range(psram, start, self.top_line)
-    }
-
-    pub(crate) fn read_visible_lines<P: PsramStore>(&self, psram: &mut P) -> Vec<String> {
-        self.read_line_range(psram, self.top_line, self.top_line + usize::from(self.font.rows()))
+        let (off, len) = self.line(psram, line);
+        let buf = &mut buf[..len.min(MAX_LINE)];
+        psram.read(self.base_addr + off, buf);
+        // The end may be in the middle of a character.
+        buf.utf8_chunks().next().map_or("", |chunk| chunk.valid())
     }
 }

@@ -16,7 +16,6 @@ mod heap;
 mod psram;
 
 use alloc::rc::Rc;
-use alloc::string::String;
 use core::cell::RefCell;
 use core::fmt::Write;
 use core::pin::pin;
@@ -32,7 +31,7 @@ use embassy_time::Instant;
 use pico_term_core::font::FontSize;
 use pico_term_core::prediction::Prediction;
 use pico_term_core::psram::PsramStore;
-use pico_term_core::renderer::{DisplaySink, StripRenderer};
+use pico_term_core::renderer::{DisplaySink, StripRenderer, TextHistory};
 use pico_term_core::selftest::{BOARD_TESTS, Board, TESTS};
 use pico_term_vt::num::to_u8;
 use pico_term_vt::{Rgb, Terminal};
@@ -57,6 +56,35 @@ impl Write for Console {
         }
         Ok(())
     }
+}
+
+/// Where the stack ends, see `flip-link`.
+const STACK_END: *mut u32 = 0x2000_0000 as *mut u32;
+const UNUSED: u32 = 0x5AFE_57AC;
+
+/// How many words are between the end of the stack and what is in use now.
+#[inline(never)]
+fn free_stack() -> usize {
+    // Some more is for the caller, and for interrupts.
+    (cortex_m::register::msp::read() as usize - STACK_END as usize) / 4 - 256
+}
+
+/// Has [`used_stack`] tell what is used from now on.
+#[expect(unsafe_code, reason = "nothing in Rust has this memory")]
+fn mark_stack() {
+    for word in 0..free_stack() {
+        // SAFETY: it is a part of the stack that is not in use.
+        unsafe { STACK_END.add(word).write_volatile(UNUSED) };
+    }
+}
+
+/// The most bytes in use so far.
+#[expect(unsafe_code, reason = "nothing in Rust has this memory")]
+fn used_stack() -> usize {
+    let free = free_stack();
+    // SAFETY: `mark_stack` wrote it.
+    let is_unused = |word: &usize| unsafe { STACK_END.add(*word).read_volatile() } == UNUSED;
+    (free - (0..free).take_while(is_unused).count()) * 4
 }
 
 /// Waits for a number on UART0, and what ends it.
@@ -92,11 +120,7 @@ fn main() -> ! {
         (p.PIN_2, p.PIN_3, p.PIN_4, p.PIN_5),
     );
     let is_quad = psram.is_quad();
-    let board = Board {
-        psram: Rc::new(RefCell::new(psram)),
-        heap_use: heap::usage,
-        reset_heap_peak: heap::reset_peak,
-    };
+    let board = Board { psram: Rc::new(RefCell::new(psram)) };
 
     let (mut passed, mut all) = (0, 0);
     let mut run = |name: &str, test: &dyn Fn()| {
@@ -108,12 +132,15 @@ fn main() -> ! {
         let _ = write!(console, "{name} ... ");
         let before = heap::usage().0;
         heap::reset_peak();
+        mark_stack();
         let start = Instant::now();
         test();
         let ms = start.elapsed().as_millis();
+        let stack = used_stack().div_ceil(1024);
         let (after, peak) = heap::usage();
         assert_eq!(after, before, "bytes of heap in use after the test");
-        let _ = writeln!(console, "ok ({ms} ms, {} KiB of heap)\r", peak.div_ceil(1024));
+        let heap = peak.div_ceil(1024);
+        let _ = writeln!(console, "ok ({ms} ms, {heap} KiB of heap, {stack} KiB of stack)\r");
         passed += 1;
     };
     for (name, test) in TESTS.iter().copied().flatten() {
@@ -253,11 +280,13 @@ fn core_1_draws_like_core_0() {
             let term = &mut term;
             assert_eq!(on_core_1(move || draw(term)), expected);
         }
-        let lines = alloc::vec![String::from(OUTPUT.trim_end()); font.rows().into()];
         let mut draw = || {
             let mut pixels = Pixels(0);
-            let colors = (Rgb::WHITE, Rgb::BLACK);
-            renderer.draw_scrollback(&mut pixels, &lines, &lines, 9, 99, colors, true);
+            let mut history = TextHistory::new((Rgb::WHITE, Rgb::BLACK), true);
+            for row in 0..font.rows().into() {
+                let line = OUTPUT.trim_end();
+                renderer.draw_text_history(&mut pixels, &mut history, line, row, &(9..12));
+            }
             pixels.0
         };
         let expected = draw();

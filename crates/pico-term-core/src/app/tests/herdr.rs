@@ -1,6 +1,5 @@
 //! What is different with herdr-core, and that the rest is not.
 
-use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -15,21 +14,20 @@ use crate::app::{AppMode, HalServerInfo};
 use crate::backend;
 use crate::config::{RexServerProfile, ServerId, ServerKind, ThemeMode};
 use crate::events::{RexNotification, SizeChange};
-use crate::fixed::cut;
+use crate::fixed::{Words, cut};
 use crate::font::FontSize;
 use crate::ime::InputMethod;
 use crate::key::Key;
-use crate::scrollback::Scrollback;
+use crate::scrollback::{MAX_LINE, Scrollback};
 use crate::selftest::Board;
 use crate::tree::{New, PaneEntry, PaneRef, RowId, ServerConnState};
 use crate::ui::Tone;
 
 use super::fakes::{BlobHal, HERDR, REX, blob, herdr_line, test_hal};
 use super::lists::{SHELL, looks};
-use super::terminal::PANE_HEAP_BUDGET;
 use super::{
-    PAGE_STEP, ROWS, TestApp, block_on, draw_all, herdr_pane, open_block, opened, press, row_text,
-    settle, test_app,
+    PAGE_STEP, ROWS, TestApp, block_on, draw_all, herdr_pane, methods, open_block, opened, press,
+    row_text, settle, test_app,
 };
 
 pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
@@ -39,16 +37,16 @@ pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
     size_is_taken_back_with_a_key,
     panes_are_alike_on_both_kinds_of_servers,
     herdr_core_history_is_that_of_the_terminal,
-    herdr_core_pane_stays_within_heap_budget,
+    herdr_core_pane_fits_the_memory,
 ];
 
 /// Two machines with spaces, and one that is off: `t3` ended, `t4` got its label elsewhere, and `t5` has none.
 fn herdr_hal(board: &Board) -> BlobHal {
     let mut hal = test_hal(blob(board, [""]));
-    hal.saved.servers.push(RexServerProfile::default());
+    hal.saved.servers.push(RexServerProfile::default()).unwrap();
     hal.servers = alloc::vec![HalServerInfo {
         server_id: HERDR,
-        label: String::from("T"),
+        label: cut("T"),
         config_idx: Some(0),
         state: ServerConnState::Connected,
     }];
@@ -80,7 +78,7 @@ fn herdr_hal(board: &Board) -> BlobHal {
 }
 
 /// Depth, label, detail and badge.
-type ShownRow<'a> = (u8, Cow<'a, str>, Cow<'a, str>, Cow<'a, str>);
+type ShownRow<'a> = (u8, Words<'a>, Words<'a>, Words<'a>);
 
 /// Each row but the first, which is the server.
 fn rows_below_server(app: &TestApp) -> Vec<ShownRow<'_>> {
@@ -247,7 +245,7 @@ fn herdr_core_sessions_are_made_and_closed_as_in_the_herdr_app(board: &Board) {
     assert_eq!(app.tree.row(1).unwrap().label, "away");
 
     // The folder of a pane may be gone.
-    let new = New::Tab { server_id: HERDR, session_id: String::from("/sp1") };
+    let new = New::Tab { server_id: HERDR, session_id: cut("/sp1") };
     let made = backend::create_shell_pane(&mut hal, &new, Some("gone"), app.theme, FontSize::Px8);
     assert_eq!(block_on(made).unwrap().block_id, "t96");
     assert_eq!(hal.herdr.started[6]["cwd"], Value::Null);
@@ -269,7 +267,7 @@ fn herdr_core_pane_shows_output_and_takes_input(board: &Board) {
     assert!(block_on(app.step(&mut hal)));
     assert_eq!(hal.herdr.input, b"ls\r");
     // In the pane, a key goes through the input methods.
-    app.ime.set_methods(alloc::vec![InputMethod::Zhuyin, InputMethod::Japanese]);
+    app.ime.set_methods(methods(&[InputMethod::Zhuyin, InputMethod::Japanese]));
     hal.herdr.input.clear();
     hal.keys = [Key::Ctrl(' '), Key::Ctrl(' ')].into();
     hal.keys.extend("neko ".chars().map(Key::Char).chain([
@@ -356,7 +354,7 @@ fn take_size_back(board: &Board, pane: &PaneEntry) {
     assert_eq!(row_text(&app, 0), "line 0");
 
     // What was being composed is still finished, and gets to the program.
-    app.ime.set_methods(alloc::vec![InputMethod::Japanese]);
+    app.ime.set_methods(methods(&[InputMethod::Japanese]));
     hal.keys = [Key::Ctrl(' ')].into();
     hal.keys.extend("neko ".chars().map(Key::Char));
     assert!(block_on(app.step(&mut hal)));
@@ -406,7 +404,8 @@ fn first_line(app: &TestApp, hal: &mut BlobHal) -> String {
     let Some(Scrollback::Text(sb)) = opened(app).scrollback() else {
         return history_top(app, hal);
     };
-    let line = sb.read_line_range(&mut hal.psram, sb.top_line, sb.top_line + 1).remove(0);
+    let mut buf = [0; MAX_LINE];
+    let line = sb.read_line(&mut hal.psram, sb.top_line, &mut buf);
     String::from(line.split(['m', '\x1b']).nth(2).unwrap())
 }
 
@@ -416,7 +415,7 @@ fn use_pane(board: &Board, server_id: ServerId) -> Vec<Noticed> {
     let mut noticed = Vec::new();
     let mut app = test_app();
     let mut hal = test_hal(blob(board, [""]));
-    let pane = PaneEntry { server_id, title: String::from("shell"), ..herdr_pane() };
+    let pane = PaneEntry { server_id, title: cut("shell"), ..herdr_pane() };
     let mut look = |step, app: &mut TestApp, hal: &mut BlobHal, keys: &[Key]| {
         hal.keys.extend(keys.iter().copied());
         assert!(block_on(app.step(hal)));
@@ -638,14 +637,12 @@ fn herdr_core_history_is_that_of_the_terminal(board: &Board) {
     assert_eq!(hal.herdr.input, b"\x1b[5~\x1b[5~");
 }
 
-fn herdr_core_pane_stays_within_heap_budget(board: &Board) {
+fn herdr_core_pane_fits_the_memory(board: &Board) {
     let word = |i: usize| format!("\x1b[38;5;{};48;5;{}mword123", i % 256, i % 251);
     let line = |y: usize| (0..10).map(|x| word(x * 11 + y * 7)).collect::<String>() + "\x1b[0m";
     let mut hal = test_hal(blob(board, [""]));
     let mut app = test_app();
     overflow::take();
-    let start = (board.heap_use)().0;
-    (board.reset_heap_peak)();
     block_on(app.open_pane(&mut hal, herdr_pane())).unwrap();
     hal.output.push_back(b"\x1b[?9001l".to_vec());
     for y in 0..160 {
@@ -661,8 +658,6 @@ fn herdr_core_pane_stays_within_heap_budget(board: &Board) {
     while !hal.output.is_empty() {
         assert!(block_on(app.step(&mut hal)));
     }
-    let peak = hal.heap_peak() - start;
     assert!(row_text(&app, 0).starts_with("word123word123"));
     assert_eq!(overflow::take(), 0);
-    assert!(peak <= PANE_HEAP_BUDGET, "{PANE_HEAP_BUDGET} bytes of heap allowed: {peak}");
 }

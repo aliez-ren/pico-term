@@ -11,6 +11,8 @@ mod terminal;
 pub mod tests;
 mod view;
 
+pub use history::TextHistory;
+
 use pico_term_vt::num::{to_u8, to_u16};
 use pico_term_vt::{CursorShape, Rgb};
 
@@ -418,7 +420,7 @@ impl StripRenderer {
             let num_ch = (b'1' + to_u8(i)) as char;
             let mut num_buf = [0u8; 4];
             let num_s = if view.numbered { num_ch.encode_utf8(&mut num_buf) } else { " " };
-            let item_end = col + self.font.text_cells(num_s) + self.font.text_cells(&cand.text);
+            let item_end = col + self.font.text_cells(num_s) + self.font.text_cells(cand);
             if item_end > limit && i > 0 {
                 break;
             }
@@ -431,7 +433,7 @@ impl StripRenderer {
             let cell_w = self.font.cell_w();
             self.fill_rect_x(col * cell_w - 1, item_end.min(limit) * cell_w, bg);
             col = self.draw_text(num_s, col, limit, num_fg, bg);
-            col = self.draw_text(&cand.text, col, limit, cand_fg, bg) + 1;
+            col = self.draw_text(cand, col, limit, cand_fg, bg) + 1;
         }
 
         if view.has_prev_page {

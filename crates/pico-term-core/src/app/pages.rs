@@ -1,8 +1,5 @@
 //! The pages that open over the list: settings, forms and questions, which are in [`crate::pages`].
 
-use alloc::borrow::Cow;
-use alloc::boxed::Box;
-
 use crate::config::{PicoConfig, RexServerProfile, ServerId};
 use crate::ime::DictSource;
 use crate::key::Key;
@@ -10,12 +7,24 @@ use crate::pages::{
     FormAction, HelpPage, HostKeyAction, HostKeyPage, LanguageAction, LanguagePage, ServerForm,
     ServersAction, ServersPage, SettingsAction, SettingsPage, WifiAction, WifiPage,
 };
-use crate::tailscale::{TailscaleAction, TailscalePage};
+use crate::tailscale::{TailscaleAction, TailscalePage, TailscaleView};
 use crate::text;
 use crate::tree::{New, RowId, ServerNode};
-use crate::ui::{Hint, Tone, View, view_rows};
+use crate::ui::{Hint, Rows, Tone, View, view_rows, with_rows};
 
 use super::{AppMode, PicoTermApp, PlatformHal};
+
+/// The settings, their servers and the form for one, and the question about its key.
+pub(super) type PageStack = heapless::Vec<Page, 4>;
+
+/// What pages show that is not in them.
+struct Shown<'a> {
+    cfg: &'a PicoConfig,
+    tailscale: &'a TailscaleView,
+    /// The Wi-Fi network that we are in.
+    joined: Option<&'a str>,
+    servers: &'a [ServerNode],
+}
 
 pub(super) enum Page {
     Language(LanguagePage),
@@ -43,19 +52,23 @@ impl Page {
         }
     }
 
-    /// `joined` is the Wi-Fi network that we are in.
-    fn view<'a>(&'a self, joined: Option<&'a str>, servers: &[ServerNode]) -> View<'a> {
+    fn view<'a>(&'a self, shown: &Shown<'a>, rows: Rows<'_, 'a>) -> View<'a> {
         match self {
-            Self::Language(page) => page.view(),
-            Self::Settings(page) => page.view(),
-            Self::Wifi(page) => page.view(joined),
-            Self::Servers(page) => page.view(|idx| {
-                servers.iter().find(|s| s.config_idx == Some(idx)).map(|s| s.state.clone())
-            }),
-            Self::Server(page) => page.view(),
-            Self::Tailscale(page) => page.view(),
-            Self::HostKey(page) => page.view(),
-            Self::Help(page) => page.view(),
+            Self::Language(page) => page.view(rows),
+            Self::Settings(page) => page.view(shown.cfg, rows),
+            Self::Wifi(page) => page.view(shown.joined, &shown.cfg.known_wifi, rows),
+            Self::Servers(page) => {
+                let servers = shown.servers;
+                let state = move |idx| {
+                    let server = servers.iter().find(|s| s.config_idx == Some(idx));
+                    server.map(|server| &server.state)
+                };
+                page.view(shown.cfg, state, rows)
+            }
+            Self::Server(page) => page.view(rows),
+            Self::Tailscale(page) => page.view(shown.tailscale, rows),
+            Self::HostKey(page) => page.view(rows),
+            Self::Help(page) => page.view(rows),
         }
     }
 }
@@ -77,46 +90,53 @@ impl<D: DictSource> PicoTermApp<D> {
         let Some(page) = pages.last_mut() else {
             return;
         };
-        if let Page::Tailscale(page) = page
-            && let Some((qr, url)) = page.login()
-        {
-            let header = (text::TAILSCALE.get(), text::TS_SCAN_THIS.get());
-            let hints: &[Hint<'_>] = &[("X", text::TURN_OFF), ("Esc", text::BACK_WHILE_IT_GOES_ON)];
-            self.renderer.draw_qr(hal.display_mut(), header, (qr, url), hints);
-            return;
-        }
-        let mut top = *page.top();
-        let mut view = page.view(joined.as_deref(), &self.tree.servers);
-        // Questions and mistakes are more important.
-        if let Some((text, tone, _)) = &self.toast
-            && view.info_tone != Tone::Warn
-        {
-            (view.info, view.info_tone) = (Cow::Borrowed(text.as_str()), *tone);
-        }
-        self.renderer.draw_view(hal.display_mut(), &view, &mut top);
-        drop(view);
-        *page.top() = top;
+        let (renderer, servers, toast) = (&mut self.renderer, &self.tree.servers, &self.toast);
+        hal.show(|display, cfg, tailscale| {
+            if let Page::Tailscale(page) = page
+                && let Some((qr, url)) = page.login(tailscale)
+            {
+                let header = (text::TAILSCALE.get(), text::TS_SCAN_THIS.get());
+                let hints: &[Hint<'_>] =
+                    &[("X", text::TURN_OFF), ("Esc", text::BACK_WHILE_IT_GOES_ON)];
+                renderer.draw_qr(display, header, (qr, url), hints);
+                return;
+            }
+            let mut top = *page.top();
+            let shown = Shown { cfg, tailscale, joined: joined.as_deref(), servers };
+            let page_now = &*page;
+            let view = with_rows(|rows| {
+                let mut view = page_now.view(&shown, rows);
+                // Questions and mistakes are more important.
+                if let Some((text, tone, _)) = toast
+                    && view.info_tone != Tone::Warn
+                {
+                    (view.info, view.info_tone) = (text.into(), *tone);
+                }
+                view
+            });
+            renderer.draw_view(display, &view, &mut top);
+            *page.top() = top;
+        });
     }
 
     /// Shows the page on top of the current one.
     pub(super) fn open_page(&mut self, page: Page) {
-        match &mut self.mode {
-            AppMode::Pages(pages) => pages.push(page),
-            _ => self.mode = AppMode::Pages(alloc::vec![page]),
+        if let AppMode::Pages(pages) = &mut self.mode {
+            // No way leads to more of them.
+            let is_open = pages.push(page).is_ok();
+            debug_assert!(is_open);
+        } else {
+            self.mode = AppMode::pages(page);
         }
         self.toast = None;
         self.need_full_redraw = true;
     }
 
-    fn close_page<H: PlatformHal>(&mut self, hal: &mut H) {
+    fn close_page(&mut self) {
         if let AppMode::Pages(pages) = &mut self.mode {
             pages.pop();
-            // What is below may show what was changed.
-            match pages.last_mut() {
-                Some(Page::Settings(page)) => page.cfg = hal.load_config(),
-                Some(Page::Servers(page)) => page.cfg = hal.load_config(),
-                Some(_) => {}
-                None => self.mode = AppMode::Picker,
+            if pages.is_empty() {
+                self.mode = AppMode::Picker;
             }
         }
         self.need_full_redraw = true;
@@ -137,7 +157,7 @@ impl<D: DictSource> PicoTermApp<D> {
         while let Some(key) = hal.poll_key().await {
             self.last_key_us = hal.now_us();
             self.need_full_redraw |= self.toast.take().is_some();
-            if !Box::pin(self.page_key(hal, key)).await {
+            if !self.page_key(hal, key).await {
                 return false;
             }
             if !matches!(self.mode, AppMode::Pages(_)) {
@@ -148,15 +168,15 @@ impl<D: DictSource> PicoTermApp<D> {
             Some(Page::Tailscale(page)) => {
                 let revision = hal.tailscale_revision();
                 if page.revision != Some(revision) {
-                    page.update(hal.tailscale_view(), revision);
+                    hal.with_tailscale(|view| page.update(view, revision));
                     self.need_full_redraw = true;
                 }
             }
             Some(Page::Wifi(page)) if page.scanning => {
                 self.draw_list(hal);
-                let networks = hal.scan_wifi().await;
+                let mut networks = hal.scan_wifi().await;
                 if let Some(Page::Wifi(page)) = self.page() {
-                    page.set_networks(networks);
+                    page.set_networks(&mut networks);
                 }
                 self.need_full_redraw = true;
             }
@@ -178,7 +198,7 @@ impl<D: DictSource> PicoTermApp<D> {
         match pages.last_mut() {
             None => self.mode = AppMode::Picker,
             Some(Page::Help(page)) => match page.handle_key(key, visible) {
-                Some(true) => self.close_page(hal),
+                Some(true) => self.close_page(),
                 Some(false) => self.need_full_redraw = true,
                 None => {}
             },
@@ -186,26 +206,28 @@ impl<D: DictSource> PicoTermApp<D> {
                 LanguageAction::None => {}
                 LanguageAction::Redraw => self.need_full_redraw = true,
                 LanguageAction::Choose(language) => {
-                    let mut cfg = hal.load_config();
-                    cfg.language = Some(language);
-                    hal.save_config(&cfg);
+                    hal.config_mut().language = Some(language);
+                    hal.save_config();
                     // `Esc` returns here.
-                    let page = WifiPage::new(cfg, text::CHOOSE_THE_NETWORK, false);
+                    let message = text::CHOOSE_THE_NETWORK.get();
+                    let page = WifiPage::new(hal.config(), message, false);
                     self.open_page(Page::Wifi(page));
                 }
             },
             Some(Page::Settings(page)) => {
-                let action = page.handle_key(key);
+                let action = page.handle_key(key, hal.config_mut());
                 if action == SettingsAction::Changed {
-                    self.sound = page.cfg.sound;
-                    self.ime.set_methods(page.cfg.input_methods());
-                    hal.set_lights(page.cfg.screen_light, page.cfg.key_light);
+                    let cfg = hal.config();
+                    self.sound = cfg.sound;
+                    self.ime.set_methods(cfg.input_methods());
+                    let (screen, keys) = (cfg.screen_light, cfg.key_light);
+                    hal.set_lights(screen, keys);
                     self.need_full_redraw = true;
                 } else if !matches!(action, SettingsAction::None | SettingsAction::Redraw)
                     && core::mem::take(&mut page.unsaved)
                 {
                     // Not for each step of the brightness.
-                    hal.save_config(&page.cfg);
+                    hal.save_config();
                 }
                 if action == SettingsAction::Update {
                     hal.update_firmware();
@@ -213,37 +235,35 @@ impl<D: DictSource> PicoTermApp<D> {
                 }
                 self.settings_action(hal, action).await;
             }
-            Some(Page::Wifi(page)) => match page.handle_key(key) {
+            Some(Page::Wifi(page)) => match page.handle_key(key, &hal.config().known_wifi) {
                 WifiAction::None => {}
                 // `step_pages` scans.
                 WifiAction::Redraw | WifiAction::Scan => self.need_full_redraw = true,
-                WifiAction::Back => self.close_page(hal),
+                WifiAction::Back => self.close_page(),
                 WifiAction::Join => {
-                    let mut cfg = hal.load_config();
-                    page.apply(&mut cfg);
-                    hal.join_wifi(&cfg);
+                    page.apply(hal.config_mut());
+                    hal.join_wifi();
                     return false;
                 }
             },
             Some(Page::Servers(page)) => {
-                let action = page.handle_key(key);
+                let action = page.handle_key(key, hal.config());
                 self.servers_action(hal, action).await;
             }
             Some(Page::Server(page)) => match page.handle_key(key) {
                 FormAction::None => {}
                 FormAction::Redraw => self.need_full_redraw = true,
-                FormAction::Back => self.close_page(hal),
+                FormAction::Back => self.close_page(),
                 FormAction::Save(profile) => {
                     let index = page.index;
-                    let mut cfg = hal.load_config();
-                    let Some(idx) = cfg.upsert_server(index, profile) else {
+                    let Some(idx) = hal.config_mut().upsert_server(index, profile) else {
                         page.refuse();
                         self.need_full_redraw = true;
                         return true;
                     };
-                    let saved = hal.save_config(&cfg);
-                    self.tree.set_tags(cfg.tags.clone());
-                    self.connect_and_show(hal, &cfg, idx).await;
+                    let saved = hal.save_config();
+                    self.tree.set_tags(hal.config().tags.clone());
+                    self.connect_and_show(hal, idx).await;
                     if !saved {
                         self.say(hal, text::LOST_WITHOUT_CARD, Tone::Warn);
                     }
@@ -251,16 +271,16 @@ impl<D: DictSource> PicoTermApp<D> {
             },
             Some(Page::HostKey(page)) => match page.handle_key(key) {
                 HostKeyAction::None => {}
-                HostKeyAction::Back => self.close_page(hal),
+                HostKeyAction::Back => self.close_page(),
                 HostKeyAction::Trust => {
                     let server_id = page.server_id;
                     let fingerprint = core::mem::take(&mut page.fingerprint);
-                    self.close_page(hal);
+                    self.close_page();
                     self.trust_key(hal, server_id, fingerprint).await;
                 }
             },
             Some(Page::Tailscale(page)) => {
-                let action = page.handle_key(key);
+                let action = hal.with_tailscale(|view| page.handle_key(key, view));
                 let on = page.on;
                 self.tailscale_action(hal, action, on);
             }
@@ -273,19 +293,16 @@ impl<D: DictSource> PicoTermApp<D> {
             // The app stops for an update, see `page_key`.
             SettingsAction::None | SettingsAction::Changed | SettingsAction::Update => {}
             SettingsAction::Redraw => self.need_full_redraw = true,
-            SettingsAction::Back => self.close_page(hal),
+            SettingsAction::Back => self.close_page(),
             SettingsAction::Theme | SettingsAction::Font => {
                 if action == SettingsAction::Theme {
                     self.toggle_theme_and_sync(hal).await;
                 } else {
                     self.toggle_font(hal);
                 }
-                if let Some(Page::Settings(page)) = self.page() {
-                    page.cfg = hal.load_config();
-                }
             }
             SettingsAction::Language => {
-                let cfg = hal.load_config();
+                let cfg = hal.config();
                 self.change_language(cfg.language.unwrap_or_default());
                 self.ime.set_methods(cfg.input_methods());
                 if let Some(Page::Settings(page)) = self.page() {
@@ -293,13 +310,13 @@ impl<D: DictSource> PicoTermApp<D> {
                 }
             }
             SettingsAction::Wifi => {
-                self.open_page(Page::Wifi(WifiPage::new(hal.load_config(), "", false)));
+                self.open_page(Page::Wifi(WifiPage::new(hal.config(), "", false)));
             }
             SettingsAction::Servers => {
-                self.open_page(Page::Servers(ServersPage::new(hal.load_config())));
+                self.open_page(Page::Servers(ServersPage::default()));
             }
             SettingsAction::Tailscale => {
-                self.open_page(Page::Tailscale(TailscalePage::new(hal.load_config().tailscale)));
+                self.open_page(Page::Tailscale(TailscalePage::new(hal.config().tailscale)));
             }
             SettingsAction::Help => self.open_page(Page::Help(HelpPage { top: 0 })),
         }
@@ -309,47 +326,38 @@ impl<D: DictSource> PicoTermApp<D> {
         match action {
             ServersAction::None => {}
             ServersAction::Redraw => self.need_full_redraw = true,
-            ServersAction::Back => self.close_page(hal),
+            ServersAction::Back => self.close_page(),
             ServersAction::New => self.make(hal, New::Server).await,
             ServersAction::Edit(idx) => self.edit_server(hal, idx),
             ServersAction::Open(idx) => {
-                let mut cfg = hal.load_config();
-                cfg.active_server = idx;
-                hal.save_config(&cfg);
-                self.connect_and_show(hal, &cfg, idx).await;
+                hal.config_mut().active_server = idx;
+                hal.save_config();
+                self.connect_and_show(hal, idx).await;
             }
             ServersAction::Delete(idx) => {
-                let mut cfg = hal.load_config();
+                let cfg = hal.config_mut();
                 let Some(server) = cfg.servers.get(idx) else {
                     return;
                 };
                 let text = text::deleted(server.display_name());
                 cfg.remove_server(idx);
-                hal.save_config(&cfg);
-                self.tree.set_tags(cfg.tags.clone());
+                hal.save_config();
+                self.tree.set_tags(hal.config().tags.clone());
                 self.sync_servers(hal);
-                if let Some(Page::Servers(page)) = self.page() {
-                    page.cfg = cfg;
-                }
                 self.say(hal, text, Tone::Dim);
             }
         }
     }
 
     fn edit_server<H: PlatformHal>(&mut self, hal: &mut H, idx: usize) {
-        if let Some(server) = hal.load_config().servers.get(idx) {
+        if let Some(server) = hal.config().servers.get(idx) {
             self.open_page(Page::Server(ServerForm::new(Some(idx), server.clone())));
         }
     }
 
     /// Connects to the server, if it is not, and shows it in the list.
-    async fn connect_and_show<H: PlatformHal>(
-        &mut self,
-        hal: &mut H,
-        cfg: &PicoConfig,
-        idx: usize,
-    ) {
-        let Some(server_id) = cfg.servers.get(idx).map(RexServerProfile::server_id) else {
+    async fn connect_and_show<H: PlatformHal>(&mut self, hal: &mut H, idx: usize) {
+        let Some(server_id) = hal.config().servers.get(idx).map(RexServerProfile::server_id) else {
             return;
         };
         self.sync_servers(hal);
@@ -363,11 +371,10 @@ impl<D: DictSource> PicoTermApp<D> {
         match action {
             TailscaleAction::None => {}
             TailscaleAction::Redraw => self.need_full_redraw = true,
-            TailscaleAction::Back => self.close_page(hal),
+            TailscaleAction::Back => self.close_page(),
             TailscaleAction::Toggle => {
-                let mut cfg = hal.load_config();
-                cfg.tailscale = on;
-                hal.save_config(&cfg);
+                hal.config_mut().tailscale = on;
+                hal.save_config();
                 self.need_full_redraw = true;
             }
             TailscaleAction::Request(request) => {
@@ -375,10 +382,9 @@ impl<D: DictSource> PicoTermApp<D> {
                 self.need_full_redraw = true;
             }
             TailscaleAction::UseDevice(device) => {
-                let cfg = hal.load_config();
                 let is_it =
                     |server: &RexServerProfile| server.tailscale_address() == Some(device.address);
-                if let Some(idx) = cfg.servers.iter().position(is_it) {
+                if let Some(idx) = hal.config().servers.iter().position(is_it) {
                     self.edit_server(hal, idx);
                 } else {
                     let form = ServerForm::for_device(&device.name, device.address);

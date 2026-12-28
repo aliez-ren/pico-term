@@ -6,6 +6,8 @@ use alloc::{format, vec};
 
 use pico_term_vt::{Test, test_list};
 
+use crate::config::InputMethods;
+use crate::fixed::cut;
 use crate::i18n::Language;
 use crate::key::Key;
 
@@ -38,9 +40,22 @@ type TestIme = Ime<SliceDictSource>;
 
 fn ime(method: InputMethod) -> TestIme {
     let mut ime = Ime::new(None, UserDb::new(64));
-    ime.set_methods(vec![method]);
+    ime.set_methods(methods(&[method]));
     ime.handle_key(Key::Ctrl(' '));
     ime
+}
+
+fn methods(methods: &[InputMethod]) -> InputMethods {
+    methods.iter().copied().collect()
+}
+
+fn text_of(action: ImeAction) -> Option<String> {
+    if let ImeAction::Commit(text) = action { Some(text.as_str().into()) } else { None }
+}
+
+/// All candidates.
+fn found(ime: &TestIme) -> Vec<&str> {
+    ime.candidates.second().texts().collect()
 }
 
 /// Returns what all of the keys commit.
@@ -66,7 +81,7 @@ fn type_keys(ime: &mut TestIme, keys: &str) -> String {
 
 /// The candidates of the page.
 fn page(ime: &TestIme) -> Vec<&str> {
-    ime.current_page_slice().iter().map(|candidate| candidate.text.as_str()).collect()
+    ime.current_page_slice().iter().map(|it| ime.candidates.second().text(*it)).collect()
 }
 
 fn pinyin_finds_words_abbr_sentence_and_userdb() {
@@ -86,20 +101,25 @@ fn pinyin_finds_words_abbr_sentence_and_userdb() {
         (view.preedit_display.as_str(), view.highlighted, view.numbered),
         ("zhong'wen", Some(0), true)
     );
+    drop(view);
     assert!(page(&ime).contains(&"中文"), "expected 中文 in {:?}", page(&ime));
     assert_eq!(type_keys(&mut ime, " ,"), "中文，");
     assert!(!ime.is_composing());
 
     // Initial abbreviation: "zw" -> includes "中文"
     type_keys(&mut ime, "zw");
-    assert!(ime.candidates.iter().any(|c| c.text == "中文"));
+    assert!(found(&ime).contains(&"中文"));
     // `Enter` takes the letters.
     assert_eq!(type_keys(&mut ime, "\x1bzhongg\n"), "zhongg");
 
     // Sentence composition: "woshizhongguoren" -> "我是中国人"
     assert_eq!(type_keys(&mut ime, "woshizhongguoren1"), "我是中国人");
     // Commit & verify UserDb persistence roundtrip
-    let reloaded = UserDb::from_bytes(&ime.userdb().to_bytes(), 64);
+    let (header, entries) = ime.userdb().file();
+    let mut file = header.iter().chain(entries).copied();
+    let mut read =
+        |part: &mut [u8]| part.iter_mut().all(|to| file.next().map(|byte| *to = byte).is_some());
+    let reloaded = UserDb::load(&mut read, 64);
     assert!(reloaded.lookup("woshizhongguoren").iter().any(|e| e.word == "我是中国人"));
 }
 
@@ -114,7 +134,7 @@ fn traditional_chinese_is_chosen_and_learned_on_its_own() {
     type_keys(&mut ime, "fa");
     assert_eq!(page(&ime)[..2], ["髮", "發"]);
     // Simplified Chinese does not get them.
-    ime.set_methods(vec![InputMethod::Pinyin]);
+    ime.set_methods(methods(&[InputMethod::Pinyin]));
     assert!(!ime.is_composing() && !ime.is_enabled());
     ime.handle_key(Key::Ctrl(' '));
     assert_eq!(type_keys(&mut ime, "fa "), "发");
@@ -128,6 +148,7 @@ fn zhuyin_types_with_and_without_tones() {
         (view.preedit_display.as_str(), view.highlighted, view.numbered),
         ("ㄋㄧˇㄏㄠˇ", Some(0), false)
     );
+    drop(view);
     assert_eq!(type_keys(&mut ime, " <"), "你好，");
     assert_eq!(type_keys(&mut ime, "sucl\n"), "你好");
     // `Space` is the first tone first, and then chooses.
@@ -136,7 +157,7 @@ fn zhuyin_types_with_and_without_tones() {
     assert_eq!(type_keys(&mut ime, "jp6 >"), "中文。");
     // Initials alone are those of a word.
     type_keys(&mut ime, "sc");
-    assert!(ime.candidates.iter().any(|c| c.text == "你好"));
+    assert!(found(&ime).contains(&"你好"));
     assert_ne!(type_keys(&mut ime, " "), "");
     // Digits are symbols until an arrow goes to the candidates.
     type_keys(&mut ime, "z8");
@@ -155,9 +176,10 @@ fn japanese_is_converted_and_chosen() {
     type_keys(&mut ime, "nihongowonyuuryokushimasu");
     let view = ime.bar_view().unwrap();
     assert_eq!(
-        (view.highlighted, view.numbered, view.candidates[0].text.as_str()),
+        (view.highlighted, view.numbered, view.candidates[0]),
         (None, true, "日本語を入力します")
     );
+    drop(view);
     // The first `Space` goes to the candidates, the next ones go on.
     type_keys(&mut ime, " ");
     assert_eq!(ime.bar_view().unwrap().highlighted, Some(0));
@@ -165,7 +187,7 @@ fn japanese_is_converted_and_chosen() {
     assert!(ime.userdb.is_empty());
 
     type_keys(&mut ime, "hashi");
-    let words: Vec<_> = ime.candidates.iter().map(|c| c.text.clone()).collect();
+    let words: Vec<_> = found(&ime).into_iter().map(String::from).collect();
     for word in ["橋", "箸", "端", "はし", "ハシ"] {
         assert!(words.iter().any(|other| other == word), "{word} in {words:?}");
     }
@@ -177,12 +199,12 @@ fn japanese_is_converted_and_chosen() {
 
     // After all candidates comes the first one again.
     type_keys(&mut ime, "neko");
-    let count = ime.candidates.len();
+    let count = found(&ime).len();
     assert_eq!(type_keys(&mut ime, &(" ".repeat(count + 1) + "\n")), "猫");
 
     // A part, and then the rest.
     type_keys(&mut ime, "watashihagakuseidesu");
-    let at = ime.candidates.iter().position(|c| c.text == "私").unwrap();
+    let at = found(&ime).iter().position(|text| *text == "私").unwrap();
     type_keys(&mut ime, &" ".repeat(at + 1));
     assert_eq!(type_keys(&mut ime, "\n"), "");
     assert_eq!(ime.committed_prefix, "私");
@@ -214,12 +236,12 @@ fn japanese_takes_what_was_typed_and_marks() {
     // Too long, but still the best that there is.
     type_keys(&mut ime, &"a".repeat(50));
     assert_eq!(ime.preedit.chars().count(), MAX_PREEDIT);
-    assert_eq!(ime.handle_key(Key::Ctrl(' ')), ImeAction::Commit("あ".repeat(MAX_PREEDIT)));
+    assert_eq!(text_of(ime.handle_key(Key::Ctrl(' '))), Some("あ".repeat(MAX_PREEDIT)));
 }
 
 fn methods_take_turns() {
     let mut ime = TestIme::new(None, UserDb::new(64));
-    ime.set_methods(vec![InputMethod::Pinyin, InputMethod::Zhuyin, InputMethod::Japanese]);
+    ime.set_methods(methods(&[InputMethod::Pinyin, InputMethod::Zhuyin, InputMethod::Japanese]));
     for method in
         [Some(InputMethod::Pinyin), Some(InputMethod::Zhuyin), Some(InputMethod::Japanese), None]
     {
@@ -230,12 +252,12 @@ fn methods_take_turns() {
     type_keys(&mut ime, "x");
     ime.handle_key(Key::Ctrl('`'));
     type_keys(&mut ime, "ni");
-    assert_eq!(ime.handle_key(Key::Ctrl(' ')), ImeAction::Commit(String::from("ni")));
+    assert_eq!(ime.handle_key(Key::Ctrl(' ')), ImeAction::Commit(cut("ni")));
     assert_eq!((ime.method(), ime.is_composing()), (Some(InputMethod::Zhuyin), false));
     // The one that is on stays on if it is still there.
-    ime.set_methods(vec![InputMethod::Zhuyin]);
+    ime.set_methods(methods(&[InputMethod::Zhuyin]));
     assert_eq!(ime.method(), Some(InputMethod::Zhuyin));
-    ime.set_methods(Vec::new());
+    ime.set_methods(InputMethods::new());
     assert_eq!(ime.method(), None);
     assert_eq!(ime.handle_key(Key::Ctrl(' ')), ImeAction::PassThrough);
     // Which is why that one is free to take.

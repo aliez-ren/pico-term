@@ -2,7 +2,6 @@
 
 #![expect(unsafe_code, reason = "a library in Zig, behind a C interface")]
 
-use alloc::boxed::Box;
 use core::ffi::c_void;
 use core::marker::PhantomData;
 use core::ptr::{self, NonNull};
@@ -15,8 +14,8 @@ use crate::{VtError, memory};
 /// Owns a `GhosttyTerminal`.
 pub(crate) struct Terminal {
     handle: NonNull<c_void>,
-    /// In a box, as the library has its address.
-    bell: Box<AtomicBool>,
+    /// The library has its address.
+    bell: memory::Object<AtomicBool>,
 }
 
 // SAFETY: `handle` belongs to this alone, and libghostty-vt has no state besides it. The allocator
@@ -43,7 +42,14 @@ impl Terminal {
     /// `handle` has to be a new one.
     fn from_handle(handle: ffi::GhosttyTerminal) -> Result<Self, VtError> {
         let handle = NonNull::new(handle).ok_or(VtError::NoValue)?;
-        Ok(Self { handle, bell: Box::new(AtomicBool::new(false)) })
+        match memory::Object::new(AtomicBool::new(false)) {
+            Ok(bell) => Ok(Self { handle, bell }),
+            Err(error) => {
+                // SAFETY: it is a new one, and nobody else gets it.
+                unsafe { ffi::ghostty_terminal_free(handle.as_ptr()) };
+                Err(error)
+            }
+        }
     }
 
     pub(crate) fn set<T>(
@@ -115,6 +121,7 @@ impl Terminal {
     }
 
     /// Writes a snapshot to `out`, and returns its length.
+    #[cfg(feature = "selftest")]
     pub(crate) fn encode(&self, out: &mut [u8]) -> Result<usize, VtError> {
         let mut len = 0;
         // SAFETY: the library gets the room there is, and writes no more.

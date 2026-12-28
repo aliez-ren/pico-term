@@ -3,10 +3,6 @@
 //! The connection starts with a line of JSON each way (`hello`), then carries frames:
 //! `[channel u32 LE][kind u8][len u32 LE][payload]`. Channel 0 has JSON-RPC, the others streams.
 
-use alloc::format;
-use alloc::string::{String, ToString};
-use alloc::vec::Vec;
-
 use pico_term_vt::Terminal;
 use pico_term_vt::num::to_u32;
 
@@ -15,14 +11,17 @@ use crate::app::PlatformHal;
 use crate::backend;
 use crate::config::{ServerId, ThemeMode};
 use crate::events::{ProgramStatus, RexNotification, SizeChange, StatusChange, status_summary};
-use crate::fixed::{cut, whole};
+use crate::fixed::{Line, cut, whole};
 use crate::font::FontSize;
-use crate::json::{Array, Json, Object, Quoted, Reader, array_at, number_at, str_at, string_at};
-use crate::panes::{Id, MAX_ID, MachineState, NewBlock, Panes, Title};
-use crate::protocol::{TerminalBlockMeta, TerminalSetThemeArgs, format_pane_display_title};
+use crate::json::{
+    Array, Json, Members, Object, Quoted, Reader, array_at, cut_at, number_at, str_at,
+};
+use crate::panes::{Id, MAX_ID, MAX_TITLE, MachineState, NewBlock, Panes, Title};
+use crate::protocol::{Path, TerminalBlockMeta, TerminalSetThemeArgs, format_pane_display_title};
 use crate::psram::{HISTORY_PSRAM_AREA, PsramStore, SNAPSHOT_PSRAM_AREA};
 use crate::spaces;
 use crate::tree::{New, PaneEntry, RowId};
+use crate::words;
 
 /// The first line to send. Frames follow the line that answers it.
 pub const HELLO: &str = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"hello\",\"params\":{\"framed\":true,\"generation\":1}}\n";
@@ -42,23 +41,23 @@ pub fn hello_accepted(hello: Json<'_>) -> Option<bool> {
     Some(hello.get("result").and_then(|result| result.get("framed")).is_some_and(Json::is_true))
 }
 
+/// What goes before a payload of this length.
 #[must_use]
-pub fn encode_frame(channel: u32, kind: u8, payload: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(HEADER + payload.len());
-    frame.extend_from_slice(&channel.to_le_bytes());
-    frame.push(kind);
-    frame.extend_from_slice(&to_u32(payload.len()).to_le_bytes());
-    frame.extend_from_slice(payload);
-    frame
+pub fn frame_header(channel: u32, kind: u8, len: usize) -> [u8; HEADER] {
+    let mut header = [0; HEADER];
+    header[..4].copy_from_slice(&channel.to_le_bytes());
+    header[4] = kind;
+    header[5..].copy_from_slice(&to_u32(len).to_le_bytes());
+    header
 }
 
-/// `params` is JSON.
+/// What goes before the parameters of a call. [`REQUEST_END`] goes after them.
 #[must_use]
-pub fn encode_request(id: u32, method: &str, params: &str) -> Vec<u8> {
-    let request =
-        format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"{method}\",\"params\":{params}}}");
-    encode_frame(0, DATA, request.as_bytes())
+pub fn request_start(id: u32, method: &str) -> Line {
+    words!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"{method}\",\"params\":")
 }
+
+pub const REQUEST_END: &str = "}";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Incoming<'a> {
@@ -197,7 +196,7 @@ pub fn parse_event(server_id: ServerId, line: Json<'_>) -> Event {
     };
     let pane = RowId::new(server_id, &block_id);
     let data = params.get("data").unwrap_or(Json::NULL);
-    match string_at(params, "type").as_str() {
+    match cut_at::<16>(params, "type").as_str() {
         "created" | "restarted" | "finished" | "removed" => event.refresh = Refresh::Now,
         // The document has the spaces of the Herdr app.
         "title" | "foreground" | "labels" | "doc" => event.refresh = Refresh::Soon,
@@ -232,14 +231,13 @@ impl Answer<'_> {
     }
 }
 
-/// `params` is JSON.
 async fn call<'h, H: PlatformHal>(
     hal: &'h mut H,
     server_id: ServerId,
     method: &'static str,
-    params: String,
+    params: Object<impl Members>,
 ) -> Result<Answer<'h>, ()> {
-    let answer = hal.rpc(server_id, method, params).await?;
+    let answer = hal.rpc(server_id, method, &params).await?;
     Ok(Answer(Reader::new(hal.psram_mut(), answer)))
 }
 
@@ -248,12 +246,13 @@ async fn list_terminals<H: PlatformHal>(
     hal: &mut H,
     server_id: ServerId,
 ) -> Result<Answer<'_>, ()> {
-    let list = call(hal, server_id, "terminal.list", String::from("{}")).await?;
+    let list = call(hal, server_id, "terminal.list", Object::new()).await?;
     if list.json().get("terminals").is_some() { Ok(list) } else { Err(()) }
 }
 
 /// Adds one of the terminals that the server lists, without its place. Returns `false` if there is no
 /// room.
+#[inline(never)]
 fn add_terminal(panes: &mut Panes, server_id: ServerId, info: Json<'_>) -> bool {
     let Some(address) = str_at(info, "address").and_then(whole::<MAX_ID>) else {
         return false;
@@ -266,27 +265,26 @@ fn add_terminal(panes: &mut Panes, server_id: ServerId, info: Json<'_>) -> bool 
     }
     let terminal = spaces::Terminal(info);
     let foreground = terminal.foreground();
-    let program = string_at(foreground, "name");
+    let program: Path = cut_at(foreground, "name");
     let mut meta = TerminalBlockMeta {
-        osc_title: string_at(info, "title"),
+        osc_title: cut_at(info, "title"),
         cwd: terminal.folder(),
         ..Default::default()
     };
     let mut argv =
-        array_at(foreground, "argv").map(|arg| arg.as_str().map_or_default(|arg| arg.to_string()));
+        array_at(foreground, "argv").map(|arg| -> Path { arg.as_str().map_or_default(cut) });
     let (command, script) = (argv.next(), argv.next());
     // What an interpreter runs is its first argument.
     let name = program_name(&program);
     let is_interpreter = matches!(name, "node" | "bun") || name.starts_with("python");
     let script = script.filter(|arg| is_interpreter && !arg.starts_with('-'));
     meta.set_program([script.as_deref(), command.as_deref(), Some(&program)]);
-    let (title, folder_len) = format_pane_display_title(&string_at(info, "name"), &meta);
+    let (title, folder_len) = format_pane_display_title(&cut_at::<MAX_TITLE>(info, "name"), &meta);
     let state = info.get("status").and_then(|status| str_at(status, "state"));
-    let short: Title = cut(&title);
     let new = NewBlock {
         id: &address,
-        title: &short,
-        folder_len: folder_len.saturating_sub(title.len() - short.len()),
+        title: &title,
+        folder_len,
         agent: meta.agent,
         status: Some(state.map_or(ProgramStatus::Silent, ProgramStatus::of)),
         listed_at: info.place(),
@@ -297,7 +295,7 @@ fn add_terminal(panes: &mut Panes, server_id: ServerId, info: Json<'_>) -> bool 
 
 fn add_machine(panes: &mut Panes, server_id: ServerId, machine: Json<'_>) -> Option<()> {
     let name = whole::<MAX_ID>(str_at(machine, "name")?)?;
-    let state = match string_at(machine, "state").as_str() {
+    let state = match cut_at::<16>(machine, "state").as_str() {
         "connected" => MachineState::Connected,
         "connecting" => MachineState::Connecting,
         "needs_login" => MachineState::NeedsLogin,
@@ -334,7 +332,7 @@ pub(crate) async fn fetch_sessions<H: PlatformHal>(
         // Only machines that are connected have terminals in the list.
         if panes.sessions_on(server_id, &machine).next().is_some() {
             let on = (!machine.is_empty()).then_some(machine.as_str());
-            let params = Object::new().text("name", spaces::DOCUMENT).with("on", Quoted(on)).end();
+            let params = Object::new().text("name", spaces::DOCUMENT).with("on", Quoted(on));
             // Without it, the labels still tell most.
             let stored = call(hal, server_id, "doc.get", params).await;
             let document = stored.as_ref().ok().and_then(|stored| stored.json().get("value"));
@@ -351,17 +349,20 @@ pub(crate) async fn fetch_sessions<H: PlatformHal>(
 }
 
 /// Our colors and cell size as JSON, which answer the queries of programs.
-fn display(theme: ThemeMode, font: FontSize) -> Object {
+fn display(theme: ThemeMode, font: FontSize) -> Object<impl Members> {
     let colors = TerminalSetThemeArgs::for_mode(theme);
     Object::new()
         .text("fg", colors.foreground)
         .text("bg", colors.background)
         .text("cursor", colors.cursor)
-        .with("cell", Array([font.cell_w(), font.line_h()].iter()))
+        .with("cell", Array([font.cell_w(), font.line_h()].into_iter()))
 }
 
 /// A call that fails sooner was answered.
 const NO_ANSWER_US: u64 = 5_000_000;
+
+/// What is in one with a longer path starts elsewhere.
+const MAX_FOLDER: usize = 512;
 
 /// Starts a shell as the Herdr app does, in a new pane, tab or session. It starts in the folder of
 /// `near`.
@@ -387,39 +388,38 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
     };
     let folder = match near.filter(|near| spaces::machine(near) == machine) {
         Some(near) => {
-            let params = Object::new().text("terminal", near).end();
+            let params = Object::new().text("terminal", near);
             let near = call(hal, server_id, "terminal.get", params).await;
-            near.ok().map(|near| {
+            near.ok().and_then(|near| {
                 let program = near.json().get("foreground").filter(|program| !program.is_null());
-                string_at(program.unwrap_or(near.json()), "cwd")
+                whole::<MAX_FOLDER>(str_at(program.unwrap_or(near.json()), "cwd")?)
             })
         }
         None => None,
     };
-    let mut folder = folder.filter(|folder| !folder.is_empty());
+    let folder = folder.filter(|folder| !folder.is_empty());
     // Nobody saw anything of it yet.
-    let mut labels = Object::new().text("herdr.seen", "0");
-    if !space.is_empty() {
-        labels = labels.text("herdr.space", space);
-    }
-    if let Some(tab) = tab {
-        labels = labels.text("herdr.tab", spaces::local_id(machine, tab));
-    }
-    let params = |folder: Option<&str>| {
+    let space_label = Some(space).filter(|space| !space.is_empty());
+    let tab_label = tab.map(|tab| spaces::local_id(machine, tab));
+    let labels = Object::new()
+        .text("herdr.seen", "0")
+        .maybe("herdr.space", space_label.map(|label| Quoted(Some(label))))
+        .maybe("herdr.tab", tab_label.map(|label| Quoted(Some(label))));
+    let params = |folder| {
         Object::new()
             .with("size", Object::new().with("cols", font.cols()).with("rows", font.rows()))
             .with("display", display(theme, font))
             .with("on", Quoted((!machine.is_empty()).then_some(machine)))
             .with("cwd", Quoted(folder))
             .with("keep", true)
-            .with("labels", &labels)
-            .end()
+            .with("labels", labels)
     };
     let asked = hal.now_us();
-    let address = |answer: Answer<'_>| Some(str_at(answer.json(), "address")?.to_string());
+    let address =
+        |answer: Answer<'_>| -> Option<Id> { whole::<MAX_ID>(str_at(answer.json(), "address")?) };
     let created = call(hal, server_id, "terminal.run", params(folder.as_deref())).await;
     let mut created = created.map(address);
-    if created.is_err() && folder.take().is_some() && hal.now_us() < asked + NO_ANSWER_US {
+    if created.is_err() && folder.is_some() && hal.now_us() < asked + NO_ANSWER_US {
         // The folder may be gone.
         created = call(hal, server_id, "terminal.run", params(None)).await.map(address);
     }
@@ -428,9 +428,10 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
     let mut session_id = spaces::session_id(machine, space);
     if space.is_empty() {
         // No other terminal of the machine ever has its address, so no other space has this name.
-        let space = format!("sp:{}", address.rsplit('/').next().unwrap_or(&address));
+        let local = address.rsplit('/').next().unwrap_or(&address);
+        let space = whole::<MAX_ID>(format_args!("sp:{local}")).ok_or(())?;
         let labels = Object::new().text("herdr.space", &space);
-        let params = Object::new().text("terminal", &address).with("labels", labels).end();
+        let params = Object::new().text("terminal", &address).with("labels", labels);
         // Otherwise it stays without a session.
         if call(hal, server_id, "terminal.label", params).await.is_ok() {
             session_id = spaces::session_id(machine, &space);
@@ -439,11 +440,11 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
     Ok(PaneEntry {
         server_id,
         session_id,
-        session_label: String::from("shell"),
+        session_label: cut("shell"),
         window_id: tab.map_or_else(|| spaces::window_id(&address), Clone::clone),
-        window_label: String::new(),
+        window_label: Title::new(),
         block_id: address,
-        title: String::from("shell"),
+        title: cut("shell"),
         folder_len: 0,
         agent: None,
         status: None,
@@ -457,7 +458,7 @@ pub(crate) async fn close_pane<H: PlatformHal>(
     server_id: ServerId,
     address: &str,
 ) -> Result<(), ()> {
-    let params = Object::new().text("terminal", address).end();
+    let params = Object::new().text("terminal", address);
     let killed = call(hal, server_id, "terminal.kill", params).await?;
     let state = str_at(killed.json(), "state").ok_or(())?;
     if state == "finished" { Ok(()) } else { Err(()) }
@@ -519,8 +520,7 @@ pub(crate) async fn open_stream<H: PlatformHal>(
         .with("display", display(theme, font))
         // Asks for in-band size reports to come from the core, as we send none.
         .with("size_control", true)
-        .with("history", history)
-        .end();
+        .with("history", history);
     hal.open_data_stream(pane.server_id, &params).await?;
     let give_up_us = hal.now_us() + FirstPaint::GIVE_UP_US;
     Ok((term, FirstPaint { history, matched: Some(0), give_up_us, has_oldest: false }))
@@ -601,6 +601,9 @@ impl FirstPaint {
 /// Runs on the board. See `scripts/test.sh`.
 #[cfg(feature = "selftest")]
 pub mod tests {
+    use alloc::format;
+    use alloc::vec::Vec;
+
     use super::*;
     use crate::config::ServerKind;
     use pico_term_vt::{Test, test_list};
@@ -659,6 +662,10 @@ pub mod tests {
         (events, stream)
     }
 
+    fn encode_frame(channel: u32, kind: u8, payload: &[u8]) -> Vec<u8> {
+        [&frame_header(channel, kind, payload.len()), payload].concat()
+    }
+
     fn frames_may_arrive_in_any_pieces() {
         let input = [
             encode_frame(0, DATA, b"{\"id\":1}"),
@@ -669,7 +676,11 @@ pub mod tests {
             encode_frame(7, DATA, b"second"),
             encode_frame(9, CLOSE, b"{\"reason\":\"exited\"}"),
             encode_frame(7, CLOSE, b""),
-            encode_request(5, "terminal.list", "{}"),
+            encode_frame(
+                0,
+                DATA,
+                format!("{}{{}}{REQUEST_END}", request_start(5, "terminal.list")).as_bytes(),
+            ),
         ]
         .concat();
         let want = [

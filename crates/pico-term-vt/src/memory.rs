@@ -8,6 +8,7 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
+use core::ops::{Deref, DerefMut};
 use core::ptr::{self, NonNull};
 use core::slice;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
@@ -31,8 +32,8 @@ pub const fn page_rows(cols: u16) -> u16 {
 /// Four pages hold a screen, see `embeddedCapacity`. The pages of a snapshot go through one more, and so
 /// do those of the history.
 const PAGES: usize = 5;
-/// For what a terminal has besides its pages. The tests need at most 16 KiB.
-pub const OBJECTS_LEN: usize = 20 * 1024;
+/// For what a terminal has besides its pages. The tests need at most 20 KiB.
+pub const OBJECTS_LEN: usize = 24 * 1024;
 
 #[repr(C, align(16))]
 struct Memory<const N: usize>(UnsafeCell<[u8; N]>);
@@ -189,6 +190,51 @@ impl Drop for Page {
     fn drop(&mut self) {
         // SAFETY: it is from `new`, and is not used again.
         unsafe { free(self.0.as_ptr(), PAGE_LAYOUT) };
+    }
+}
+
+/// Something of ours that a terminal has, and that stays where it is.
+pub(crate) struct Object<T>(NonNull<T>);
+
+impl<T> Object<T> {
+    pub(crate) fn new(value: T) -> Result<Self, VtError> {
+        const { assert!(size_of::<T>() > 0) };
+        let memory =
+            NonNull::new(alloc(Layout::new::<T>())).ok_or(VtError::OutOfMemory)?.cast::<T>();
+        // SAFETY: it has this layout, and nobody else has it.
+        unsafe { memory.write(value) };
+        Ok(Self(memory))
+    }
+}
+
+// SAFETY: it belongs to this alone.
+unsafe impl<T: Send> Send for Object<T> {}
+// SAFETY: a shared one only gives out what a shared reference does.
+unsafe impl<T: Sync> Sync for Object<T> {}
+
+impl<T> Deref for Object<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        // SAFETY: `new` wrote it, and it changes only through `deref_mut`.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl<T> DerefMut for Object<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: the same, and nobody else has it.
+        unsafe { self.0.as_mut() }
+    }
+}
+
+impl<T> Drop for Object<T> {
+    fn drop(&mut self) {
+        // SAFETY: it is from `new`, and is not used again.
+        unsafe {
+            self.0.drop_in_place();
+            free(self.0.as_ptr().cast(), Layout::new::<T>());
+        }
     }
 }
 

@@ -15,14 +15,15 @@ use crate::font::FontSize;
 use crate::ime::InputMethod;
 use crate::key::Key;
 use crate::selftest::Board;
-use crate::text;
 use crate::tree::{MAX_PANES, PaneRef, PickerRowKind, RowId, ServerConnState};
 use crate::ui::{Row, Tone};
+use crate::{text, words};
 
 use super::fakes::{REX, blob, herdr_line, test_hal};
 use super::herdr::history_top;
 use super::{
-    TestApp, block_on, herdr_pane, open_block, open_from_list, press, row_text, settle, test_app,
+    TestApp, block_on, herdr_pane, methods, open_block, open_from_list, press, row_text, settle,
+    test_app,
 };
 
 pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
@@ -39,12 +40,12 @@ fn only_so_many_panes_are_listed(board: &Board) {
     let mut app = test_app();
     let mut hal = test_hal(blob(board, [""]));
     let other = ServerId::of("10.0.0.7|me|");
-    hal.saved.servers.push(RexServerProfile::default());
+    hal.saved.servers.push(RexServerProfile::default()).unwrap();
     hal.rex.tabs = (0..40).map(|tab| format!("t{tab}")).collect();
     hal.servers = [REX, other]
         .map(|id| HalServerInfo {
             server_id: id,
-            label: String::from("Mac"),
+            label: cut("Mac"),
             config_idx: Some(0),
             state: ServerConnState::Connected,
         })
@@ -54,15 +55,15 @@ fn only_so_many_panes_are_listed(board: &Board) {
     let hidden = |app: &TestApp| app.tree.servers.iter().map(|srv| srv.hidden).collect::<Vec<_>>();
     let badges = |app: &TestApp| {
         let rows = app.tree.rows().filter(|row| row.depth == 0);
-        rows.map(|row| String::from(row.badge)).collect::<Vec<_>>()
+        rows.map(|row| row.badge.to_string()).collect::<Vec<_>>()
     };
     assert_eq!(app.tree.panes().count(), MAX_PANES);
     assert_eq!(hidden(&app).iter().sum::<usize>(), 80 - MAX_PANES);
-    assert!(badges(&app).contains(&text::not_shown(80 - MAX_PANES)));
+    assert!(badges(&app).iter().any(|badge| *badge == *text::not_shown(80 - MAX_PANES)));
 
     // A pane that is made now is one more.
     let mut pane = app.tree.panes().next().unwrap().entry();
-    pane.block_id = String::from("new");
+    pane.block_id = cut("new");
     app.tree.insert_pane(&pane);
     assert_eq!(app.tree.panes().count(), MAX_PANES);
     assert_eq!(hidden(&app).iter().sum::<usize>(), 81 - MAX_PANES);
@@ -77,18 +78,18 @@ fn only_so_many_panes_are_listed(board: &Board) {
 fn function_keys_tag_and_switch_panes(board: &Board) {
     let mut app = test_app();
     let mut hal = test_hal(blob(board, [""]));
-    hal.saved.servers.push(RexServerProfile::default());
+    hal.saved.servers.push(RexServerProfile::default()).unwrap();
     hal.rex.tabs = alloc::vec![String::from("one"), String::from("two"), String::from("three")];
     hal.servers = alloc::vec![HalServerInfo {
         server_id: REX,
-        label: String::from("Mac"),
+        label: cut("Mac"),
         config_idx: Some(0),
         state: ServerConnState::Connected,
     }];
     app.init(&mut hal);
     settle(&mut app, &mut hal);
     let toast = |app: &TestApp| app.toast.as_ref().unwrap().0.clone();
-    let badge = |app: &TestApp| app.tree.selected_row().unwrap().badge.into_owned();
+    let badge = |app: &TestApp| app.tree.selected_row().unwrap().badge.to_string();
 
     // In the list, they only tag, and only panes.
     press(&mut app, &mut hal, [Key::Home, Key::F(6)]);
@@ -99,7 +100,7 @@ fn function_keys_tag_and_switch_panes(board: &Board) {
         press(&mut app, &mut hal, [Key::F(key)]);
         assert_eq!(
             (toast(&app), badge(&app)),
-            (format!("F{key} is now {block}"), format!("F{key}"))
+            (words!("F{key} is now {block}"), format!("F{key}"))
         );
     }
     press(&mut app, &mut hal, [3, 4, 5].map(Key::F));
@@ -148,11 +149,11 @@ fn function_keys_tag_and_switch_panes(board: &Board) {
 fn panes_are_opened_closed_and_found(board: &Board) {
     let mut app = test_app();
     let mut hal = test_hal(blob(board, [""]));
-    hal.saved.servers.push(RexServerProfile::default());
+    hal.saved.servers.push(RexServerProfile::default()).unwrap();
     hal.rex.tabs = alloc::vec![String::from("one"), String::from("two"), String::from("three")];
     hal.servers = alloc::vec![HalServerInfo {
         server_id: REX,
-        label: String::from("Mac"),
+        label: cut("Mac"),
         config_idx: Some(0),
         state: ServerConnState::Connecting,
     }];
@@ -202,7 +203,7 @@ fn panes_are_opened_closed_and_found(board: &Board) {
     assert_eq!((open_block(&app), &app.tree.filter), (Some("three"), &None));
 
     // The input methods work there, too, and draw only the last line.
-    app.ime.set_methods(alloc::vec![InputMethod::Japanese]);
+    app.ime.set_methods(methods(&[InputMethod::Japanese]));
     press(&mut app, &mut hal, [Key::F(1), Key::Char('/'), Key::Ctrl(' ')]);
     // The list is read again after a pane was open.
     settle(&mut app, &mut hal);
@@ -265,7 +266,7 @@ fn panes_are_opened_closed_and_found(board: &Board) {
     settle(&mut app, &mut hal);
     assert_eq!(open_block(&app), Some("one"));
 
-    hal.servers[0].state = ServerConnState::Error(String::from("refused"));
+    hal.servers[0].state = ServerConnState::Error(cut("refused"));
     press(&mut app, &mut hal, [Key::F(1)]);
     assert_eq!(app.toast.as_ref().unwrap().0, "Mac: refused");
     assert_eq!(app.tree.row_count(), 1);
@@ -282,18 +283,18 @@ fn panes_are_opened_closed_and_found(board: &Board) {
 fn sessions_are_closed_after_a_question(board: &Board) {
     let mut app = test_app();
     let mut hal = test_hal(blob(board, [""]));
-    hal.saved.servers.push(RexServerProfile::default());
+    hal.saved.servers.push(RexServerProfile::default()).unwrap();
     hal.rex.tabs = alloc::vec![String::from("one"), String::from("two")];
     hal.rex.others = alloc::vec!["empty", "last"];
     hal.servers = alloc::vec![HalServerInfo {
         server_id: REX,
-        label: String::from("Mac"),
+        label: cut("Mac"),
         config_idx: Some(0),
         state: ServerConnState::Connected,
     }];
     app.init(&mut hal);
     settle(&mut app, &mut hal);
-    let selected = |app: &TestApp| app.tree.selected_row().unwrap().label.into_owned();
+    let selected = |app: &TestApp| app.tree.selected_row().unwrap().label.to_string();
 
     // A server is nothing to close.
     press(&mut app, &mut hal, [Key::Home, Key::Char('x')]);
@@ -338,12 +339,12 @@ fn panes_show_what_programs_do(board: &Board) {
     const WAITING: Look = (true, Tone::Warn);
     const RESTING: Look = (true, Tone::Text);
     let mut hal = test_hal(blob(board, [""]));
-    hal.saved.servers.push(RexServerProfile::default());
+    hal.saved.servers.push(RexServerProfile::default()).unwrap();
     hal.rex.tabs = ["one", "two", "three"].map(String::from).into();
     hal.rex.agents = alloc::vec![("one", "blocked"), ("two", "working")];
     hal.servers = alloc::vec![HalServerInfo {
         server_id: REX,
-        label: String::from("Mac"),
+        label: cut("Mac"),
         config_idx: Some(0),
         state: ServerConnState::Connected,
     }];
@@ -412,9 +413,15 @@ fn panes_show_what_programs_do(board: &Board) {
 /// The color, label and badge.
 type AgentRow = (Tone, String, String);
 
+fn all_agent_rows(app: &TestApp) -> (Vec<Row<'_>>, Option<usize>) {
+    let mut rows = Vec::new();
+    let selected = app.agents.rows(&app.tree, &mut |row| rows.push(row));
+    (rows, selected)
+}
+
 /// The rows without the second lines, and which one is selected.
 fn agent_rows(app: &TestApp) -> (Vec<AgentRow>, Option<usize>) {
-    let (rows, selected) = app.agents.rows(&app.tree);
+    let (rows, selected) = all_agent_rows(app);
     let selected = selected.map(|at| rows[..at].iter().filter(|row| !row.continues).count());
     let rows = rows.iter().filter(|row| !row.continues);
     let row = |row: &Row<'_>| (row.tone, row.label.to_string(), row.badge.to_string());
@@ -423,11 +430,11 @@ fn agent_rows(app: &TestApp) -> (Vec<AgentRow>, Option<usize>) {
 
 fn agents_are_listed_by_what_they_do(board: &Board) {
     let mut hal = test_hal(blob(board, [""]));
-    hal.saved.servers.push(RexServerProfile::default());
+    hal.saved.servers.push(RexServerProfile::default()).unwrap();
     hal.rex.tabs = ["one", "two", "three", "four"].map(String::from).into();
     hal.servers = alloc::vec![HalServerInfo {
         server_id: REX,
-        label: String::from("Mac · 10.0.0.6"),
+        label: cut("Mac · 10.0.0.6"),
         config_idx: Some(0),
         state: ServerConnState::Connected,
     }];
@@ -460,7 +467,7 @@ fn agents_are_listed_by_what_they_do(board: &Board) {
         row(Tone::Good, "four", ""),
     ];
     assert_eq!(agent_rows(&app), (want, Some(1)));
-    let (rows, _) = app.agents.rows(&app.tree);
+    let (rows, _) = all_agent_rows(&app);
     assert_eq!((rows[2].continues, rows[2].label.trim()), (true, "Mac · work · two"));
 
     // The selection goes along into another group.

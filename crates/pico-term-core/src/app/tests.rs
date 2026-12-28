@@ -7,15 +7,18 @@ pub mod lists;
 pub mod pages;
 pub mod terminal;
 
+use alloc::boxed::Box;
 use alloc::string::String;
 
 use crate::app::servers::REFRESH_PAUSE_US;
 use crate::app::{AppMode, PicoTermApp};
-use crate::config::ServerId;
+use crate::config::{InputMethods, ServerId};
+use crate::fixed::cut;
 use crate::font::FontSize;
-use crate::ime::Ime;
+use crate::ime::{Ime, InputMethod};
 use crate::key::Key;
 use crate::open_pane::OpenPane;
+use crate::panes::{Id, Title};
 use crate::tree::PaneEntry;
 
 use fakes::{BlobHal, HERDR, REX};
@@ -24,9 +27,10 @@ use fakes::{BlobHal, HERDR, REX};
 const ROWS: usize = FontSize::Px8.rows() as usize;
 const PAGE_STEP: usize = FontSize::Px8.page_step();
 
+#[expect(clippy::unnecessary_box_pin, reason = "it is not on the stack of the board either")]
 fn block_on<F: Future>(fut: F) -> F::Output {
     let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
-    match core::pin::pin!(fut).poll(&mut cx) {
+    match Box::pin(fut).as_mut().poll(&mut cx) {
         core::task::Poll::Ready(out) => out,
         core::task::Poll::Pending => panic!("BlobHal never suspends"),
     }
@@ -37,12 +41,12 @@ type TestApp = PicoTermApp<crate::ime::SliceDictSource>;
 fn test_pane() -> PaneEntry {
     PaneEntry {
         server_id: ServerId::of(""),
-        session_id: String::new(),
-        session_label: String::new(),
-        window_id: String::new(),
-        window_label: String::new(),
-        block_id: String::new(),
-        title: String::new(),
+        session_id: Id::new(),
+        session_label: Title::new(),
+        window_id: Id::new(),
+        window_label: Title::new(),
+        block_id: Id::new(),
+        title: Title::new(),
         folder_len: 0,
         agent: None,
         status: None,
@@ -51,7 +55,7 @@ fn test_pane() -> PaneEntry {
 }
 
 fn herdr_pane() -> PaneEntry {
-    PaneEntry { server_id: HERDR, block_id: String::from("t7"), ..test_pane() }
+    PaneEntry { server_id: HERDR, block_id: cut("t7"), ..test_pane() }
 }
 
 fn opened(app: &TestApp) -> &OpenPane {
@@ -68,9 +72,10 @@ fn row_text(app: &TestApp, y: u16) -> String {
     String::from(text.trim_end())
 }
 
-fn test_app() -> TestApp {
+/// Not on the stack, as it is not there on the board.
+fn test_app() -> Box<TestApp> {
     let ime = Ime::new(None, crate::ime::UserDb::new(16));
-    PicoTermApp::new(ime)
+    Box::new(PicoTermApp::new(ime))
 }
 
 /// Steps until nothing is left to read, as long as no key is pressed.
@@ -106,4 +111,8 @@ fn draw_all(app: &mut TestApp, hal: &mut BlobHal) {
         assert!(block_on(app.step(hal)));
     }
     assert!(hal.output.is_empty());
+}
+
+fn methods(methods: &[InputMethod]) -> InputMethods {
+    methods.iter().copied().collect()
 }

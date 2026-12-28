@@ -12,6 +12,7 @@ selftest = []
 [dependencies]
 critical-section = "1.2"
 embedded-alloc = "0.6"
+heapless = "0.9"
 
 [lints]
 workspace = true

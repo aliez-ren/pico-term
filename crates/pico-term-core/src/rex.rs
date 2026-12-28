@@ -1,8 +1,6 @@
 //! What the app asks of a Rex server: `rex.control.v1` calls, and a `rex.data.terminal.v1` stream
 //! that starts with a snapshot of the pane.
 
-use alloc::string::ToString;
-
 use pico_term_vt::{Rgb, Terminal};
 
 use crate::app::PlatformHal;
@@ -10,8 +8,8 @@ use crate::backend;
 use crate::config::{ServerId, ThemeMode};
 use crate::fixed::whole;
 use crate::font::FontSize;
-use crate::json::{Array, Json, LongText, Object, Quoted, Reader, array_at, str_at};
-use crate::panes::{MAX_ID, MAX_PANES, PaneRef, Panes, Statuses};
+use crate::json::{Array, Json, LongText, Members, Object, Quoted, Reader, array_at, str_at};
+use crate::panes::{Id, MAX_ID, MAX_PANES, PaneRef, Panes, Statuses};
 use crate::protocol::{
     DATA_SUBPROTOCOL, TERMINAL_DATA_REF, TerminalBlockMeta, TerminalSetThemeArgs,
     find_in_session_view, format_pane_display_title, is_alternate_screen,
@@ -46,17 +44,17 @@ async fn rpc<'h, H: PlatformHal>(
     hal: &'h mut H,
     server_id: ServerId,
     method: &'static str,
-    payload: Object,
+    payload: Object<impl Members>,
 ) -> Result<Answer<'h>, ()> {
-    let answer = hal.rpc(server_id, method, payload.end()).await?;
+    let answer = hal.rpc(server_id, method, &payload).await?;
     Ok(Answer(Reader::new(hal.psram_mut(), answer)))
 }
 
-fn session(session_id: &str) -> Object {
+fn session(session_id: &str) -> Object<impl Members> {
     Object::new().text("session_id", session_id)
 }
 
-fn block(session_id: &str, block_id: &str) -> Object {
+fn block(session_id: &str, block_id: &str) -> Object<impl Members> {
     session(session_id).text("block_id", block_id)
 }
 
@@ -65,7 +63,7 @@ async fn ask_pane<'h, H: PlatformHal>(
     hal: &'h mut H,
     pane: &PaneEntry,
     method: &'static str,
-    args: Object,
+    args: Object<impl Members>,
 ) -> Result<Answer<'h>, ()> {
     let payload = block(&pane.session_id, &pane.block_id).with("args", args);
     rpc(hal, pane.server_id, method, payload).await
@@ -126,22 +124,21 @@ async fn ask_about_panes<H: PlatformHal>(
     let all: heapless::Vec<usize, MAX_PANES> = panes.panes_in(session).map(PaneRef::at).collect();
     for at in all {
         let pane = panes.pane(at);
-        let ask = |pane: PaneRef<'_>| {
-            block(pane.session_id(), pane.block_id()).with("args", Object::new())
-        };
+        let (session_id, block_id) = (pane.session_id(), pane.block_id());
+        let ask = || block(session_id, block_id).with("args", Object::new());
         let mut meta = TerminalBlockMeta::default();
         let method = "com.superlogical.terminal.title";
-        if let Ok(answer) = rpc(hal, server_id, method, ask(pane)).await {
+        if let Ok(answer) = rpc(hal, server_id, method, ask()).await {
             parse_terminal_title_resp(answer.json(), &mut meta);
         }
         let method = "com.superlogical.terminal.process";
-        if let Ok(answer) = rpc(hal, server_id, method, ask(pane)).await {
+        if let Ok(answer) = rpc(hal, server_id, method, ask()).await {
             parse_terminal_process_resp(answer.json(), &mut meta);
         }
         let mut status = known.iter().find(|(id, _)| *id == pane.id()).map(|(_, status)| *status);
         if status.is_none() {
             let method = "com.superlogical.terminal.program_status";
-            let answer = rpc(hal, server_id, method, ask(pane)).await;
+            let answer = rpc(hal, server_id, method, ask()).await;
             status = answer.ok().map(|val| parse_program_status_resp(val.json()));
         }
         let (title, folder_len) = format_pane_display_title(pane.title(), &meta);
@@ -173,22 +170,22 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
         }
         _ => {
             let window = Object::new().with("layout", shell_layout());
-            let payload = Object::new().with("initial_windows", Array([window].iter()));
+            let payload = Object::new().with("initial_windows", Array(core::iter::once(window)));
             rpc(hal, server_id, "session.create", payload).await?
         }
     };
-    let text = |key: &str| Some(created.json().get(key)?.as_str()?.to_string());
+    let text = |key: &str| whole::<MAX_ID>(created.json().get(key)?.as_str()?);
     let created_session = text("session_id");
-    let session_id = match new {
+    let session_id: &str = match new {
         New::Pane { session_id, .. } | New::Tab { session_id, .. } => session_id,
-        _ => created_session.as_deref().ok_or(())?,
+        _ => created_session.as_ref().ok_or(())?,
     };
     let window_id = text("window_id");
     let block_id = match new {
         New::Pane { .. } => {
             let first =
                 created.json().get("block_ids").and_then(|ids| ids.items().next()?.as_str());
-            Some(first.ok_or(())?.to_string())
+            Some(first.and_then(whole::<MAX_ID>).ok_or(())?)
         }
         _ => None,
     };
@@ -212,9 +209,9 @@ pub(crate) async fn close_session<H: PlatformHal>(
     rpc(hal, server_id, "session.destroy", session(session_id)).await.map(|_| ())
 }
 
-fn own_payload(pane: &PaneEntry) -> Object {
-    let blocks = [Quoted(Some(&pane.block_id))];
-    session(&pane.session_id).with("block_ids", Array(blocks.iter()))
+fn own_payload(pane: &PaneEntry) -> Object<impl Members> {
+    let blocks = core::iter::once(Quoted(Some(&pane.block_id)));
+    session(&pane.session_id).with("block_ids", Array(blocks))
 }
 
 /// Takes the pane over at our screen size and colors.
@@ -248,7 +245,7 @@ pub(crate) async fn open_stream<H: PlatformHal>(hal: &mut H, pane: &PaneEntry) -
         .text("data_ref_id", TERMINAL_DATA_REF)
         .text("subprotocol", DATA_SUBPROTOCOL);
     let answer = rpc(hal, pane.server_id, "data.connect", payload).await?;
-    let ticket = answer.json().get("ticket").and_then(Json::as_str).ok_or(())?.to_string();
+    let ticket: Id = answer.json().get("ticket").and_then(Json::as_str).and_then(whole).ok_or(())?;
     hal.open_data_stream(pane.server_id, &ticket).await
 }
 
@@ -285,7 +282,7 @@ impl WithoutAlternate {
 }
 
 /// Asks for a terminal as text with escape sequences: only `trim`med, or with the state that goes with it.
-fn format_args(max_bytes: usize, trim: bool) -> Object {
+fn format_args(max_bytes: usize, trim: bool) -> Object<impl Members> {
     Object::new()
         .text("format", "vt")
         .with("max_bytes", max_bytes)
@@ -294,7 +291,7 @@ fn format_args(max_bytes: usize, trim: bool) -> Object {
         .with("extra_modes", !trim)
 }
 
-fn blob_args(id: u64, offset: usize, max_bytes: usize) -> Object {
+fn blob_args(id: u64, offset: usize, max_bytes: usize) -> Object<impl Members> {
     Object::new().with("id", id).with("offset", offset).with("max_bytes", max_bytes)
 }
 
@@ -391,8 +388,8 @@ pub(crate) async fn set_pane_theme<H: PlatformHal>(
     block_id: &str,
     theme: ThemeMode,
 ) -> bool {
-    let args = TerminalSetThemeArgs::for_mode(theme).to_json();
-    let payload = block(session_id, block_id).with("args", args);
+    let colors = TerminalSetThemeArgs::for_mode(theme);
+    let payload = block(session_id, block_id).with("args", colors.to_json());
     rpc(hal, server_id, "com.superlogical.terminal.set_theme", payload).await.is_ok()
 }
 

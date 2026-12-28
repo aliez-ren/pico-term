@@ -13,10 +13,8 @@
 //! - `/PICOTERM/RIME.BIN`   (optional full Rime `rime-ice` PRDB v1 dictionary, cached in upper 4 MB PSRAM)
 //! - `/PICOTERM/USERDB.BIN` (persistent user frequency & learned phrases, PRUD v1)
 
-use alloc::rc::Rc;
-use alloc::string::String;
-use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::fmt::{self, Write};
 
 use embassy_rp::Peri;
 use embassy_rp::gpio::{Level, Output};
@@ -27,9 +25,12 @@ use embedded_hal_bus::spi::ExclusiveDevice;
 use embedded_sdmmc::{
     Mode, RawDirectory, RawFile, RawVolume, SdCard, TimeSource, Timestamp, VolumeIdx, VolumeManager,
 };
+use heapless::Vec;
 use pico_term_core::config::PicoConfig;
-use pico_term_core::ime::DictSource;
+use pico_term_core::ime::{DictSource, UserDb};
 use pico_term_vt::num::to_u32;
+
+use crate::room;
 
 type SdSpiDev = ExclusiveDevice<Spi<'static, SPI0, Blocking>, Output<'static>, Delay>;
 type SdBlockDev = SdCard<SdSpiDev, Delay>;
@@ -48,8 +49,13 @@ impl TimeSource for DummyClock {
     }
 }
 
+type Manager = VolumeManager<SdBlockDev, DummyClock, 4, 4, 1>;
+
+/// How many learned words the IME keeps.
+pub const USERDB_ENTRIES: usize = 256;
+
 pub struct SdCardStorage {
-    mgr: VolumeManager<SdBlockDev, DummyClock, 4, 4, 1>,
+    mgr: Manager,
     _vol: RawVolume,
     root_dir: RawDirectory,
     app_dir: RawDirectory,
@@ -136,96 +142,154 @@ impl SdCardStorage {
         if self.mgr.file_seek_from_start(file, to_u32(offset)).is_err() {
             return false;
         }
-        let mut done = 0usize;
+        self.read(file, out) == out.len()
+    }
+
+    /// Reads as much as there is. Returns how much that was.
+    fn read(&self, file: RawFile, out: &mut [u8]) -> usize {
+        let mut done = 0;
         while done < out.len() {
             match self.mgr.read(file, &mut out[done..]) {
-                Ok(0) | Err(_) => return false,
-                Ok(n) => done += n,
-            }
-        }
-        true
-    }
-
-    /// Loads `/PICOTERM/USERDB.BIN` if present (capped at 32 KiB).
-    pub fn load_userdb(&mut self) -> Vec<u8> {
-        self.load_file("USERDB.BIN", 32 * 1024)
-    }
-
-    /// Persists `UserDb` binary bytes to `/PICOTERM/USERDB.BIN`.
-    pub fn save_userdb(&mut self, data: &[u8]) -> bool {
-        self.write_small_file("USERDB.BIN", data)
-    }
-
-    /// Loads a file of `/PICOTERM/`; empty when there is none.
-    pub fn load_file(&mut self, name: &str, max_bytes: usize) -> Vec<u8> {
-        self.read_small_file(self.app_dir, name, max_bytes)
-    }
-
-    pub fn save_file(&mut self, name: &str, data: &[u8]) -> bool {
-        self.write_small_file(name, data)
-    }
-
-    /// Loads `/PICOTERM/CONFIG.JSN`.
-    pub fn load_config(&mut self) -> PicoConfig {
-        let bytes = self.load_file("CONFIG.JSN", PicoConfig::MAX_FILE);
-        PicoConfig::from_json_bytes(&bytes)
-    }
-
-    /// Saves `/PICOTERM/CONFIG.JSN`.
-    pub fn save_config(&mut self, cfg: &PicoConfig) -> bool {
-        let bytes = cfg.to_json_bytes();
-        // A longer one could not be read again.
-        bytes.len() <= PicoConfig::MAX_FILE && self.write_small_file("CONFIG.JSN", &bytes)
-    }
-
-    /// Loads the optional OpenSSH Ed25519 private key `/PICOTERM/SSH.KEY` (or `/SSH.KEY`).
-    pub fn load_ssh_key(&mut self) -> String {
-        let mut bytes = self.load_file("SSH.KEY", 4 * 1024);
-        if bytes.is_empty() {
-            bytes = self.read_small_file(self.root_dir, "SSH.KEY", 4 * 1024);
-        }
-        let s = String::from_utf8(bytes).unwrap_or_default();
-        String::from(s.trim_start_matches('\u{feff}'))
-    }
-
-    fn read_small_file(&mut self, dir: RawDirectory, name: &str, max_bytes: usize) -> Vec<u8> {
-        let Ok(file) = self.mgr.open_file_in_dir(dir, name, Mode::ReadOnly) else {
-            return Vec::new();
-        };
-        let len = (self.mgr.file_length(file).unwrap_or(0) as usize).min(max_bytes);
-        let mut buf = alloc::vec![0u8; len];
-        let mut done = 0usize;
-        while done < len {
-            match self.mgr.read(file, &mut buf[done..]) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => done += n,
             }
         }
-        buf.truncate(done);
-        let _ = self.mgr.close_file(file);
-        buf
+        done
     }
 
-    fn write_small_file(&mut self, name: &str, data: &[u8]) -> bool {
+    /// Loads `/PICOTERM/USERDB.BIN` if present.
+    pub fn load_userdb(&mut self) -> UserDb {
+        let Ok(file) = self.mgr.open_file_in_dir(self.app_dir, "USERDB.BIN", Mode::ReadOnly) else {
+            return UserDb::new(USERDB_ENTRIES);
+        };
+        let mut read = |out: &mut [u8]| self.read(file, out) == out.len();
+        let userdb = UserDb::load(&mut read, USERDB_ENTRIES);
+        let _ = self.mgr.close_file(file);
+        userdb
+    }
+
+    /// Saves `/PICOTERM/USERDB.BIN`.
+    pub fn save_userdb(&mut self, userdb: &UserDb) -> bool {
+        let (header, entries) = userdb.file();
+        self.write_file("USERDB.BIN", |mgr, file| {
+            mgr.write(file, &header).is_ok() && mgr.write(file, entries).is_ok()
+        })
+    }
+
+    /// Reads a file of `/PICOTERM/` into `out`, as much as fits. Returns how much that was, which is
+    /// nothing if there is none.
+    pub fn load_file(&mut self, name: &str, out: &mut [u8]) -> usize {
+        self.read_file(self.app_dir, name, out)
+    }
+
+    pub fn save_file(&mut self, name: &str, data: &[u8]) -> bool {
+        self.write_file(name, |mgr, file| mgr.write(file, data).is_ok())
+    }
+
+    /// Loads `/PICOTERM/CONFIG.JSN`.
+    pub fn load_config(&mut self) -> PicoConfig {
+        let Some(mut file) = room::config_file() else {
+            return PicoConfig::default();
+        };
+        let ((), file) = file.both();
+        let len = self.load_file("CONFIG.JSN", file);
+        PicoConfig::from_json_bytes(&file[..len])
+    }
+
+    /// Saves `/PICOTERM/CONFIG.JSN`.
+    pub fn save_config(&mut self, cfg: &PicoConfig) -> bool {
+        let mut len = Length(0);
+        // A longer one could not be read again.
+        if cfg.write_json(&mut len).is_err() || len.0 > PicoConfig::MAX_FILE {
+            return false;
+        }
+        self.write_file("CONFIG.JSN", |mgr, file| {
+            let mut out = FileWriter { mgr, file, waiting: Vec::new() };
+            cfg.write_json(&mut out).is_ok() && out.finish().is_ok()
+        })
+    }
+
+    /// Loads the optional OpenSSH Ed25519 private key `/PICOTERM/SSH.KEY` (or `/SSH.KEY`).
+    pub fn load_ssh_key<const N: usize>(&mut self, key: &mut Vec<u8, N>) {
+        let _ = key.resize_default(N);
+        let mut len = self.load_file("SSH.KEY", key);
+        if len == 0 {
+            len = self.read_file(self.root_dir, "SSH.KEY", key);
+        }
+        key.truncate(len);
+    }
+
+    fn read_file(&mut self, dir: RawDirectory, name: &str, out: &mut [u8]) -> usize {
+        let Ok(file) = self.mgr.open_file_in_dir(dir, name, Mode::ReadOnly) else {
+            return 0;
+        };
+        let len = self.read(file, out);
+        let _ = self.mgr.close_file(file);
+        len
+    }
+
+    /// Replaces a file of `/PICOTERM/` with what `write` writes, which returns whether that worked.
+    fn write_file(&mut self, name: &str, write: impl FnOnce(&Manager, RawFile) -> bool) -> bool {
         let Ok(file) =
             self.mgr.open_file_in_dir(self.app_dir, name, Mode::ReadWriteCreateOrTruncate)
         else {
             return false;
         };
-        let ok = self.mgr.write(file, data).is_ok() && self.mgr.flush_file(file).is_ok();
+        let ok = write(&self.mgr, file) && self.mgr.flush_file(file).is_ok();
         let _ = self.mgr.close_file(file);
         ok
     }
 }
 
-/// `DictSource` adapter backed by `Rc<RefCell<SdCardStorage>>`.
+/// Counts what is written.
+struct Length(usize);
+
+impl Write for Length {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.0 += text.len();
+        Ok(())
+    }
+}
+
+/// Writes text to a file, a block of the card at a time.
+struct FileWriter<'a> {
+    mgr: &'a Manager,
+    file: RawFile,
+    waiting: Vec<u8, 512>,
+}
+
+impl FileWriter<'_> {
+    fn finish(&mut self) -> fmt::Result {
+        self.mgr.write(self.file, &self.waiting).map_err(|_| fmt::Error)?;
+        self.waiting.clear();
+        Ok(())
+    }
+}
+
+impl Write for FileWriter<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let mut rest = text.as_bytes();
+        while !rest.is_empty() {
+            let room = self.waiting.capacity() - self.waiting.len();
+            let (now, later) = rest.split_at(rest.len().min(room));
+            let _ = self.waiting.extend_from_slice(now);
+            rest = later;
+            if self.waiting.is_full() {
+                self.finish()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The dictionary on the card.
 pub struct SdRimeSource {
-    sd: Rc<RefCell<SdCardStorage>>,
+    sd: &'static RefCell<SdCardStorage>,
     len: usize,
 }
 
 impl SdRimeSource {
-    pub fn new(sd: Rc<RefCell<SdCardStorage>>) -> Option<Self> {
+    pub fn new(sd: &'static RefCell<SdCardStorage>) -> Option<Self> {
         let len = {
             let guard = sd.borrow();
             if !guard.has_rime_dict() {

@@ -1,15 +1,12 @@
 //! The servers in the list: how they are doing, what they have, and connecting to them.
 
-use alloc::format;
-use alloc::string::String;
-use alloc::vec::Vec;
-
-use crate::config::ServerId;
+use crate::config::{MAX_SERVERS, ServerId, Typed};
+use crate::fixed::Line;
 use crate::ime::DictSource;
 use crate::pages::HostKeyPage;
 use crate::tree::{PickerRowKind, ServerConnState, ServerNode};
 use crate::ui::Tone;
-use crate::{backend, text};
+use crate::{backend, text, words};
 
 use super::pages::Page;
 use super::{PicoTermApp, PlatformHal};
@@ -20,9 +17,8 @@ impl<D: DictSource> PicoTermApp<D> {
     /// Takes over the servers and their connection states from the HAL. Returns whether anything
     /// changed.
     pub(super) fn sync_servers<H: PlatformHal>(&mut self, hal: &mut H) -> bool {
-        let infos = hal.servers();
-        let is_same = infos.len() == self.tree.servers.len()
-            && infos.iter().zip(&self.tree.servers).all(|(new, old)| {
+        let is_same = hal.servers().count() == self.tree.servers.len()
+            && hal.servers().zip(&self.tree.servers).all(|(new, old)| {
                 new.server_id == old.server_id
                     && new.label == old.label
                     && new.config_idx == old.config_idx
@@ -32,13 +28,13 @@ impl<D: DictSource> PicoTermApp<D> {
             return false;
         }
         let is_connected = |id: &ServerId| {
-            infos.iter().any(|i| i.server_id == *id && i.state == ServerConnState::Connected)
+            hal.servers().any(|i| i.server_id == *id && i.state == ServerConnState::Connected)
         };
         // Those that connect again are read again.
         self.bootstrapped_servers.retain(is_connected);
         self.stale_servers.retain(is_connected);
-        let mut failed = None;
-        for new in &infos {
+        let mut failed: Option<Line> = None;
+        for new in hal.servers() {
             let old = self.tree.servers.iter().find(|old| old.server_id == new.server_id);
             if old.is_none_or(|old| old.state == new.state) {
                 continue;
@@ -46,14 +42,14 @@ impl<D: DictSource> PicoTermApp<D> {
             match &new.state {
                 ServerConnState::Error(error) if failed.is_none() => {
                     let name = new.label.split(" · ").next().unwrap_or_default();
-                    failed = Some(format!("{name}: {error}"));
+                    failed = Some(words!("{name}: {error}"));
                 }
                 ServerConnState::NewKey(_) => self.new_key = Some(new.server_id),
                 _ => {}
             }
         }
-        let specs = infos.into_iter().map(|i| (i.server_id, i.label, i.config_idx, i.state));
-        self.tree.sync_servers(specs.collect(), None);
+        let specs = hal.servers().map(|i| (i.server_id, i.label, i.config_idx, i.state));
+        self.tree.sync_servers(specs, None);
         self.read_hidden();
         if let Some(failed) = failed {
             self.say(hal, failed, Tone::Warn);
@@ -70,14 +66,15 @@ impl<D: DictSource> PicoTermApp<D> {
 
     pub(super) fn mark_stale(&mut self, server_id: ServerId) {
         if !self.stale_servers.contains(&server_id) {
-            self.stale_servers.push(server_id);
+            // There is room for all of them, once those that are gone are.
+            let _ = self.stale_servers.push(server_id);
         }
     }
 
     /// Reads the sessions of one server that just connected or changed, unless the user is busy.
     /// Keys wait meanwhile.
     pub(super) async fn refresh_one_server<H: PlatformHal>(&mut self, hal: &mut H) {
-        let new: Vec<ServerId> = self
+        let new: heapless::Vec<ServerId, MAX_SERVERS> = self
             .tree
             .servers
             .iter()
@@ -101,7 +98,7 @@ impl<D: DictSource> PicoTermApp<D> {
         }
         let read = self.read_server(hal, server_id).await;
         if is_new && read {
-            self.bootstrapped_servers.push(server_id);
+            let _ = self.bootstrapped_servers.push(server_id);
         }
         // The next one that connected does not have to wait.
         if !(is_new && read) {
@@ -122,9 +119,11 @@ impl<D: DictSource> PicoTermApp<D> {
         if self.tree.all().room() == 0 {
             return;
         }
-        let hiding = self.tree.servers.iter().filter(|srv| srv.hidden > 0);
-        for server_id in hiding.map(|srv| srv.server_id).collect::<Vec<_>>() {
-            self.mark_stale(server_id);
+        for at in 0..self.tree.servers.len() {
+            let server = &self.tree.servers[at];
+            if server.hidden > 0 {
+                self.mark_stale(server.server_id);
+            }
         }
     }
 
@@ -158,7 +157,7 @@ impl<D: DictSource> PicoTermApp<D> {
                 PickerRowKind::Server {
                     state: ServerConnState::NewKey(fingerprint),
                     config_idx: Some(_),
-                } => HostKeyPage::new(server_id, row.label.into_owned(), fingerprint),
+                } => HostKeyPage::new(server_id, row.label.into_line(), fingerprint),
                 _ => return false,
             },
             _ => return false,
@@ -172,13 +171,12 @@ impl<D: DictSource> PicoTermApp<D> {
         &mut self,
         hal: &mut H,
         server_id: ServerId,
-        fingerprint: String,
+        fingerprint: Typed,
     ) {
-        let mut cfg = hal.load_config();
-        let Some(idx) = cfg.trust_key(server_id, fingerprint) else {
+        let Some(idx) = hal.config_mut().trust_key(server_id, fingerprint) else {
             return;
         };
-        let saved = hal.save_config(&cfg);
+        let saved = hal.save_config();
         self.connect(hal, idx).await;
         if !saved {
             self.say(hal, text::LOST_WITHOUT_CARD, Tone::Warn);

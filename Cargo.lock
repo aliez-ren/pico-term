@@ -161,6 +161,7 @@ name = "pico-term-core"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "critical-section",
  "heapless",
  "miniz_oxide",
  "pico-term-vt",
@@ -174,6 +175,7 @@ version = "0.1.0"
 dependencies = [
  "critical-section",
  "embedded-alloc",
+ "heapless",
 ]
 
 [[package]]

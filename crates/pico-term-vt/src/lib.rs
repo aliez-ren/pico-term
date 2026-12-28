@@ -4,6 +4,7 @@
 // A test missing from its list of tests.
 #![cfg_attr(feature = "selftest", deny(dead_code))]
 
+#[cfg(feature = "selftest")]
 extern crate alloc;
 
 pub mod ffi;
@@ -12,8 +13,6 @@ pub mod num;
 mod raw;
 mod store;
 
-use alloc::boxed::Box;
-use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::ops::Range;
 
@@ -121,7 +120,7 @@ pub struct Terminal {
     raw: raw::Terminal,
     changed: bool,
     /// See [`Terminal::keep_history`].
-    history: Option<Box<History>>,
+    history: Option<memory::Object<History>>,
 }
 
 impl Terminal {
@@ -209,8 +208,9 @@ impl Terminal {
     ///
     /// # Errors
     /// If it takes more than `max_bytes`, or there is not enough memory.
-    pub fn encode_snapshot(&self, max_bytes: usize) -> Result<Vec<u8>, VtError> {
-        let mut buf = Vec::new();
+    #[cfg(feature = "selftest")]
+    pub fn encode_snapshot(&self, max_bytes: usize) -> Result<alloc::vec::Vec<u8>, VtError> {
+        let mut buf = alloc::vec::Vec::new();
         buf.try_reserve_exact(max_bytes).map_err(|_| VtError::OutOfMemory)?;
         buf.resize(max_bytes, 0);
         let len = self.raw.encode(&mut buf)?;
@@ -272,7 +272,7 @@ impl Terminal {
     /// # Errors
     /// If there is not enough memory.
     pub fn keep_history(&mut self, area: Range<usize>) -> Result<(), VtError> {
-        self.history = Some(Box::new(History::new(area)?));
+        self.history = Some(memory::Object::new(History::new(area))?);
         // As few pages as the terminal can work with.
         self.set_scrollback_limit(1)
     }
@@ -629,6 +629,8 @@ macro_rules! test_list {
 /// Runs on the board. See `scripts/test.sh`.
 #[cfg(feature = "selftest")]
 pub mod tests {
+    use alloc::vec::Vec;
+
     use super::*;
     use crate::num::to_u8;
 
@@ -683,12 +685,12 @@ pub mod tests {
     }
 
     fn the_other_screen_goes_to_psram() {
-        const AREA: usize = 128 * 1024;
+        const AREA: usize = 80 * 1024;
         // No room, and room for each screen.
         for (size, frees) in [(16, false), (AREA, true)] {
             let mut ram = Ram(alloc::vec![0; size]);
             let (mut term, mut both) =
-                (Terminal::new(53, 25).unwrap(), Terminal::new(53, 25).unwrap());
+                (Terminal::new(53, 10).unwrap(), Terminal::new(53, 10).unwrap());
             let mut write = |term: &mut Terminal, both: &mut Terminal, text: &str| {
                 term.vt_write_with(&mut ram, 0..size, text.as_bytes());
                 both.vt_write(text.as_bytes());
@@ -717,7 +719,7 @@ pub mod tests {
             ] {
                 write(&mut term, &mut both, text);
             }
-            assert_eq!(end < start + 32 * 1024, frees, "{end} bytes after {start}");
+            assert_eq!(end < start + 16 * 1024, frees, "{end} bytes after {start}");
             write(&mut term, &mut both, "\x1b[?1047l$ ");
             write(&mut term, &mut both, "\x1b[?1049hvim");
             // The primary screen is in the PSRAM now.

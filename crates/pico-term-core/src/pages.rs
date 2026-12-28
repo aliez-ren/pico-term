@@ -1,19 +1,20 @@
 //! The pages behind the list of panes: settings, Wi-Fi, servers and the keys. Each one turns keys
 //! into actions for [`app`](crate::app), and itself into a [`View`].
 
-use alloc::borrow::Cow;
-use alloc::format;
-use alloc::string::{String, ToString};
-use alloc::vec::Vec;
 use core::net::Ipv4Addr;
 
-use crate::config::{PicoConfig, RexServerProfile, ServerId, ServerKind, WifiAp, WifiNetwork};
+use heapless::Vec;
+
+use crate::config::{
+    PicoConfig, RexServerProfile, ServerId, ServerKind, Typed, WifiAp, WifiNetwork,
+};
+use crate::fixed::{Line, Short, Words, cut};
 use crate::i18n::{self, Language, Text};
 use crate::ime::InputMethod;
 use crate::key::Key;
-use crate::text;
 use crate::tree::ServerConnState;
-use crate::ui::{Hint, Logo, Row, TextInput, Tone, View, row_after, signal_level};
+use crate::ui::{Hint, Logo, Row, Rows, TextInput, Tone, View, row_after, signal_level};
+use crate::{text, words};
 
 /// A page's list of things to select.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -56,9 +57,9 @@ pub enum SettingsAction {
     Back,
     Theme,
     Font,
-    /// `cfg` has another language.
+    /// The configuration has another language.
     Language,
-    /// `cfg` has new brightness, sound or input methods.
+    /// It has new brightness, sound or input methods.
     Changed,
     Wifi,
     Servers,
@@ -67,12 +68,13 @@ pub enum SettingsAction {
     Update,
 }
 
+/// Facts about the device.
+pub type About = Vec<(Text, Short), 4>;
+
 pub struct SettingsPage {
-    pub cfg: PicoConfig,
-    /// Whether `cfg` has changes that are not saved.
+    /// Whether the configuration has changes that are not saved.
     pub unsaved: bool,
-    /// Facts about the device.
-    pub about: Vec<(Text, String)>,
+    pub about: About,
     pub selection: Selection,
 }
 
@@ -93,17 +95,17 @@ impl SettingsPage {
     const TOTAL: usize = Self::WIFI + 5;
 
     #[must_use]
-    pub fn new(cfg: PicoConfig, about: Vec<(Text, String)>) -> Self {
-        Self { cfg, unsaved: false, about, selection: Selection::default() }
+    pub fn new(about: About) -> Self {
+        Self { unsaved: false, about, selection: Selection::default() }
     }
 
-    pub fn handle_key(&mut self, key: Key) -> SettingsAction {
-        let action = self.action(key);
+    pub fn handle_key(&mut self, key: Key, cfg: &mut PicoConfig) -> SettingsAction {
+        let action = self.action(key, cfg);
         self.unsaved |= matches!(action, SettingsAction::Changed | SettingsAction::Language);
         action
     }
 
-    fn action(&mut self, key: Key) -> SettingsAction {
+    fn action(&mut self, key: Key, cfg: &mut PicoConfig) -> SettingsAction {
         if let Some(moved) = self.selection.handle_key(key, Self::TOTAL) {
             return if moved { SettingsAction::Redraw } else { SettingsAction::None };
         }
@@ -118,25 +120,25 @@ impl SettingsPage {
             (Key::Enter | Key::Left | Key::Right, Self::THEME) => SettingsAction::Theme,
             (Key::Enter | Key::Left | Key::Right, Self::FONT) => SettingsAction::Font,
             (Key::Enter | Key::Left | Key::Right, Self::LANGUAGE) => {
-                let language = self.cfg.language.unwrap_or_default();
-                self.cfg.language =
+                let language = cfg.language.unwrap_or_default();
+                cfg.language =
                     Some(if key == Key::Left { language.previous() } else { language.next() });
                 SettingsAction::Language
             }
             (Key::Enter | Key::Left | Key::Right, Self::SCREEN_LIGHT) => {
-                self.cfg.screen_light = step(self.cfg.screen_light, 2);
+                cfg.screen_light = step(cfg.screen_light, 2);
                 SettingsAction::Changed
             }
             (Key::Enter | Key::Left | Key::Right, Self::KEY_LIGHT) => {
-                self.cfg.key_light = step(self.cfg.key_light, 10);
+                cfg.key_light = step(cfg.key_light, 10);
                 SettingsAction::Changed
             }
             (Key::Enter | Key::Left | Key::Right, Self::SOUND) => {
-                self.cfg.sound = !self.cfg.sound;
+                cfg.sound = !cfg.sound;
                 SettingsAction::Changed
             }
             (Key::Enter | Key::Left | Key::Right, at @ Self::INPUTS..Self::WIFI) => {
-                self.cfg.toggle_input(InputMethod::ALL[at - Self::INPUTS]);
+                cfg.toggle_input(InputMethod::ALL[at - Self::INPUTS]);
                 SettingsAction::Changed
             }
             (Key::Enter, Self::WIFI) => SettingsAction::Wifi,
@@ -148,44 +150,34 @@ impl SettingsPage {
         }
     }
 
-    #[must_use]
-    pub fn view(&self) -> View<'_> {
-        let cfg = &self.cfg;
+    pub fn view<'a>(&'a self, cfg: &'a PicoConfig, rows: Rows<'_, 'a>) -> View<'a> {
         let font = cfg.font;
-        let more = |label, value: String| Row::new(label).fixed(value).badge("▸", Tone::Dim);
-        let mut rows = alloc::vec![
-            Row::heading(text::SCREEN_AND_SOUND),
-            Row::new(text::THEME).value(cfg.theme.label()),
-            Row::new(text::TEXT_SIZE).value(format!(
-                "{} ({}×{})",
-                font.label(),
-                font.cols(),
-                font.rows()
-            )),
-            Row::new(text::LANGUAGE).value(cfg.language.unwrap_or_default().label()),
-            Row::new(text::SCREEN_LIGHT).value(format!("{}%", cfg.screen_light)),
-            Row::new(text::KEY_LIGHT).value(format!("{}%", cfg.key_light)),
-            Row::new(text::SOUND).value(on_off(cfg.sound)),
-            Row::default(),
-            Row::heading(text::INPUTS),
-        ];
-        rows.extend(
-            InputMethod::ALL
-                .map(|method| Row::new(method.label()).value(on_off(cfg.has_input(method)))),
-        );
-        rows.extend([
-            Row::default(),
-            Row::heading(text::CONNECTIONS),
-            more(text::WIFI, cfg.wifi_ssid.clone()),
-            more(text::SERVERS, cfg.servers.len().to_string()),
-            more(text::TAILSCALE, on_off(cfg.tailscale).into()),
-            Row::default(),
-            Row::heading(text::ABOUT),
-            more(text::HELP, text::WHAT_KEYS_DO.into()),
-            more(text::UPDATE, text::UPDATE_FROM.into()),
-        ]);
+        let more = |label, value: Words<'a>| Row::new(label).fixed(value).badge("▸", Tone::Dim);
+        let size = words!("{} ({}×{})", font.label(), font.cols(), font.rows());
+        // One after another, as all of them are too much for the stack.
+        rows(Row::heading(text::SCREEN_AND_SOUND));
+        rows(Row::new(text::THEME).value(cfg.theme.label()));
+        rows(Row::new(text::TEXT_SIZE).value(size));
+        rows(Row::new(text::LANGUAGE).value(cfg.language.unwrap_or_default().label()));
+        rows(Row::new(text::SCREEN_LIGHT).value(words!("{}%", cfg.screen_light)));
+        rows(Row::new(text::KEY_LIGHT).value(words!("{}%", cfg.key_light)));
+        rows(Row::new(text::SOUND).value(on_off(cfg.sound)));
+        rows(Row::default());
+        rows(Row::heading(text::INPUTS));
+        for method in InputMethod::ALL {
+            rows(Row::new(method.label()).value(on_off(cfg.has_input(method))));
+        }
+        rows(Row::default());
+        rows(Row::heading(text::CONNECTIONS));
+        rows(more(text::WIFI, (&cfg.wifi_ssid).into()));
+        rows(more(text::SERVERS, words!("{}", cfg.servers.len()).into()));
+        rows(more(text::TAILSCALE, on_off(cfg.tailscale).into()));
+        rows(Row::default());
+        rows(Row::heading(text::ABOUT));
+        rows(more(text::HELP, text::WHAT_KEYS_DO.into()));
+        rows(more(text::UPDATE, text::UPDATE_FROM.into()));
         for (name, value) in &self.about {
-            rows.push(Row::new(*name).tone(Tone::Dim).fixed(value.as_str()));
+            rows(Row::new(*name).tone(Tone::Dim).fixed(value));
         }
         let at = self.selection.at;
         let selected = match at {
@@ -197,12 +189,11 @@ impl SettingsPage {
         let is_value = at < Self::WIFI;
         View {
             title: text::SETTINGS.into(),
-            status: Cow::Borrowed(""),
+            status: Words::Given(""),
             status_tone: Tone::Dim,
             battery: None,
-            rows,
             selected: Some(selected),
-            info: Cow::Borrowed(""),
+            info: Words::Given(""),
             info_tone: Tone::Dim,
             hints: if is_value {
                 &[("←→", text::CHANGE), ("↑↓", text::MOVE), ("Esc", text::BACK)]
@@ -245,14 +236,13 @@ impl LanguagePage {
         }
     }
 
-    #[must_use]
-    pub fn view(&self) -> View<'static> {
+    pub fn view<'a>(&self, rows: Rows<'_, 'a>) -> View<'a> {
+        Language::ALL.iter().map(|language| Row::new(language.label())).for_each(rows);
         View {
             title: text::LANGUAGE.into(),
-            status: Cow::Borrowed(""),
+            status: Words::Given(""),
             status_tone: Tone::Dim,
             battery: None,
-            rows: Language::ALL.iter().map(|language| Row::new(language.label())).collect(),
             selected: Some(self.selection.at),
             info: text::LANGUAGE_INFO.into(),
             info_tone: Tone::Dim,
@@ -274,16 +264,18 @@ pub enum WifiAction {
     Join,
 }
 
+/// More would only be weaker.
+const MAX_NETWORKS: usize = 24;
+
 pub struct WifiPage {
     ssid: TextInput,
     pass: TextInput,
-    known: Vec<WifiNetwork>,
     /// `None` until the first scan is over.
-    networks: Option<Vec<WifiAp>>,
+    networks: Option<Vec<WifiAp, MAX_NETWORKS>>,
     pub scanning: bool,
     pub selection: Selection,
     /// What went wrong, or what to do.
-    pub message: String,
+    pub message: Line,
     /// There is nothing to go back to without Wi-Fi.
     pub mandatory: bool,
 }
@@ -293,19 +285,17 @@ impl WifiPage {
     const PASS: usize = 1;
     const JOIN: usize = 2;
     const NETWORKS: usize = 3;
-    /// More would only be weaker.
-    const MAX_NETWORKS: usize = 24;
 
     /// Begins with a scan.
-    pub fn new(cfg: PicoConfig, message: impl Into<String>, mandatory: bool) -> Self {
+    #[must_use]
+    pub fn new(cfg: &PicoConfig, message: &str, mandatory: bool) -> Self {
         Self {
             ssid: TextInput::new(&cfg.wifi_ssid),
             pass: TextInput::new(&cfg.wifi_pass),
-            known: cfg.known_wifi,
             networks: None,
             scanning: true,
             selection: Selection { at: Self::NETWORKS, top: 0 },
-            message: message.into(),
+            message: cut(message),
             mandatory,
         }
     }
@@ -316,16 +306,16 @@ impl WifiPage {
         self.selection.at = Self::PASS;
     }
 
-    pub fn set_networks(&mut self, mut found: Vec<WifiAp>) {
+    pub fn set_networks(&mut self, found: &mut [WifiAp]) {
         self.scanning = false;
-        found.sort_by(|a, b| b.rssi.cmp(&a.rssi).then_with(|| a.ssid.cmp(&b.ssid)));
-        let mut networks: Vec<WifiAp> = Vec::new();
+        found.sort_unstable_by(|a, b| b.rssi.cmp(&a.rssi).then_with(|| a.ssid.cmp(&b.ssid)));
+        let mut networks: Vec<WifiAp, MAX_NETWORKS> = Vec::new();
         for network in found {
             if !network.ssid.is_empty()
-                && networks.len() < Self::MAX_NETWORKS
                 && !networks.iter().any(|n| n.ssid == network.ssid)
+                && networks.push(network.clone()).is_err()
             {
-                networks.push(network);
+                break;
             }
         }
         // Nobody wants to type what is on the list.
@@ -353,8 +343,8 @@ impl WifiPage {
 
     /// Writes the network to join into `cfg`.
     pub fn apply(&self, cfg: &mut PicoConfig) {
-        cfg.wifi_ssid = String::from(self.ssid.text());
-        cfg.wifi_pass = String::from(self.pass.text());
+        cfg.wifi_ssid = cut(self.ssid.text());
+        cfg.wifi_pass = cut(self.pass.text());
     }
 
     fn join(&mut self) -> WifiAction {
@@ -371,13 +361,13 @@ impl WifiPage {
         WifiAction::Redraw
     }
 
-    fn choose(&mut self, idx: usize) -> WifiAction {
+    fn choose(&mut self, idx: usize, known: &[WifiNetwork]) -> WifiAction {
         let Some(network) = self.found().get(idx) else {
             return self.scan();
         };
         let ssid = network.ssid.clone();
-        if ssid != self.ssid.text() {
-            let known = self.known.iter().find(|k| k.ssid == ssid);
+        if ssid.as_str() != self.ssid.text() {
+            let known = known.iter().find(|k| k.ssid == ssid.as_str());
             self.pass = known.map_or_else(TextInput::default, |k| TextInput::new(&k.pass));
             self.ssid = TextInput::new(&ssid);
         }
@@ -392,7 +382,8 @@ impl WifiPage {
         WifiAction::Scan
     }
 
-    pub fn handle_key(&mut self, key: Key) -> WifiAction {
+    /// `known` are the networks joined before.
+    pub fn handle_key(&mut self, key: Key, known: &[WifiNetwork]) -> WifiAction {
         let input = match self.selection.at {
             Self::SSID => Some(&mut self.ssid),
             Self::PASS => Some(&mut self.pass),
@@ -416,15 +407,19 @@ impl WifiPage {
                 WifiAction::Redraw
             }
             (Key::Enter, Self::PASS | Self::JOIN) => self.join(),
-            (Key::Enter, at) => self.choose(at - Self::NETWORKS),
+            (Key::Enter, at) => self.choose(at - Self::NETWORKS, known),
             (Key::Char('r' | 'R'), _) => self.scan(),
             _ => WifiAction::None,
         }
     }
 
     /// `joined` is the network we are in.
-    #[must_use]
-    pub fn view<'a>(&'a self, joined: Option<&'a str>) -> View<'a> {
+    pub fn view<'a>(
+        &'a self,
+        joined: Option<&'a str>,
+        known: &[WifiNetwork],
+        rows: Rows<'_, 'a>,
+    ) -> View<'a> {
         let at = self.selection.at;
         let field = |label, input, idx| Row {
             field: Some(match input {
@@ -433,13 +428,11 @@ impl WifiPage {
             }),
             ..Row::new(label)
         };
-        let mut rows = alloc::vec![
-            field(text::NETWORK, Some(&self.ssid), Self::SSID),
-            field(text::PASSWORD, Some(&self.pass), Self::PASS),
-            Row::new(text::JOIN).tone(Tone::Good),
-            Row::default(),
-            Row::heading(text::NETWORKS_NEARBY),
-        ];
+        rows(field(text::NETWORK, Some(&self.ssid), Self::SSID));
+        rows(field(text::PASSWORD, Some(&self.pass), Self::PASS));
+        rows(Row::new(text::JOIN).tone(Tone::Good));
+        rows(Row::default());
+        rows(Row::heading(text::NETWORKS_NEARBY));
         for network in self.found() {
             let (bars, tone) = match signal_level(network.rssi) {
                 4 => ("▂▄▆█", Tone::Good),
@@ -449,15 +442,15 @@ impl WifiPage {
             };
             let note = if joined == Some(network.ssid.as_str()) {
                 text::NETWORK_CONNECTED.get()
-            } else if self.known.iter().any(|k| k.ssid == network.ssid) {
+            } else if known.iter().any(|k| k.ssid == network.ssid.as_str()) {
                 text::NETWORK_SAVED.get()
             } else {
                 ""
             };
-            rows.push(Row::new(network.ssid.as_str()).detail(note).badge(bars, tone));
+            rows(Row::new(&network.ssid).detail(note).badge(bars, tone));
         }
         let scan = if self.scanning { text::SCANNING } else { text::SCAN_AGAIN };
-        rows.push(Row::new(scan).tone(Tone::Dim));
+        rows(Row::new(scan).tone(Tone::Dim));
         let selected = if at < Self::NETWORKS { at } else { at + 2 };
         let hints: &'static [Hint<'static>] = match at {
             Self::SSID => &[
@@ -479,15 +472,14 @@ impl WifiPage {
         };
         View {
             title: text::WIFI.into(),
-            status: Cow::Borrowed(joined.unwrap_or(text::NOT_CONNECTED.get())),
+            status: Words::Given(joined.unwrap_or(text::NOT_CONNECTED.get())),
             status_tone: if joined.is_some() { Tone::Good } else { Tone::Warn },
             battery: None,
-            rows,
             selected: Some(selected),
             info: if self.message.is_empty() && at == Self::PASS {
                 text::NO_PASSWORD_INFO.into()
             } else {
-                Cow::Borrowed(&self.message)
+                Words::Given(&self.message)
             },
             info_tone: if self.message.is_empty() { Tone::Dim } else { Tone::Warn },
             // `Esc` only works if there is something to go back to.
@@ -512,22 +504,17 @@ pub enum ServersAction {
     Delete(usize),
 }
 
+#[derive(Default)]
 pub struct ServersPage {
-    pub cfg: PicoConfig,
     pub selection: Selection,
     /// The selected server is deleted if this is confirmed.
     pub deleting: bool,
 }
 
 impl ServersPage {
-    #[must_use]
-    pub fn new(cfg: PicoConfig) -> Self {
-        Self { cfg, selection: Selection::default(), deleting: false }
-    }
-
-    pub fn handle_key(&mut self, key: Key) -> ServersAction {
+    pub fn handle_key(&mut self, key: Key, cfg: &PicoConfig) -> ServersAction {
         let at = self.selection.at;
-        let count = self.cfg.servers.len();
+        let count = cfg.servers.len();
         if core::mem::take(&mut self.deleting) {
             return match key {
                 Key::Enter | Key::Char('y' | 'Y') if at < count => ServersAction::Delete(at),
@@ -542,7 +529,7 @@ impl ServersPage {
             Key::Esc | Key::F(1) => ServersAction::Back,
             Key::Enter if at < count => ServersAction::Open(at),
             // The last row says why there is no other one.
-            Key::Enter | Key::Char('n' | 'N') if self.cfg.is_full() => {
+            Key::Enter | Key::Char('n' | 'N') if cfg.is_full() => {
                 self.selection.at = count;
                 ServersAction::Redraw
             }
@@ -557,39 +544,42 @@ impl ServersPage {
     }
 
     /// `state` is that of the server with this index, if it is known.
-    pub fn view(&self, state: impl Fn(usize) -> Option<ServerConnState>) -> View<'_> {
+    pub fn view<'a>(
+        &'a self,
+        cfg: &'a PicoConfig,
+        state: impl Fn(usize) -> Option<&'a ServerConnState>,
+        rows: Rows<'_, 'a>,
+    ) -> View<'a> {
         let at = self.selection.at;
-        let count = self.cfg.servers.len();
-        let mut info = (Cow::Borrowed(""), Tone::Dim);
-        let mut rows = Vec::new();
-        for (idx, server) in self.cfg.servers.iter().enumerate() {
-            let state = state(idx).unwrap_or(ServerConnState::Disconnected);
-            let (badge, tone) = server_look(&state);
+        let count = cfg.servers.len();
+        let mut info = (Words::Given(""), Tone::Dim);
+        for (idx, server) in cfg.servers.iter().enumerate() {
+            let state = state(idx).unwrap_or(&ServerConnState::Disconnected);
+            let (badge, tone) = server_look(state);
             if let (ServerConnState::Error(error), true) = (state, idx == at) {
-                info = (Cow::Owned(error), Tone::Warn);
+                info = (error.into(), Tone::Warn);
             }
             let name = server.display_name();
             let endpoint = server.endpoint_label();
-            rows.push(Row {
+            rows(Row {
                 logo: Some(Logo::Server(server.kind, tone)),
                 ..Row::new(name)
-                    .detail(if endpoint == name { String::new() } else { endpoint })
+                    .detail(if endpoint == name { Line::new() } else { endpoint })
                     .badge(badge, tone)
             });
         }
-        rows.push(Row::new(text::ADD_SERVER).icon('＋', Tone::Good).tone(Tone::Good));
+        rows(Row::new(text::ADD_SERVER).icon('＋', Tone::Good).tone(Tone::Good));
         if self.deleting {
-            let name = self.cfg.servers.get(at).map_or("", RexServerProfile::display_name);
-            info = (Cow::Owned(text::ask_delete(name)), Tone::Warn);
-        } else if at == count && self.cfg.is_full() {
-            info = (Cow::Borrowed(text::SERVERS_FULL.get()), Tone::Warn);
+            let name = cfg.servers.get(at).map_or("", RexServerProfile::display_name);
+            info = (Words::Made(text::ask_delete(name)), Tone::Warn);
+        } else if at == count && cfg.is_full() {
+            info = (Words::Given(text::SERVERS_FULL.get()), Tone::Warn);
         }
         View {
             title: text::SERVERS.into(),
-            status: Cow::Borrowed(""),
+            status: Words::Given(""),
             status_tone: Tone::Dim,
             battery: None,
-            rows,
             selected: Some(at),
             info: info.0,
             info_tone: info.1,
@@ -603,7 +593,7 @@ impl ServersPage {
                     ("N", text::NEW_SERVER),
                     ("Esc", text::BACK),
                 ]
-            } else if self.cfg.is_full() {
+            } else if cfg.is_full() {
                 &[("Esc", text::BACK)]
             } else {
                 &[("↲", text::NEW_SERVER), ("Esc", text::BACK)]
@@ -625,6 +615,7 @@ pub const fn server_look(state: &ServerConnState) -> (Text, Tone) {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(clippy::large_enum_variant, reason = "there is no heap, and only one at a time")]
 pub enum FormAction {
     None,
     Redraw,
@@ -681,8 +672,8 @@ impl ServerForm {
         let mut form = Self::new(
             None,
             RexServerProfile {
-                alias: String::from(name),
-                host: address.to_string(),
+                alias: cut(name),
+                host: cut(address),
                 ..RexServerProfile::default()
             },
         );
@@ -692,7 +683,7 @@ impl ServerForm {
 
     #[must_use]
     pub fn profile(&self) -> RexServerProfile {
-        let text = |at: usize| String::from(self.inputs[at].text());
+        let text = |at: usize| cut(self.inputs[at].text());
         RexServerProfile {
             alias: text(Self::NAME),
             host: text(Self::HOST),
@@ -703,7 +694,7 @@ impl ServerForm {
             host_key: if self.inputs[Self::HOST].text().trim() == self.original.host.trim() {
                 self.original.host_key.clone()
             } else {
-                String::new()
+                Typed::new()
             },
         }
     }
@@ -769,10 +760,8 @@ impl ServerForm {
         }
     }
 
-    #[must_use]
-    pub fn view(&self) -> View<'_> {
+    pub fn view<'a>(&'a self, rows: Rows<'_, 'a>) -> View<'a> {
         let at = self.selection.at;
-        let mut rows: Vec<Row<'_>> = Vec::new();
         for (idx, (label, input)) in Self::LABELS.iter().zip(&self.inputs).enumerate() {
             let placeholder = match idx {
                 Self::HOST => "192.168.1.50",
@@ -780,11 +769,11 @@ impl ServerForm {
                 _ => "",
             };
             let field = input.field(placeholder, at == idx, idx == Self::PASS);
-            rows.push(Row { field: Some(field), ..Row::new(*label) });
+            rows(Row { field: Some(field), ..Row::new(*label) });
         }
-        rows.push(Row::new(text::RUNS).value(self.kind.label()));
-        rows.push(Row::default());
-        rows.push(Row::new(text::SAVE_AND_CONNECT).tone(Tone::Good));
+        rows(Row::new(text::RUNS).value(self.kind.label()));
+        rows(Row::default());
+        rows(Row::new(text::SAVE_AND_CONNECT).tone(Tone::Good));
         let help = match at {
             Self::HOST => text::HOST_INFO.get(),
             Self::USER => text::USER_INFO.get(),
@@ -802,12 +791,11 @@ impl ServerForm {
         };
         View {
             title: if self.index.is_some() { text::EDIT_SERVER } else { text::NEW_SERVER }.into(),
-            status: Cow::Borrowed(""),
+            status: Words::Given(""),
             status_tone: Tone::Dim,
             battery: None,
-            rows,
             selected: Some(if at == Self::SAVE { at + 1 } else { at }),
-            info: Cow::Borrowed(info),
+            info: Words::Given(info),
             info_tone,
             hints: match at {
                 _ if self.discarding => &[("↲", text::LEAVE), ("Esc", text::GO_ON_EDITING)],
@@ -872,14 +860,14 @@ pub enum HostKeyAction {
 /// Asks whether a server that is new has the right SSH host key, before it gets the password.
 pub struct HostKeyPage {
     pub server_id: ServerId,
-    pub fingerprint: String,
-    label: String,
+    pub fingerprint: Typed,
+    label: Line,
     pub top: usize,
 }
 
 impl HostKeyPage {
     #[must_use]
-    pub fn new(server_id: ServerId, label: String, fingerprint: String) -> Self {
+    pub const fn new(server_id: ServerId, label: Line, fingerprint: Typed) -> Self {
         Self { server_id, fingerprint, label, top: 0 }
     }
 
@@ -893,23 +881,20 @@ impl HostKeyPage {
         }
     }
 
-    #[must_use]
-    pub fn view(&self) -> View<'_> {
+    pub fn view<'a>(&'a self, rows: Rows<'_, 'a>) -> View<'a> {
         // The only kind of key that we take from servers.
         const COMMAND: &str = "ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub";
+        rows(Row::heading(&self.label));
+        rows(Row::new(text::KEY_IS));
+        rows(Row::new(&self.fingerprint).tone(Tone::Good));
+        rows(Row::new(""));
+        rows(Row::new(text::KEY_COMPARE));
+        rows(Row::new(COMMAND).tone(Tone::Good));
         View {
             title: text::IS_IT_YOURS.into(),
-            status: Cow::Borrowed(""),
+            status: Words::Given(""),
             status_tone: Tone::Dim,
             battery: None,
-            rows: alloc::vec![
-                Row::heading(self.label.as_str()),
-                Row::new(text::KEY_IS),
-                Row::new(self.fingerprint.as_str()).tone(Tone::Good),
-                Row::new(""),
-                Row::new(text::KEY_COMPARE),
-                Row::new(COMMAND).tone(Tone::Good),
-            ],
             selected: None,
             info: text::KEY_DIFFERS.into(),
             info_tone: Tone::Warn,
@@ -938,23 +923,22 @@ impl HelpPage {
         Some(false)
     }
 
-    #[must_use]
-    pub fn view(&self) -> View<'static> {
+    pub fn view<'a>(&self, rows: Rows<'_, 'a>) -> View<'a> {
         let row = |&(key, does): &(&'static str, Text)| {
             if key.is_empty() {
                 Row::heading(does)
             } else {
-                Row::new(format!("  {key}")).fixed(does)
+                Row::new(words!("  {key}")).fixed(does)
             }
         };
+        KEYS.iter().map(row).for_each(rows);
         View {
             title: text::HELP.into(),
-            status: Cow::Borrowed(""),
+            status: Words::Given(""),
             status_tone: Tone::Dim,
             battery: None,
-            rows: KEYS.iter().map(row).collect(),
             selected: None,
-            info: Cow::Borrowed(""),
+            info: Words::Given(""),
             info_tone: Tone::Dim,
             hints: &[("Esc", text::BACK), ("↑↓", text::SCROLL)],
         }
@@ -964,6 +948,8 @@ impl HelpPage {
 /// Runs on the board. See `scripts/test.sh`.
 #[cfg(feature = "selftest")]
 pub mod tests {
+    use alloc::vec::Vec;
+
     use super::*;
     use pico_term_vt::{Test, test_list};
 
@@ -986,52 +972,52 @@ pub mod tests {
             assert_eq!(page.handle_key(Key::Down), LanguageAction::Redraw);
             assert_eq!(i18n::language(), language);
         }
-        let view = page.view();
-        assert_eq!((view.rows[3].label.as_ref(), view.hints[0].1.get()), ("日本語", "選択"));
+        let mut rows = Vec::new();
+        let view = page.view(&mut |row| rows.push(row));
+        assert_eq!((&*rows[3].label, view.hints[0].1.get()), ("日本語", "選択"));
         assert_eq!(page.handle_key(Key::Enter), LanguageAction::Choose(Language::Ja));
         i18n::set_language(Language::En);
     }
 
     fn wifi_page_joins_what_is_chosen() {
         let mut cfg = PicoConfig::default();
-        (cfg.wifi_ssid, cfg.wifi_pass) = (String::from("Phone"), String::from("phonephone"));
+        (cfg.wifi_ssid, cfg.wifi_pass) = (cut("Phone"), cut("phonephone"));
         cfg.remember_wifi();
-        (cfg.wifi_ssid, cfg.wifi_pass) = (String::from("Home"), String::from("homehome"));
-        let mut page = WifiPage::new(cfg.clone(), "", true);
-        let ap = |ssid: &str, rssi| WifiAp { ssid: String::from(ssid), rssi };
-        page.set_networks(alloc::vec![
-            ap("Weak", -80),
-            ap("Phone", -42),
-            ap("Phone", -55),
-            ap("", -30),
-        ]);
+        (cfg.wifi_ssid, cfg.wifi_pass) = (cut("Home"), cut("homehome"));
+        let saved = cfg.known_wifi.clone();
+        let known = &saved[..];
+        let mut page = WifiPage::new(&cfg, "", true);
+        let ap = |ssid: &str, rssi| WifiAp { ssid: cut(ssid), rssi };
+        page.set_networks(&mut [ap("Weak", -80), ap("Phone", -42), ap("Phone", -55), ap("", -30)]);
         assert_eq!(page.found(), [ap("Phone", -42), ap("Weak", -80)]);
         // The list is what one wants, and it has a saved password.
         assert_eq!(page.selection.at, WifiPage::NETWORKS);
-        assert_eq!(page.handle_key(Key::Enter), WifiAction::Redraw);
-        assert_eq!(page.handle_key(Key::Enter), WifiAction::Join);
+        assert_eq!(page.handle_key(Key::Enter, known), WifiAction::Redraw);
+        assert_eq!(page.handle_key(Key::Enter, known), WifiAction::Join);
         page.apply(&mut cfg);
         assert_eq!((cfg.wifi_ssid.as_str(), cfg.wifi_pass.as_str()), ("Phone", "phonephone"));
 
         // That of another network does not stay.
         page.selection.at = WifiPage::NETWORKS + 1;
-        page.handle_key(Key::Enter);
+        page.handle_key(Key::Enter, known);
         assert_eq!((page.selection.at, page.pass.text()), (WifiPage::PASS, ""));
         type_text("short", |key| {
-            page.handle_key(key);
+            page.handle_key(key, known);
         });
-        assert_eq!(page.handle_key(Key::Enter), WifiAction::Redraw);
+        assert_eq!(page.handle_key(Key::Enter, known), WifiAction::Redraw);
         assert_ne!(page.message, "");
         // `r` is a letter here, and scans elsewhere.
-        assert_eq!(page.handle_key(Key::Char('r')), WifiAction::Redraw);
-        page.handle_key(Key::Down);
-        assert_eq!(page.handle_key(Key::Char('r')), WifiAction::Scan);
-        assert_eq!(page.handle_key(Key::Esc), WifiAction::Redraw);
+        assert_eq!(page.handle_key(Key::Char('r'), known), WifiAction::Redraw);
+        page.handle_key(Key::Down, known);
+        assert_eq!(page.handle_key(Key::Char('r'), known), WifiAction::Scan);
+        assert_eq!(page.handle_key(Key::Esc, known), WifiAction::Redraw);
         page.mandatory = false;
-        assert_eq!(page.handle_key(Key::Esc), WifiAction::Back);
-        page.set_networks(Vec::new());
+        assert_eq!(page.handle_key(Key::Esc, known), WifiAction::Back);
+        page.set_networks(&mut []);
         assert_eq!(page.total(), WifiPage::NETWORKS + 1);
-        assert_eq!(page.view(None).rows.len(), 6);
+        let mut count = 0;
+        page.view(None, known, &mut |_| count += 1);
+        assert_eq!(count, 6);
     }
 
     fn server_form_checks_what_was_typed() {
@@ -1068,7 +1054,7 @@ pub mod tests {
         assert_eq!(profile.endpoint_label(), "me@192.168.1.50:2222 [hc]");
 
         // Its key is only for the address that it was seen at.
-        let known = RexServerProfile { host_key: String::from("SHA256:a"), ..profile };
+        let known = RexServerProfile { host_key: cut("SHA256:a"), ..profile };
         let mut edited = ServerForm::new(Some(0), known);
         assert_eq!(edited.profile().host_key, "SHA256:a");
         edited.selection.at = ServerForm::HOST;
@@ -1089,8 +1075,8 @@ pub mod tests {
             ("", "me", ServerKind::Rex, Some(ServerForm::HOST)),
         ] {
             let profile = RexServerProfile {
-                host: String::from(host),
-                user: String::from(user),
+                host: cut(host),
+                user: cut(user),
                 kind,
                 ..RexServerProfile::default()
             };
@@ -1100,54 +1086,57 @@ pub mod tests {
 
     fn servers_are_deleted_only_when_confirmed() {
         let mut cfg = PicoConfig::default();
-        cfg.servers.push(RexServerProfile::default());
-        let mut page = ServersPage::new(cfg);
-        assert_eq!(page.handle_key(Key::Enter), ServersAction::Open(0));
+        cfg.servers.push(RexServerProfile::default()).unwrap();
+        let mut page = ServersPage::default();
+        assert_eq!(page.handle_key(Key::Enter, &cfg), ServersAction::Open(0));
         for (answer, action) in
             [(Key::Esc, ServersAction::Redraw), (Key::Enter, ServersAction::Delete(0))]
         {
-            assert_eq!(page.handle_key(Key::Char('d')), ServersAction::Redraw);
-            assert_eq!(page.handle_key(answer), action);
+            assert_eq!(page.handle_key(Key::Char('d'), &cfg), ServersAction::Redraw);
+            assert_eq!(page.handle_key(answer, &cfg), action);
         }
-        page.handle_key(Key::Down);
-        assert_eq!(page.handle_key(Key::Char('d')), ServersAction::None);
-        assert_eq!(page.handle_key(Key::Enter), ServersAction::New);
-        assert_eq!(page.view(|_| None).rows.len(), 2);
+        page.handle_key(Key::Down, &cfg);
+        assert_eq!(page.handle_key(Key::Char('d'), &cfg), ServersAction::None);
+        assert_eq!(page.handle_key(Key::Enter, &cfg), ServersAction::New);
+        let mut count = 0;
+        page.view(&cfg, |_| None, &mut |_| count += 1);
+        assert_eq!(count, 2);
 
         // With as many as there can be, it says so.
-        page.cfg.servers.resize(crate::config::MAX_SERVERS, RexServerProfile::default());
+        cfg.servers.resize(crate::config::MAX_SERVERS, RexServerProfile::default()).unwrap();
         page.selection.at = 0;
-        assert_eq!(page.handle_key(Key::Char('n')), ServersAction::Redraw);
-        assert_eq!(page.view(|_| None).info, text::SERVERS_FULL.get());
-        assert_eq!(page.handle_key(Key::Enter), ServersAction::Redraw);
+        assert_eq!(page.handle_key(Key::Char('n'), &cfg), ServersAction::Redraw);
+        assert_eq!(page.view(&cfg, |_| None, &mut |_| {}).info, text::SERVERS_FULL.get());
+        assert_eq!(page.handle_key(Key::Enter, &cfg), ServersAction::Redraw);
     }
 
     fn settings_stay_in_range() {
-        let mut page = SettingsPage::new(PicoConfig::default(), Vec::new());
+        let mut cfg = PicoConfig::default();
+        let mut page = SettingsPage::new(About::new());
         page.selection.at = SettingsPage::SCREEN_LIGHT;
         for _ in 0..50 {
-            assert_eq!(page.handle_key(Key::Left), SettingsAction::Changed);
+            assert_eq!(page.handle_key(Key::Left, &mut cfg), SettingsAction::Changed);
         }
-        assert_eq!(page.cfg.screen_light, 0);
+        assert_eq!(cfg.screen_light, 0);
         for _ in 0..50 {
-            page.handle_key(Key::Right);
+            page.handle_key(Key::Right, &mut cfg);
         }
-        assert_eq!(page.cfg.screen_light, 100);
-        page.handle_key(Key::Enter);
-        assert_eq!(page.cfg.screen_light, 0);
+        assert_eq!(cfg.screen_light, 100);
+        page.handle_key(Key::Enter, &mut cfg);
+        assert_eq!(cfg.screen_light, 0);
         page.selection.at = SettingsPage::KEY_LIGHT;
-        page.handle_key(Key::Right);
-        assert_eq!(page.cfg.key_light, PicoConfig::default().key_light + 10);
+        page.handle_key(Key::Right, &mut cfg);
+        assert_eq!(cfg.key_light, PicoConfig::default().key_light + 10);
         // The first one is that of the language, and the order stays the same.
-        assert_eq!(page.cfg.input_methods(), [InputMethod::Pinyin]);
+        assert_eq!(cfg.input_methods(), [InputMethod::Pinyin]);
         for (at, inputs) in [
             (3, &[InputMethod::Pinyin, InputMethod::Japanese][..]),
             (2, &[InputMethod::Pinyin, InputMethod::Zhuyin, InputMethod::Japanese]),
             (0, &[InputMethod::Zhuyin, InputMethod::Japanese]),
         ] {
             page.selection.at = SettingsPage::INPUTS + at;
-            assert_eq!(page.handle_key(Key::Enter), SettingsAction::Changed);
-            assert_eq!(page.cfg.input_methods(), inputs);
+            assert_eq!(page.handle_key(Key::Enter, &mut cfg), SettingsAction::Changed);
+            assert_eq!(cfg.input_methods(), inputs);
         }
         // Each thing to select has its row.
         for (at, label) in [
@@ -1162,8 +1151,9 @@ pub mod tests {
             (14, "Update"),
         ] {
             page.selection.at = at;
-            let view = page.view();
-            assert_eq!(view.rows[view.selected.unwrap()].label, label);
+            let mut rows = Vec::new();
+            let view = page.view(&cfg, &mut |row| rows.push(row));
+            assert_eq!(rows[view.selected.unwrap()].label, label);
         }
     }
 }

@@ -2,6 +2,7 @@
 // A test missing from its list of tests.
 #![cfg_attr(feature = "selftest", deny(dead_code))]
 
+#[cfg(feature = "selftest")]
 extern crate alloc;
 
 pub mod agent;
@@ -10,7 +11,7 @@ pub mod app;
 mod backend;
 pub mod config;
 pub mod events;
-mod fixed;
+pub mod fixed;
 pub mod font;
 pub mod herdr;
 pub mod http;
@@ -37,9 +38,11 @@ pub mod snapshot_fit;
 pub mod snapshot_stream;
 mod spaces;
 pub mod splash;
+pub mod stage;
 pub mod tailscale;
 pub mod text;
 pub mod tree;
 pub mod ui;
 pub mod update;
+mod work;
 pub mod ws;

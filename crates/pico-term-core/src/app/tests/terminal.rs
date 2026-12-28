@@ -36,8 +36,8 @@ pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
     lost_output_is_replaced_by_a_snapshot,
     screen_stays_current_while_history_arrives,
     old_servers_show_the_snapshot_while_history_arrives,
-    preview_stays_within_heap_budget,
-    heap_stays_within_budget,
+    preview_fits_the_memory,
+    a_colorful_pane_fits_the_memory,
     random_output_fits_the_memory,
 ];
 
@@ -56,7 +56,9 @@ fn open_without_history<'a>(app: &mut TestApp, hal: &mut BlobHal, snapshot: &'a 
     }
     for chunk in snapshot[..end].chunks(4096) {
         hal.output.push_back(chunk.to_vec());
-        assert!(block_on(app.step(hal)));
+        while !hal.output.is_empty() {
+            assert!(block_on(app.step(hal)));
+        }
     }
     assert!(opened(app).is_loading() && opened(app).term().is_some());
     &snapshot[end..]
@@ -75,10 +77,6 @@ fn snapshot_of(text: &str) -> Vec<u8> {
     term.vt_write(text.as_bytes());
     term.encode_snapshot(64 * 1024).unwrap()
 }
-
-/// Most of the firmware's heap that a pane may take, besides the memory of its terminal. Each server
-/// connection needs about 24 KiB of the rest.
-pub(super) const PANE_HEAP_BUDGET: usize = 32 * 1024;
 
 /// Numbers that look random, but are the same every time.
 struct Random(u32);
@@ -171,7 +169,7 @@ fn random_output_fits_the_memory(board: &Board) {
                 (0..40).for_each(|_| server.vt_write(random.output().as_bytes()));
                 // Our own encoder cannot be in the middle of a sequence.
                 server.vt_write(b"\x18");
-                let snapshot = server.encode_snapshot(120 * 1024).unwrap();
+                let snapshot = server.encode_snapshot(96 * 1024).unwrap();
                 drop(server);
                 overflow::take();
                 OBJECTS_PEAK.store(0, Relaxed);
@@ -409,7 +407,7 @@ fn old_servers_show_the_snapshot_while_history_arrives(board: &Board) {
     assert_eq!(hal.typed, "xx");
 }
 
-fn preview_stays_within_heap_budget(board: &Board) {
+fn preview_fits_the_memory(board: &Board) {
     let word = |i: usize| format!("\x1b[38;5;{};48;5;{}mwo", i % 256, i % 251);
     let line = |y: usize| {
         let end = if y + 1 < ROWS { "\x1b[0m\r\n" } else { "" };
@@ -419,53 +417,41 @@ fn preview_stays_within_heap_budget(board: &Board) {
     let mut hal = test_hal(blob(board, parts));
     let mut app = test_app();
     overflow::take();
-    let start = (board.heap_use)().0;
-    (board.reset_heap_peak)();
     open_without_history(&mut app, &mut hal, BOTH_SCREENS);
     for _ in 0..3 {
         wait_us(&mut app, &mut hal, PREVIEW_PAUSE_US);
     }
-    let peak = hal.heap_peak() - start;
     assert_eq!(overflow::take(), 0);
     assert!(row_text(&app, to_u16(ROWS) - 1).starts_with("wowowo"));
     assert!(!hal.reads.is_empty(), "it came in one piece");
-    assert!(peak <= PANE_HEAP_BUDGET, "{PANE_HEAP_BUDGET} bytes of heap allowed: {peak}");
 }
 
-fn heap_stays_within_budget(board: &Board) {
+fn a_colorful_pane_fits_the_memory(board: &Board) {
     // Each line changes color ten times, like highlighted code.
     let word = |i: usize| format!("\x1b[38;5;{};48;5;{}mword123", i % 256, i % 251);
     let line = |y: usize| (0..10).map(|x| word(x * 11 + y * 7)).collect::<String>() + "\x1b[0m\r\n";
     let mut hal = test_hal(blob(board, (0..5000).map(line)));
 
-    overflow::take();
-    let start = (board.heap_use)().0;
-    (board.reset_heap_peak)();
     let mut app = test_app();
+    overflow::take();
     app.mode = AppMode::Terminal(OpenPane::loading(test_pane(), FontSize::Px8));
     let mut feed = |app: &mut TestApp, bytes: &[u8]| {
         hal.output.push_back(bytes.to_vec());
-        assert!(block_on(app.step(&mut hal)));
-        assert!(!matches!(app.mode, AppMode::Picker), "left the pane: {:?}", app.toast);
+        while !hal.output.is_empty() {
+            assert!(block_on(app.step(&mut hal)));
+            assert!(!matches!(app.mode, AppMode::Picker), "left the pane: {:?}", app.toast);
+        }
     };
     for chunk in BOTH_SCREENS.chunks(4096) {
         feed(&mut app, chunk);
     }
     assert!(!opened(&app).is_loading() && opened(&app).term().is_some());
-    let opened = (board.heap_use)().1 - start;
     (0..60).for_each(|y| feed(&mut app, line(y).as_bytes()));
     feed(&mut app, b"\x1b[?1049l");
     (0..60).for_each(|y| feed(&mut app, line(y).as_bytes()));
-    let running = hal.heap_peak() - start;
     let mut sb = block_on(open_history(&mut hal, &app)).unwrap().unwrap();
     while !sb.complete {
         block_on(backend::load_older_scrollback(&mut hal, &test_pane(), &mut sb)).unwrap();
     }
-    let peak = hal.heap_peak() - start;
-
     assert_eq!(overflow::take(), 0);
-    assert!(
-        peak <= PANE_HEAP_BUDGET,
-        "{PANE_HEAP_BUDGET} bytes of heap allowed: {opened} opening a pane, {running} with output, {peak} with scrollback"
-    );
 }

@@ -1,0 +1,1446 @@
+Work without a heap.
+
+Without the feature `alloc` nothing here allocates. The buffers of the control connection are in its protocol
+state, the directory of peers has a fixed size, and the queues are part of the runtime. The application makes
+the node and the runtime where they stay (`fresh`, `restore_into`, `Runtime::unprepared`), and gives the
+relays and a sync a space each, in which they are when they run (`Room`, `Space`).
+
+diff --git a/crates/tailfeather-reactor/Cargo.toml b/crates/tailfeather-reactor/Cargo.toml
+index b71f433..dec39e7 100644
+--- a/crates/tailfeather-reactor/Cargo.toml
++++ b/crates/tailfeather-reactor/Cargo.toml
+@@ -41,7 +41,7 @@ webpki-roots = { version = "1", optional = true }
+ getrandom = { version = "0.3", optional = true }
+ tempfile = { version = "3", optional = true }
+ critical-section = { version = "1.2", default-features = false }
+-zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
++zeroize = { version = "1.8", default-features = false }
+ pin-project-lite = "0.2"
+ embassy-futures = "0.1"
+ 
+diff --git a/crates/tailfeather-reactor/src/embassy.rs b/crates/tailfeather-reactor/src/embassy.rs
+index 9f3582f..19bb039 100644
+--- a/crates/tailfeather-reactor/src/embassy.rs
++++ b/crates/tailfeather-reactor/src/embassy.rs
+@@ -4,6 +4,7 @@
+ use crate::{
+     exec::Clock,
+     runtime::{Error, LinkBuffers, Network},
++    tcp::{Lender, Lent},
+ };
+ use core::{
+     marker::PhantomData,
+@@ -54,18 +55,64 @@ pub struct EmbassyNetwork<'a, F, C> {
+     stack: Stack<'a>,
+     udp: UdpSocket<'a>,
+     rng: F,
++    lender: Lender,
+     clock: PhantomData<C>,
+ }
+ impl<'a, F, C> EmbassyNetwork<'a, F, C> {
+-    pub fn new(stack: Stack<'a>, udp: UdpSocket<'a>, rng: F) -> Self {
++    /// `lender` has the buffers of the TCP connections. Those are not in [`LinkBuffers`], as packets go
++    /// there whenever they arrive.
++    pub fn new(stack: Stack<'a>, udp: UdpSocket<'a>, rng: F, lender: Lender) -> Self {
+         Self {
+             stack,
+             udp,
+             rng,
++            lender,
+             clock: PhantomData,
+         }
+     }
+ }
++/// Gives the buffers back.
++struct GiveBack(Lender, usize);
++impl Drop for GiveBack {
++    fn drop(&mut self) {
++        (self.0.give_back)(self.1);
++    }
++}
++
++/// A socket with the buffers that it borrowed, which go back after it.
++pub struct LentSocket<'a> {
++    socket: TcpSocket<'a>,
++    _buffers: GiveBack,
++}
++impl<'a> LentSocket<'a> {
++    fn new(stack: Stack<'a>, lender: Lender) -> Option<Self> {
++        let Lent {
++            receive,
++            send,
++            which,
++        } = (lender.lend)()?;
++        Some(Self {
++            socket: TcpSocket::new(stack, receive, send),
++            _buffers: GiveBack(lender, which),
++        })
++    }
++}
++impl embedded_io_async::ErrorType for LentSocket<'_> {
++    type Error = embassy_net::tcp::Error;
++}
++impl embedded_io_async::Read for LentSocket<'_> {
++    async fn read(&mut self, bytes: &mut [u8]) -> Result<usize, Self::Error> {
++        self.socket.read(bytes).await
++    }
++}
++impl embedded_io_async::Write for LentSocket<'_> {
++    async fn write(&mut self, bytes: &[u8]) -> Result<usize, Self::Error> {
++        self.socket.write(bytes).await
++    }
++    async fn flush(&mut self) -> Result<(), Self::Error> {
++        self.socket.flush().await
++    }
++}
+ impl<F, C> Clock for EmbassyNetwork<'_, F, C> {
+     fn now_millis(&self) -> u64 {
+         Instant::now().as_millis()
+@@ -81,7 +128,7 @@ where
+     C: TlsClock,
+ {
+     type Stream<'a>
+-        = TlsConnection<'a, TcpSocket<'a>, Suite>
++        = TlsConnection<'a, LentSocket<'a>, Suite>
+     where
+         Self: 'a;
+     type Rng = Random<G>;
+@@ -149,13 +196,12 @@ where
+         buffers: &'a mut LinkBuffers,
+     ) -> Result<Self::Stream<'a>, Error> {
+         let LinkBuffers {
+-            tcp_rx,
+-            tcp_tx,
+             tls_rx,
+             tls_tx,
+             rsa,
+         } = buffers;
+-        let mut socket = TcpSocket::new(self.stack, tcp_rx, tcp_tx);
++        let mut lent = LentSocket::new(self.stack, self.lender).ok_or("no buffers for TCP")?;
++        let socket = &mut lent.socket;
+         // A relay that only takes our packets acknowledges them late. Neither Nagle's
+         // algorithm nor, below, a flush may hold a packet until the one before is
+         // acknowledged.
+@@ -173,7 +219,7 @@ where
+         .map_err(|_| "TCP connection deadline")??;
+         // Tailscale's own servers have only RSA certificates for TLS 1.3.
+         let config = TlsConfig::new().with_server_name(tls_name).enable_rsa_signatures();
+-        let mut tls = TlsConnection::new(socket, tls_rx, tls_tx);
++        let mut tls = TlsConnection::new(lent, tls_rx, tls_tx);
+         with_timeout(
+             Duration::from_secs(20),
+             tls.open(TlsContext::new(
+@@ -205,7 +251,7 @@ where
+     }
+ }
+ 
+-impl crate::runtime::SplitStream for TcpSocket<'_> {
++impl crate::runtime::SplitStream for LentSocket<'_> {
+     type Reader<'a>
+         = embassy_net::tcp::TcpReader<'a>
+     where
+@@ -215,6 +261,6 @@ impl crate::runtime::SplitStream for TcpSocket<'_> {
+     where
+         Self: 'a;
+     fn split(&mut self) -> (Self::Reader<'_>, Self::Writer<'_>) {
+-        TcpSocket::split(self)
++        self.socket.split()
+     }
+ }
+diff --git a/crates/tailfeather-reactor/src/lib.rs b/crates/tailfeather-reactor/src/lib.rs
+index 2cfe9a6..37f03e7 100644
+--- a/crates/tailfeather-reactor/src/lib.rs
++++ b/crates/tailfeather-reactor/src/lib.rs
+@@ -11,6 +11,7 @@
+ #[cfg(any(feature = "std", test))]
+ extern crate std;
+ 
++#[cfg(feature = "alloc")]
+ extern crate alloc;
+ 
+ #[cfg(feature = "embassy")]
+diff --git a/crates/tailfeather-reactor/src/runtime/control.rs b/crates/tailfeather-reactor/src/runtime/control.rs
+index 1e07450..0fc827b 100644
+--- a/crates/tailfeather-reactor/src/runtime/control.rs
++++ b/crates/tailfeather-reactor/src/runtime/control.rs
+@@ -435,7 +435,7 @@ async fn control<P: Network, S: State, T: Read + Write, const PEERS: usize, cons
+         .map_err(|_| "HTTP/2")?;
+     let public = identity.node.public();
+     let disco = identity.disco.public();
+-    let mut body = zeroize::Zeroizing::new(alloc::vec![0; 2048]);
++    let mut body = zeroize::Zeroizing::new([0; 2048]);
+     let register = |body: &mut [u8]| {
+         let node = runtime.node.borrow();
+         RegisterRequest {
+@@ -450,7 +450,7 @@ async fn control<P: Network, S: State, T: Read + Write, const PEERS: usize, cons
+         .map(|body| body.len())
+         .map_err(|_| "registration size")
+     };
+-    let mut len = register(&mut body)?;
++    let mut len = register(&mut body[..])?;
+     runtime
+         .node
+         .borrow_mut()
+@@ -466,7 +466,7 @@ async fn control<P: Network, S: State, T: Read + Write, const PEERS: usize, cons
+     ) {
+         return Err("registration transition");
+     }
+-    let mut response = alloc::vec![0; 4096];
++    let mut response = [0; 4096];
+     let result = loop {
+         let waiting = !runtime.login_url.borrow().is_empty();
+         if waiting {
+@@ -497,7 +497,7 @@ async fn control<P: Network, S: State, T: Read + Write, const PEERS: usize, cons
+             url.clear();
+             unescape(result.auth_url, &mut url)?;
+             drop(url);
+-            len = register(&mut body)?;
++            len = register(&mut body[..])?;
+             continue;
+         }
+         runtime.login_url.borrow_mut().clear();
+@@ -578,7 +578,8 @@ async fn control<P: Network, S: State, T: Read + Write, const PEERS: usize, cons
+         &mut body[..],
+     ));
+     if matches!(result, Err(SYNCED)) {
+-        *runtime.directory.borrow_mut() = transport.maps.take_directory();
++        let own = runtime.status().address;
++        runtime.state.listed(own, transport.maps.directory());
+     }
+     result
+ }
+diff --git a/crates/tailfeather-reactor/src/runtime/derp.rs b/crates/tailfeather-reactor/src/runtime/derp.rs
+index a9ffdb4..6e2bea0 100644
+--- a/crates/tailfeather-reactor/src/runtime/derp.rs
++++ b/crates/tailfeather-reactor/src/runtime/derp.rs
+@@ -10,10 +10,15 @@ const FRAME: usize = 4096;
+ /// Enough for the longest packet, and for each message of the handshake.
+ const OUTPUT: usize = 2048;
+ 
++/// Packets that wait until the one before is sent. They take memory.
++#[cfg(feature = "alloc")]
++type Waiting<const A: usize> = Deque<DerpCommand, A>;
++#[cfg(not(feature = "alloc"))]
++type Waiting<const A: usize> = Deque<DerpCommand, 2>;
++
+ pub(super) struct Slot<const A: usize> {
+     region: Cell<Option<u16>>,
+-    /// Boxed, as there are seldom any, and never in a relay that is not used.
+-    queue: RefCell<Deque<Box<DerpCommand>, A>>,
++    queue: RefCell<Waiting<A>>,
+     stop: Cell<bool>,
+     ready: Signal<NoopRawMutex, ()>,
+     stopped: Signal<NoopRawMutex, ()>,
+@@ -21,7 +26,7 @@ pub(super) struct Slot<const A: usize> {
+ impl<const A: usize> Slot<A> {
+     #[cfg(all(test, feature = "std"))]
+     pub(super) fn pop_for_test(&self) -> Option<DerpCommand> {
+-        self.queue.borrow_mut().pop_front().map(|command| *command)
++        self.queue.borrow_mut().pop_front()
+     }
+     pub const fn new() -> Self {
+         Self {
+@@ -35,8 +40,7 @@ impl<const A: usize> Slot<A> {
+     async fn requested(&self) -> (u16, Endpoint) {
+         loop {
+             let command = self.queue.borrow_mut().pop_front();
+-            if let Some(DerpCommand::Connect { region, endpoint }) = command.map(|command| *command)
+-            {
++            if let Some(DerpCommand::Connect { region, endpoint }) = command {
+                 return (region, endpoint);
+             }
+             self.ready.wait().await;
+@@ -82,7 +86,7 @@ pub(super) fn dispatch<P: Network, S: State, const PEERS: usize, const A: usize>
+             if matches!(command, DerpCommand::Connect { .. }) {
+                 // The first slot has buffers of its own, so our home, which
+                 // is always connected, takes it when it can.
+-                let [first, second] = &*runtime.slots;
++                let [first, second] = &runtime.slots;
+                 let home = runtime.node.borrow().netmap().home_derp;
+                 let slots = if home == 0 || home == region {
+                     [first, second]
+@@ -96,7 +100,6 @@ pub(super) fn dispatch<P: Network, S: State, const PEERS: usize, const A: usize>
+                 None
+             }
+         });
+-    let packet = matches!(command, DerpCommand::Send { .. });
+     let queued = if let Some(slot) = slot {
+         let mut queue = slot.queue.borrow_mut();
+         let queued = if matches!(command, DerpCommand::Disconnect { .. }) {
+@@ -105,11 +108,8 @@ pub(super) fn dispatch<P: Network, S: State, const PEERS: usize, const A: usize>
+             true
+         } else if queue.is_full() {
+             return Some(command);
+-        } else if let Some(command) = try_boxed(|| command) {
+-            queue.push_back(command).is_ok()
+         } else {
+-            // Without memory, a packet is lost as on any other way.
+-            packet
++            queue.push_back(command).is_ok()
+         };
+         if queued {
+             slot.region.set(Some(region));
+@@ -137,6 +137,7 @@ pub(super) fn dispatch<P: Network, S: State, const PEERS: usize, const A: usize>
+ }
+ 
+ /// Serves our home relay, whose buffers are always there.
++#[cfg(feature = "alloc")]
+ pub(super) async fn worker<P: Network, S: State, const PEERS: usize, const A: usize>(
+     runtime: &Runtime<'_, P, S, PEERS, A>,
+     reactor: &Reactor<&P>,
+@@ -155,6 +156,7 @@ pub(super) async fn worker<P: Network, S: State, const PEERS: usize, const A: us
+ 
+ /// Serves a relay elsewhere, which borrows its memory from the heap for as long
+ /// as it is in use.
++#[cfg(feature = "alloc")]
+ pub(super) async fn occasional_worker<
+     P: Network,
+     S: State,
+@@ -178,7 +180,7 @@ pub(super) async fn occasional_worker<
+     }
+ }
+ 
+-/// Serves a relay in the room, and makes way there for each sync.
++/// Serves a relay in the room.
+ pub(super) async fn room_worker<
+     P: Network,
+     S: State,
+@@ -194,16 +196,13 @@ pub(super) async fn room_worker<
+     let slot = &runtime.slots[which];
+     loop {
+         let (region, endpoint) = slot.requested().await;
+-        let serve = async {
+-            let space = room.relay(which).await;
+-            let mut buffers = space.place(LinkBuffers::new)?;
++        if !slot.stop.get()
++            && let Some(space) = room.relay(which)
++            && let Some(buffers) = space.place(LinkBuffers::new)
++        {
+             let link =
+-                space.place(|| connection(runtime, reactor, slot, region, &endpoint, &mut buffers))?;
+-            let _ = select(link, room.wanted()).await;
+-            Some(())
+-        };
+-        if !slot.stop.get() {
+-            let _ = select(serve, slot.stop_requested()).await;
++                space.run(|| connection(runtime, reactor, slot, region, &endpoint, buffers));
++            let _ = select(link, slot.stop_requested()).await;
+         }
+         disconnected(runtime, reactor, slot, region).await;
+     }
+@@ -311,6 +310,7 @@ impl<'a> Frames<'a> {
+ }
+ 
+ /// `Box::new` that reports a full heap.
++#[cfg(feature = "alloc")]
+ #[inline(never)]
+ fn try_boxed<T>(new: impl FnOnce() -> T) -> Option<Box<T>> {
+     let mut room = alloc::vec::Vec::<T>::new();
+@@ -568,7 +568,7 @@ async fn transfer<
+             let next = slot.queue.borrow_mut().pop_front();
+             if let Some(command) = next {
+                 notify_space();
+-                let len = encode(*command, bytes)?;
++                let len = encode(command, bytes)?;
+                 send(writer, reactor, &bytes[..len]).await?;
+                 continue;
+             }
+@@ -666,11 +666,11 @@ mod tests {
+                 reactor.sleep(1).await;
+                 slot.queue
+                     .borrow_mut()
+-                    .push_back(Box::new(DerpCommand::Send {
++                    .push_back(DerpCommand::Send {
+                         region: 7,
+                         peer: tailfeather::keys::NodePublic::from_bytes([7; 32]),
+                         packet: tailfeather::SecretBuffer::try_from_slice(&[byte, 0, 255]).unwrap(),
+-                    }))
++                    })
+                     .unwrap();
+                 slot.ready.signal(());
+             }
+diff --git a/crates/tailfeather-reactor/src/runtime/mod.rs b/crates/tailfeather-reactor/src/runtime/mod.rs
+index c7b044b..51cfdcb 100644
+--- a/crates/tailfeather-reactor/src/runtime/mod.rs
++++ b/crates/tailfeather-reactor/src/runtime/mod.rs
+@@ -11,6 +11,7 @@ use crate::{
+     tcp::{Packet, PacketQueue},
+     tcp_async::{PacketIo, Tcp},
+ };
++#[cfg(feature = "alloc")]
+ use alloc::boxed::Box;
+ use core::{
+     cell::{Cell, RefCell},
+@@ -187,6 +188,8 @@ pub trait State {
+     fn save(&self, bytes: &[u8]) -> Result<(), Error>;
+     fn load_timestamp(&self, output: &mut [u8; 12]) -> Result<bool, Error>;
+     fn save_timestamp(&self, bytes: &[u8; 12]) -> Result<(), Error>;
++    /// Every peer of a new map, also those that the peer table had no room for, and our own address.
++    fn listed(&self, _own: Option<Ipv4Addr>, _peers: &mut [tailfeather::netmap::Listed]) {}
+ }
+ 
+ pub struct Config<'a> {
+@@ -209,11 +212,9 @@ pub struct Config<'a> {
+     pub peer_api_ipv6: bool,
+ }
+ 
+-/// Caller-owned transport and TLS buffers for one control or DERP connection.
++/// Caller-owned TLS buffers for one control or DERP connection.
+ pub struct LinkBuffers {
+     pub rsa: tailfeather::control::tls::RsaWorkspace,
+-    pub tcp_rx: [u8; 4096],
+-    pub tcp_tx: [u8; 2048],
+     pub tls_rx: [u8; tailfeather::control::tls::TLS_READ_BUFFER],
+     pub tls_tx: [u8; tailfeather::control::tls::TLS_WRITE_BUFFER],
+ }
+@@ -221,8 +222,6 @@ impl LinkBuffers {
+     pub const fn new() -> Self {
+         Self {
+             rsa: tailfeather::control::tls::RsaWorkspace::new(),
+-            tcp_rx: [0; 4096],
+-            tcp_tx: [0; 2048],
+             tls_rx: [0; tailfeather::control::tls::TLS_READ_BUFFER],
+             tls_tx: [0; tailfeather::control::tls::TLS_WRITE_BUFFER],
+         }
+@@ -250,6 +249,7 @@ impl<const PEERS: usize> H2State<PEERS> {
+     }
+ }
+ 
++#[cfg(feature = "alloc")]
+ /// What [`Runtime::sync`] works with, needed only while it runs.
+ pub struct ControlBuffers<const PEERS: usize> {
+     h2: Box<H2State<PEERS>>,
+@@ -258,10 +258,12 @@ pub struct ControlBuffers<const PEERS: usize> {
+     /// Private accumulation for one in-flight map document.
+     map_working: Box<tailfeather::netmap::Netmap<PEERS>>,
+ }
++#[cfg(feature = "alloc")]
+ #[inline(never)]
+-fn boxed<T>(new: fn() -> T) -> Box<T> {
++fn boxed<T>(new: impl FnOnce() -> T) -> Box<T> {
+     Box::new(new())
+ }
++#[cfg(feature = "alloc")]
+ impl<const PEERS: usize> ControlBuffers<PEERS> {
+     pub fn new() -> Self {
+         Self {
+@@ -273,11 +275,13 @@ impl<const PEERS: usize> ControlBuffers<PEERS> {
+     }
+ }
+ 
++#[cfg(feature = "alloc")]
+ /// What [`Runtime::run_synced`] works with.
+ pub struct Buffers<const PEERS: usize> {
+     control: ControlBuffers<PEERS>,
+     relay: Box<LinkBuffers>,
+ }
++#[cfg(feature = "alloc")]
+ impl<const PEERS: usize> Buffers<PEERS> {
+     pub fn new() -> Self {
+         Self {
+@@ -286,6 +290,7 @@ impl<const PEERS: usize> Buffers<PEERS> {
+         }
+     }
+ }
++#[cfg(feature = "alloc")]
+ impl<const PEERS: usize> Default for Buffers<PEERS> {
+     fn default() -> Self {
+         Self::new()
+@@ -308,18 +313,21 @@ struct Probe {
+     received: Option<SocketAddrV4>,
+ }
+ 
++/// Packets for the device. What waits for room among them is still an action.
++const DELIVERED: usize = if cfg!(feature = "alloc") { 8 } else { 2 };
++
+ pub struct Runtime<'a, P: Network, S: State, const PEERS: usize, const A: usize = 8> {
+     config: Config<'a>,
+     node: RefCell<&'a mut Node<PEERS>>,
+     network: &'a P,
+     state: &'a S,
+-    actions: Box<RefCell<Actions<A>>>,
++    actions: RefCell<Actions<A>>,
+     ready: Signal<NoopRawMutex, ()>,
+     space: Watch<NoopRawMutex, u64, 4>,
+     overflow: Cell<bool>,
+     status: Watch<NoopRawMutex, Status, 16>,
+-    delivered: Box<Channel<NoopRawMutex, Packet, A>>,
+-    slots: Box<[derp::Slot<A>; 2]>,
++    delivered: Channel<NoopRawMutex, Packet, DELIVERED>,
++    slots: [derp::Slot<A>; 2],
+     candidates: RefCell<Vec<SocketAddrV4, 8>>,
+     candidate_generation: Cell<u64>,
+     probes: RefCell<Probes>,
+@@ -343,8 +351,6 @@ pub struct Runtime<'a, P: Network, S: State, const PEERS: usize, const A: usize
+     pub login_url: RefCell<heapless::String<256>>,
+     /// What the control server said when it refused to register this node.
+     pub refusal: RefCell<heapless::String<128>>,
+-    /// Every peer of the last map, also those that the peer table had no room for.
+-    pub directory: RefCell<alloc::vec::Vec<tailfeather::netmap::Listed>>,
+ }
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+@@ -362,13 +368,34 @@ pub enum Phase {
+ /// Restore an authority-bound identity. Corrupt/mismatched state fails closed.
+ ///
+ /// A node is large, so it is built once, in its final place.
++#[cfg(feature = "alloc")]
+ pub fn restore<P: Network, S: State, const PEERS: usize>(
+     config: &Config<'_>,
+     network: &P,
+     state: &S,
+ ) -> Result<Box<Node<PEERS>>, Error> {
++    let mut node = boxed(|| fresh(config, network));
++    restore_into(&mut node, config, state)?;
++    Ok(node)
++}
++
++/// A new node, for [`restore_into`].
++pub fn fresh<P: Network, const PEERS: usize>(config: &Config<'_>, network: &P) -> Node<PEERS> {
++    let identity = Identity::generate(&mut network.rng());
++    // `restore_into` reports one that is not valid.
++    let authority = Authority::parse(config.control_url, false);
++    let digest = authority.map_or([0; 16], |authority| authority.digest());
++    Node::factory_reset_for_authority(identity, 1, digest)
++}
++
++/// Gives a [`fresh`] node the identity that was saved, if there is one. Corrupt/mismatched state fails
++/// closed.
++pub fn restore_into<S: State, const PEERS: usize>(
++    node: &mut Node<PEERS>,
++    config: &Config<'_>,
++    state: &S,
++) -> Result<(), Error> {
+     let authority = Authority::parse(config.control_url, false).map_err(|_| "HTTPS authority")?;
+-    let mut node = fresh(network, authority.digest());
+     let mut saved = zeroize::Zeroizing::new([0; PersistState::BLOB_LEN]);
+     if let Some(len) = state.load(&mut saved[..])? {
+         let saved = saved.get(..len).ok_or("identity state length")?;
+@@ -376,12 +403,7 @@ pub fn restore<P: Network, S: State, const PEERS: usize>(
+         node.restore_in_place(&state, authority.digest())
+             .map_err(|_| "identity authority mismatch")?;
+     }
+-    Ok(node)
+-}
+-#[inline(never)]
+-fn fresh<P: Network, const PEERS: usize>(network: &P, authority: [u8; 16]) -> Box<Node<PEERS>> {
+-    let identity = Identity::generate(&mut network.rng());
+-    Box::new(Node::factory_reset_for_authority(identity, 1, authority))
++    Ok(())
+ }
+ 
+ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P, S, PEERS, A> {
+@@ -391,6 +413,51 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+         network: &'a P,
+         state: &'a S,
+     ) -> Result<Self, Error> {
++        let runtime = Self::unprepared(config, node, network, state);
++        runtime.prepare()?;
++        Ok(runtime)
++    }
++
++    /// Does not work before [`Self::prepare`]. Nothing here can fail, so that it is made where it stays.
++    pub fn unprepared(
++        config: Config<'a>,
++        node: &'a mut Node<PEERS>,
++        network: &'a P,
++        state: &'a S,
++    ) -> Self {
++        Self {
++            config,
++            node: RefCell::new(node),
++            network,
++            state,
++            actions: RefCell::new(Actions::default()),
++            ready: Signal::new(),
++            space: Watch::new(),
++            overflow: Cell::new(false),
++            status: Watch::new(),
++            delivered: Channel::new(),
++            slots: [derp::Slot::new(), derp::Slot::new()],
++            candidates: RefCell::new(Vec::new()),
++            candidate_generation: Cell::new(0),
++            probes: RefCell::new(Probes::default()),
++            probed: [const { Signal::new() }; PROBES],
++            reconnect: Cell::new(false),
++            opening: RefCell::new(Vec::new()),
++            restun_requested: Cell::new(false),
++            restun: Signal::new(),
++            last_timestamp: Cell::new([0; 12]),
++            reserved_timestamp: Cell::new([0; 12]),
++            running: Cell::new(false),
++            control_error: Cell::new(""),
++            phase: Cell::new(Phase::Idle),
++            login_url: RefCell::new(heapless::String::new()),
++            refusal: RefCell::new(heapless::String::new()),
++        }
++    }
++
++    pub fn prepare(&self) -> Result<(), Error> {
++        let Self { config, network, state, .. } = self;
++        let mut node = self.node.borrow_mut();
+         if config.hostname.is_empty()
+             || config.hostname.len() > 63
+             || config.auth_key.len() > 1024
+@@ -420,37 +487,11 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+                 return Err("invalid timestamp state");
+             }
+         }
+-        let result = Self {
+-            config,
+-            node: RefCell::new(node),
+-            network,
+-            state,
+-            actions: boxed(|| RefCell::new(Actions::default())),
+-            ready: Signal::new(),
+-            space: Watch::new(),
+-            overflow: Cell::new(false),
+-            status: Watch::new(),
+-            delivered: boxed(Channel::new),
+-            slots: boxed(|| [derp::Slot::new(), derp::Slot::new()]),
+-            candidates: RefCell::new(Vec::new()),
+-            candidate_generation: Cell::new(0),
+-            probes: RefCell::new(Probes::default()),
+-            probed: [const { Signal::new() }; PROBES],
+-            reconnect: Cell::new(false),
+-            opening: RefCell::new(Vec::new()),
+-            restun_requested: Cell::new(false),
+-            restun: Signal::new(),
+-            last_timestamp: Cell::new(floor),
+-            reserved_timestamp: Cell::new(floor),
+-            running: Cell::new(false),
+-            control_error: Cell::new(""),
+-            phase: Cell::new(Phase::Idle),
+-            login_url: RefCell::new(heapless::String::new()),
+-            refusal: RefCell::new(heapless::String::new()),
+-            directory: RefCell::new(alloc::vec::Vec::new()),
+-        };
+-        result.publish_status(Status::default());
+-        if let Some(address) = result
++        self.last_timestamp.set(floor);
++        self.reserved_timestamp.set(floor);
++        drop(node);
++        self.publish_status(Status::default());
++        if let Some(address) = self
+             .node
+             .borrow()
+             .netmap()
+@@ -461,13 +502,13 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+                 _ => None,
+             })
+         {
+-            result.publish_status(Status {
++            self.publish_status(Status {
+                 address: Some(address),
+                 error: None,
+             });
+         }
+-        result.space.sender().send(0);
+-        Ok(result)
++        self.space.sender().send(0);
++        Ok(())
+     }
+ 
+     fn publish_status(&self, status: Status) {
+@@ -569,16 +610,14 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+     /// [`Self::sync`] in a room that it shares with [`Self::run_in`].
+     pub async fn sync_in<R: Room>(&self, room: &R) -> Result<(), Error> {
+         const FULL: Error = "the room is too small";
+-        let space = room.sync().await;
+-        let mut control = space.place(LinkBuffers::new).ok_or(FULL)?;
+-        let mut h2 = space.place(H2State::new).ok_or(FULL)?;
+-        let mut staging = space.place(tailfeather::netmap::Netmap::new).ok_or(FULL)?;
+-        let mut working = space.place(tailfeather::netmap::Netmap::new).ok_or(FULL)?;
++        let space = room.sync().ok_or(FULL)?;
++        let control = space.place(LinkBuffers::new).ok_or(FULL)?;
++        let h2 = space.place(H2State::new).ok_or(FULL)?;
++        let staging = space.place(tailfeather::netmap::Netmap::new).ok_or(FULL)?;
++        let working = space.place(tailfeather::netmap::Netmap::new).ok_or(FULL)?;
+         let reactor = Reactor::with_clock(self.network);
+-        let run = space.place(|| {
+-            control::run(self, &reactor, &mut control, &mut h2, &mut staging, &mut working)
+-        });
+-        run.ok_or(FULL)?.await
++        let run = space.run(|| control::run(self, &reactor, control, h2, staging, working));
++        run.await.ok_or(FULL)?
+     }
+ 
+     /// Name the peers that must have a place in the peer table after the next [`Self::sync`].
+@@ -591,6 +630,7 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+         self.node.borrow().is_direct(address)
+     }
+ 
++    #[cfg(feature = "alloc")]
+     /// Log in if necessary, fetch the netmap, publish our endpoints and home relay, then
+     /// disconnect from the control server. Tunnels need [`Self::run`], too, but not this.
+     pub async fn sync(&self, buffers: &mut ControlBuffers<PEERS>) -> Result<(), Error> {
+@@ -598,6 +638,7 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+         control::run(self, &reactor, &mut buffers.control, &mut buffers.h2, &mut buffers.staging, &mut buffers.map_working).await
+     }
+ 
++    #[cfg(feature = "alloc")]
+     /// [`Self::run`], with a [`Self::sync`] at the start and every few seconds, for those that do not
+     /// decide themselves when to ask for the netmap.
+     pub async fn run_synced<const N: usize, const Q: usize, B: PacketQueue<Q>>(
+@@ -622,6 +663,7 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+         }
+     }
+ 
++    #[cfg(feature = "alloc")]
+     pub async fn run<const N: usize, const Q: usize, B: PacketQueue<Q>>(
+         &self,
+         tcp: &Tcp<'_, N, Q, B>,
+@@ -630,6 +672,7 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+         self.run_device(tcp, buffers).await
+     }
+ 
++    #[cfg(feature = "alloc")]
+     /// Run the same control, relay, discovery and WireGuard actor with a local
+     /// packet device. Dropping this future clears its assigned address.
+     pub async fn run_device<D: Device>(
+@@ -642,7 +685,7 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+             derp::worker(self, &reactor, &self.slots[0], buffers),
+             derp::occasional_worker(self, &reactor, &self.slots[1]),
+         );
+-        self.run_with(device, &reactor, relays).await
++        self.run_with(device, &reactor, core::pin::pin!(relays)).await
+     }
+ 
+     /// [`Self::run`] with the relays in a room, which [`Self::sync_in`] shares.
+@@ -656,15 +699,18 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+             derp::room_worker(self, &reactor, room, 0),
+             derp::room_worker(self, &reactor, room, 1),
+         );
+-        self.run_with(tcp, &reactor, relays).await
++        self.run_with(tcp, &reactor, core::pin::pin!(relays)).await
+     }
+ 
+     async fn run_with<D: Device>(
+         &self,
+         device: &D,
+         reactor: &Reactor<&P>,
+-        relays: impl Future<
+-            Output = embassy_futures::select::Either<Result<(), Error>, Result<(), Error>>,
++        // By reference, as what a future is given has a place in it besides the one it is used at.
++        relays: core::pin::Pin<
++            &mut impl Future<
++                Output = embassy_futures::select::Either<Result<(), Error>, Result<(), Error>>,
++            >,
+         >,
+     ) -> Result<(), Error> {
+         if self.status().error.is_some() {
+diff --git a/crates/tailfeather-reactor/src/runtime/room.rs b/crates/tailfeather-reactor/src/runtime/room.rs
+index 34c76b1..5eb8919 100644
+--- a/crates/tailfeather-reactor/src/runtime/room.rs
++++ b/crates/tailfeather-reactor/src/runtime/room.rs
+@@ -1,31 +1,26 @@
+ //! Memory of a fixed size for what is large, in place of the heap.
+ 
+-use core::ops::DerefMut;
+-use core::pin::Pin;
+-
+-/// Has room for two relays, or for one [`Runtime::sync_in`](super::Runtime::sync_in). That only takes a few
+-/// seconds, so the relays make way for it.
++/// Has room for two relays and a [`Runtime::sync_in`](super::Runtime::sync_in).
+ pub trait Room {
+     type Space<'r>: Space
+     where
+         Self: 'r;
+ 
+-    /// The space of a relay, the first (0) or the second one (1). Waits while a sync has it.
+-    async fn relay(&self, which: usize) -> Self::Space<'_>;
+-
+-    /// Waits until a sync needs the space of the relays.
+-    async fn wanted(&self);
++    /// The space of a relay, the first (0) or the second one (1). `None` if it is in use.
++    fn relay(&self, which: usize) -> Option<Self::Space<'_>>;
+ 
+-    /// All of it, as soon as the relays gave it back.
+-    async fn sync(&self) -> Self::Space<'_>;
++    /// That of a sync.
++    fn sync(&self) -> Option<Self::Space<'_>>;
+ }
+ 
+-/// A part of a [`Room`], which has it back when this is dropped.
++/// A part of a [`Room`], which has it back when this is dropped. Others may have the memory while nothing
++/// runs in it, as long as everything is there again when it goes on.
+ pub trait Space {
+-    type Placed<'s, T: 's>: DerefMut<Target = T>
+-    where
+-        Self: 's;
++    /// Makes a value there, next to the others, for what [runs](Self::run) there. Nobody else may use it.
++    /// `None` if it does not fit. It is not dropped.
++    #[allow(clippy::mut_from_ref)]
++    fn place<T>(&self, make: impl FnOnce() -> T) -> Option<&mut T>;
+ 
+-    /// Makes a value there, next to the others. `None` if it does not fit.
+-    fn place<T>(&self, make: impl FnOnce() -> T) -> Option<Pin<Self::Placed<'_, T>>>;
++    /// Runs a future there. `None` if it does not fit.
++    async fn run<F: Future>(&self, make: impl FnOnce() -> F) -> Option<F::Output>;
+ }
+diff --git a/crates/tailfeather/src/control/transport.rs b/crates/tailfeather/src/control/transport.rs
+index c17ed82..b9ac460 100644
+--- a/crates/tailfeather/src/control/transport.rs
++++ b/crates/tailfeather/src/control/transport.rs
+@@ -8,7 +8,6 @@
+ use core::borrow::BorrowMut;
+ 
+ use embedded_io_async::{Read, Write};
+-pub use micro_h2::Connection;
+ use micro_h2::{Event, frame};
+ use x25519_dalek::StaticSecret;
+ 
+@@ -25,6 +24,46 @@ pub const H2_BUFFER: usize = 2 * 1024;
+ const H2_OUT_BUFFER: usize = 4096;
+ const H2_STATUS_SLOTS: usize = 8;
+ 
++/// The state of the protocol, and the buffers of an [`Http2`]. They are too large for a future that moves.
++pub struct Connection {
++    protocol: micro_h2::Connection,
++    /// Received and decrypted, but not in the receive buffer yet.
++    plaintext: [u8; noise::MAX_PLAINTEXT],
++    /// One record, encrypted.
++    record: [u8; noise::MAX_MESSAGE],
++    out: [u8; H2_OUT_BUFFER],
++}
++
++impl Connection {
++    pub fn new() -> Self {
++        Self {
++            protocol: micro_h2::Connection::new(),
++            plaintext: [0; noise::MAX_PLAINTEXT],
++            record: [0; noise::MAX_MESSAGE],
++            out: [0; H2_OUT_BUFFER],
++        }
++    }
++}
++
++impl Default for Connection {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl core::ops::Deref for Connection {
++    type Target = micro_h2::Connection;
++    fn deref(&self) -> &Self::Target {
++        &self.protocol
++    }
++}
++
++impl core::ops::DerefMut for Connection {
++    fn deref_mut(&mut self) -> &mut Self::Target {
++        &mut self.protocol
++    }
++}
++
+ #[derive(Debug, Clone, Copy)]
+ pub enum Error<E> {
+     Io(E),
+@@ -115,7 +154,7 @@ where
+     stream.write_all(request).await.map_err(Error::Io)?;
+     stream.flush().await.map_err(Error::Io)?;
+ 
+-    let mut response = alloc::vec![0; HTTP_BUFFER];
++    let mut response = [0; HTTP_BUFFER];
+     let mut filled = 0;
+     loop {
+         if filled == response.len() {
+@@ -290,39 +329,48 @@ where
+ 
+ /// Read records until the early-payload question is answered. Plaintext past
+ /// the payload — or the probe itself, when it was not the payload magic —
+-/// belongs to HTTP/2 and is left in `pushback`.
++/// belongs to HTTP/2 and is left in the plaintext buffer. Returns how much.
+ async fn read_early_payload<S>(
+     stream: &mut S,
+     session: &mut Session,
+-    pushback: &mut alloc::vec::Vec<u8>,
+-) -> Result<(), Error<S::Error>>
++    connection: &mut Connection,
++) -> Result<usize, Error<S::Error>>
+ where
+     S: Read,
+ {
++    let Connection {
++        plaintext: pushback,
++        record,
++        out,
++        ..
++    } = connection;
+     let mut reader = noise::EarlyReader::new();
+-    let mut plaintext = alloc::vec![0; noise::MAX_PLAINTEXT];
++    let mut end = 0;
+     while !reader.is_complete() {
+-        let len = read_record(stream, session, &mut plaintext).await?;
+-        let consumed = reader.push(&plaintext[..len]).map_err(Error::Noise)?;
+-        if pushback.len() + len - consumed > noise::MAX_PLAINTEXT {
+-            return Err(Error::ResponseTooLong);
+-        }
+-        pushback.extend_from_slice(&plaintext[consumed..len]);
++        let len = read_record(stream, session, record, out).await?;
++        let consumed = reader.push(&out[..len]).map_err(Error::Noise)?;
++        let rest = &out[consumed..len];
++        pushback
++            .get_mut(end..end + rest.len())
++            .ok_or(Error::ResponseTooLong)?
++            .copy_from_slice(rest);
++        end += rest.len();
+     }
+     if let noise::early::Early::PushBack(bytes) = reader.finish().map_err(Error::Noise)? {
+-        let mut carried = alloc::vec::Vec::from(bytes);
+-        carried.extend_from_slice(pushback);
+-        if carried.len() > noise::MAX_PLAINTEXT {
++        if bytes.len() + end > pushback.len() {
+             return Err(Error::ResponseTooLong);
+         }
+-        *pushback = carried;
++        pushback.copy_within(..end, bytes.len());
++        pushback[..bytes.len()].copy_from_slice(bytes);
++        end += bytes.len();
+     }
+-    Ok(())
++    Ok(end)
+ }
+ 
+ async fn read_record<S>(
+     stream: &mut S,
+     session: &mut Session,
++    ciphertext: &mut [u8; noise::MAX_MESSAGE],
+     out: &mut [u8],
+ ) -> Result<usize, Error<S::Error>>
+ where
+@@ -331,7 +379,6 @@ where
+     let mut header = [0; noise::HEADER_LEN];
+     stream.read_exact(&mut header).await.map_err(read_error)?;
+     let len = Session::ciphertext_len(&header).map_err(Error::Noise)?;
+-    let mut ciphertext = alloc::vec![0; noise::MAX_MESSAGE];
+     stream
+         .read_exact(&mut ciphertext[..len])
+         .await
+@@ -339,12 +386,32 @@ where
+     session.open(&ciphertext[..len], out).map_err(Error::Noise)
+ }
+ 
+-/// Upgrade a fresh authenticated stream to ts2021 and consume its optional
+-/// early payload. The returned stream is ready for one reusable HTTP/2 session.
++async fn send_records<S>(
++    stream: &mut S,
++    session: &mut Session,
++    mut plaintext: &[u8],
++    record: &mut [u8; noise::MAX_MESSAGE],
++) -> Result<(), Error<S::Error>>
++where
++    S: Write,
++{
++    while !plaintext.is_empty() {
++        let take = plaintext.len().min(noise::MAX_PLAINTEXT);
++        let len = session
++            .seal(&plaintext[..take], record)
++            .map_err(Error::Noise)?;
++        stream.write_all(&record[..len]).await.map_err(Error::Io)?;
++        plaintext = &plaintext[take..];
++    }
++    stream.flush().await.map_err(Error::Io)
++}
++
++/// Upgrade a fresh authenticated stream to ts2021. The returned stream is ready
++/// for one reusable HTTP/2 session.
+ ///
+ /// Composed of [`initiate`] and the same Noise-response handling as
+ /// [`complete`] around the HTTP/1.1 upgrade. Over HTTP/1.1 the server sends
+-/// its early payload straight away, so it is consumed here.
++/// its early payload straight away, so it is consumed before HTTP/2 starts.
+ pub async fn establish<S>(
+     mut stream: S,
+     authority: &str,
+@@ -362,7 +429,7 @@ where
+     stream.write_all(request).await.map_err(Error::Io)?;
+     stream.flush().await.map_err(Error::Io)?;
+ 
+-    let mut response = alloc::vec![0; HTTP_BUFFER];
++    let mut response = [0; HTTP_BUFFER];
+     let mut filled = 0;
+     let parsed = loop {
+         match upgrade::parse_response(&response[..filled]) {
+@@ -390,42 +457,40 @@ where
+     }
+     let session =
+         read_noise_response(&mut stream, pending, &response[parsed.header_len..filled]).await?;
+-    let mut stream = NoiseStream {
+-        stream,
+-        session,
+-        pushback: alloc::vec::Vec::new(),
+-    };
+-    stream.read_early().await?;
+-    Ok(stream)
++    Ok(NoiseStream { stream, session })
+ }
+ 
+ /// Not inlined, so that callers do not keep room for another `Connection` on the stack.
+ #[inline(never)]
+ fn reset(connection: &mut Connection) {
+-    *connection = Connection::new();
++    connection.protocol = micro_h2::Connection::new();
+ }
+ 
+ pub struct NoiseStream<S> {
+     stream: S,
+     session: Session,
+-    pushback: alloc::vec::Vec<u8>,
++}
++
++/// What comes before the first record of HTTP/2.
++#[derive(Clone, Copy)]
++enum Before<'a> {
++    /// The early payload, still to be read from the stream.
++    Early,
++    /// Nothing, but this is a part of HTTP/2 that was read already.
++    Carried(&'a [u8]),
+ }
+ 
+ impl<S> NoiseStream<S>
+ where
+     S: Read + Write,
+ {
+-    async fn read_early(&mut self) -> Result<(), Error<S::Error>> {
+-        read_early_payload(&mut self.stream, &mut self.session, &mut self.pushback).await
+-    }
+-
+     pub async fn into_http2(self) -> Result<Http2<S>, Error<S::Error>> {
+-        Http2::start_carried(self.stream, self.session, &self.pushback, false).await
++        Http2::start_carried(self.stream, self.session, Before::Early, false).await
+     }
+ 
+     /// Start HTTP/2 with an HTTPS pseudo-scheme after a verified TLS adapter.
+     pub async fn into_https2(self) -> Result<Http2<S>, Error<S::Error>> {
+-        Http2::start_carried(self.stream, self.session, &self.pushback, true).await
++        Http2::start_carried(self.stream, self.session, Before::Early, true).await
+     }
+ 
+     /// Start HTTPS-flavoured HTTP/2 directly in caller-owned storage.
+@@ -440,7 +505,7 @@ where
+     where
+         S: 'a,
+     {
+-        Http2::start_carried_placed(self.stream, self.session, &self.pushback, true, place).await
++        Http2::start_carried_placed(self.stream, self.session, Before::Early, true, place).await
+     }
+ 
+     /// Start plaintext-flavoured HTTP/2 directly in caller-owned storage.
+@@ -451,7 +516,7 @@ where
+     where
+         S: 'a,
+     {
+-        Http2::start_carried_placed(self.stream, self.session, &self.pushback, false, place).await
++        Http2::start_carried_placed(self.stream, self.session, Before::Early, false, place).await
+     }
+ 
+     pub async fn into_https2_with_buffer(
+@@ -461,7 +526,7 @@ where
+         Http2::start_with_storage(
+             self.stream,
+             self.session,
+-            &self.pushback,
++            Before::Early,
+             true,
+             buffer,
+             Connection::new(),
+@@ -501,7 +566,7 @@ where
+         Http2::start_with_storage(
+             self.stream,
+             self.session,
+-            &self.pushback,
++            Before::Early,
+             secure,
+             buffer,
+             connection,
+@@ -526,14 +591,14 @@ where
+     S: Read + Write,
+ {
+     pub async fn into_http2(self) -> Result<Http2<S>, Error<S::Error>> {
+-        let mut http2 = Http2::start_carried(self.stream, self.session, &[], false).await?;
++        let mut http2 = Http2::start_carried(self.stream, self.session, Before::Carried(&[]), false).await?;
+         http2.read_deferred_early().await?;
+         Ok(http2)
+     }
+ 
+     /// Start HTTP/2 with an HTTPS pseudo-scheme, as over a `wss:` socket.
+     pub async fn into_https2(self) -> Result<Http2<S>, Error<S::Error>> {
+-        let mut http2 = Http2::start_carried(self.stream, self.session, &[], true).await?;
++        let mut http2 = Http2::start_carried(self.stream, self.session, Before::Carried(&[]), true).await?;
+         http2.read_deferred_early().await?;
+         Ok(http2)
+     }
+@@ -552,7 +617,6 @@ pub struct Http2<S, B = [u8; H2_BUFFER], C = Connection> {
+     connection: C,
+     buffer: B,
+     filled: u16,
+-    plaintext: alloc::boxed::Box<[u8; noise::MAX_PLAINTEXT]>,
+     plaintext_start: u16,
+     plaintext_end: u16,
+     record_scratch: [u8; noise::TAG_LEN],
+@@ -633,19 +697,19 @@ where
+         session: Session,
+         pushback: &[u8],
+     ) -> Result<Self, Error<S::Error>> {
+-        Self::start_carried(stream, session, pushback, false).await
++        Self::start_carried(stream, session, Before::Carried(pushback), false).await
+     }
+ 
+     async fn start_carried(
+         stream: S,
+         session: Session,
+-        pushback: &[u8],
++        before: Before<'_>,
+         secure: bool,
+     ) -> Result<Self, Error<S::Error>> {
+         Self::start_with_storage(
+             stream,
+             session,
+-            pushback,
++            before,
+             secure,
+             [0; H2_BUFFER],
+             Connection::new(),
+@@ -656,7 +720,7 @@ where
+     async fn start_carried_placed<'a>(
+         stream: S,
+         session: Session,
+-        pushback: &[u8],
++        before: Before<'_>,
+         secure: bool,
+         place: impl FnOnce(Self) -> &'a mut Self,
+     ) -> Result<&'a mut Self, Error<S::Error>>
+@@ -666,12 +730,15 @@ where
+         let (client, out, len) = Self::prepare(
+             stream,
+             session,
+-            pushback,
++            before,
+             secure,
+             [0; H2_BUFFER],
+             Connection::new(),
+         )?;
+         let client = place(client);
++        if matches!(before, Before::Early) {
++            client.read_deferred_early().await?;
++        }
+         client.send(&out[..len]).await?;
+         Ok(client)
+     }
+@@ -686,37 +753,48 @@ where
+     async fn start_with_storage(
+         stream: S,
+         session: Session,
+-        pushback: &[u8],
++        before: Before<'_>,
+         secure: bool,
+         buffer: B,
+         connection: C,
+     ) -> Result<Self, Error<S::Error>> {
+         let (mut client, out, len) =
+-            Self::prepare(stream, session, pushback, secure, buffer, connection)?;
++            Self::prepare(stream, session, before, secure, buffer, connection)?;
++        if matches!(before, Before::Early) {
++            client.read_deferred_early().await?;
++        }
+         client.send(&out[..len]).await?;
+         Ok(client)
+     }
+ 
+-    /// Consume an early payload that arrives after the client preface. Nothing
++    /// Consume the early payload. Nothing
+     /// has been read through HTTP/2 yet, so what follows the payload becomes
+     /// the start of the plaintext HTTP/2 input.
+     async fn read_deferred_early(&mut self) -> Result<(), Error<S::Error>> {
+-        let mut pushback = alloc::vec::Vec::new();
+-        read_early_payload(&mut self.stream, &mut self.session, &mut pushback).await?;
+-        self.plaintext[..pushback.len()].copy_from_slice(&pushback);
++        let len = read_early_payload(
++            &mut self.stream,
++            &mut self.session,
++            self.connection.borrow_mut(),
++        )
++        .await?;
+         self.plaintext_start = 0;
+-        self.plaintext_end = u16::try_from(pushback.len()).map_err(|_| Error::FrameTooLarge)?;
++        self.plaintext_end = u16::try_from(len).map_err(|_| Error::FrameTooLarge)?;
+         Ok(())
+     }
+ 
+     fn prepare(
+         stream: S,
+         session: Session,
+-        pushback: &[u8],
++        before: Before<'_>,
+         secure: bool,
+         mut buffer: B,
+-        connection: C,
++        mut connection: C,
+     ) -> Result<(Self, [u8; 256], usize), Error<S::Error>> {
++        let pushback = match before {
++            Before::Carried(pushback) => pushback,
++            Before::Early => &[],
++        };
++        connection.borrow_mut().plaintext[..pushback.len()].copy_from_slice(pushback);
+         buffer.as_mut().fill(0);
+         let mut client = Self {
+             stream,
+@@ -724,7 +802,6 @@ where
+             connection,
+             buffer,
+             filled: 0,
+-            plaintext: alloc::vec![0; noise::MAX_PLAINTEXT].into_boxed_slice().try_into().unwrap(),
+             plaintext_start: 0,
+             plaintext_end: pushback.len() as u16,
+             record_scratch: [0; noise::TAG_LEN],
+@@ -735,7 +812,6 @@ where
+             status: 0,
+             secure,
+         };
+-        client.plaintext[..pushback.len()].copy_from_slice(pushback);
+         let mut out = [0; 256];
+         let len = client
+             .connection
+@@ -775,10 +851,8 @@ where
+         authority: &str,
+         request_body: &[u8],
+     ) -> Result<u32, Error<S::Error>> {
+-        let mut out = alloc::vec![0; H2_OUT_BUFFER];
+-        let (stream, len) = self
+-            .connection
+-            .borrow_mut()
++        let Connection { protocol, out, .. } = self.connection.borrow_mut();
++        let (stream, len) = protocol
+             .request(
+                 method,
+                 path,
+@@ -786,10 +860,11 @@ where
+                 if self.secure { "https" } else { "http" },
+                 &[("content-type", "application/json")],
+                 request_body,
+-                &mut out,
++                out,
+             )
+             .map_err(Error::Http2)?;
+-        self.send(&out[..len]).await?;
++        let Connection { out, record, .. } = self.connection.borrow_mut();
++        send_records(&mut self.stream, &mut self.session, &out[..len], record).await?;
+         Ok(stream)
+     }
+ 
+@@ -985,21 +1060,9 @@ where
+         Ok(())
+     }
+ 
+-    async fn send(&mut self, mut plaintext: &[u8]) -> Result<(), Error<S::Error>> {
+-        let mut record = alloc::vec![0; noise::MAX_MESSAGE];
+-        while !plaintext.is_empty() {
+-            let take = plaintext.len().min(noise::MAX_PLAINTEXT);
+-            let len = self
+-                .session
+-                .seal(&plaintext[..take], &mut record)
+-                .map_err(Error::Noise)?;
+-            self.stream
+-                .write_all(&record[..len])
+-                .await
+-                .map_err(Error::Io)?;
+-            plaintext = &plaintext[take..];
+-        }
+-        self.stream.flush().await.map_err(Error::Io)
++    async fn send(&mut self, plaintext: &[u8]) -> Result<(), Error<S::Error>> {
++        let record = &mut self.connection.borrow_mut().record;
++        send_records(&mut self.stream, &mut self.session, plaintext, record).await
+     }
+ 
+     async fn next_input(&mut self) -> Result<Input<'_>, Error<S::Error>> {
+@@ -1137,7 +1200,7 @@ where
+         if self.record_state & TAG_PHASE == 0 {
+             read_exact_progress(
+                 &mut self.stream,
+-                &mut self.plaintext[..plaintext_len],
++                &mut self.connection.borrow_mut().plaintext[..plaintext_len],
+                 &mut self.record_progress,
+             )
+             .await?;
+@@ -1153,7 +1216,7 @@ where
+         let plaintext_len = self
+             .session
+             .open_parts(
+-                &mut self.plaintext[..plaintext_len],
++                &mut self.connection.borrow_mut().plaintext[..plaintext_len],
+                 &self.record_scratch[..noise::TAG_LEN],
+             )
+             .map_err(Error::Noise)?;
+@@ -1176,7 +1239,7 @@ where
+         let pending = end - start;
+         let take = available.min(pending);
+         self.buffer.as_mut()[filled..filled + take]
+-            .copy_from_slice(&self.plaintext[start..start + take]);
++            .copy_from_slice(&self.connection.borrow_mut().plaintext[start..start + take]);
+         self.filled = u16::try_from(filled + take).map_err(|_| Error::FrameTooLarge)?;
+         self.plaintext_start = u16::try_from(start + take).map_err(|_| Error::FrameTooLarge)?;
+         Ok(())
+@@ -1239,9 +1302,9 @@ impl<const PEERS: usize> Default for MapStream<PEERS> {
+ }
+ 
+ impl<const PEERS: usize> MapStream<PEERS> {
+-    /// See [`Parser::take_directory`].
+-    pub fn take_directory(&mut self) -> alloc::vec::Vec<crate::netmap::Listed> {
+-        self.parser.take_directory()
++    /// See [`Parser::directory`].
++    pub fn directory(&mut self) -> &mut crate::netmap::Directory {
++        self.parser.directory()
+     }
+ 
+     /// Construct inactive map-stream state. Firmware can place this in static
+@@ -1638,11 +1701,12 @@ impl<const PEERS: usize> MapStream<PEERS> {
+         self.parser.push(target, bytes).map_err(Error::Netmap)?;
+         if self.frames.is_complete() {
+             self.frames.finish_response();
+-            let mut parser = core::mem::take(&mut self.parser);
+-            self.parser.keep_directory(parser.take_directory());
+-            let server_home = parser.sets_home_derp();
++            let server_home = self.parser.sets_home_derp();
+             self.document_started = false;
+-            parser.finish(target).map_err(Error::Netmap)?;
++            let finished = self.parser.finish_response(target);
++            // It keeps the directory, as a later response goes on with it. A full map replaces it.
++            self.parser.reset();
++            finished.map_err(Error::Netmap)?;
+             return Ok(Some(server_home));
+         }
+         Ok(None)
+@@ -2768,7 +2832,6 @@ mod tests {
+                 let noise = NoiseStream {
+                     stream: Scripted::new(inbound),
+                     session: Session::new([1; 32], [2; 32]),
+-                    pushback: alloc::vec::Vec::new(),
+                 };
+                 let mut http2 =
+                     block_on(noise.into_https2_with_storage(&mut buffer, &mut connection)).unwrap();
+@@ -2870,7 +2933,6 @@ mod tests {
+             upgrade::write_upgrade_request("control.example", initiation.as_bytes(), &mut request)
+                 .unwrap();
+         assert_eq!(upgraded.stream.written.as_slice(), request);
+-        assert_eq!(upgraded.pushback.as_slice(), &settings);
+         let mut upgraded = block_on(upgraded.into_http2()).unwrap();
+ 
+         // The same HTTP/2 preface bytes followed the handshake on both, and
+@@ -2881,7 +2943,7 @@ mod tests {
+         );
+         for http2 in [&split, &upgraded] {
+             assert_eq!(
+-                &http2.plaintext
++                &http2.connection.plaintext
+                     [usize::from(http2.plaintext_start)..usize::from(http2.plaintext_end)],
+                 &settings
+             );
+diff --git a/crates/tailfeather/src/lib.rs b/crates/tailfeather/src/lib.rs
+index 7829b9e..31c0e07 100644
+--- a/crates/tailfeather/src/lib.rs
++++ b/crates/tailfeather/src/lib.rs
+@@ -29,6 +29,7 @@ pub use embedded_tls;
+ 
+ #[cfg(test)]
+ extern crate std;
++#[cfg(feature = "alloc")]
+ extern crate alloc;
+ 
+ pub mod control;
+diff --git a/crates/tailfeather/src/netmap/mod.rs b/crates/tailfeather/src/netmap/mod.rs
+index 9857b24..876750e 100644
+--- a/crates/tailfeather/src/netmap/mod.rs
++++ b/crates/tailfeather/src/netmap/mod.rs
+@@ -49,7 +49,7 @@ pub mod ssh;
+ pub use derp::{DerpMap, DerpNode, DerpRegion};
+ pub use dns::DnsConfig;
+ pub use frame::FrameReader;
+-pub use parser::{Listed, MAX_LISTED, MAX_WANTED, Netmap, Parser};
++pub use parser::{Directory, Listed, MAX_LISTED, MAX_WANTED, Netmap, Parser};
+ #[cfg(feature = "peer-api")]
+ pub use peer::PeerServices;
+ pub use peer::{Cidr, Cidr4, Peer, PeerTable};
+diff --git a/crates/tailfeather/src/netmap/parser.rs b/crates/tailfeather/src/netmap/parser.rs
+index 597a6b2..27fdb7e 100644
+--- a/crates/tailfeather/src/netmap/parser.rs
++++ b/crates/tailfeather/src/netmap/parser.rs
+@@ -476,6 +476,9 @@ pub struct Listed {
+     pub name: heapless::String<24>,
+ }
+ 
++/// The peers of a full map.
++pub type Directory = heapless::Vec<Listed, MAX_LISTED>;
++
+ /// The parser's own state: where it is in the document and what it is building.
+ /// The netmap is passed in per call rather than borrowed for the parser's life,
+ /// so a caller can read it between chunks — which is the whole point of
+@@ -511,7 +514,7 @@ struct State {
+     /// approval must still reach reconciliation.
+     dropped_routes: heapless::Vec<DroppedRoutes, MAX_DROPPED_ROUTES>,
+     /// Every peer of the last full map, but only their names and addresses.
+-    directory: alloc::vec::Vec<Listed>,
++    directory: Directory,
+     region: PendingRegion,
+     filter: PendingFilter,
+     #[cfg(feature = "ssh-policy")]
+@@ -1062,8 +1065,8 @@ impl State {
+         };
+         if let Some(slot) = self.directory.iter_mut().find(|other| other.address == address) {
+             *slot = listed;
+-        } else if self.directory.len() < MAX_LISTED {
+-            self.directory.push(listed);
++        } else {
++            let _ = self.directory.push(listed);
+         }
+     }
+ 
+@@ -1871,13 +1874,8 @@ pub struct Parser<const PEERS: usize = MAX_PEERS> {
+ 
+ impl<const PEERS: usize> Parser<PEERS> {
+     /// The peers of the last full map, for people to choose from.
+-    pub fn take_directory(&mut self) -> alloc::vec::Vec<Listed> {
+-        core::mem::take(&mut self.state.directory)
+-    }
+-
+-    /// Start with the peers that an earlier response listed. A full map replaces them.
+-    pub(crate) fn keep_directory(&mut self, directory: alloc::vec::Vec<Listed>) {
+-        self.state.directory = directory;
++    pub fn directory(&mut self) -> &mut Directory {
++        &mut self.state.directory
+     }
+ 
+     pub const fn new() -> Self {
+@@ -1893,7 +1891,7 @@ impl<const PEERS: usize> Parser<PEERS> {
+                 pending: Pending::new(),
+                 deferred_peer: None,
+                 dropped_routes: heapless::Vec::new(),
+-                directory: alloc::vec::Vec::new(),
++                directory: Directory::new(),
+                 region: PendingRegion::new(),
+                 filter: PendingFilter::new(),
+                 #[cfg(feature = "ssh-policy")]
+@@ -1945,7 +1943,12 @@ impl<const PEERS: usize> Parser<PEERS> {
+ 
+     /// Finish one response, reporting the first error if there was one.
+     pub fn finish(mut self, netmap: &mut Netmap<PEERS>) -> Result<(), Error> {
+-        let Self { scanner, state } = &mut self;
++        self.finish_response(netmap)
++    }
++
++    /// The same, without moving a parser that [`Self::reset`] makes ready for the next response.
++    pub(crate) fn finish_response(&mut self, netmap: &mut Netmap<PEERS>) -> Result<(), Error> {
++        let Self { scanner, state } = self;
+         scanner.finish(|token| state.on_token(netmap, token))?;
+         if self.state.deferred_peer.is_some() {
+             netmap.peers_truncated = true;
+@@ -1981,7 +1984,7 @@ mod peer_name_tests {
+             .collect();
+         let mut parser = Parser::<2>::new();
+         parser.push(&mut netmap, std::format!(r#"{{"Peers":[{}]}}"#, peers.join(",")).as_bytes()).unwrap();
+-        let directory = parser.take_directory();
++        let directory = core::mem::take(parser.directory());
+         parser.finish(&mut netmap).unwrap();
+         let mut kept: std::vec::Vec<_> = netmap.peers.iter().map(|peer| peer.id).collect();
+         kept.sort();

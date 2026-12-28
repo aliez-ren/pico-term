@@ -1,18 +1,16 @@
 //! Serves a slot of the server pool from herdr-core: `hc connect` over one SSH channel, which
 //! carries calls, events and terminal streams at once (see `pico_term_core::herdr`).
 
-use alloc::vec::Vec;
 use core::ops::Range;
 
-use embassy_futures::select::{Either4, select, select4};
+use embassy_futures::select::{Either4, select4};
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use embedded_io_async::{Read, Write};
 
-use pico_term_core::app::DataPoll;
 use pico_term_core::events::RexNotification;
 use pico_term_core::herdr::{
-    CLOSE, CREDIT, DATA, FrameDecoder, HELLO, Incoming, Refresh, ResponseHead, encode_frame,
-    encode_request, hello_accepted, parse_event,
+    CLOSE, CREDIT, DATA, FrameDecoder, HELLO, Incoming, REQUEST_END, Refresh, ResponseHead,
+    frame_header, hello_accepted, parse_event, request_start,
 };
 use pico_term_core::i18n::Text;
 use pico_term_core::inbox::Inbox;
@@ -21,17 +19,13 @@ use pico_term_core::tree::ServerConnState;
 use pico_term_vt::num::to_u32;
 
 use crate::hw::SharedPsram;
-use crate::server_pool::{
-    LIVE_CREDIT_STEP, MAX_PENDING_DATA, Output, ServerPool, ServerSlot, WorkerCmd,
-};
+use crate::live::{CREDIT_STEP, Output};
+use crate::room::READ;
+use crate::server_pool::{ServerPool, ServerSlot, WorkerCmd};
 use crate::ssh::SshFailReason;
 
-const READ_BUF: usize = 2048;
 const CALL_TIMEOUT: Duration = Duration::from_secs(12);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Small pieces of output are put together up to this size.
-const CHUNK: usize = 2048;
 
 /// Pause between two lists of the terminals when only their titles change.
 const REFRESH_PAUSE: Duration = Duration::from_secs(2);
@@ -47,7 +41,8 @@ enum Call {
     Subscribe,
     /// See [`ServerSlot::answer`].
     Rpc(u32),
-    OpenData,
+    /// See [`ServerSlot::answer_open`].
+    OpenData(u32),
 }
 
 struct Events<'a> {
@@ -76,17 +71,14 @@ struct Connection<'a, C> {
 /// `Ok(None)` on explicit `Disconnect`, or `Err(reason)` if the transport dropped.
 pub async fn serve_herdr_slot<C: Read + Write>(
     pool: &ServerPool,
-    slot: &ServerSlot,
+    slot_idx: usize,
     mut io: C,
     inbox: &mut Inbox<SharedPsram>,
     lines: &mut Inbox<SharedPsram>,
 ) -> Res<Option<WorkerCmd>> {
-    let mut buf = Vec::new();
-    if buf.try_reserve_exact(READ_BUF).is_err() {
-        return fail(text::HC_NO_MEMORY);
-    }
-    buf.resize(READ_BUF, 0);
-    let Ok(rest) = with_timeout(CALL_TIMEOUT, say_hello(&mut io, lines, &mut buf)).await else {
+    let slot = &pool.slots[slot_idx];
+    let buf = &mut [0; READ];
+    let Ok(rest) = with_timeout(CALL_TIMEOUT, say_hello(&mut io, lines, buf)).await else {
         return fail(text::HC_NO_ANSWER);
     };
     let rest = rest?;
@@ -107,39 +99,36 @@ pub async fn serve_herdr_slot<C: Read + Write>(
             refresh_at: None,
             last_notification: None,
         },
-        output: Output::new(slot),
+        output: Output { live: &pool.live, slot: slot_idx },
     };
     conn.start_call(Call::Subscribe, "events.subscribe", "{}").await?;
     let mut decoder = FrameDecoder::default();
     conn.receive(&mut decoder, &buf[rest]).await?;
 
     loop {
-        conn.output.flush();
         conn.send_live_credit().await?;
-        // The app always makes room soon: during a call, whose response may be behind the output, it
-        // moves that to PSRAM.
-        let room = conn.output.bytes() < MAX_PENDING_DATA;
         let wake_at = conn.wake_at();
         let Connection { io, live, output, .. } = &mut conn;
+        let output = *output;
         let read = async {
-            if !room {
-                core::future::pending::<()>().await;
-            }
-            io.read(&mut buf).await
+            // The app always makes room soon: during a call, whose response may be behind the output, it
+            // moves that to PSRAM.
+            output.has_room(READ).await;
+            io.read(buf).await
         };
-        let app_took_something = select(output.can_move(), async {
+        let app_took_something = async {
             if live.is_none() {
                 core::future::pending::<()>().await;
             }
-            pool.live_credit.wait().await;
-        });
+            pool.live.credit.wait().await;
+        };
         match select4(slot.cmd_ch.receive(), read, app_took_something, Timer::at(wake_at)).await {
-            Either4::First(cmd @ WorkerCmd::Connect { .. }) => return Ok(Some(cmd)),
+            Either4::First(cmd @ WorkerCmd::Connect) => return Ok(Some(cmd)),
             Either4::First(WorkerCmd::Disconnect) => return Ok(None),
             Either4::First(cmd) => conn.command(cmd).await?,
             Either4::Second(Ok(n)) if n > 0 => conn.receive(&mut decoder, &buf[..n]).await?,
             Either4::Second(_) => return fail(text::HC_DROPPED),
-            Either4::Third(_) => {}
+            Either4::Third(()) => {}
             Either4::Fourth(()) => conn.on_time()?,
         }
     }
@@ -175,10 +164,15 @@ async fn say_hello<C: Read + Write>(
 }
 
 impl<C: Read + Write> Connection<'_, C> {
-    async fn send(&mut self, bytes: &[u8]) -> Res<()> {
+    /// Sends a frame with all the `parts`.
+    async fn send(&mut self, channel: u32, kind: u8, parts: &[&[u8]]) -> Res<()> {
+        let header = frame_header(channel, kind, parts.iter().map(|part| part.len()).sum());
         let write = async {
-            self.io.write_all(bytes).await.map_err(|_| ())?;
-            self.io.flush().await.map_err(|_| ())
+            self.io.write_all(&header).await?;
+            for part in parts {
+                self.io.write_all(part).await?;
+            }
+            self.io.flush().await
         };
         match with_timeout(WRITE_TIMEOUT, write).await {
             Ok(Ok(())) => Ok(()),
@@ -187,43 +181,57 @@ impl<C: Read + Write> Connection<'_, C> {
     }
 
     async fn send_credit(&mut self, channel: u32, consumed: u32) -> Res<()> {
-        self.send(&encode_frame(channel, CREDIT, &consumed.to_le_bytes())).await
+        self.send(channel, CREDIT, &[&consumed.to_le_bytes()]).await
     }
 
     /// Calls are made one at a time, so this gives up on the one before.
     async fn start_call(&mut self, call: Call, method: &str, params: &str) -> Res<()> {
         self.last_id += 1;
         self.call = Some((self.last_id, Instant::now() + CALL_TIMEOUT, call));
-        self.send(&encode_request(self.last_id, method, params)).await
+        let start = request_start(self.last_id, method);
+        let parts = [start.as_bytes(), params.as_bytes(), REQUEST_END.as_bytes()];
+        self.send(0, DATA, &parts).await
     }
 
     async fn command(&mut self, cmd: WorkerCmd) -> Res<()> {
+        let pool = self.pool;
         match cmd {
-            WorkerCmd::Rpc { call, method, params } => {
+            WorkerCmd::Rpc { call, method } => {
+                let Some(params) = pool.request(self.slot, call).await else { return Ok(()) };
                 self.start_call(Call::Rpc(call), method, &params).await
             }
-            WorkerCmd::OpenData { request } => {
+            WorkerCmd::OpenData { call } => {
                 self.close_live().await?;
-                self.start_call(Call::OpenData, "terminal.attach", &request).await
+                let Some(params) = pool.request(self.slot, call).await else { return Ok(()) };
+                self.start_call(Call::OpenData(call), "terminal.attach", &params).await
             }
-            WorkerCmd::Write(input) => match self.live {
-                Some(channel) => self.send(&encode_frame(channel, DATA, &input)).await,
-                None => Ok(()),
-            },
+            WorkerCmd::Write => self.send_input().await,
             WorkerCmd::CloseData => {
                 self.close_live().await?;
                 self.slot.close_data_done.signal(());
                 Ok(())
             }
-            WorkerCmd::Connect { .. } | WorkerCmd::Disconnect => Ok(()),
+            WorkerCmd::Connect | WorkerCmd::Disconnect => Ok(()),
         }
     }
 
+    /// Sends all that was typed.
+    async fn send_input(&mut self) -> Res<()> {
+        let Some(channel) = self.live.filter(|_| self.output.is_open()) else {
+            return Ok(());
+        };
+        let mut buf = [0; 128];
+        while let Ok(len) = self.pool.live.input.try_read(&mut buf) {
+            self.send(channel, DATA, &[&buf[..len]]).await?;
+        }
+        Ok(())
+    }
+
     async fn close_live(&mut self) -> Res<()> {
-        self.output.clear();
-        self.pool.live_consumed.set(0);
+        self.output.close();
+        self.slot.status.borrow_mut().data_open = false;
         match self.live.take() {
-            Some(channel) => self.send(&encode_frame(channel, CLOSE, &[])).await,
+            Some(channel) => self.send(channel, CLOSE, &[]).await,
             None => Ok(()),
         }
     }
@@ -252,7 +260,7 @@ impl<C: Read + Write> Connection<'_, C> {
         let Some((_, _, call)) = self.call.take_if(|(id, ..)| head.id == Some(*id)) else {
             // Nobody waits for this stream any more.
             return match head.channel {
-                Some(channel) => self.send(&encode_frame(channel, CLOSE, &[])).await,
+                Some(channel) => self.send(channel, CLOSE, &[]).await,
                 None => Ok(()),
             };
         };
@@ -266,10 +274,13 @@ impl<C: Read + Write> Connection<'_, C> {
                 // Not before: the app makes calls at once, and the first would take the place of this.
                 self.slot.set_state(ServerConnState::Connected);
             }
-            Call::OpenData if head.channel.is_some() => {
+            Call::OpenData(call) if head.channel.is_some() => {
                 self.live = head.channel;
-                self.slot.status.borrow_mut().data_open = true;
-                self.slot.open_data_resp.signal(Ok(()));
+                if !self.slot.is_asked(call) {
+                    return self.close_live().await;
+                }
+                self.output.open();
+                self.slot.answer_open(call, true);
             }
             call => {
                 self.call = Some((0, Instant::now(), call));
@@ -282,7 +293,7 @@ impl<C: Read + Write> Connection<'_, C> {
     fn fail_call(&mut self) -> Res<()> {
         match self.call.take() {
             Some((.., Call::Subscribe)) => return fail(text::HC_NO_EVENTS),
-            Some((.., Call::OpenData)) => self.slot.open_data_resp.signal(Err(())),
+            Some((.., Call::OpenData(call))) => self.slot.answer_open(call, false),
             Some((.., Call::Rpc(call))) => {
                 self.slot.answer(self.pool, self.inbox, call, Err(()));
             }
@@ -293,12 +304,7 @@ impl<C: Read + Write> Connection<'_, C> {
 
     async fn on_stream(&mut self, channel: u32, bytes: &[u8]) -> Res<()> {
         if self.live == Some(channel) {
-            match self.output.waiting.back_mut() {
-                Some(DataPoll::Chunk(last)) if last.len() + bytes.len() <= CHUNK => {
-                    last.extend_from_slice(bytes);
-                }
-                _ => self.output.waiting.push_back(DataPoll::Chunk(bytes.to_vec())),
-            }
+            self.output.push(bytes);
         } else if self.events.channel == Some(channel) {
             for part in bytes.split_inclusive(|&byte| byte == b'\n') {
                 self.events.lines.push(part);
@@ -307,7 +313,7 @@ impl<C: Read + Write> Connection<'_, C> {
                 }
             }
             self.events.consumed += to_u32(bytes.len());
-            if self.events.consumed >= LIVE_CREDIT_STEP {
+            if self.events.consumed >= CREDIT_STEP {
                 let consumed = core::mem::take(&mut self.events.consumed);
                 return self.send_credit(channel, consumed).await;
             }
@@ -318,6 +324,7 @@ impl<C: Read + Write> Connection<'_, C> {
     fn on_close(&mut self, channel: u32) -> Res<()> {
         if self.live.take_if(|live| *live == channel).is_some() {
             self.output.end();
+            self.slot.status.borrow_mut().data_open = false;
         } else if self.events.channel == Some(channel) {
             return fail(text::HC_NO_EVENTS);
         }
@@ -382,12 +389,10 @@ impl<C: Read + Write> Connection<'_, C> {
     }
 
     async fn send_live_credit(&mut self) -> Res<()> {
-        match self.live {
-            Some(channel) if self.pool.live_consumed.get() >= LIVE_CREDIT_STEP => {
-                let consumed = self.pool.live_consumed.take();
-                self.send_credit(channel, consumed).await
-            }
-            _ => Ok(()),
+        let Some(channel) = self.live else { return Ok(()) };
+        match self.pool.live.take_credit() {
+            Some(consumed) => self.send_credit(channel, consumed).await,
+            None => Ok(()),
         }
     }
 }

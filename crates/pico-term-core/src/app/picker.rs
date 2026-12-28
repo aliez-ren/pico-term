@@ -1,22 +1,18 @@
 //! The list of panes and that of agents.
 
-use alloc::borrow::Cow;
-use alloc::boxed::Box;
-use alloc::format;
-use alloc::string::String;
-use alloc::vec::Vec;
-
 use crate::agents::{AgentList, pane_tone};
 use crate::config::ServerId;
 use crate::events::RexNotification;
+use crate::fixed::{Line, Words, cut, whole};
 use crate::ime::{DictSource, ImeAction};
 use crate::key::Key;
 use crate::pages::{HelpPage, SettingsPage, WifiPage, server_look};
-use crate::text;
+use crate::panes::{Id, Title};
 use crate::tree::{
     New, PaneEntry, PaneRef, PickerRow, PickerRowKind, ServerConnState, TreePickerState,
 };
-use crate::ui::{Battery, Hint, Logo, Row, Tone, View, view_rows};
+use crate::ui::{Battery, Hint, Logo, Row, Rows, Tone, View, view_rows, with_rows};
+use crate::{text, words};
 
 use super::pages::Page;
 use super::{AppMode, PicoTermApp, PlatformHal, notice_text};
@@ -25,10 +21,13 @@ use super::{AppMode, PicoTermApp, PlatformHal, notice_text};
 /// not more often than that.
 const REFRESH_IDLE_US: u64 = 400_000;
 
+type Hints = heapless::Vec<Hint<'static>, 6>;
+
 /// What to close if this is confirmed.
+#[expect(clippy::large_enum_variant, reason = "there is only one, in the app")]
 pub(super) enum Closing {
     Pane(PaneEntry),
-    Session { server_id: ServerId, session_id: String, label: String },
+    Session { server_id: ServerId, session_id: Id, label: Title },
 }
 
 /// What the list of panes shows.
@@ -40,7 +39,7 @@ pub(super) struct Picker<'a> {
     known: &'a [ServerId],
     notice: Option<&'a RexNotification>,
     closing: Option<&'a Closing>,
-    toast: Option<&'a (String, Tone, u64)>,
+    toast: Option<&'a (Line, Tone, u64)>,
 }
 
 impl<'a> Picker<'a> {
@@ -73,13 +72,13 @@ impl<'a> Picker<'a> {
         }
     }
 
-    pub(super) fn hints(&self) -> Vec<Hint<'static>> {
+    pub(super) fn hints(&self) -> Hints {
         const MORE: [Hint<'_>; 3] = [("/", text::FIND), ("S", text::SETTINGS), ("?", text::HELP)];
         if self.closing.is_some() {
-            return alloc::vec![("↲", text::CLOSE_IT), ("Esc", text::KEEP)];
+            return Hints::from_iter([("↲", text::CLOSE_IT), ("Esc", text::KEEP)]);
         }
         if let Some(agents) = self.agents {
-            let mut hints = Vec::with_capacity(4);
+            let mut hints = Hints::new();
             if agents.selected(self.tree).is_some() {
                 hints.extend([("↲", text::OPEN), ("X", text::CLOSE)]);
             }
@@ -87,10 +86,11 @@ impl<'a> Picker<'a> {
             return hints;
         }
         if self.tree.filter.is_some() {
-            return alloc::vec![("↲", text::OPEN), ("↑↓", text::MOVE), ("Esc", text::SHOW_ALL)];
+            let hints = [("↲", text::OPEN), ("↑↓", text::MOVE), ("Esc", text::SHOW_ALL)];
+            return Hints::from_iter(hints);
         }
         let Some(row) = self.tree.selected_row() else {
-            return MORE.to_vec();
+            return Hints::from_iter(MORE);
         };
         let can_close = matches!(row.kind, PickerRowKind::Pane(_)) || row.is_real_session();
         let enter = match &row.kind {
@@ -107,7 +107,7 @@ impl<'a> Picker<'a> {
             PickerRowKind::AddServer => Some(text::NEW_SERVER),
             _ => None,
         };
-        let mut hints = Vec::with_capacity(6);
+        let mut hints = Hints::new();
         hints.extend(enter.map(|does| ("↲", does)));
         if !matches!(row.kind, PickerRowKind::AddServer) {
             hints.extend(self.tree.new_here().map(|new| ("N", new.label())));
@@ -117,55 +117,55 @@ impl<'a> Picker<'a> {
         hints
     }
 
-    pub(super) fn info(&self) -> (Cow<'a, str>, Tone) {
+    pub(super) fn info(&self) -> (Words<'a>, Tone) {
         if let Some(closing) = self.closing {
             let text = match closing {
                 Closing::Pane(pane) => text::ask_close_pane(&pane.title),
                 Closing::Session { label, .. } => text::ask_close_session(label),
             };
-            return (Cow::Owned(text), Tone::Warn);
+            return (Words::Made(text), Tone::Warn);
         }
         if let Some(query) = self.tree.filter.as_ref().filter(|_| self.agents.is_none()) {
-            return (Cow::Owned(text::find(query)), Tone::Text);
+            return (Words::Made(text::find(query)), Tone::Text);
         }
         if let Some((text, tone, _)) = self.toast {
-            return (Cow::Borrowed(text), *tone);
+            return (Words::Given(text), *tone);
         }
         if let Some(PickerRowKind::Server { state: ServerConnState::Error(error), .. }) =
             self.tree.selected_row().filter(|_| self.agents.is_none()).map(|row| row.kind)
         {
-            return (Cow::Owned(error), Tone::Warn);
+            return (Words::Made(error), Tone::Warn);
         }
         if let Some(notice) = self.notice {
             let text = notice_text(self.tree, notice);
-            return (Cow::Owned(format!("F5  {text}")), Tone::Warn);
+            return (Words::Made(words!("F5  {text}")), Tone::Warn);
         }
-        (Cow::Borrowed(""), Tone::Dim)
+        (Words::Given(""), Tone::Dim)
     }
 
     pub(super) fn view(
         &self,
-        status: String,
+        status: &'a str,
         battery: Option<Battery>,
         hints: &'a [Hint<'a>],
+        rows: Rows<'_, 'a>,
     ) -> View<'a> {
         let tree = self.tree;
-        let (title, (rows, selected)) = if let Some(agents) = self.agents {
-            (text::AGENTS.into(), agents.rows(tree))
+        let (title, selected) = if let Some(agents) = self.agents {
+            (text::AGENTS, agents.rows(tree, rows))
         } else if tree.row_count() == 0 {
-            let nothing = Row::new(text::NO_PANE_FOUND).tone(Tone::Dim);
-            (text::PANES.into(), (alloc::vec![nothing], None))
+            rows(Row::new(text::NO_PANE_FOUND).tone(Tone::Dim));
+            (text::PANES, None)
         } else {
-            let rows = tree.rows().map(|row| self.row(row)).collect();
-            (text::PANES.into(), (rows, Some(tree.selected)))
+            tree.rows().map(|row| self.row(row)).for_each(rows);
+            (text::PANES, Some(tree.selected))
         };
         let (info, info_tone) = self.info();
         View {
-            title,
-            status: Cow::Owned(status),
+            title: title.into(),
+            status: status.into(),
             status_tone: Tone::Dim,
             battery,
-            rows,
             selected,
             info,
             info_tone,
@@ -179,8 +179,7 @@ impl<D: DictSource> PicoTermApp<D> {
         while let Some(key) = hal.poll_key().await {
             self.last_key_us = hal.now_us();
             self.resume = None;
-            // On the heap, as the memory for these is only needed now and then.
-            Box::pin(self.picker_key(hal, key)).await;
+            self.picker_key(hal, key).await;
             if !matches!(self.mode, AppMode::Picker) {
                 return;
             }
@@ -201,10 +200,10 @@ impl<D: DictSource> PicoTermApp<D> {
             self.draw_find_bar(hal);
         }
         if hal.now_us() >= self.next_refresh_us.max(self.last_key_us + REFRESH_IDLE_US) {
-            Box::pin(self.refresh_one_server(hal)).await;
+            self.refresh_one_server(hal).await;
         }
         if let Some(pane) = self.resume.and_then(|id| self.pane_by_id(id)) {
-            Box::pin(self.enter_pane(hal, pane)).await;
+            self.enter_pane(hal, pane).await;
         }
     }
 
@@ -307,7 +306,7 @@ impl<D: DictSource> PicoTermApp<D> {
     async fn picker_command<H: PlatformHal>(&mut self, hal: &mut H, command: char) {
         match command {
             '/' => {
-                self.tree.set_filter(Some(String::new()));
+                self.tree.set_filter(Some(Line::new()));
                 self.need_full_redraw = true;
             }
             'n' => match self.tree.new_here() {
@@ -320,10 +319,10 @@ impl<D: DictSource> PicoTermApp<D> {
                 self.say(hal, text::READING_AGAIN, Tone::Dim);
             }
             's' => {
-                let page = SettingsPage::new(hal.load_config(), hal.about());
+                let page = SettingsPage::new(hal.about());
                 self.open_page(Page::Settings(page));
             }
-            'w' => self.open_page(Page::Wifi(WifiPage::new(hal.load_config(), "", false))),
+            'w' => self.open_page(Page::Wifi(WifiPage::new(hal.config(), "", false))),
             '?' | 'h' => self.open_page(Page::Help(HelpPage { top: 0 })),
             't' => self.toggle_theme_and_sync(hal).await,
             'f' => self.toggle_font(hal),
@@ -341,7 +340,7 @@ impl<D: DictSource> PicoTermApp<D> {
                 query.pop();
                 Some(query)
             }
-            Key::Ctrl('u' | 'U') => Some(String::new()),
+            Key::Ctrl('u' | 'U') => Some(Line::new()),
             Key::Char(c) => return self.find_more(c.encode_utf8(&mut [0; 4])),
             _ => return false,
         };
@@ -353,17 +352,19 @@ impl<D: DictSource> PicoTermApp<D> {
     fn find_more(&mut self, text: &str) -> bool {
         const MAX_CELLS: usize = 32;
         let query = self.tree.filter.as_deref().unwrap_or_default();
-        let query = [query, text].concat();
-        let fits = self.renderer.font().text_cells(&query) <= MAX_CELLS;
+        let query: Option<Line> = whole(format_args!("{query}{text}"));
+        let font = self.renderer.font();
+        let query = query.filter(|query| font.text_cells(query) <= MAX_CELLS);
+        let fits = query.is_some();
         if fits {
-            self.tree.set_filter(Some(query));
+            self.tree.set_filter(query);
         }
         fits
     }
 
     /// Saves which words were chosen, as they come first the next time.
     pub(super) fn save_words<H: PlatformHal>(&mut self, hal: &mut H) {
-        if self.ime.userdb().is_dirty() && hal.save_userdb(&self.ime.userdb().to_bytes()) {
+        if self.ime.userdb().is_dirty() && hal.save_userdb(self.ime.userdb()) {
             self.ime.userdb_mut().clear_dirty();
         }
     }
@@ -413,18 +414,14 @@ impl<D: DictSource> PicoTermApp<D> {
                     self.say(hal, text::CLOSE_ONE_BY_ONE, Tone::Dim);
                     return;
                 };
-                Closing::Session {
-                    server_id,
-                    session_id: session_id.into_owned(),
-                    label: row.label.into_owned(),
-                }
+                Closing::Session { server_id, session_id, label: cut(&*row.label) }
             }
             _ => {
                 self.say(hal, text::SELECT_TO_CLOSE, Tone::Dim);
                 return;
             }
         };
-        self.closing = Some(Box::new(closing));
+        self.closing = Some(closing);
         self.need_full_redraw = true;
     }
 
@@ -439,21 +436,20 @@ impl<D: DictSource> PicoTermApp<D> {
             self.say(hal, text::SELECT_TO_TAG, Tone::Dim);
             return;
         };
-        let mut cfg = hal.load_config();
-        let is_tagged = cfg.toggle_tag(key, pane.server_id(), pane.block_id());
+        let is_tagged = hal.config_mut().toggle_tag(key, pane.server_id(), pane.block_id());
         let text = if is_tagged { text::tagged(key, pane.title()) } else { text::untagged(key) };
-        let _ = hal.save_config(&cfg);
-        self.tree.set_tags(cfg.tags);
+        let _ = hal.save_config();
+        self.tree.set_tags(hal.config().tags.clone());
         self.say(hal, text, Tone::Dim);
     }
 
     pub(super) fn draw_picker<H: PlatformHal>(&mut self, hal: &mut H) {
         let mut status = match (hal.joined_wifi(), self.wifi_icon) {
-            (Some(joined), Some(icon)) => format!("{icon}  {joined}"),
-            (joined, _) => joined.unwrap_or_default(),
+            (Some(joined), Some(icon)) => words!("{icon}  {joined}"),
+            (joined, _) => words!("{}", joined.unwrap_or_default()),
         };
         if let Some(method) = self.ime.method().filter(|_| self.is_finding()) {
-            status = format!("{}  {status}", method.mark());
+            status = words!("{}  {status}", method.mark());
         }
         self.agents.settle(&self.tree);
         let picker = Picker {
@@ -461,14 +457,14 @@ impl<D: DictSource> PicoTermApp<D> {
             agents: self.shows_agents.then_some(&self.agents),
             known: &self.bootstrapped_servers,
             notice: self.notice.as_ref().map(|(notice, _)| notice),
-            closing: self.closing.as_deref(),
+            closing: self.closing.as_ref(),
             toast: self.toast.as_ref(),
         };
         let hints = picker.hints();
-        let view = picker.view(status, self.last_battery, &hints);
+        let battery = self.last_battery;
+        let view = with_rows(|rows| picker.view(&status, battery, &hints, rows));
         let mut top = if self.shows_agents { self.agents.top } else { self.tree.top };
         self.renderer.draw_view(hal.display_mut(), &view, &mut top);
-        drop(view);
         *(if self.shows_agents { &mut self.agents.top } else { &mut self.tree.top }) = top;
         self.draw_find_bar(hal);
     }

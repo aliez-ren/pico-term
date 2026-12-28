@@ -4,7 +4,10 @@ use crate::agent::{server_logo, shell_logo};
 use crate::config::ThemeMode;
 use crate::font::ui_glyph;
 use crate::tailscale::Qr;
-use crate::ui::{Bar, Battery, Field, Hint, Logo, Row, Tone, View, fit, scroll_to, view_rows};
+use crate::ui::{
+    Bar, Battery, Field, Hint, Logo, Row, Rows, Tone, View, fit, scroll_to, view_rows,
+};
+use crate::words;
 
 use super::{DisplaySink, SCREEN_W, StripRenderer, UiPalette, logo_color, take_line};
 
@@ -36,11 +39,22 @@ impl StripRenderer {
         self.draw_text(&fit(text, end.saturating_sub(col), self.font), col, end, fg, bg)
     }
 
-    /// Draws a list with the lines above and below it. `top` is its first visible row, which follows
-    /// the selected one.
-    pub fn draw_view<D: DisplaySink>(&mut self, sink: &mut D, view: &View<'_>, top: &mut usize) {
+    /// Draws a list with the lines above and below it. `make` makes the view and gives away its rows, the
+    /// same ones each time. `top` is its first visible row, which follows the selected one.
+    pub fn draw_view<'a, D: DisplaySink>(
+        &mut self,
+        sink: &mut D,
+        make: &dyn Fn(Rows<'_, 'a>) -> View<'a>,
+        top: &mut usize,
+    ) {
         let visible = view_rows(self.font);
-        let total = view.rows.len();
+        let (mut total, mut longest) = (0, 0);
+        let view = make(&mut |row| {
+            total += 1;
+            if row.field.is_some() {
+                longest = longest.max(self.font.text_cells(&row.label));
+            }
+        });
         match view.selected {
             Some(selected) => scroll_to(top, selected, visible, total),
             None => *top = (*top).min(total.saturating_sub(visible)),
@@ -48,26 +62,27 @@ impl StripRenderer {
         self.draw_header(sink, &view.title, view.hints);
 
         let p = self.palette();
-        let labels = view.rows.iter().filter(|row| row.field.is_some());
-        let longest = labels.map(|row| self.font.text_cells(&row.label)).max().unwrap_or(0);
         // Between it and the label is room for an arrow.
         let field_col = longest + 5;
         let thumb = (visible * visible).checked_div(total).unwrap_or(0).max(1);
         let thumb_at = (*top * (visible - thumb.min(visible)))
             .checked_div(total.saturating_sub(visible))
             .unwrap_or(0);
-        for at in 0..visible {
-            let idx = *top + at;
-            if let Some(row) = view.rows.get(idx) {
+        let mut idx = 0_usize;
+        make(&mut |row| {
+            if let Some(at) = idx.checked_sub(*top).filter(|at| *at < visible) {
                 let first = if row.continues { idx.checked_sub(1) } else { Some(idx) };
                 let selected = view.selected.is_some() && view.selected == first;
-                self.draw_view_row(row, selected, field_col);
-            } else {
-                self.fill_strip(p.bg);
+                self.draw_view_row(&row, selected, field_col);
+                if total > visible {
+                    self.fill_scroll_bar((thumb_at..thumb_at + thumb).contains(&at));
+                }
+                self.push_row(sink, 1 + at);
             }
-            if total > visible {
-                self.fill_scroll_bar((thumb_at..thumb_at + thumb).contains(&at));
-            }
+            idx += 1;
+        });
+        for at in total.saturating_sub(*top).min(visible)..visible {
+            self.fill_strip(p.bg);
             self.push_row(sink, 1 + at);
         }
 
@@ -112,7 +127,7 @@ impl StripRenderer {
             col = self.draw_fitted(info, col, end, Self::tone(&p, info_tone), p.bar_bg) + 2;
         }
         if let Some(battery) = battery {
-            let percent = alloc::format!("{}%", battery.percent);
+            let percent = words!("{}%", battery.percent);
             let start = end.saturating_sub(font.text_cells(&percent) + 3);
             if start >= col {
                 let tone = if battery.is_low() { Tone::Warn } else { Tone::Dim };

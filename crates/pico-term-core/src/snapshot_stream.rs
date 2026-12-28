@@ -245,7 +245,7 @@ pub mod tests {
             while !inflater.is_done() {
                 let (read, made) = inflater.inflate(packed).unwrap();
                 packed = &packed[read..];
-                sample.push(inflater.output(made));
+                inflater.with_output(made, |output| sample.push(output));
             }
             sample
         }

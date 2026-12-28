@@ -45,6 +45,7 @@ pub const TESTS: &[&[Test]] = &[
 pub const BOARD_TESTS: &[&[BoardTest]] = &[
     crate::psram::tests::BOARD_TESTS,
     crate::inbox::tests::BOARD_TESTS,
+    crate::stage::tests::BOARD_TESTS,
     crate::ime::dict::tests::BOARD_TESTS,
     crate::snapshot_stream::tests::BOARD_TESTS,
     crate::app::tests::history::BOARD_TESTS,
@@ -59,9 +60,6 @@ pub type BoardTest = Test<fn(&Board)>;
 
 pub struct Board {
     pub psram: Rc<RefCell<dyn PsramStore>>,
-    /// Bytes of heap in use now, and the most since `reset_heap_peak`.
-    pub heap_use: fn() -> (usize, usize),
-    pub reset_heap_peak: fn(),
 }
 
 impl Board {

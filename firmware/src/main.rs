@@ -12,19 +12,16 @@
 #![no_std]
 #![no_main]
 
-extern crate alloc;
-
 mod audio;
 mod core1;
 mod crash;
 mod display;
 mod flash;
 mod hal;
-#[expect(dead_code, reason = "the tests measure how much is in use")]
-mod heap;
 mod herdr_client;
 mod hw;
 mod keyboard;
+mod live;
 mod net;
 mod psram;
 mod random;
@@ -33,15 +30,12 @@ mod screens;
 mod sdcard;
 mod server_pool;
 mod ssh;
+mod stage;
 mod tailscale;
 mod update;
 mod wifi_firmware;
 mod ws_client;
 
-use alloc::boxed::Box;
-use alloc::collections::VecDeque;
-use alloc::rc::Rc;
-use alloc::string::String;
 use core::cell::RefCell;
 use core::pin::pin;
 
@@ -59,13 +53,14 @@ use embassy_rp::pio::{InterruptHandler as PioInterruptHandler, Pio};
 use embassy_rp::{bind_interrupts, dma};
 use embassy_time::{Duration, Instant, Timer};
 use pico_term_core::app::PicoTermApp;
-use pico_term_core::config::{PicoConfig, RexServerProfile, ServerId};
+use pico_term_core::config::{PicoConfig, RexServerProfile, Typed};
 use pico_term_core::ime::{Ime, PrdbDict, PsramCachedDict, UserDb};
+use pico_term_core::psram::DICTIONARY_PSRAM_AREA;
 use pico_term_core::text;
 use static_cell::StaticCell;
 
 use crate::display::PicoCalcDisplay;
-use crate::hal::MultiServerHal;
+use crate::hal::{MultiServerHal, ToConnect};
 use crate::hw::{FirmwareDictSource, HwCtx, SharedPsram};
 use crate::keyboard::PicoCalcKeyboard;
 use crate::net::Dialer;
@@ -73,8 +68,9 @@ use crate::psram::PioPsram;
 use crate::screens::{
     draw_boot_splash, now_ms, run_update, run_wifi_page, show_crash, while_waving,
 };
-use crate::sdcard::{SdCardStorage, SdRimeSource};
+use crate::sdcard::{SdCardStorage, SdRimeSource, USERDB_ENTRIES};
 use crate::server_pool::{MAX_CONCURRENT_SERVERS, ServerPool, server_worker_task};
+use crate::stage::SharedStage;
 use crate::tailscale::{Tailscale, tailscale_task};
 use crate::wifi_firmware::WifiFirmware;
 
@@ -132,7 +128,7 @@ fn init_net_resources() -> &'static mut StackResources<12> {
 #[inline(never)]
 fn init_server_pool() -> &'static ServerPool {
     static SERVER_POOL: StaticCell<ServerPool> = StaticCell::new();
-    SERVER_POOL.init(ServerPool::new())
+    SERVER_POOL.init_with(ServerPool::new)
 }
 
 #[inline(never)]
@@ -141,42 +137,42 @@ fn init_tailscale() -> &'static Tailscale {
     TAILSCALE.init_with(Tailscale::new)
 }
 
+type Card = &'static RefCell<SdCardStorage>;
+
+#[inline(never)]
+fn init_config(sd: Option<Card>) -> &'static mut PicoConfig {
+    static CONFIG: StaticCell<PicoConfig> = StaticCell::new();
+    CONFIG.init_with(|| sd.map_or_default(|sd| sd.borrow_mut().load_config()))
+}
+
 /// Opens the dictionary of the SD card, if there is one, and constructs
 /// `PicoTermApp` in-place inside a static slot so its ~7.2 KiB struct never sits on `main`'s
 /// async stack frame during terminal snapshot decoding.
 #[inline(never)]
 fn init_ime_and_app(
-    sd_storage: Option<&Rc<RefCell<SdCardStorage>>>,
-    psram: &SharedPsram,
+    sd: Option<Card>,
+    psram: SharedPsram,
     cfg: &PicoConfig,
 ) -> &'static mut PicoTermApp<FirmwareDictSource> {
     static APP: StaticCell<PicoTermApp<FirmwareDictSource>> = StaticCell::new();
-    let slot = APP.uninit();
 
-    let userdb = sd_storage.map_or_else(
-        || UserDb::new(256),
-        |sd| {
-            let bytes = sd.borrow_mut().load_userdb();
-            UserDb::from_bytes(&bytes, 256)
-        },
-    );
+    let userdb = sd.map_or_else(|| UserDb::new(USERDB_ENTRIES), |sd| sd.borrow_mut().load_userdb());
 
-    // Upper PSRAM (4 MB..8 MB): 4 KiB page cache (1024 slots, 2 KiB of SRAM for their tags).
+    // A cache of 4 KiB pages in the PSRAM (944 slots, 2 KiB of SRAM for their tags).
     // With half the slots, familiar words need about twice as many SD card reads.
-    let dict = sd_storage.and_then(|sd| {
-        let source = SdRimeSource::new(Rc::clone(sd))?;
-        PrdbDict::open(PsramCachedDict::new(source, psram.clone(), 4 * 1024 * 1024, 1024))
+    let dict = sd.and_then(|sd| {
+        let source = SdRimeSource::new(sd)?;
+        PrdbDict::open(PsramCachedDict::new(source, psram, DICTIONARY_PSRAM_AREA.start))
     });
 
-    let mut app = PicoTermApp::new(Ime::new(dict, userdb));
+    let app = APP.init_with(|| PicoTermApp::new(Ime::new(dict, userdb)));
     app.apply_config(cfg);
-    slot.write(app)
+    app
 }
 
 #[embassy_executor::main(executor = "embassy_rp::executor::Executor", entry = "cortex_m_rt::entry")]
 async fn main(spawner: Spawner) {
     flash::speed_up();
-    heap::init();
     let p = embassy_rp::init(embassy_rp::config::Config::default());
 
     // 1. Initialize 320x320 SPI1 LCD, and start Core 1, which draws the terminal on it
@@ -198,25 +194,33 @@ async fn main(spawner: Spawner) {
 
     // 3. Initialize PicoCalc 8 MB PIO1 PSRAM (APS6404L)
     let pio1 = Pio::new(p.PIO1, Irqs);
-    let psram_raw =
-        PioPsram::init(pio1, p.DMA_CH3, p.PIN_21, p.PIN_20, (p.PIN_2, p.PIN_3, p.PIN_4, p.PIN_5));
-    let psram = SharedPsram(Rc::new(RefCell::new(psram_raw)));
+    let psram = {
+        static PSRAM: StaticCell<RefCell<PioPsram>> = StaticCell::new();
+        let sio = (p.PIN_2, p.PIN_3, p.PIN_4, p.PIN_5);
+        let psram = PioPsram::init(pio1, p.DMA_CH3, p.PIN_21, p.PIN_20, sio);
+        SharedPsram(PSRAM.init(RefCell::new(psram)))
+    };
 
     // 3b. Mount optional SPI0 SD card (GP16-GP19, GP22) + load runtime config & IME
-    let sd_storage =
-        SdCardStorage::try_mount(p.SPI0, p.PIN_16, p.PIN_17, p.PIN_18, p.PIN_19, p.PIN_22)
-            .map(|s| Rc::new(RefCell::new(s)));
+    let sd_storage = SdCardStorage::try_mount(
+        p.SPI0, p.PIN_16, p.PIN_17, p.PIN_18, p.PIN_19, p.PIN_22,
+    )
+    .map(|sd| {
+        static CARD: StaticCell<RefCell<SdCardStorage>> = StaticCell::new();
+        &*CARD.init(RefCell::new(sd))
+    });
 
-    let cfg = sd_storage.as_ref().map_or_default(|sd| sd.borrow_mut().load_config());
+    let cfg = init_config(sd_storage);
 
     keyboard::set_lights(cfg.screen_light, cfg.key_light);
-    let app = init_ime_and_app(sd_storage.as_ref(), &psram, &cfg);
+    let app = init_ime_and_app(sd_storage, psram, cfg);
     // In the language, the colors and the font of the user from here on.
     app.draw_splash(&mut display, text::STARTING_WIFI.get(), now_ms());
     app.draw_status_bar(&mut display, "", "");
 
     // 4. Initialize CYW43439 Wi-Fi on PIO0
-    let mut fw = WifiFirmware::new();
+    let stage = SharedStage::new(psram);
+    let mut fw = WifiFirmware::new(stage);
     let clm = aligned_bytes!("../vendor/cyw43-firmware/43439A0_clm.bin");
     let nvram = aligned_bytes!(concat!(env!("OUT_DIR"), "/nvram_rp2040.bin"));
 
@@ -249,9 +253,12 @@ async fn main(spawner: Spawner) {
         // very first cold-boot `control.join()` succeeds on attempt 1/2 instead of failing.
         Timer::after(Duration::from_millis(500)).await;
     };
-    // Before anything needs a key. On the heap, as `main` is in the static memory.
-    let seed = Box::pin(random::seed(p.TRNG));
-    while_waving(pin!(join(seed, set_up)), &mut wave).await;
+    // Before anything needs a key. In the room, as `main` is in the static memory.
+    {
+        let room = room::alone().await;
+        let seed = room.place(|| random::seed(p.TRNG)).expect("it is large enough");
+        while_waving(pin!(join(seed, set_up)), &mut wave).await;
+    }
 
     let seed = Instant::now().as_ticks() ^ 0x51A7_9023_u64;
     let (stack, net_runner) = embassy_net::new(
@@ -265,11 +272,11 @@ async fn main(spawner: Spawner) {
     // Spawn the persistent multi-server worker tasks once.
     let pool: &'static ServerPool = init_server_pool();
     let tailscale = init_tailscale();
-    tailscale.configure(&cfg);
-    spawner.spawn(tailscale_task(tailscale, stack, sd_storage.clone()).unwrap());
-    let dialer = Dialer { stack, tailscale };
+    tailscale.configure(cfg);
+    spawner.spawn(tailscale_task(tailscale, stack, sd_storage, stage).unwrap());
+    let dialer = Dialer { stack, tailscale, stage };
     for slot_idx in 0..MAX_CONCURRENT_SERVERS {
-        spawner.spawn(server_worker_task(pool, slot_idx, psram.clone(), dialer).unwrap());
+        spawner.spawn(server_worker_task(pool, slot_idx, psram, dialer).unwrap());
     }
     spawner.spawn(keyboard::kbd_task(kbd).unwrap());
 
@@ -280,7 +287,7 @@ async fn main(spawner: Spawner) {
         sd: sd_storage,
         wifi_ctrl: control,
         cfg,
-        joined_ssid: String::new(),
+        joined_ssid: Typed::new(),
         rssi: (None, None),
         tailscale,
         last_activity: Instant::now(),
@@ -304,14 +311,13 @@ async fn main(spawner: Spawner) {
         }
 
         // The one used last comes first.
-        let servers = || hw.cfg.servers.iter().filter(|p| p.is_valid());
-        let mut to_connect: VecDeque<ServerId> =
-            servers().map(RexServerProfile::server_id).collect();
-        if let Some(first) = hw.cfg.active_profile().map(RexServerProfile::server_id) {
-            to_connect.retain(|id| *id != first);
-            to_connect.push_front(first);
+        let first = hw.cfg.active_profile().map(RexServerProfile::server_id);
+        let valid = hw.cfg.servers.iter().filter(|p| p.is_valid()).map(RexServerProfile::server_id);
+        let others = valid.filter(|id| Some(*id) != first);
+        let mut to_connect = ToConnect::new();
+        for id in first.into_iter().chain(others).take(MAX_CONCURRENT_SERVERS) {
+            let _ = to_connect.push_back(id);
         }
-        to_connect.truncate(MAX_CONCURRENT_SERVERS);
 
         let mut hal = MultiServerHal::new(&mut hw, stack, pool, to_connect);
         app.init(&mut hal);
@@ -326,9 +332,14 @@ async fn main(spawner: Spawner) {
         if core::mem::take(&mut hw.update) {
             // The servers take a moment to give their memory back.
             Timer::after(Duration::from_secs(1)).await;
-            tailscale.stop().await;
-            Box::pin(run_update(app, &mut hw, dialer)).await;
-            tailscale.configure(&hw.cfg);
+            tailscale.stop();
+            {
+                let room = room::alone().await;
+                let mut buffers = room.place(update::Buffers::new).expect("it is large enough");
+                let run = room.place(|| run_update(app, &mut hw, dialer, &mut buffers));
+                run.expect("it is large enough").await;
+            }
+            tailscale.configure(hw.cfg);
         }
     }
 }

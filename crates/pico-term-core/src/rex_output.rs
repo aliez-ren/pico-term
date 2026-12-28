@@ -3,19 +3,16 @@
 //! screen and the live output and cannot be left out, but it can be megabytes, and the app would
 //! only throw it away.
 
-use alloc::vec::Vec;
 use core::ops::Range;
 
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::inflate_flags::TINFL_FLAG_HAS_MORE_INPUT;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress};
 
-use crate::room::{Held, Space};
+use crate::psram::PsramStore;
 use crate::snapshot_fit::{TAG_FINISH, TAG_READY};
 use crate::snapshot_stream::{ENVELOPE, RECORD_HEADER_LEN};
-
-/// The most that the app gets at a time, but for the header of a record.
-const MAX_CHUNK: usize = 2048;
+use crate::stage::{Held, Space};
 
 /// Rex refers back this far, and does not take a smaller limit.
 const WINDOW: usize = 32 * 1024;
@@ -25,40 +22,63 @@ const MESSAGE_TAIL: [u8; 4] = [0, 0, 0xFF, 0xFF];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Damaged;
 
-pub struct Inflater {
-    /// With the window.
-    memory: Held<'static, DecompressorOxide, [u8; WINDOW]>,
+/// The memory of an [`Inflater`].
+pub trait InflaterMemory {
+    /// Does something with the state and the window.
+    fn with<R>(&mut self, work: impl FnOnce(&mut DecompressorOxide, &mut [u8; WINDOW]) -> R) -> R;
+}
+
+impl<P: PsramStore, const USERS: usize> InflaterMemory
+    for Held<'_, DecompressorOxide, [u8; WINDOW], P, USERS>
+{
+    fn with<R>(&mut self, work: impl FnOnce(&mut DecompressorOxide, &mut [u8; WINDOW]) -> R) -> R {
+        self.with(work)
+    }
+}
+
+/// The space that an [`Inflater`] takes.
+pub const INFLATER_BYTES: usize = size_of::<DecompressorOxide>().next_multiple_of(16) + WINDOW;
+
+pub struct Inflater<M> {
+    memory: M,
     /// Where in the window the next output goes.
     at: usize,
     /// The last block of the message is over.
     done: bool,
 }
 
-impl Inflater {
-    /// The space it takes.
-    pub const BYTES: usize = size_of::<DecompressorOxide>().next_multiple_of(16) + WINDOW;
+/// On a [`Stage`](crate::stage::Stage).
+pub type StagedMemory<'s, P, const USERS: usize> =
+    Held<'s, DecompressorOxide, [u8; WINDOW], P, USERS>;
 
+impl<'s, P: PsramStore, const USERS: usize> Inflater<StagedMemory<'s, P, USERS>> {
     /// Returns `None` if the space is too small.
     #[must_use]
     #[expect(clippy::large_stack_arrays, reason = "`hold` makes it in the space")]
-    pub fn new(space: Space<'static>) -> Option<Self> {
+    pub fn new(space: Space<'s, P, USERS>) -> Option<Self> {
         let memory = space.hold(DecompressorOxide::new, || [0; WINDOW])?;
         Some(Self { memory, at: 0, done: false })
     }
 
+    /// Waits until its memory can be used.
+    pub async fn ready(&self) {
+        self.memory.ready().await;
+    }
+}
+
+impl<M: InflaterMemory> Inflater<M> {
     /// Whether that was all, and what comes next is not compressed.
     #[must_use]
     pub const fn is_done(&self) -> bool {
         self.done
     }
 
-    /// What [`Self::inflate`] made, until it is called again.
-    #[must_use]
-    pub fn output(&self, range: Range<usize>) -> &[u8] {
-        &self.memory.second()[range]
+    /// Does something with what [`Self::inflate`] made, until that is called again.
+    pub fn with_output<R>(&mut self, range: Range<usize>, work: impl FnOnce(&[u8]) -> R) -> R {
+        self.memory.with(|_, window| work(&window[range]))
     }
 
-    /// Decompresses some of `input`. Returns how much of it, and where in `window` the output is.
+    /// Decompresses some of `input`. Returns how much of it, and where in the window the output is.
     ///
     /// # Errors
     /// If the input is damaged.
@@ -67,9 +87,9 @@ impl Inflater {
             return Ok((input.len(), 0..0));
         }
         let start = self.at;
-        let (state, window) = self.memory.both();
-        let (status, read, written) =
-            decompress(state, input, window, start, TINFL_FLAG_HAS_MORE_INPUT);
+        let (status, read, written) = self.memory.with(|state, window| {
+            decompress(state, input, window, start, TINFL_FLAG_HAS_MORE_INPUT)
+        });
         match status {
             TINFLStatus::Done => self.done = true,
             TINFLStatus::NeedsMoreInput | TINFLStatus::HasMoreOutput => {}
@@ -80,7 +100,7 @@ impl Inflater {
     }
 
     fn end_message(&mut self) {
-        self.memory.both().0.init();
+        self.memory.with(|state, _| state.init());
         self.done = false;
     }
 }
@@ -97,11 +117,28 @@ enum Stage {
     Live,
 }
 
-/// Running out of memory ends the stream too, but not the firmware.
-fn append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Damaged> {
-    out.try_reserve_exact(bytes.len()).map_err(|_| Damaged)?;
-    out.extend_from_slice(bytes);
-    Ok(())
+/// Where output goes.
+pub struct Out<'a> {
+    room: usize,
+    put: &'a mut dyn FnMut(&[u8]),
+}
+
+impl<'a> Out<'a> {
+    /// `put` gets at most `room` bytes.
+    pub fn new(room: usize, put: &'a mut dyn FnMut(&[u8])) -> Self {
+        Self { room, put }
+    }
+
+    /// Whether the header of a record may not fit any more, which comes in one piece.
+    #[must_use]
+    pub const fn is_full(&self) -> bool {
+        self.room < RECORD_HEADER_LEN
+    }
+
+    fn put(&mut self, bytes: &[u8]) {
+        self.room -= bytes.len();
+        (self.put)(bytes);
+    }
 }
 
 /// Takes the history out of a stream that starts with a snapshot.
@@ -125,15 +162,15 @@ impl HistoryDropper {
         }
     }
 
-    /// Adds to `out` what the app should get of `input`, until `out` is long enough. Returns how
-    /// much of `input` that was.
-    fn pass(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<usize, Damaged> {
+    /// Moves to `out` what the app should get of `input`, until it is full. Returns how much of `input`
+    /// that was.
+    fn pass(&mut self, input: &[u8], out: &mut Out<'_>) -> usize {
         let mut rest = input;
-        while !rest.is_empty() && out.len() < MAX_CHUNK {
-            let room = MAX_CHUNK - out.len();
+        while !rest.is_empty() && !out.is_full() {
+            let room = out.room;
             if matches!(self.stage, Stage::Live) {
                 let (now, later) = rest.split_at(rest.len().min(room));
-                append(out, now)?;
+                out.put(now);
                 rest = later;
                 continue;
             }
@@ -143,7 +180,7 @@ impl HistoryDropper {
                     self.dropped += n;
                 } else {
                     n = n.min(room);
-                    append(out, &rest[..n])?;
+                    out.put(&rest[..n]);
                 }
                 self.body -= n;
                 rest = &rest[n..];
@@ -180,48 +217,40 @@ impl HistoryDropper {
                     }
                 }
             }
-            append(out, &self.header)?;
+            out.put(&self.header);
         }
-        Ok(input.len() - rest.len())
+        input.len() - rest.len()
     }
 }
 
-/// What `RexOutput::input` is.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Input {
-    Plain,
-    Compressed,
-    /// The same, and the end of its message.
-    CompressedEnd,
-    /// [`MESSAGE_TAIL`]
-    Tail,
-}
-
-pub struct RexOutput {
+pub struct RexOutput<M> {
     /// `None` if the server does not compress.
-    inflater: Option<Inflater>,
+    inflater: Option<Inflater<M>>,
     filter: HistoryDropper,
-    /// Received and not taken yet, from `input_at`.
-    input: Vec<u8>,
-    input_at: usize,
-    kind: Input,
     /// Decompressed and not taken yet, in the window.
     inflated: Range<usize>,
-    damaged: bool,
+    /// The inflater may have more.
+    has_more: bool,
+    /// How much it got of [`MESSAGE_TAIL`], if it got all of the message.
+    tail: Option<usize>,
 }
 
-impl RexOutput {
+impl<M: InflaterMemory> RexOutput<M> {
     #[must_use]
-    pub const fn new(inflater: Option<Inflater>) -> Self {
+    pub const fn new(inflater: Option<Inflater<M>>) -> Self {
         Self {
             inflater,
             filter: HistoryDropper::new(),
-            input: Vec::new(),
-            input_at: 0,
-            kind: Input::Plain,
             inflated: 0..0,
-            damaged: false,
+            has_more: false,
+            tail: None,
         }
+    }
+
+    /// `None` if the server does not compress.
+    #[must_use]
+    pub const fn inflater(&self) -> Option<&Inflater<M>> {
+        self.inflater.as_ref()
     }
 
     /// Bytes of history that were dropped so far.
@@ -230,72 +259,58 @@ impl RexOutput {
         self.filter.dropped
     }
 
-    /// Takes the next part of a message. All output has to be taken before.
-    pub fn push(&mut self, part: Vec<u8>, compressed: bool, ends: bool) {
-        debug_assert!(self.input_at == self.input.len() && self.inflated.is_empty());
-        (self.input, self.input_at) = (part, 0);
-        self.kind = match (compressed, ends) {
-            (false, _) => Input::Plain,
-            (true, false) => Input::Compressed,
-            (true, true) => Input::CompressedEnd,
-        };
-    }
-
-    /// Returns the next output for the app, or `None` if that takes another [`Self::push`].
+    /// Takes the next part of a message, after [`Self::go_on`]. Returns how much of it, which is all
+    /// unless `out` is full or [`Self::go_on`] has to come first.
     ///
     /// # Errors
-    /// If the stream is damaged, or there is not enough memory.
-    pub fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, Damaged> {
-        let mut out = Vec::new();
-        self.damaged |= self.fill(&mut out).is_err();
-        if self.damaged {
+    /// If the stream is damaged.
+    pub fn take(
+        &mut self,
+        part: &[u8],
+        compressed: bool,
+        out: &mut Out<'_>,
+    ) -> Result<usize, Damaged> {
+        if !compressed {
+            return Ok(self.filter.pass(part, out));
+        }
+        let inflater = self.inflater.as_mut().ok_or(Damaged)?;
+        let (read, output) = inflater.inflate(part)?;
+        if read == 0 && output.is_empty() && !part.is_empty() {
             return Err(Damaged);
         }
-        Ok((!out.is_empty()).then_some(out))
+        (self.inflated, self.has_more) = (output, true);
+        Ok(read)
     }
 
-    fn fill(&mut self, out: &mut Vec<u8>) -> Result<(), Damaged> {
-        while out.len() < MAX_CHUNK {
+    /// The message, which was compressed, is over.
+    pub const fn end_message(&mut self) {
+        (self.tail, self.has_more) = (Some(0), true);
+    }
+
+    /// Moves to `out` what is left, until it is full.
+    ///
+    /// # Errors
+    /// If the stream is damaged.
+    pub fn go_on(&mut self, out: &mut Out<'_>) -> Result<(), Damaged> {
+        while self.has_more && !out.is_full() {
+            let inflater = self.inflater.as_mut().ok_or(Damaged)?;
             if !self.inflated.is_empty() {
-                let Some(inflater) = &self.inflater else {
-                    return Err(Damaged);
-                };
+                let filter = &mut self.filter;
                 self.inflated.start +=
-                    self.filter.pass(inflater.output(self.inflated.clone()), out)?;
+                    inflater.with_output(self.inflated.clone(), |output| filter.pass(output, out));
                 continue;
             }
-            let input = &self.input[self.input_at..];
-            if self.kind == Input::Plain {
-                if input.is_empty() {
-                    break;
-                }
-                self.input_at += self.filter.pass(input, out)?;
-                continue;
-            }
-            let Some(inflater) = &mut self.inflater else {
-                return Err(Damaged);
-            };
-            // More output may be left even if all input was read.
+            let input = &MESSAGE_TAIL[self.tail.unwrap_or(MESSAGE_TAIL.len())..];
             let (read, output) = inflater.inflate(input)?;
-            self.input_at += read;
+            self.tail = self.tail.map(|tail| tail + read);
             if read == 0 && output.is_empty() {
                 if !input.is_empty() {
                     return Err(Damaged);
                 }
-                match self.kind {
-                    Input::Plain | Input::Compressed => break,
-                    Input::CompressedEnd => {
-                        self.kind = Input::Tail;
-                        self.input_at = 0;
-                        self.input.clear();
-                        append(&mut self.input, &MESSAGE_TAIL)?;
-                    }
-                    Input::Tail => {
-                        inflater.end_message();
-                        self.kind = Input::Plain;
-                        break;
-                    }
+                if self.tail.take().is_some() {
+                    inflater.end_message();
                 }
+                self.has_more = false;
             }
             self.inflated = output;
         }
@@ -305,9 +320,12 @@ impl RexOutput {
 
 /// Runs on the board. See `scripts/test.sh`.
 #[cfg(feature = "selftest")]
+#[expect(unsafe_code, reason = "the window would not fit on the stack")]
 pub mod tests {
+    use alloc::boxed::Box;
+    use alloc::vec::Vec;
+
     use super::*;
-    use crate::room::Room;
     use crate::ws::{StreamEvent, WsDecoder, WsError};
     use pico_term_vt::num::{to_u8, to_u32};
     use pico_term_vt::{Test, test_list};
@@ -362,13 +380,30 @@ pub mod tests {
         }
     }
 
-    /// One for all tests, one after another.
-    ///
-    /// # Panics
-    /// If there is still another one.
-    pub fn inflater() -> Inflater {
-        static ROOM: Room<{ Inflater::BYTES }, 1> = Room::new();
-        Inflater::new(ROOM.all().unwrap()).unwrap()
+    /// On the heap.
+    pub struct Boxed(Box<(DecompressorOxide, [u8; WINDOW])>);
+
+    impl InflaterMemory for Boxed {
+        fn with<R>(
+            &mut self,
+            work: impl FnOnce(&mut DecompressorOxide, &mut [u8; WINDOW]) -> R,
+        ) -> R {
+            let (state, window) = &mut *self.0;
+            work(state, window)
+        }
+    }
+
+    #[must_use]
+    pub fn inflater() -> Inflater<Boxed> {
+        let mut memory = Box::<(DecompressorOxide, [u8; WINDOW])>::new_uninit();
+        // SAFETY: both are written, right there.
+        let memory = unsafe {
+            let at = memory.as_mut_ptr();
+            (&raw mut (*at).0).write(DecompressorOxide::new());
+            (&raw mut (*at).1).write_bytes(0, 1);
+            memory.assume_init()
+        };
+        Inflater { memory: Boxed(memory), at: 0, done: false }
     }
 
     /// Feeds a decoder `step` bytes at a time, and `check`s each byte of its output. Returns the
@@ -376,24 +411,34 @@ pub mod tests {
     fn receive(
         frames: impl Iterator<Item = impl AsRef<[u8]>>,
         step: usize,
-        inflater: Option<Inflater>,
+        inflater: Option<Inflater<Boxed>>,
         check: impl Fn(usize) -> u8,
     ) -> Result<(usize, usize), WsError> {
         let mut decoder = WsDecoder::new();
         let mut output = RexOutput::new(inflater);
         let mut len = 0;
+        // As much as the app takes, or little.
+        let room = if step % 2 == 0 { 2048 } else { RECORD_HEADER_LEN + 3 };
         for frame in frames {
             for mut bytes in frame.as_ref().chunks(step) {
-                while let Some(event) = decoder.next_output(&mut output, &mut bytes)? {
-                    let StreamEvent::Output(chunk) = event else {
-                        panic!("{event:?}");
+                loop {
+                    let start = len;
+                    let mut put = |chunk: &[u8]| {
+                        for &byte in chunk {
+                            assert_eq!(byte, check(len), "byte {len} of the output");
+                            len += 1;
+                        }
                     };
-                    assert!(!chunk.is_empty() && chunk.len() <= MAX_CHUNK + RECORD_HEADER_LEN);
-                    for byte in chunk {
-                        assert_eq!(byte, check(len), "byte {len} of the output");
-                        len += 1;
+                    let mut out = Out::new(room, &mut put);
+                    let event = decoder.next_output(&mut output, &mut bytes, &mut out)?;
+                    assert!(len - start <= room);
+                    match event {
+                        None => break,
+                        Some(StreamEvent::Full) => assert!(len > start),
+                        Some(event) => panic!("{event:?}"),
                     }
                 }
+                assert_eq!(bytes, b"");
             }
         }
         Ok((len, output.dropped()))

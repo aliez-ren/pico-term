@@ -1,15 +1,13 @@
 //! Takes in a new firmware for the device, as the UF2 file that `scripts/build-uf2.sh` makes, and
 //! checks it. Writing it to the flash is up to the firmware that runs.
 
-use alloc::boxed::Box;
-use alloc::string::String;
-use alloc::vec;
-use alloc::vec::Vec;
+use heapless::{String, Vec};
 use pico_term_vt::num::{to_u8, to_u32};
 
+use crate::fixed::whole;
 use crate::i18n::Text;
 use crate::psram::PsramStore;
-use crate::rex_output::Inflater;
+use crate::rex_output::{Inflater, InflaterMemory};
 use crate::text;
 
 /// What the flash is erased by.
@@ -45,10 +43,10 @@ pub const fn firmware_info(version: &str) -> [u8; INFO_LEN] {
 }
 
 /// The version in the first sector of a firmware.
-fn version_in(sector: &[u8]) -> Option<String> {
+fn version_in(sector: &[u8]) -> Option<String<INFO_LEN>> {
     let at = sector.windows(MARK.len()).position(|bytes| bytes == MARK)?;
     let rest = sector[at + MARK.len()..].split(|&byte| byte == 0).next()?;
-    core::str::from_utf8(rest).ok().map(String::from)
+    core::str::from_utf8(rest).ok().and_then(whole)
 }
 
 pub const CRC_START: u32 = !0;
@@ -125,37 +123,35 @@ impl UpdateError {
 /// A firmware that is complete, in the PSRAM.
 #[derive(Debug)]
 pub struct Firmware {
-    pub version: String,
+    pub version: String<INFO_LEN>,
     /// In order, beginning with the first one of the flash.
-    pub sectors: Vec<Sector>,
+    pub sectors: Vec<Sector, { FLASH_BYTES / SECTOR }>,
+}
+
+impl Firmware {
+    /// For [`Unpacker::new`].
+    pub const EMPTY: Self = Self { version: String::new(), sectors: Vec::new() };
 }
 
 /// Puts the file into the PSRAM as it arrives.
-struct Receiver {
+struct Receiver<'a> {
     /// The block of the file that is not complete yet.
-    block: Vec<u8>,
+    block: Vec<u8, BLOCK>,
     blocks: u32,
     total: u32,
-    sector: Box<[u8]>,
+    sector: &'a mut [u8; SECTOR],
     /// The one in `sector`.
     index: Option<usize>,
-    sectors: Vec<Sector>,
+    firmware: &'a mut Firmware,
 }
 
-impl Default for Receiver {
-    fn default() -> Self {
-        Self {
-            block: Vec::with_capacity(BLOCK),
-            blocks: 0,
-            total: 0,
-            sector: vec![0xFF; SECTOR].into_boxed_slice(),
-            index: None,
-            sectors: Vec::with_capacity(FLASH_BYTES / SECTOR),
-        }
+impl<'a> Receiver<'a> {
+    fn new(firmware: &'a mut Firmware, sector: &'a mut [u8; SECTOR]) -> Self {
+        firmware.sectors.clear();
+        sector.fill(0xFF);
+        Self { block: Vec::new(), blocks: 0, total: 0, sector, index: None, firmware }
     }
-}
 
-impl Receiver {
     /// Whether there is nothing more to come.
     fn is_complete(&self) -> bool {
         self.total != 0 && self.blocks == self.total
@@ -164,13 +160,11 @@ impl Receiver {
     fn push<P: PsramStore>(&mut self, psram: &mut P, mut bytes: &[u8]) -> Result<(), UpdateError> {
         while !bytes.is_empty() && !self.is_complete() {
             let (now, later) = bytes.split_at(bytes.len().min(BLOCK - self.block.len()));
-            self.block.extend_from_slice(now);
+            let _ = self.block.extend_from_slice(now);
             bytes = later;
-            if self.block.len() == BLOCK {
+            if self.block.is_full() {
                 let block = core::mem::take(&mut self.block);
                 self.take_block(psram, &block)?;
-                self.block = block;
-                self.block.clear();
             }
         }
         Ok(())
@@ -204,7 +198,7 @@ impl Receiver {
         let index = at / SECTOR;
         if self.index != Some(index) {
             self.store_sector(psram)?;
-            if self.sectors.last().is_some_and(|last| last.index as usize >= index) {
+            if self.firmware.sectors.last().is_some_and(|last| last.index as usize >= index) {
                 return Err(UpdateError::Damaged);
             }
             self.sector.fill(0xFF);
@@ -220,30 +214,30 @@ impl Receiver {
         let Some(index) = self.index.take() else {
             return Ok(());
         };
-        let sector = Sector { index: to_u32(index), crc: crc(&self.sector) };
-        let stored = psram.write(index * SECTOR, &self.sector)
-            && psram.read(index * SECTOR, &mut self.sector)
-            && crc(&self.sector) == sector.crc;
+        let sector = Sector { index: to_u32(index), crc: crc(self.sector) };
+        let stored = psram.write(index * SECTOR, self.sector)
+            && psram.read(index * SECTOR, self.sector)
+            && crc(self.sector) == sector.crc;
         if !stored {
             return Err(UpdateError::Memory);
         }
-        self.sectors.push(sector);
-        Ok(())
+        // They only go up, so there is room for all.
+        self.firmware.sectors.push(sector).map_err(|_| UpdateError::Damaged)
     }
 
-    fn finish<P: PsramStore>(mut self, psram: &mut P) -> Result<Firmware, UpdateError> {
+    fn finish<P: PsramStore>(mut self, psram: &mut P) -> Result<(), UpdateError> {
         if !self.is_complete() {
             return Err(UpdateError::Incomplete);
         }
         self.store_sector(psram)?;
-        if self.sectors.first().is_none_or(|first| first.index != 0) {
+        if self.firmware.sectors.first().is_none_or(|first| first.index != 0) {
             return Err(UpdateError::OtherFirmware);
         }
-        if !psram.read(0, &mut self.sector) {
+        if !psram.read(0, self.sector) {
             return Err(UpdateError::Memory);
         }
-        let version = version_in(&self.sector).ok_or(UpdateError::OtherFirmware)?;
-        Ok(Firmware { version, sectors: self.sectors })
+        self.firmware.version = version_in(self.sector).ok_or(UpdateError::OtherFirmware)?;
+        Ok(())
     }
 }
 
@@ -254,32 +248,37 @@ const GZIP_HEADER: usize = 10;
 const GZIP_TRAILER: usize = 8;
 
 /// Unpacks the file, which is compressed with gzip, and puts it into the PSRAM as it arrives.
-pub struct Unpacker {
-    header: Vec<u8>,
-    inflater: Inflater,
-    trailer: Vec<u8>,
+pub struct Unpacker<'a, M> {
+    header: Vec<u8, GZIP_HEADER>,
+    inflater: Inflater<M>,
+    trailer: Vec<u8, GZIP_TRAILER>,
     crc: u32,
     len: usize,
-    receiver: Receiver,
+    receiver: Receiver<'a>,
 }
 
-impl Unpacker {
+impl<'a, M: InflaterMemory> Unpacker<'a, M> {
+    /// What it is goes to `firmware`. It needs a `sector` to work with.
     #[must_use]
-    pub fn new(inflater: Inflater) -> Self {
+    pub fn new(
+        inflater: Inflater<M>,
+        firmware: &'a mut Firmware,
+        sector: &'a mut [u8; SECTOR],
+    ) -> Self {
         Self {
-            header: Vec::with_capacity(GZIP_HEADER),
+            header: Vec::new(),
             inflater,
-            trailer: Vec::with_capacity(GZIP_TRAILER),
+            trailer: Vec::new(),
             crc: CRC_START,
             len: 0,
-            receiver: Receiver::default(),
+            receiver: Receiver::new(firmware, sector),
         }
     }
 
     /// Whether there is nothing more to come.
     #[must_use]
     pub fn is_complete(&self) -> bool {
-        self.trailer.len() == GZIP_TRAILER
+        self.trailer.is_full()
     }
 
     /// # Errors
@@ -290,21 +289,23 @@ impl Unpacker {
         mut bytes: &[u8],
     ) -> Result<(), UpdateError> {
         while !bytes.is_empty() && !self.is_complete() {
-            if self.header.len() < GZIP_HEADER {
-                bytes = fill(&mut self.header, GZIP_HEADER, bytes);
-                if self.header.len() == GZIP_HEADER && !self.header.starts_with(&GZIP) {
+            if !self.header.is_full() {
+                bytes = fill(&mut self.header, bytes);
+                if self.header.is_full() && !self.header.starts_with(&GZIP) {
                     return Err(UpdateError::Damaged);
                 }
             } else if self.inflater.is_done() {
-                bytes = fill(&mut self.trailer, GZIP_TRAILER, bytes);
+                bytes = fill(&mut self.trailer, bytes);
             } else {
                 let (read, made) =
                     self.inflater.inflate(bytes).map_err(|_| UpdateError::Damaged)?;
                 bytes = &bytes[read..];
-                let file = self.inflater.output(made);
-                self.crc = crc_more(self.crc, file);
-                self.len += file.len();
-                self.receiver.push(psram, file)?;
+                let Self { inflater, crc, len, receiver, .. } = self;
+                inflater.with_output(made, |file| {
+                    *crc = crc_more(*crc, file);
+                    *len += file.len();
+                    receiver.push(psram, file)
+                })?;
             }
         }
         Ok(())
@@ -312,7 +313,7 @@ impl Unpacker {
 
     /// # Errors
     /// If something is missing or damaged, or it is not our firmware.
-    pub fn finish<P: PsramStore>(self, psram: &mut P) -> Result<Firmware, UpdateError> {
+    pub fn finish<P: PsramStore>(self, psram: &mut P) -> Result<(), UpdateError> {
         let &[c0, c1, c2, c3, l0, l1, l2, l3] = self.trailer.as_slice() else {
             return Err(UpdateError::Incomplete);
         };
@@ -325,16 +326,19 @@ impl Unpacker {
     }
 }
 
-/// Moves bytes to `part` until it has `len`, and returns the others.
-fn fill<'a>(part: &mut Vec<u8>, len: usize, bytes: &'a [u8]) -> &'a [u8] {
-    let (now, later) = bytes.split_at(bytes.len().min(len - part.len()));
-    part.extend_from_slice(now);
+/// Moves bytes to `part` until it is full, and returns the others.
+fn fill<'a, const N: usize>(part: &mut Vec<u8, N>, bytes: &'a [u8]) -> &'a [u8] {
+    let (now, later) = bytes.split_at(bytes.len().min(N - part.len()));
+    let _ = part.extend_from_slice(now);
     later
 }
 
 /// Runs on the board. See `scripts/test.sh`.
 #[cfg(feature = "selftest")]
 pub mod tests {
+    use alloc::boxed::Box;
+    use alloc::vec::Vec;
+
     use super::*;
     use crate::rex_output::tests::inflater;
     use crate::selftest::Board;
@@ -384,13 +388,15 @@ pub mod tests {
 
     const ADDRESSES: [u32; 4] = [0x1000_0000, 0x1000_0100, 0x1000_1F00, 0x103F_FF00];
 
-    fn receive(board: &Board, file: &[u8], step: usize) -> Result<Firmware, UpdateError> {
+    fn receive(board: &Board, file: &[u8], step: usize) -> Result<Box<Firmware>, UpdateError> {
         let mut psram = board.psram(FLASH_BYTES);
-        let mut receiver = Receiver::default();
+        let (mut firmware, mut sector) = (Box::new(Firmware::EMPTY), Box::new([0; SECTOR]));
+        let mut receiver = Receiver::new(&mut firmware, &mut sector);
         for bytes in file.chunks(step) {
             receiver.push(&mut psram, bytes)?;
         }
-        receiver.finish(&mut psram)
+        receiver.finish(&mut psram)?;
+        Ok(firmware)
     }
 
     fn firmware_is_put_in_its_place(board: &Board) {
@@ -414,19 +420,19 @@ pub mod tests {
     fn packed_files_are_unpacked(board: &Board) {
         let unpack = |file: &[u8], step: usize| {
             let mut psram = board.psram(FLASH_BYTES);
-            let mut unpacker = Unpacker::new(inflater());
+            let (mut firmware, mut sector) = (Box::new(Firmware::EMPTY), Box::new([0; SECTOR]));
+            let mut unpacker = Unpacker::new(inflater(), &mut firmware, &mut sector);
             for bytes in file.chunks(step) {
                 unpacker.push(&mut psram, bytes)?;
             }
-            unpacker.finish(&mut psram)
+            unpacker.finish(&mut psram)?;
+            Ok::<_, UpdateError>(firmware)
         };
         let plain = receive(board, &uf2(&ADDRESSES, Some("1.2.3 (abc)")), 4096).unwrap();
         for step in 1..=PACKED.len() {
             let firmware = unpack(PACKED, step).unwrap();
-            assert_eq!(
-                (firmware.version, firmware.sectors),
-                (plain.version.clone(), plain.sectors.clone())
-            );
+            assert_eq!(firmware.version, plain.version);
+            assert_eq!(firmware.sectors, plain.sectors);
         }
         for len in [0, 5, 10, 60, PACKED.len() - 8, PACKED.len() - 1] {
             assert_eq!(unpack(&PACKED[..len], 7).unwrap_err(), UpdateError::Incomplete);

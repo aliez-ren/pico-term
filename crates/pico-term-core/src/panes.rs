@@ -7,12 +7,11 @@
 use heapless::Vec;
 use pico_term_vt::num::to_u8;
 
-use alloc::string::String;
-
 use crate::agent::Agent;
 use crate::backend::machine_of;
 use crate::config::ServerId;
 use crate::events::ProgramStatus;
+use crate::fixed::cut;
 use crate::names::{Name, Names};
 use crate::text;
 use crate::tree::{PaneEntry, RowId, ServerConnState};
@@ -595,12 +594,12 @@ impl<'a> PaneRef<'a> {
     pub fn entry(self) -> PaneEntry {
         PaneEntry {
             server_id: self.server_id(),
-            session_id: String::from(self.session_id()),
-            session_label: String::from(self.session_label()),
-            window_id: String::from(self.window_id()),
-            window_label: String::from(self.window_label()),
-            block_id: String::from(self.block_id()),
-            title: String::from(self.title()),
+            session_id: cut(self.session_id()),
+            session_label: cut(self.session_label()),
+            window_id: cut(self.window_id()),
+            window_label: cut(self.window_label()),
+            block_id: cut(self.block_id()),
+            title: cut(self.title()),
             folder_len: self.block().folder_len.into(),
             agent: self.agent(),
             status: self.status(),
@@ -632,12 +631,12 @@ pub mod tests {
             let (server, session, tab) = (block / 8, block / 4, block / 2);
             let pane = PaneEntry {
                 server_id: servers[server],
-                session_id: format!("s{session}"),
-                session_label: format!("session {session}"),
-                window_id: format!("s{session} w{tab}"),
-                window_label: format!("tab {tab}"),
-                block_id: format!("s{session} w{tab} b{block}"),
-                title: format!("ü{block}"),
+                session_id: cut(format_args!("s{session}")),
+                session_label: cut(format_args!("session {session}")),
+                window_id: cut(format_args!("s{session} w{tab}")),
+                window_label: cut(format_args!("tab {tab}")),
+                block_id: cut(format_args!("s{session} w{tab} b{block}")),
+                title: cut(format_args!("ü{block}")),
                 folder_len: 1,
                 agent: None,
                 status: None,
@@ -702,20 +701,28 @@ pub mod tests {
         let (mut panes, servers) = full();
         let mut pane = panes.pane(0).entry();
         // There is room for the session, but not for the pane.
-        pane.session_id = "new".into();
-        pane.title = "x".repeat(NAMES);
+        pane.session_id = cut("new");
+        pane.title = cut("x".repeat(MAX_TITLE));
+        let filler = "x".repeat(NAMES - panes.names_used().0 - MAX_TITLE / 2);
+        panes.set_title(15, &filler, 0);
+        let used = panes.names_used();
         assert!(!panes.add_pane(&pane));
+        assert_eq!(panes.names_used(), used);
+        panes.set_title(15, "ü15", 0);
         check(&panes, servers, 16);
-        pane.session_id = "s0".into();
+        panes.set_title(15, &filler, 0);
+        pane.session_id = cut("s0");
         assert!(!panes.add_pane(&pane));
-        pane.window_id = "new".into();
+        pane.window_id = cut("new");
         assert!(!panes.add_pane(&pane));
-        check(&panes, servers, 16);
+        assert_eq!(panes.names_used(), used);
+        panes.set_title(15, "ü15", 0);
         // A title is cut instead, and what is missing is of the folder.
-        panes.set_title(0, &pane.title, NAMES);
+        panes.set_title(0, &"x".repeat(NAMES), NAMES);
         let entry = panes.pane(0).entry();
-        assert_eq!((panes.names_used().0, entry.folder_len), (NAMES, entry.title.len()));
-        assert!(!panes.add_pane(&PaneEntry { title: "y".into(), ..entry }));
+        let title_len = panes.pane(0).title().len();
+        assert_eq!((panes.names_used().0, entry.folder_len), (NAMES, title_len));
+        assert!(!panes.add_pane(&PaneEntry { title: cut("y"), ..entry }));
         panes.set_title(0, "ü0", 0);
         check(&panes, servers, 16);
     }

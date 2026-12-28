@@ -1,9 +1,10 @@
 //! Zhuyin (注音), on the usual keyboard (大千), as Pinyin, which the dictionaries have.
 
-use alloc::string::{String, ToString};
-use alloc::vec::Vec;
+use heapless::{String, Vec};
 
-use super::pinyin::is_valid_syllable;
+use crate::fixed::cut;
+
+use super::pinyin::{MAX_LETTERS, is_valid_syllable};
 
 /// The first tone. It has no key but `Space`, and is not written otherwise.
 pub const FIRST_TONE: char = 'ˉ';
@@ -136,7 +137,7 @@ impl Syllable {
     /// Without tones, as in the dictionaries. What is no syllable becomes something that they do not
     /// have.
     #[must_use]
-    pub fn pinyin(&self) -> String {
+    pub fn pinyin(&self) -> String<8> {
         // After an initial, and without one.
         let (after, alone) = match (self.medial, self.last) {
             (None, None) if matches!(self.initial, Some('ㄓ'..='ㄙ')) => ("i", ""),
@@ -188,19 +189,23 @@ impl Syllable {
             (Some('ㄩ'), Some('ㄣ')) => ("?", "yun"),
             _ => ("?", "?"),
         };
-        if self.initial.is_none() { alone.to_string() } else { self.initial().to_string() + after }
+        if self.initial.is_none() {
+            cut(alone)
+        } else {
+            cut(format_args!("{}{after}", self.initial()))
+        }
     }
 }
 
 /// Splits what was typed. Without a tone, a syllable ends where the next symbol cannot follow.
 #[must_use]
-pub fn syllables(typed: &str) -> Vec<Syllable> {
-    let mut out: Vec<Syllable> = Vec::new();
+pub fn syllables(typed: &str) -> Vec<Syllable, MAX_LETTERS> {
+    let mut out: Vec<Syllable, MAX_LETTERS> = Vec::new();
     let mut before = Part::Tone;
     for (at, symbol) in typed.char_indices() {
         let part = part(symbol);
-        if out.is_empty() || part <= before {
-            out.push(Syllable::default());
+        if (out.is_empty() || part <= before) && out.push(Syllable::default()).is_err() {
+            break;
         }
         before = part;
         if let Some(syllable) = out.last_mut() {
@@ -219,6 +224,9 @@ pub fn syllables(typed: &str) -> Vec<Syllable> {
 /// Runs on the board. See `scripts/test.sh`.
 #[cfg(feature = "selftest")]
 pub mod tests {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
     use super::*;
     use crate::font::{FontSize, glyph};
     use crate::ime::pinyin::VALID_SYLLABLES;
@@ -229,7 +237,7 @@ pub mod tests {
 
     fn pinyin(keys: &str) -> Vec<String> {
         let typed: String = keys.chars().map(|key| symbol(key).unwrap_or(FIRST_TONE)).collect();
-        syllables(&typed).iter().map(Syllable::pinyin).collect()
+        syllables(&typed).iter().map(|syllable| String::from(syllable.pinyin().as_str())).collect()
     }
 
     fn keys_make_syllables() {

@@ -1,17 +1,14 @@
 //! The open pane: its keys, its output, and its screen.
 
-use alloc::boxed::Box;
-use alloc::format;
-use alloc::string::String;
-
 use crate::config::ServerId;
+use crate::fixed::{LINE, Line, Short, cut};
 use crate::ime::{DictSource, ImeAction, InputMethod};
 use crate::key::Key;
 use crate::open_pane::Older;
 use crate::scrollback::Scroll;
 use crate::tree::PaneEntry;
 use crate::ui::{Bar, Battery, Logo, Tone};
-use crate::{backend, text};
+use crate::{backend, text, words};
 
 use super::{AppMode, DataPoll, PicoTermApp, PlatformHal, notice_text};
 
@@ -25,6 +22,12 @@ pub(super) const FRAME_SILENCE_US: u64 = 1_000_000;
 /// And how long with output. To change what is no longer on the screen, some programs, such as pi,
 /// print all of a long conversation again in one frame.
 pub(super) const FRAME_MAX_US: u64 = 10_000_000;
+
+/// The most output to take at a time.
+const MAX_CHUNK: usize = 2048;
+
+/// What was typed since the last request, which has room for some keys.
+type Input = heapless::String<{ 4 * LINE }>;
 
 impl<D: DictSource> PicoTermApp<D> {
     pub(super) async fn step_terminal<H: PlatformHal>(&mut self, hal: &mut H) {
@@ -46,7 +49,7 @@ impl<D: DictSource> PicoTermApp<D> {
     async fn terminal_keys<H: PlatformHal>(&mut self, hal: &mut H, pane: &PaneEntry) -> bool {
         let has_foreign_size =
             matches!(&self.mode, AppMode::Terminal(open) if open.has_foreign_size());
-        let mut typed = String::new();
+        let mut typed = Input::new();
         while let Some(key) = hal.poll_key().await {
             self.last_key_us = hal.now_us();
             if matches!(key, Key::F(_) | Key::PageUp)
@@ -61,15 +64,15 @@ impl<D: DictSource> PicoTermApp<D> {
                     return false;
                 }
                 Key::F(key @ (3 | 4)) => {
-                    Box::pin(self.open_beside(hal, pane, key == 4)).await;
+                    self.open_beside(hal, pane, key == 4).await;
                     return false;
                 }
                 Key::F(5) => {
-                    Box::pin(self.open_next(hal)).await;
+                    self.open_next(hal).await;
                     return false;
                 }
                 Key::F(key @ 6..=10) => {
-                    Box::pin(self.open_hotkey(hal, key)).await;
+                    self.open_hotkey(hal, key).await;
                     return false;
                 }
                 // Programs get it with Alt, as all of them.
@@ -80,7 +83,7 @@ impl<D: DictSource> PicoTermApp<D> {
 
             // The program does not get the key, as nobody can tell from this screen what it would do.
             if has_foreign_size && typed.is_empty() && !self.ime.is_composing() {
-                Box::pin(self.take_size(hal, pane.clone())).await;
+                self.take_size(hal, pane.clone()).await;
                 return false;
             }
 
@@ -94,14 +97,22 @@ impl<D: DictSource> PicoTermApp<D> {
                     continue;
                 }
             }
-            typed.extend(self.text_of_key(hal, key));
+            if let Some(text) = self.text_of_key(hal, key) {
+                if typed.capacity() - typed.len() < text.len()
+                    && !self.send_typed(hal, pane, &mut typed).await
+                {
+                    return false;
+                }
+                let is_added = typed.push_str(&text).is_ok();
+                debug_assert!(is_added);
+            }
         }
         let was_composed = has_foreign_size && !typed.is_empty();
         if !self.send_typed(hal, pane, &mut typed).await {
             return false;
         }
         if was_composed {
-            Box::pin(self.take_size(hal, pane.clone())).await;
+            self.take_size(hal, pane.clone()).await;
         }
         !was_composed
     }
@@ -132,7 +143,7 @@ impl<D: DictSource> PicoTermApp<D> {
     }
 
     /// What the program gets for the key, after the input method.
-    fn text_of_key<H: PlatformHal>(&mut self, hal: &mut H, key: Key) -> Option<String> {
+    fn text_of_key<H: PlatformHal>(&mut self, hal: &mut H, key: Key) -> Option<Line> {
         match self.ime.handle_key(key) {
             ImeAction::PassThrough => {
                 let mut app_cursor = false;
@@ -147,7 +158,7 @@ impl<D: DictSource> PicoTermApp<D> {
                         self.prediction.reset();
                     }
                 }
-                key.to_vt_string(app_cursor)
+                key.to_vt_string(app_cursor).map(cut)
             }
             ImeAction::Consumed => {
                 self.ime_bar_dirty = true;
@@ -168,13 +179,14 @@ impl<D: DictSource> PicoTermApp<D> {
         let AppMode::Terminal(open) = &mut self.mode else {
             return false;
         };
-        let mut close_reason: Option<String> = None;
+        let mut close_reason: Option<Line> = None;
         let mut got_chunk = false;
         let mut bell_rang = false;
         let mut lost = open.is_outdated();
         let max_chunks = if open.is_loading() { 64 } else { 32 };
+        let mut chunk = [0; MAX_CHUNK];
         for chunk_idx in 0..max_chunks {
-            let bytes = match hal.poll_data_chunk(chunk_idx == 0).await {
+            let bytes = match hal.poll_data_chunk(chunk_idx == 0, &mut chunk).await {
                 Ok(DataPoll::None) => break,
                 Ok(DataPoll::Lost) => {
                     lost = true;
@@ -185,10 +197,10 @@ impl<D: DictSource> PicoTermApp<D> {
                     self.tree.remove_pane(pane.server_id, &pane.block_id);
                     break;
                 }
-                Ok(DataPoll::Chunk(bytes)) => bytes,
+                Ok(DataPoll::Chunk(len)) => &chunk[..len],
             };
             got_chunk = true;
-            match open.take_output(hal, &bytes) {
+            match open.take_output(hal, bytes) {
                 Ok(news) => {
                     self.need_full_redraw |= news.redraw;
                     self.ime_bar_dirty |= news.redraw_bar;
@@ -271,7 +283,7 @@ impl<D: DictSource> PicoTermApp<D> {
         &mut self,
         hal: &mut H,
         pane: &PaneEntry,
-    ) -> Result<(), String> {
+    ) -> Result<(), Line> {
         let AppMode::Terminal(open) = &mut self.mode else {
             return Ok(());
         };
@@ -297,7 +309,7 @@ impl<D: DictSource> PicoTermApp<D> {
                 let rows = hal
                     .draw(move |display| renderer.draw_terminal(display, term, prediction, full))
                     .await
-                    .map_err(|e| text::cannot_show(&format!("{e:?}")))?;
+                    .map_err(|e| text::cannot_show(&words!("{e:?}")))?;
                 redrew = full || rows > 0;
             }
         }
@@ -319,7 +331,7 @@ impl<D: DictSource> PicoTermApp<D> {
         &mut self,
         hal: &mut H,
         pane: &PaneEntry,
-        typed: &mut String,
+        typed: &mut Input,
     ) -> bool {
         if typed.is_empty() {
             return true;
@@ -374,9 +386,9 @@ impl<D: DictSource> PicoTermApp<D> {
     }
 
     /// The key of the pane, if it has one.
-    fn pane_chip(&self, server_id: ServerId, block_id: &str) -> String {
+    fn pane_chip(&self, server_id: ServerId, block_id: &str) -> Short {
         let hotkey = self.tree.hotkey_for_pane(server_id, block_id);
-        hotkey.map_or_else(String::new, |f| format!("F{f}"))
+        hotkey.map_or_else(Short::new, |f| cut(format_args!("F{f}")))
     }
 
     pub(super) fn draw_opening_bar<H: PlatformHal>(&mut self, hal: &mut H, pane: &PaneEntry) {
@@ -391,7 +403,7 @@ impl<D: DictSource> PicoTermApp<D> {
             self.renderer.draw_ime_status_bar(hal.display_mut(), &view);
             return;
         }
-        let mut loading = String::new();
+        let mut loading = Short::new();
         let mut has_foreign_size = false;
         if let AppMode::Terminal(open) = &self.mode {
             if open.term().is_none() {
@@ -399,12 +411,14 @@ impl<D: DictSource> PicoTermApp<D> {
                 return;
             }
             if let Some(bytes) = open.loaded_bytes() {
-                loading = format!("{} KB", bytes / 1024);
+                loading = cut(format_args!("{} KB", bytes / 1024));
             }
             has_foreign_size = open.has_foreign_size();
         }
         // The list of panes has the network and the percentage, too.
-        let icon = |icon: Option<char>| icon.map_or_else(String::new, |icon| format!("{icon} "));
+        let icon = |icon: Option<char>| -> Short {
+            icon.map_or_else(Short::new, |icon| cut(format_args!("{icon} ")))
+        };
         let (wifi, battery) = (icon(self.wifi_icon), icon(self.last_battery.map(Battery::icon)));
         let battery_tone = self.last_battery.map_or(Tone::Dim, Battery::tone);
         let (wifi, battery) =
@@ -414,7 +428,7 @@ impl<D: DictSource> PicoTermApp<D> {
         let own_chip = self.pane_chip(pane.server_id, &pane.block_id);
         if let Some((notice, _)) = &self.notice {
             let bar = Bar {
-                chip: &format!("!{}", self.pane_chip(notice.server_id, &notice.block_id)),
+                chip: &words!("!{}", self.pane_chip(notice.server_id, &notice.block_id)),
                 chip_tone: Tone::Warn,
                 text: &notice_text(&self.tree, notice),
                 right: &[(None, text::BAR_GO.get(), Tone::Dim), caps_lock, input],
@@ -434,8 +448,9 @@ impl<D: DictSource> PicoTermApp<D> {
         }
         // Another pane waits for the user.
         let waiting = self.tree.next_waiting(Some(pane.id()));
-        let key = waiting
-            .map_or_else(String::new, |pane| self.pane_chip(pane.server_id(), pane.block_id()));
+        let key = waiting.map_or_else(Default::default, |pane| {
+            self.pane_chip(pane.server_id(), pane.block_id())
+        });
         let waiting = (waiting.map(|pane| Logo::of_pane(pane.agent())), key.as_str(), Tone::Warn);
         let bar = Bar {
             chip: &own_chip,

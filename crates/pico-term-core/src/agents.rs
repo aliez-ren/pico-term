@@ -1,16 +1,13 @@
 //! The list of agents, by what they are doing.
 
-use alloc::format;
-use alloc::string::String;
-use alloc::vec::Vec;
-
 use crate::backend::machine_of;
 use crate::events::ProgramStatus;
+use crate::fixed::Line;
 use crate::i18n::Text;
 use crate::key::Key;
-use crate::text;
 use crate::tree::{PaneRef, RowId, ServerNode, TreePickerState};
-use crate::ui::{Logo, Row, Tone, row_after};
+use crate::ui::{Logo, Row, Rows, Tone, row_after};
+use crate::{text, words};
 
 /// The color of a pane's title: what the program in it is doing.
 pub(crate) fn pane_tone(pane: PaneRef<'_>) -> Tone {
@@ -52,18 +49,17 @@ fn listed(tree: &TreePickerState) -> impl Iterator<Item = PaneRef<'_>> {
 }
 
 /// Where the pane is: server, session and tab.
-fn place(tree: &TreePickerState, pane: PaneRef<'_>) -> String {
+fn place(tree: &TreePickerState, pane: PaneRef<'_>) -> Line {
     let machine = machine_of(pane.server_id(), pane.session_id());
     let server = tree.servers.iter().find(|server| server.server_id == pane.server_id());
     let server = server.map_or("", ServerNode::name);
-    let mut place = String::from(if machine.is_empty() { server } else { machine });
-    for label in [pane.session_label(), pane.window_label()] {
-        if !place.is_empty() && !label.is_empty() {
-            place.push_str(" · ");
-        }
-        place.push_str(label);
-    }
-    place
+    let server = if machine.is_empty() { server } else { machine };
+    let (session, tab) = (pane.session_label(), pane.window_label());
+    let gap = |before: bool, label: &str| if before && !label.is_empty() { " · " } else { "" };
+    let (first, second) =
+        (gap(!server.is_empty(), session), gap(!server.is_empty() || !session.is_empty(), tab));
+    // In line with the title above it, which comes after the logo.
+    words!("   {server}{first}{session}{second}{tab}")
 }
 
 /// Which agent is selected. That stays the same one when it gets into another group.
@@ -123,36 +119,36 @@ impl AgentList {
         true
     }
 
-    /// The rows, and which one is selected.
-    pub(crate) fn rows<'a>(&self, tree: &'a TreePickerState) -> (Vec<Row<'a>>, Option<usize>) {
+    /// Gives the rows away, and returns which one is selected.
+    pub(crate) fn rows<'a>(&self, tree: &'a TreePickerState, rows: Rows<'_, 'a>) -> Option<usize> {
         let selected = self.selected(tree).map(PaneRef::at);
         let mut selected_row = None;
-        let mut rows = Vec::new();
+        let mut made = 0;
         for (group, name) in GROUPS {
             let count = in_group(tree, group).count();
             if count == 0 {
                 continue;
             }
-            rows.push(Row::new(name).tone(status_tone(group)).badge(format!("{count}"), Tone::Dim));
+            rows(Row::new(name).tone(status_tone(group)).badge(words!("{count}"), Tone::Dim));
+            made += 1;
             for pane in in_group(tree, group) {
                 if selected == Some(pane.at()) {
-                    selected_row = Some(rows.len());
+                    selected_row = Some(made);
                 }
                 let key = tree.hotkey_for_pane(pane.server_id(), pane.block_id());
-                let key = key.map_or_else(String::new, |key| format!("F{key}"));
+                let key = key.map_or_else(Line::new, |key| words!("F{key}"));
                 let (name, folder) = pane.name_and_folder();
-                rows.push(Row {
+                rows(Row {
                     logo: Some(Logo::of_pane(pane.agent())),
                     ..Row::new(name).tone(pane_tone(pane)).detail(folder).badge(key, Tone::Good)
                 });
-                // In line with the title, which comes after the logo.
-                let place = format!("   {}", place(tree, pane));
-                rows.push(Row { continues: true, ..Row::new(place).tone(Tone::Dim) });
+                rows(Row { continues: true, ..Row::new(place(tree, pane)).tone(Tone::Dim) });
+                made += 2;
             }
         }
-        if rows.is_empty() {
-            rows.push(Row::new(text::NO_AGENTS).tone(Tone::Dim));
+        if made == 0 {
+            rows(Row::new(text::NO_AGENTS).tone(Tone::Dim));
         }
-        (rows, selected_row)
+        selected_row
     }
 }

@@ -6,8 +6,6 @@
 //! - herdr-core paints some of the history and the screen like a program would, and the terminal
 //!   keeps the history ([`Scrollback::Lines`]).
 
-use alloc::format;
-use alloc::string::String;
 use core::ops::Range;
 
 use pico_term_vt::{Rgb, Terminal, VtError};
@@ -16,14 +14,19 @@ use crate::app::PlatformHal;
 use crate::backend;
 use crate::config::ThemeMode;
 use crate::events::SizeChange;
+use crate::fixed::{Line, Short, cut};
 use crate::font::FontSize;
 use crate::herdr::FirstPaint;
 use crate::psram::{PARKED_PSRAM_AREA, SNAPSHOT_PSRAM_AREA};
-use crate::renderer::{StripRenderer, scroll_thumb};
-use crate::scrollback::{LineView, Scroll, Scrollback, position_label};
+use crate::renderer::{StripRenderer, TextHistory, scroll_thumb};
+use crate::scrollback::{
+    LineView, MAX_LINE, PsramScrollback, SCROLLBACK_CONTEXT_LINES, Scroll, Scrollback,
+    position_label,
+};
 use crate::snapshot_stream::{SnapshotAssembler, SnapshotError, SnapshotEvent};
-use crate::text;
 use crate::tree::PaneEntry;
+use crate::work::WORK;
+use crate::{text, words};
 
 /// How often [`Preview`] is read again.
 pub(crate) const PREVIEW_PAUSE_US: u64 = 1_000_000;
@@ -105,7 +108,7 @@ pub(crate) struct News {
 pub(crate) enum Older {
     Nothing,
     /// Only the position changed, to this.
-    Position(String),
+    Position(Short),
     Redraw,
     Closed,
 }
@@ -225,7 +228,7 @@ impl OpenPane {
         &mut self,
         hal: &mut H,
         bytes: &[u8],
-    ) -> Result<News, String> {
+    ) -> Result<News, Line> {
         if self.is_loading() {
             return self.take_snapshot(hal, bytes).map_err(problem);
         }
@@ -298,7 +301,7 @@ impl OpenPane {
         &mut self,
         hal: &mut H,
         came: bool,
-    ) -> Result<News, String> {
+    ) -> Result<News, Line> {
         let mut news = News::default();
         // Most of the history does not even get here.
         let dropped = hal.dropped_history();
@@ -343,10 +346,7 @@ impl OpenPane {
 
     /// Reads the screen again if it is time to, while its output has to wait for the history.
     /// Returns whether to draw all of it, or fails with the reason if it cannot be shown any more.
-    pub(crate) async fn read_preview<H: PlatformHal>(
-        &mut self,
-        hal: &mut H,
-    ) -> Result<bool, String> {
+    pub(crate) async fn read_preview<H: PlatformHal>(&mut self, hal: &mut H) -> Result<bool, Line> {
         let Source::Snapshot(Some(Loading { assembler, preview, .. })) = &mut self.source else {
             return Ok(false);
         };
@@ -473,29 +473,11 @@ impl OpenPane {
         &mut self,
         hal: &mut H,
         renderer: &mut StripRenderer,
-    ) -> String {
+    ) -> Line {
         match (&self.scrollback, &self.source, &mut self.term) {
             (Some(Scrollback::Text(sb)), ..) => {
-                let ctx_lines = sb.read_context_lines(hal.psram_mut());
-                let lines = sb.read_visible_lines(hal.psram_mut());
-                // Older lines still to come push the visible ones down the scroll bar.
-                let total = sb.estimated_line_count();
-                let top = sb.top_line + (total - sb.line_count());
-                let default_colors = sb.default_colors;
-                let joins_characters = sb.joins_characters;
-                hal.draw(|display| {
-                    renderer.draw_scrollback(
-                        display,
-                        &ctx_lines,
-                        &lines,
-                        top,
-                        total,
-                        default_colors,
-                        joins_characters,
-                    );
-                })
-                .await;
-                sb.position_label()
+                draw_text(hal, renderer, sb).await;
+                cut(sb.position_label())
             }
             // What was there before stays on the screen.
             (Some(Scrollback::Lines(_)), Source::Paint(paint), Some(term))
@@ -505,11 +487,11 @@ impl OpenPane {
             }
             (Some(Scrollback::Lines(view)), Source::Paint(paint), Some(term)) => {
                 match draw_lines(hal, renderer, term, *view).await {
-                    Ok((shown, count)) => position_label(shown, count, paint.has_oldest()),
-                    Err(err) => text::cannot_show(&format!("{err:?}")),
+                    Ok((shown, count)) => cut(position_label(shown, count, paint.has_oldest())),
+                    Err(err) => text::cannot_show(&words!("{err:?}")),
                 }
             }
-            _ => String::new(),
+            _ => Line::new(),
         }
     }
 }
@@ -525,6 +507,34 @@ fn restore_snapshot<H: PlatformHal>(
     terminal.enable_bell();
     *term = Some(terminal);
     Ok(())
+}
+
+/// Draws the history of a Rex pane.
+async fn draw_text<H: PlatformHal>(
+    hal: &mut H,
+    renderer: &mut StripRenderer,
+    sb: &PsramScrollback,
+) {
+    let Some(space) = WORK.all() else {
+        return;
+    };
+    let Some(mut buf) = space.place(|| [0; MAX_LINE]) else {
+        return;
+    };
+    let mut history = TextHistory::new(sb.default_colors, sb.joins_characters);
+    for line in sb.top_line.saturating_sub(SCROLLBACK_CONTEXT_LINES)..sb.top_line {
+        history.skip(sb.read_line(hal.psram_mut(), line, &mut buf));
+    }
+    let rows = usize::from(renderer.font().rows());
+    // Older lines still to come push the visible ones down the scroll bar.
+    let total = sb.estimated_line_count();
+    let thumb = scroll_thumb(sb.top_line + (total - sb.line_count()), total, rows);
+    for row in 0..rows {
+        let line = sb.read_line(hal.psram_mut(), sb.top_line + row, &mut buf);
+        let (renderer, history, thumb) = (&mut *renderer, &mut history, &thumb);
+        hal.draw(move |display| renderer.draw_text_history(display, history, line, row, thumb))
+            .await;
+    }
 }
 
 /// Draws a part of the terminal's history. Returns which lines, and how many there are.
@@ -556,11 +566,11 @@ async fn draw_lines<H: PlatformHal>(
 }
 
 /// Why the pane cannot be shown.
-fn problem(err: SnapshotError) -> String {
+fn problem(err: SnapshotError) -> Line {
     match err {
         SnapshotError::TooLarge => text::SCREEN_TOO_LARGE.into(),
         SnapshotError::Damaged => text::SCREEN_DAMAGED.into(),
-        SnapshotError::Vt(other) => text::cannot_show(&format!("{other:?}")),
+        SnapshotError::Vt(other) => text::cannot_show(&words!("{other:?}")),
     }
 }
 

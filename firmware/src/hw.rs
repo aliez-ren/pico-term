@@ -1,20 +1,18 @@
 //! What the Wi-Fi page without a network and the app with its servers both use: the screen, the
 //! memory, the SD card, and above all the Wi-Fi chip.
 
-use alloc::format;
-use alloc::rc::Rc;
-use alloc::string::{String, ToString};
-use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::pin::pin;
 
 use embassy_net::Stack;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
-use pico_term_core::app::PicoTermApp;
-use pico_term_core::config::{PicoConfig, WifiAp};
-use pico_term_core::i18n::Text;
-use pico_term_core::ime::PsramCachedDict;
+use heapless::Vec;
+use pico_term_core::app::{MAX_SCANNED, PicoTermApp};
+use pico_term_core::config::{PicoConfig, Typed, WifiAp};
+use pico_term_core::fixed::{Line, cut, whole};
+use pico_term_core::ime::{PsramCachedDict, UserDb};
 use pico_term_core::key::Key;
+use pico_term_core::pages::About;
 use pico_term_core::psram::PsramStore;
 use pico_term_core::text;
 
@@ -27,8 +25,8 @@ use crate::update::InstalledFlash;
 use crate::{keyboard, update};
 
 /// Shared handle to PicoCalc's 8 MB PIO PSRAM (see `pico_term_core::psram` for its layout).
-#[derive(Clone)]
-pub(crate) struct SharedPsram(pub(crate) Rc<RefCell<PioPsram<'static>>>);
+#[derive(Clone, Copy)]
+pub(crate) struct SharedPsram(pub(crate) &'static RefCell<PioPsram<'static>>);
 
 impl PsramStore for SharedPsram {
     fn capacity(&self) -> usize {
@@ -47,11 +45,11 @@ impl PsramStore for SharedPsram {
 /// `RIME.BIN` on the SD card, with a cache in the upper 4 MB of the PSRAM.
 pub(crate) type FirmwareDictSource = PsramCachedDict<SdRimeSource, SharedPsram>;
 
-async fn scan_cyw43_aps(control: &mut cyw43::Control<'_>) -> Vec<WifiAp> {
+async fn scan_cyw43_aps(control: &mut cyw43::Control<'_>) -> Vec<WifiAp, MAX_SCANNED> {
     let mut aps = Vec::new();
     let mut scanner = control.scan(cyw43::ScanOptions::default()).await;
     let deadline = Instant::now() + Duration::from_secs(5);
-    while aps.len() < 32 {
+    while !aps.is_full() {
         let now = Instant::now();
         if now >= deadline {
             break;
@@ -61,8 +59,8 @@ async fn scan_cyw43_aps(control: &mut cyw43::Control<'_>) -> Vec<WifiAp> {
                 let len = (bss.ssid_len as usize).min(bss.ssid.len());
                 if let Ok(ssid) = core::str::from_utf8(&bss.ssid[..len]) {
                     let s = ssid.trim();
-                    if !s.is_empty() {
-                        aps.push(WifiAp { ssid: s.to_string(), rssi: bss.rssi });
+                    if let Some(ssid) = whole(s).filter(|_| !s.is_empty()) {
+                        let _ = aps.push(WifiAp { ssid, rssi: bss.rssi });
                     }
                 }
             }
@@ -84,11 +82,11 @@ pub(crate) struct HwCtx {
     pub(crate) display: PicoCalcDisplay,
     pub(crate) psram: SharedPsram,
     pub(crate) flash: InstalledFlash,
-    pub(crate) sd: Option<Rc<RefCell<SdCardStorage>>>,
+    pub(crate) sd: Option<&'static RefCell<SdCardStorage>>,
     pub(crate) wifi_ctrl: cyw43::Control<'static>,
-    pub(crate) cfg: PicoConfig,
+    pub(crate) cfg: &'static mut PicoConfig,
     /// Empty while there is none.
-    pub(crate) joined_ssid: String,
+    pub(crate) joined_ssid: Typed,
     /// The strength of its signal in dBm, and when that was read.
     pub(crate) rssi: (Option<i16>, Option<Instant>),
     pub(crate) tailscale: &'static Tailscale,
@@ -101,45 +99,51 @@ pub(crate) struct HwCtx {
 }
 
 impl HwCtx {
-    pub(crate) fn save_config(&mut self, cfg: &PicoConfig) -> bool {
-        self.cfg = cfg.clone();
+    /// Puts the configuration into effect, and saves it.
+    pub(crate) fn save_config(&self) -> bool {
+        let cfg = &*self.cfg;
         keyboard::set_lights(cfg.screen_light, cfg.key_light);
         self.tailscale.configure(cfg);
-        self.sd.as_ref().is_some_and(|sd| sd.borrow_mut().save_config(cfg))
+        self.sd.is_some_and(|sd| sd.borrow_mut().save_config(cfg))
     }
 
-    pub(crate) fn save_userdb(&self, bytes: &[u8]) -> bool {
-        self.sd.as_ref().is_some_and(|sd| sd.borrow_mut().save_userdb(bytes))
+    pub(crate) fn save_userdb(&self, userdb: &UserDb) -> bool {
+        self.sd.is_some_and(|sd| sd.borrow_mut().save_userdb(userdb))
     }
 
-    pub(crate) fn load_ssh_key(&self) -> String {
-        self.sd.as_ref().map_or_default(|sd| sd.borrow_mut().load_ssh_key())
+    /// Reads it into `key`, which is empty if there is none.
+    pub(crate) fn load_ssh_key<const N: usize>(&self, key: &mut Vec<u8, N>) {
+        key.clear();
+        if let Some(sd) = self.sd {
+            sd.borrow_mut().load_ssh_key(key);
+        }
     }
 
-    pub(crate) fn joined_wifi(&self) -> Option<String> {
+    pub(crate) fn joined_wifi(&self) -> Option<Typed> {
         (!self.joined_ssid.is_empty()).then(|| self.joined_ssid.clone())
     }
 
-    pub(crate) fn about(&self) -> Vec<(Text, String)> {
+    pub(crate) fn about(&self) -> About {
         let psram_mib = self.psram.capacity() / (1024 * 1024);
         // With one bit per clock or four.
         let psram_bus = if self.psram.0.borrow().is_quad() { "QSPI" } else { "SPI" };
-        let sd_card = self.sd.as_ref().map_or_else(
+        let sd_card = self.sd.map_or_else(
             || text::SD_CARD_NONE.into(),
             |sd| {
                 let mib = sd.borrow().capacity() / (1024 * 1024);
                 if mib < 1024 {
-                    format!("{mib} MiB")
+                    cut(format_args!("{mib} MiB"))
                 } else {
-                    format!("{}.{} GiB", mib / 1024, mib % 1024 * 10 / 1024)
+                    cut(format_args!("{}.{} GiB", mib / 1024, mib % 1024 * 10 / 1024))
                 }
             },
         );
-        alloc::vec![
-            (text::VERSION, String::from(update::VERSION)),
-            (text::SD_CARD, sd_card),
-            (text::PSRAM, format!("{psram_mib} MiB {psram_bus}")),
-        ]
+        let mut about = About::new();
+        // There is room for one more.
+        let _ = about.push((text::VERSION, cut(update::VERSION)));
+        let _ = about.push((text::SD_CARD, sd_card));
+        let _ = about.push((text::PSRAM, cut(format_args!("{psram_mib} MiB {psram_bus}"))));
+        about
     }
 
     /// Only the radio is asked, nothing is sent. In standby nobody sees the answer.
@@ -157,7 +161,7 @@ impl HwCtx {
         self.rssi.0
     }
 
-    pub(crate) async fn scan_wifi(&mut self) -> Vec<WifiAp> {
+    pub(crate) async fn scan_wifi(&mut self) -> Vec<WifiAp, MAX_SCANNED> {
         self.mark_active().await;
         scan_cyw43_aps(&mut self.wifi_ctrl).await
     }
@@ -168,7 +172,7 @@ impl HwCtx {
         &mut self,
         stack: Stack<'static>,
         app: &mut PicoTermApp<FirmwareDictSource>,
-    ) -> Result<(), (String, bool)> {
+    ) -> Result<(), (Line, bool)> {
         self.wifi_ctrl.set_power_management(cyw43::PowerManagementMode::Performance).await;
         self.wifi_power_save = false;
         if !self.joined_ssid.is_empty() {
@@ -231,9 +235,8 @@ impl HwCtx {
         self.joined_ssid = ssid;
         self.rssi = (None, None);
         // Only a network that works is worth keeping.
-        let mut cfg = self.cfg.clone();
-        cfg.remember_wifi();
-        self.save_config(&cfg);
+        self.cfg.remember_wifi();
+        self.save_config();
         Ok(())
     }
 

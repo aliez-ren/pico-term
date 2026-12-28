@@ -1,13 +1,15 @@
 //! What the app needs of the device: implemented by the firmware, and by the tests.
 
-use alloc::string::String;
-use alloc::vec::Vec;
+use core::fmt::Display;
 use core::ops::Range;
 
-use crate::config::{PicoConfig, ServerId, WifiAp};
+use crate::config::{MAX_SERVERS, PicoConfig, ServerId, Typed, WifiAp};
 use crate::events::{RexNotification, SizeChange, StatusChange};
+use crate::fixed::Line;
 use crate::i18n::Text;
+use crate::ime::UserDb;
 use crate::key::Key;
+use crate::pages::About;
 use crate::psram::PsramStore;
 use crate::renderer::DisplaySink;
 use crate::tailscale::{TailscaleRequest, TailscaleView};
@@ -18,7 +20,8 @@ use crate::ui::Battery;
 /// Result of a non-blocking (or short-timeout) poll on `/api/data`.
 pub enum DataPoll {
     None,
-    Chunk(Vec<u8>),
+    /// So many bytes.
+    Chunk(usize),
     /// There was no room for some output, so nothing more comes until the stream is opened again.
     Lost,
     Closed,
@@ -28,10 +31,13 @@ pub enum DataPoll {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HalServerInfo {
     pub server_id: ServerId,
-    pub label: String,
+    pub label: Line,
     pub config_idx: Option<usize>,
     pub state: ServerConnState,
 }
+
+/// The most Wi-Fi networks that a scan finds.
+pub const MAX_SCANNED: usize = 32;
 
 /// Platform Hardware Abstraction Layer (implemented by the RP2350 Embassy HAL and by the tests).
 #[expect(async_fn_in_trait, reason = "nothing here asks for `Send` futures")]
@@ -50,7 +56,7 @@ pub trait PlatformHal {
     }
 
     /// Ordered list of all managed / saved Rex servers and their live connection states.
-    fn servers(&self) -> Vec<HalServerInfo>;
+    fn servers(&self) -> impl Iterator<Item = HalServerInfo>;
 
     /// Monotonic clock in microseconds.
     fn now_us(&self) -> u64;
@@ -109,17 +115,21 @@ pub trait PlatformHal {
         &mut self,
         server_id: ServerId,
         method: &'static str,
-        params: String,
+        params: &dyn Display,
     ) -> Result<Range<usize>, ()>;
 
     /// Polls all connected servers for incoming `rex.control.v1` events or connection state
     /// transitions (e.g. background server finished connecting or disconnected).
     /// Returns the list of `server_id`s that need tree/session refresh.
-    async fn poll_control_events(&mut self) -> Vec<ServerId>;
+    async fn poll_control_events(&mut self) -> heapless::Vec<ServerId, MAX_SERVERS>;
 
     /// Opens the terminal stream on `server_id`. `request` is the single-use ticket for the
     /// `/api/data` stream of Rex, or the JSON parameters of herdr-core's `terminal.attach`.
-    async fn open_data_stream(&mut self, server_id: ServerId, request: &str) -> Result<(), ()>;
+    async fn open_data_stream(
+        &mut self,
+        server_id: ServerId,
+        request: &dyn Display,
+    ) -> Result<(), ()>;
 
     /// Bytes of history in the terminal stream that were dropped without giving them to the app.
     fn dropped_history(&mut self) -> usize {
@@ -134,46 +144,48 @@ pub trait PlatformHal {
     /// Immediately closes the active `/api/data` stream (WS Close + socket/channel teardown).
     async fn close_data_stream(&mut self);
 
-    /// Polls the next binary chunk (or close notification) from `/api/data`.
+    /// Polls for the next bytes of the stream, and puts them into `out`.
     /// When `wait` is `false`, returns immediately if no chunk is already buffered
     /// (avoiding artificial trailing timeouts after a burst before rendering).
-    async fn poll_data_chunk(&mut self, wait: bool) -> Result<DataPoll, ()>;
+    async fn poll_data_chunk(&mut self, wait: bool, out: &mut [u8]) -> Result<DataPoll, ()>;
 
     /// Requests connecting an additional (or disconnected) saved server `config_idx` into the
     /// multi-server pool without tearing down already-connected servers.
-    async fn connect_server(&mut self, _config_idx: usize) -> Result<(), String> {
-        Err(text::NOT_CONNECTED.into())
+    async fn connect_server(&mut self, _config_idx: usize) -> Result<(), Text> {
+        Err(text::NOT_CONNECTED)
     }
 
-    /// Persists updated `UserDb` binary bytes to SD card / host storage.
-    fn save_userdb(&mut self, bytes: &[u8]) -> bool;
+    /// Persists the updated [`UserDb`] to the SD card.
+    fn save_userdb(&mut self, userdb: &UserDb) -> bool;
 
-    /// Loads saved Wi-Fi & Rex connection configuration from SD card / host disk.
-    fn load_config(&mut self) -> PicoConfig {
-        PicoConfig::default()
-    }
+    /// The configuration, which is in memory as long as the app runs.
+    fn config(&self) -> &PicoConfig;
 
-    /// Saves Wi-Fi & Rex connection configuration to SD card / host disk.
-    fn save_config(&mut self, _cfg: &PicoConfig) -> bool {
+    /// To change it. [`Self::save_config`] has to follow, or [`Self::join_wifi`].
+    fn config_mut(&mut self) -> &mut PicoConfig;
+
+    /// Puts the changed configuration into effect, and saves it. Returns whether it will still be there
+    /// after a restart.
+    fn save_config(&mut self) -> bool {
         false
     }
 
     /// The Wi-Fi network that we are in.
-    fn joined_wifi(&self) -> Option<String> {
+    fn joined_wifi(&self) -> Option<Typed> {
         None
     }
 
     /// Facts about the device for the settings page.
-    fn about(&self) -> Vec<(Text, String)> {
-        Vec::new()
+    fn about(&self) -> About {
+        About::new()
     }
 
     /// Sets the brightness of the screen and the keys, in percent. `save_config` does, too.
     fn set_lights(&mut self, _screen: u8, _keys: u8) {}
 
     /// Scans nearby Wi-Fi networks (CYW43439 on RP2350).
-    async fn scan_wifi(&mut self) -> Vec<WifiAp> {
-        Vec::new()
+    async fn scan_wifi(&mut self) -> heapless::Vec<WifiAp, MAX_SCANNED> {
+        heapless::Vec::new()
     }
 
     /// Returns `true` if the underlying Wi-Fi / network link has dropped and the
@@ -182,18 +194,25 @@ pub trait PlatformHal {
         false
     }
 
-    /// Notes that the network in `cfg` is the one to join, once the app stops for it. It is worth
-    /// saving only after that worked.
-    fn join_wifi(&mut self, _cfg: &PicoConfig) {}
+    /// Notes that the network in the configuration is another one to join, once the app stops for it. It is
+    /// worth saving only after that worked.
+    fn join_wifi(&mut self) {}
 
-    /// Changes whenever [`Self::tailscale_view`] does. `save_config` turns Tailscale on and off.
+    /// Changes whenever what [`Self::with_tailscale`] shows does. `save_config` turns Tailscale on and off.
     fn tailscale_revision(&self) -> u32 {
         0
     }
 
-    fn tailscale_view(&self) -> TailscaleView {
-        TailscaleView::default()
+    /// Calls `look` with what the page shows.
+    fn with_tailscale<R>(&self, look: impl FnOnce(&TailscaleView) -> R) -> R {
+        look(&TailscaleView::EMPTY)
     }
+
+    /// Calls `draw` with the screen, and what the pages show on it.
+    fn show<R>(
+        &mut self,
+        draw: impl FnOnce(&mut Self::Display, &PicoConfig, &TailscaleView) -> R,
+    ) -> R;
 
     fn tailscale_request(&mut self, _request: TailscaleRequest) {}
 

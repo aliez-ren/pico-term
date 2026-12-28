@@ -1,20 +1,21 @@
 //! What the app sees of the hardware and of the servers.
 
-use alloc::collections::VecDeque;
-use alloc::format;
-use alloc::string::{String, ToString};
-use alloc::vec::Vec;
+use core::fmt::Display;
 use core::ops::Range;
 use core::pin::pin;
 
 use embassy_futures::select::{Either, select};
 use embassy_net::Stack;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
-use pico_term_core::app::{DataPoll, HalServerInfo, PlatformHal};
-use pico_term_core::config::{PicoConfig, RexServerProfile, ServerId, WifiAp};
+use heapless::{Deque, Vec};
+use pico_term_core::app::{DataPoll, HalServerInfo, MAX_SCANNED, PlatformHal};
+use pico_term_core::config::{MAX_SERVERS, PicoConfig, ServerId, Typed, WifiAp};
 use pico_term_core::events::{RexNotification, SizeChange, StatusChange};
+use pico_term_core::fixed::cut;
 use pico_term_core::i18n::Text;
+use pico_term_core::ime::UserDb;
 use pico_term_core::key::Key;
+use pico_term_core::pages::About;
 use pico_term_core::psram::{LIVE_DATA_PSRAM_AREA, PsramQueue};
 use pico_term_core::tailscale::{TailscaleRequest, TailscaleView};
 use pico_term_core::text;
@@ -40,8 +41,11 @@ fn pause(active: Duration) -> Duration {
     if keyboard::is_standby() { STANDBY_PAUSE } else { active }
 }
 
-/// Room kept in the PSRAM queue for the next chunk, which is at most one WebSocket read.
-const LIVE_QUEUE_MIN_FREE: usize = 8 * 1024;
+/// How much output moves to the PSRAM at a time.
+const STORE: usize = 512;
+
+/// To connect, in this order.
+pub(crate) type ToConnect = Deque<ServerId, MAX_SERVERS>;
 
 /// Multi-server RP2350 Embassy HAL routing `PicoTermApp` across up to 4 live worker slots. The Wi-Fi
 /// page without a network has it, too, but nothing to connect: a HAL of its own would have the
@@ -49,15 +53,13 @@ const LIVE_QUEUE_MIN_FREE: usize = 8 * 1024;
 pub(crate) struct MultiServerHal<'a> {
     pub(crate) hw: &'a mut HwCtx,
     /// Ids of the servers to connect once those before them are done.
-    pub(crate) to_connect: VecDeque<ServerId>,
+    pub(crate) to_connect: ToConnect,
     pub(crate) last_connect: Instant,
     pub(crate) stack: Stack<'static>,
     pub(crate) pool: &'static ServerPool,
     pub(crate) active_data_slot: Option<usize>,
     /// Terminal output that arrived while the app was waiting for an RPC response.
     pub(crate) live_queue: PsramQueue,
-    /// The data stream closed after what is in `live_queue`.
-    pub(crate) live_queue_closed: bool,
     /// What `dropped_history` returned last.
     pub(crate) dropped_history: usize,
     pub(crate) link_down_since: Option<Instant>,
@@ -68,7 +70,7 @@ impl<'a> MultiServerHal<'a> {
         hw: &'a mut HwCtx,
         stack: Stack<'static>,
         pool: &'static ServerPool,
-        to_connect: VecDeque<ServerId>,
+        to_connect: ToConnect,
     ) -> Self {
         Self {
             hw,
@@ -78,7 +80,6 @@ impl<'a> MultiServerHal<'a> {
             pool,
             active_data_slot: None,
             live_queue: PsramQueue::new(LIVE_DATA_PSRAM_AREA),
-            live_queue_closed: false,
             dropped_history: 0,
             link_down_since: None,
         }
@@ -99,19 +100,21 @@ impl<'a> MultiServerHal<'a> {
         // The user may have connected it meanwhile, or taken all the places.
         let is_free = self.pool.find_slot_by_id(id).is_none()
             && self.pool.slots.iter().any(|slot| is_in(slot, ServerConnState::Disconnected));
-        let profile = self.hw.cfg.servers.iter().find(|p| p.is_valid() && p.server_id() == id);
-        if let (true, Some(profile)) = (is_free, profile.cloned()) {
-            self.start_connect(profile);
+        let mut servers = self.hw.cfg.servers.iter();
+        let profile = servers.position(|p| p.is_valid() && p.server_id() == id);
+        if let (true, Some(index)) = (is_free, profile) {
+            self.start_connect(index);
         }
     }
 
-    fn start_connect(&mut self, profile: RexServerProfile) {
-        let ssh_key = self.hw.load_ssh_key();
-        self.pool.start_connect(profile, &ssh_key, self.hw.sd.is_some());
+    fn start_connect(&mut self, config_idx: usize) {
+        self.pool.ssh_key.borrow_mut().load(self.hw);
+        self.pool.start_connect(&self.hw.cfg.servers[config_idx]);
         self.last_connect = Instant::now();
     }
 
-    fn sync_pool_with_config(&self, cfg: &PicoConfig) {
+    fn sync_pool_with_config(&self) {
+        let cfg = &*self.hw.cfg;
         // Disconnect any slot whose profile was removed from `cfg.servers`, and update aliases in-place.
         for idx in 0..MAX_CONCURRENT_SERVERS {
             let Some(sid) = self.pool.slots[idx].status.borrow().server_id else {
@@ -125,13 +128,14 @@ impl<'a> MultiServerHal<'a> {
         }
     }
 
-    /// Has the worker of `server_id` make a call. Returns where the answer is.
-    async fn call(
+    /// Has the worker of `server_id` do what `cmd` makes of the number of the call, with `params`. Returns
+    /// its number.
+    async fn ask(
         &mut self,
         server_id: ServerId,
-        method: &'static str,
-        params: String,
-    ) -> Result<Range<usize>, ()> {
+        params: &dyn Display,
+        cmd: impl FnOnce(u32) -> WorkerCmd,
+    ) -> Result<usize, ()> {
         self.hw.mark_active().await;
         let pool = self.pool;
         let idx = pool.find_slot_by_id(server_id).ok_or(())?;
@@ -140,97 +144,77 @@ impl<'a> MultiServerHal<'a> {
         if slot.status.borrow().conn_state != ServerConnState::Connected {
             return Err(());
         }
-        let cmd = WorkerCmd::Rpc { call: slot.ask(pool), method, params };
-        let answer = async {
-            with_timeout(Duration::from_secs(2), slot.cmd_ch.send(cmd)).await.map_err(|_| ())?;
-            let answer = self.store_output_until(slot.rpc_resp.wait());
-            with_timeout(Duration::from_secs(14), answer).await.map_err(|_| ())?
-        };
-        let answer = answer.await;
-        slot.stop_asking();
-        answer
+        pool.write_request(params)?;
+        let cmd = cmd(slot.ask(pool));
+        with_timeout(Duration::from_secs(2), slot.cmd_ch.send(cmd)).await.map_err(|_| ())?;
+        Ok(idx)
     }
 
     /// Waits for `done` and keeps the terminal's output flowing meanwhile: over SSH it shares the
     /// connection with what the app waits for, and the worker has little room for it.
     async fn store_output_until<T>(&mut self, done: impl Future<Output = T>) -> T {
         let mut done = pin!(done);
+        let mut buf = [0; STORE];
         loop {
+            let has_room = self.live_queue.free(&self.hw.psram) >= STORE;
             let output = async {
-                match self.active_data_slot {
-                    Some(data_idx)
-                        if !self.live_queue_closed
-                            && self.live_queue.free(&self.hw.psram) >= LIVE_QUEUE_MIN_FREE =>
-                    {
-                        self.pool.slots[data_idx].data_ch.receive().await
-                    }
-                    _ => core::future::pending().await,
+                if self.active_data_slot.is_some() && has_room {
+                    self.pool.live.read(&mut buf).await
+                } else {
+                    core::future::pending().await
                 }
             };
             match select(done.as_mut(), output).await {
                 Either::First(res) => return res,
-                Either::Second(DataPoll::Chunk(bytes)) => {
-                    self.live_queue.push(&mut self.hw.psram, &bytes);
+                Either::Second(len) => {
+                    self.live_queue.push(&mut self.hw.psram, &buf[..len]);
                 }
-                Either::Second(DataPoll::Closed) => self.live_queue_closed = true,
-                Either::Second(DataPoll::None | DataPoll::Lost) => {}
             }
         }
     }
 
-    async fn next_data_chunk(&mut self, wait: bool) -> Result<DataPoll, ()> {
+    async fn next_data_chunk(&mut self, wait: bool, out: &mut [u8]) -> DataPoll {
         let Some(idx) = self.active_data_slot else {
             if wait {
                 Timer::after(pause(Duration::from_millis(4))).await;
             }
-            return Ok(DataPoll::None);
+            return DataPoll::None;
         };
-        let slot = &self.pool.slots[idx];
-        if slot.data_lost.get() {
+        let live = &self.pool.live;
+        if live.is_lost() {
             // The new snapshot will have what this leads to.
             self.live_queue.clear();
         }
-        if let Some(chunk) = self.live_queue.pop(&mut self.hw.psram, 2048) {
-            self.hw.last_activity = Instant::now();
-            return Ok(DataPoll::Chunk(chunk));
+        let mut len = self.live_queue.pop(&mut self.hw.psram, out);
+        if len == 0 {
+            len = live.take(out);
         }
-        if self.live_queue_closed {
-            self.live_queue_closed = false;
-            self.active_data_slot = None;
-            return Ok(DataPoll::Closed);
-        }
-        if let Ok(item) = slot.data_ch.try_receive() {
-            if matches!(item, DataPoll::Closed) {
+        if len == 0 {
+            let state = &self.pool.slots[idx].status;
+            if live.slot() != Some(idx)
+                || live.has_ended()
+                || state.borrow().conn_state != ServerConnState::Connected
+            {
                 self.active_data_slot = None;
-            } else {
-                self.hw.last_activity = Instant::now();
+                return DataPoll::Closed;
             }
-            return Ok(item);
-        }
-        if slot.status.borrow().conn_state != ServerConnState::Connected {
-            self.active_data_slot = None;
-            return Ok(DataPoll::Closed);
-        }
-        if slot.data_lost.get() {
-            if wait {
-                Timer::after(Duration::from_millis(3)).await;
-            }
-            return Ok(DataPoll::Lost);
-        }
-        if !wait {
-            return Ok(DataPoll::None);
-        }
-        match with_timeout(pause(Duration::from_millis(3)), slot.data_ch.receive()).await {
-            Ok(item) => {
-                if matches!(item, DataPoll::Closed) {
-                    self.active_data_slot = None;
-                } else {
-                    self.hw.last_activity = Instant::now();
+            if live.is_lost() {
+                if wait {
+                    Timer::after(Duration::from_millis(3)).await;
                 }
-                Ok(item)
+                return DataPoll::Lost;
             }
-            Err(_) => Ok(DataPoll::None),
+            if !wait {
+                return DataPoll::None;
+            }
+            match with_timeout(pause(Duration::from_millis(3)), live.read(out)).await {
+                Ok(read) => len = read,
+                Err(_) => return DataPoll::None,
+            }
         }
+        self.hw.last_activity = Instant::now();
+        live.consume(len);
+        DataPoll::Chunk(len)
     }
 }
 
@@ -255,25 +239,16 @@ impl PlatformHal for MultiServerHal<'_> {
         &mut self.hw.psram
     }
 
-    fn servers(&self) -> Vec<HalServerInfo> {
-        let mut out = Vec::new();
-        for (i, prof) in self.hw.cfg.servers.iter().enumerate() {
-            if !prof.is_valid() {
-                continue;
-            }
-            let sid = prof.server_id();
-            let state = match self.pool.find_slot_by_id(sid) {
+    fn servers(&self) -> impl Iterator<Item = HalServerInfo> {
+        let servers = self.hw.cfg.servers.iter().enumerate().filter(|(_, prof)| prof.is_valid());
+        servers.map(|(i, prof)| {
+            let server_id = prof.server_id();
+            let state = match self.pool.find_slot_by_id(server_id) {
                 Some(idx) => self.pool.slots[idx].status.borrow().conn_state.clone(),
                 None => ServerConnState::Disconnected,
             };
-            out.push(HalServerInfo {
-                server_id: sid,
-                label: prof.tree_label(),
-                config_idx: Some(i),
-                state,
-            });
-        }
-        out
+            HalServerInfo { server_id, label: prof.tree_label(), config_idx: Some(i), state }
+        })
     }
 
     fn now_us(&self) -> u64 {
@@ -317,12 +292,17 @@ impl PlatformHal for MultiServerHal<'_> {
         &mut self,
         server_id: ServerId,
         method: &'static str,
-        params: String,
+        params: &dyn Display,
     ) -> Result<Range<usize>, ()> {
-        self.call(server_id, method, params).await
+        let idx = self.ask(server_id, params, |call| WorkerCmd::Rpc { call, method }).await?;
+        let slot = &self.pool.slots[idx];
+        let answer = self.store_output_until(slot.rpc_resp.wait());
+        let answer = with_timeout(Duration::from_secs(14), answer).await;
+        slot.stop_asking();
+        answer.map_err(|_| ())?
     }
 
-    async fn poll_control_events(&mut self) -> Vec<ServerId> {
+    async fn poll_control_events(&mut self) -> Vec<ServerId, MAX_SERVERS> {
         let collect = || {
             let mut out = Vec::new();
             for slot in &self.pool.slots {
@@ -360,51 +340,35 @@ impl PlatformHal for MultiServerHal<'_> {
         self.pool.news.borrow_mut().next_size()
     }
 
-    async fn open_data_stream(&mut self, server_id: ServerId, request: &str) -> Result<(), ()> {
-        self.hw.mark_active().await;
+    async fn open_data_stream(
+        &mut self,
+        server_id: ServerId,
+        request: &dyn Display,
+    ) -> Result<(), ()> {
         self.close_data_stream().await;
-        let idx = self.pool.find_slot_by_id(server_id).ok_or(())?;
-        self.pool.touch_slot(idx);
+        let idx = self.ask(server_id, request, |call| WorkerCmd::OpenData { call }).await?;
         let slot = &self.pool.slots[idx];
-        if slot.status.borrow().conn_state != ServerConnState::Connected {
-            return Err(());
-        }
-        slot.open_data_resp.reset();
-        slot.drain_data_channel();
-        if with_timeout(
-            Duration::from_secs(2),
-            slot.cmd_ch.send(WorkerCmd::OpenData { request: request.to_string() }),
-        )
-        .await
-        .is_err()
-        {
-            return Err(());
-        }
-        let res = with_timeout(Duration::from_secs(20), slot.open_data_resp.wait())
-            .await
-            .map_err(|_| ())?;
-        if res.is_ok() {
-            self.active_data_slot = Some(idx);
-        }
-        res
+        let opened = with_timeout(Duration::from_secs(20), slot.open_data_resp.wait()).await;
+        slot.stop_asking();
+        opened.map_err(|_| ())??;
+        self.active_data_slot = Some(idx);
+        Ok(())
     }
 
     async fn close_data_stream(&mut self) {
         self.live_queue.clear();
-        self.live_queue_closed = false;
         if let Some(idx) = self.active_data_slot.take() {
             let slot = &self.pool.slots[idx];
             slot.close_data_done.reset();
             let _ =
                 with_timeout(Duration::from_secs(1), slot.cmd_ch.send(WorkerCmd::CloseData)).await;
             let _ = with_timeout(Duration::from_secs(3), slot.close_data_done.wait()).await;
-            slot.drain_data_channel();
+            self.pool.live.close();
         }
     }
 
     fn dropped_history(&mut self) -> usize {
-        let slot = self.active_data_slot.map(|idx| &self.pool.slots[idx]);
-        let dropped = slot.map_or(0, |slot| slot.dropped_history.get());
+        let dropped = self.active_data_slot.map_or(0, |_| self.pool.live.dropped_history());
         if dropped != self.dropped_history {
             self.dropped_history = dropped;
             // So that the radio does not go to sleep meanwhile.
@@ -416,51 +380,54 @@ impl PlatformHal for MultiServerHal<'_> {
     async fn write_data_stream(&mut self, input: &[u8]) -> Result<(), ()> {
         self.hw.mark_active().await;
         let slot = &self.pool.slots[self.active_data_slot.ok_or(())?];
-        let cmd = WorkerCmd::Write(input.to_vec());
-        with_timeout(Duration::from_secs(2), slot.cmd_ch.send(cmd)).await.map_err(|_| ())
-    }
-
-    async fn poll_data_chunk(&mut self, wait: bool) -> Result<DataPoll, ()> {
-        let polled = self.next_data_chunk(wait).await;
-        if let Ok(DataPoll::Chunk(chunk)) = &polled {
-            self.pool.consume_live(chunk.len());
-        }
-        polled
-    }
-
-    async fn connect_server(&mut self, config_idx: usize) -> Result<(), String> {
-        self.hw.mark_active().await;
-        let Some(prof) = self.hw.cfg.servers.get(config_idx).cloned() else {
-            return Err(text::SERVER_GONE.into());
+        let send = async {
+            for part in input.chunks(STORE) {
+                self.pool.live.input.write_all(part).await;
+                slot.cmd_ch.send(WorkerCmd::Write).await;
+            }
         };
-        if !prof.is_valid() {
-            return Err(text::SERVER_NO_ADDRESS.into());
+        with_timeout(Duration::from_secs(2), send).await.map_err(|_| ())
+    }
+
+    async fn poll_data_chunk(&mut self, wait: bool, out: &mut [u8]) -> Result<DataPoll, ()> {
+        Ok(self.next_data_chunk(wait, out).await)
+    }
+
+    async fn connect_server(&mut self, config_idx: usize) -> Result<(), Text> {
+        self.hw.mark_active().await;
+        let profile = self.hw.cfg.servers.get(config_idx).ok_or(text::SERVER_GONE)?;
+        if !profile.is_valid() {
+            return Err(text::SERVER_NO_ADDRESS);
         }
-        self.start_connect(prof);
+        self.start_connect(config_idx);
         Ok(())
     }
 
-    fn save_userdb(&mut self, bytes: &[u8]) -> bool {
-        self.hw.save_userdb(bytes)
+    fn save_userdb(&mut self, userdb: &UserDb) -> bool {
+        self.hw.save_userdb(userdb)
     }
 
-    fn load_config(&mut self) -> PicoConfig {
-        self.hw.cfg.clone()
+    fn config(&self) -> &PicoConfig {
+        self.hw.cfg
     }
 
-    fn save_config(&mut self, cfg: &PicoConfig) -> bool {
-        self.sync_pool_with_config(cfg);
-        self.hw.save_config(cfg)
+    fn config_mut(&mut self) -> &mut PicoConfig {
+        self.hw.cfg
     }
 
-    fn joined_wifi(&self) -> Option<String> {
+    fn save_config(&mut self) -> bool {
+        self.sync_pool_with_config();
+        self.hw.save_config()
+    }
+
+    fn joined_wifi(&self) -> Option<Typed> {
         self.hw.joined_wifi()
     }
 
-    fn about(&self) -> Vec<(Text, String)> {
+    fn about(&self) -> About {
         let mut about = self.hw.about();
         if let Some(net) = self.stack.config_v4() {
-            about.insert(0, (text::ADDRESS, format!("{}", net.address.address())));
+            let _ = about.insert(0, (text::ADDRESS, cut(net.address.address())));
         }
         about
     }
@@ -469,7 +436,7 @@ impl PlatformHal for MultiServerHal<'_> {
         keyboard::set_lights(screen, keys);
     }
 
-    async fn scan_wifi(&mut self) -> Vec<WifiAp> {
+    async fn scan_wifi(&mut self) -> Vec<WifiAp, MAX_SCANNED> {
         self.hw.scan_wifi().await
     }
 
@@ -487,8 +454,7 @@ impl PlatformHal for MultiServerHal<'_> {
         false
     }
 
-    fn join_wifi(&mut self, cfg: &PicoConfig) {
-        self.hw.cfg = cfg.clone();
+    fn join_wifi(&mut self) {
         self.hw.joined_ssid.clear();
     }
 
@@ -496,8 +462,15 @@ impl PlatformHal for MultiServerHal<'_> {
         self.hw.tailscale.revision()
     }
 
-    fn tailscale_view(&self) -> TailscaleView {
-        self.hw.tailscale.view()
+    fn with_tailscale<R>(&self, look: impl FnOnce(&TailscaleView) -> R) -> R {
+        look(&self.hw.tailscale.view.borrow())
+    }
+
+    fn show<R>(
+        &mut self,
+        draw: impl FnOnce(&mut PicoCalcDisplay, &PicoConfig, &TailscaleView) -> R,
+    ) -> R {
+        draw(&mut self.hw.display, self.hw.cfg, &self.hw.tailscale.view.borrow())
     }
 
     fn tailscale_request(&mut self, request: TailscaleRequest) {

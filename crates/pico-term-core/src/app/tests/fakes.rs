@@ -1,23 +1,26 @@
 //! A device with servers that are made up.
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::fmt::Write;
+use core::fmt::{Display, Write};
 use core::ops::Range;
 
 use serde_json::Value;
 
 use crate::app::{DataPoll, HalServerInfo, PlatformHal};
-use crate::config::{PicoConfig, ServerId, ServerKind};
+use crate::config::{MAX_SERVERS, PicoConfig, ServerId, ServerKind};
 use crate::events::{RexNotification, SizeChange, StatusChange};
+use crate::ime::UserDb;
 use crate::inbox::MAX_MESSAGE;
 use crate::key::Key;
 use crate::psram::{MESSAGES_PSRAM_AREA, PICOCALC_PSRAM_BYTES, PsramStore};
 use crate::renderer::DisplaySink;
 use crate::scrollback::{SCROLLBACK_MAX_LINES, SCROLLBACK_PSRAM_CAP};
 use crate::selftest::{Board, BoardPsram};
+use crate::tailscale::TailscaleView;
 
 use super::ROWS;
 
@@ -48,8 +51,6 @@ impl DisplaySink for TestDisplay {
 pub(super) struct Blob {
     pub(super) psram: BoardPsram,
     pub(super) len: usize,
-    heap_use: fn() -> (usize, usize),
-    reset_heap_peak: fn(),
 }
 
 impl Blob {
@@ -114,12 +115,7 @@ pub(super) fn blob<T: core::fmt::Display>(
     board: &Board,
     parts: impl IntoIterator<Item = T>,
 ) -> Blob {
-    let mut blob = Blob {
-        psram: board.psram(PICOCALC_PSRAM_BYTES),
-        len: 0,
-        heap_use: board.heap_use,
-        reset_heap_peak: board.reset_heap_peak,
-    };
+    let mut blob = Blob { psram: board.psram(PICOCALC_PSRAM_BYTES), len: 0 };
     let mut buf = String::new();
     for part in parts {
         write!(buf, "{part}").unwrap();
@@ -146,7 +142,10 @@ pub(super) struct BlobHal {
     pub(super) reads: Vec<(usize, bool)>,
     pub(super) keys: VecDeque<Key>,
     pub(super) idles: usize,
-    pub(super) saved: PicoConfig,
+    /// Not on the stack, as it is not there on the board.
+    pub(super) saved: Box<PicoConfig>,
+    /// How often it went to the card.
+    pub(super) saves: usize,
     pub(super) herdr: FakeHerdr,
     pub(super) servers: Vec<HalServerInfo>,
     pub(super) rex: FakeRex,
@@ -165,8 +164,6 @@ pub(super) struct BlobHal {
     pub(super) ended: bool,
     /// No request is answered.
     pub(super) unreachable: bool,
-    /// The most bytes of heap in use before the last answer, see [`Self::heap_peak`].
-    peak: usize,
 }
 
 /// Id of a Rex server.
@@ -263,6 +260,7 @@ impl FakeHerdr {
         chunks
     }
 
+    #[inline(never)]
     fn answer(&mut self, method: &str, params: &Value) -> Result<Value, ()> {
         let terminal = params["terminal"].as_str().unwrap_or("");
         Ok(match method {
@@ -314,11 +312,6 @@ impl FakeHerdr {
 }
 
 impl BlobHal {
-    /// The most bytes of heap in use since the peak was reset, but for what servers use to answer.
-    pub(super) fn heap_peak(&self) -> usize {
-        self.peak.max((self.blob.heap_use)().1)
-    }
-
     fn read(&self, offset: usize, max_bytes: usize) -> (String, bool) {
         let mut end = (offset + max_bytes).min(self.blob.len);
         while !self.blob.is_char_boundary(end) {
@@ -329,6 +322,7 @@ impl BlobHal {
     }
 
     /// What Rex has as the payload of its response.
+    #[inline(never)]
     fn answer(&mut self, method: &str, payload: &Value) -> Result<Value, ()> {
         let max_bytes = payload["args"]["max_bytes"].as_u64().map_or(0, to_usize);
         match method {
@@ -430,8 +424,8 @@ impl PlatformHal for BlobHal {
     fn psram_mut(&mut self) -> &mut BoardPsram {
         &mut self.psram
     }
-    fn servers(&self) -> Vec<HalServerInfo> {
-        self.servers.clone()
+    fn servers(&self) -> impl Iterator<Item = HalServerInfo> {
+        self.servers.iter().cloned()
     }
     fn is_network_lost(&mut self) -> bool {
         self.network_lost
@@ -454,12 +448,21 @@ impl PlatformHal for BlobHal {
     fn now_us(&self) -> u64 {
         self.display.clock_us
     }
-    fn load_config(&mut self) -> PicoConfig {
-        self.saved.clone()
+    fn config(&self) -> &PicoConfig {
+        &self.saved
     }
-    fn save_config(&mut self, cfg: &PicoConfig) -> bool {
-        self.saved = cfg.clone();
+    fn config_mut(&mut self) -> &mut PicoConfig {
+        &mut self.saved
+    }
+    fn save_config(&mut self) -> bool {
+        self.saves += 1;
         true
+    }
+    fn show<R>(
+        &mut self,
+        draw: impl FnOnce(&mut TestDisplay, &PicoConfig, &TailscaleView) -> R,
+    ) -> R {
+        draw(&mut self.display, &self.saved, &TailscaleView::EMPTY)
     }
     async fn poll_key(&mut self) -> Option<Key> {
         self.keys.pop_front()
@@ -471,13 +474,12 @@ impl PlatformHal for BlobHal {
         &mut self,
         server_id: ServerId,
         method: &'static str,
-        params: String,
+        params: &dyn Display,
     ) -> Result<Range<usize>, ()> {
         if self.unreachable {
             return Err(());
         }
-        self.peak = self.heap_peak();
-        let params = serde_json::from_str(&params).unwrap();
+        let params = serde_json::from_str(&params.to_string()).unwrap();
         let message = if server_id.kind() == ServerKind::HerdrCore {
             serde_json::json!({"id": 1, "result": self.herdr.answer(method, &params)?})
         } else {
@@ -488,8 +490,6 @@ impl PlatformHal for BlobHal {
         assert!(message.len() <= MAX_MESSAGE);
         assert!(self.psram.write(start, message.as_bytes()));
         let range = start..start + message.len();
-        drop((message, params));
-        (self.blob.reset_heap_peak)();
         Ok(range)
     }
     fn next_size(&mut self) -> Option<SizeChange> {
@@ -502,15 +502,19 @@ impl PlatformHal for BlobHal {
         self.herdr.input.extend_from_slice(input);
         Ok(())
     }
-    async fn poll_control_events(&mut self) -> Vec<ServerId> {
-        Vec::new()
+    async fn poll_control_events(&mut self) -> heapless::Vec<ServerId, MAX_SERVERS> {
+        heapless::Vec::new()
     }
-    async fn open_data_stream(&mut self, server_id: ServerId, request: &str) -> Result<(), ()> {
+    async fn open_data_stream(
+        &mut self,
+        server_id: ServerId,
+        request: &dyn Display,
+    ) -> Result<(), ()> {
         if self.unreachable {
             return Err(());
         }
         if server_id == HERDR {
-            let request: Value = serde_json::from_str(request).unwrap();
+            let request: Value = serde_json::from_str(&request.to_string()).unwrap();
             self.output.clear();
             if self.herdr.lines > 0 {
                 self.output = self.herdr.paint(to_usize(request["history"].as_u64().unwrap()));
@@ -529,7 +533,7 @@ impl PlatformHal for BlobHal {
     }
     async fn close_data_stream(&mut self) {}
     /// A chunk arrives per millisecond, so only one is there at a time.
-    async fn poll_data_chunk(&mut self, wait: bool) -> Result<DataPoll, ()> {
+    async fn poll_data_chunk(&mut self, wait: bool, out: &mut [u8]) -> Result<DataPoll, ()> {
         if !wait {
             return Ok(DataPoll::None);
         }
@@ -540,9 +544,18 @@ impl PlatformHal for BlobHal {
         if self.ended {
             return Ok(DataPoll::Closed);
         }
-        Ok(self.output.pop_front().map_or(DataPoll::None, DataPoll::Chunk))
+        let Some(mut chunk) = self.output.pop_front() else {
+            return Ok(DataPoll::None);
+        };
+        let len = chunk.len().min(out.len());
+        out[..len].copy_from_slice(&chunk[..len]);
+        if len < chunk.len() {
+            chunk.drain(..len);
+            self.output.push_front(chunk);
+        }
+        Ok(DataPoll::Chunk(len))
     }
-    fn save_userdb(&mut self, _bytes: &[u8]) -> bool {
+    fn save_userdb(&mut self, _userdb: &UserDb) -> bool {
         false
     }
 }
@@ -561,7 +574,8 @@ pub(super) fn test_hal(blob: Blob) -> BlobHal {
         reads: Vec::new(),
         keys: VecDeque::new(),
         idles: 0,
-        saved: PicoConfig::default(),
+        saved: Box::default(),
+        saves: 0,
         herdr: FakeHerdr::default(),
         servers: Vec::new(),
         rex: FakeRex::default(),
@@ -576,6 +590,5 @@ pub(super) fn test_hal(blob: Blob) -> BlobHal {
         loses_output: false,
         ended: false,
         unreachable: false,
-        peak: 0,
     }
 }

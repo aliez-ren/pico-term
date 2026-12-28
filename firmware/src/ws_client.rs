@@ -1,21 +1,23 @@
 //! Async RFC 6455 WebSocket client over a [`Stream`].
 
-use alloc::boxed::Box;
-use alloc::string::String;
-use alloc::vec::Vec;
 use core::ops::Range;
+
 use embassy_net::{IpAddress, IpEndpoint, Ipv4Address};
 use embassy_time::{Duration, Instant, with_deadline, with_timeout};
 use embedded_io_async::{Error, ErrorKind, ErrorType, Read, Write};
-use pico_term_core::rex_output::{Inflater, RexOutput};
+use heapless::Vec;
+use pico_term_core::fixed::Line;
+use pico_term_core::rex_output::{Out, RexOutput};
 use pico_term_core::text;
 use pico_term_core::ws::{
-    Short, StreamEvent, WsDecoder, WsEvent, build_upgrade_request, encode_binary, encode_close,
-    encode_pong, encode_text, is_compression_accepted, parse_upgrade_response,
+    OP_BINARY, OP_CLOSE, OP_PONG, OP_TEXT, Short, StreamEvent, WsDecoder, WsEvent, apply_mask,
+    build_upgrade_request, frame_header, is_compression_accepted, parse_upgrade_response,
 };
 use sunset_async::ChanInOut;
 
 use crate::net::{DialError, Socket};
+use crate::room::{READ, ReadBuffer, ReadBuffers};
+use crate::stage::{Inflater, InflaterMemory};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetError {
@@ -27,21 +29,21 @@ pub enum NetError {
     Io,
     Protocol,
     Timeout,
-    Tailscale(String),
+    Tailscale(Line),
 }
 
 impl NetError {
-    pub fn describe(&self) -> &str {
+    pub fn describe(&self) -> Line {
         match self {
-            Self::BadAddress => text::WS_BAD_ADDRESS.get(),
-            Self::Connect => text::WS_REFUSED.get(),
-            Self::ConnectTimeout => text::WS_CONNECT_TIMEOUT.get(),
-            Self::Handshake => text::WS_HANDSHAKE.get(),
-            Self::HandshakeTimeout => text::WS_HANDSHAKE_TIMEOUT.get(),
-            Self::Io => text::WS_IO.get(),
-            Self::Protocol => text::WS_PROTOCOL.get(),
-            Self::Timeout => text::WS_TIMEOUT.get(),
-            Self::Tailscale(error) => error,
+            Self::BadAddress => text::WS_BAD_ADDRESS.into(),
+            Self::Connect => text::WS_REFUSED.into(),
+            Self::ConnectTimeout => text::WS_CONNECT_TIMEOUT.into(),
+            Self::Handshake => text::WS_HANDSHAKE.into(),
+            Self::HandshakeTimeout => text::WS_HANDSHAKE_TIMEOUT.into(),
+            Self::Io => text::WS_IO.into(),
+            Self::Protocol => text::WS_PROTOCOL.into(),
+            Self::Timeout => text::WS_TIMEOUT.into(),
+            Self::Tailscale(error) => error.clone(),
         }
     }
 }
@@ -120,24 +122,27 @@ impl Write for Stream<'_> {
 /// How long a server has to answer.
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(12);
 
+/// What is masked and sent at a time.
+const PIECE: usize = 256;
+
 pub struct WsClient<'c> {
     stream: Stream<'c>,
     decoder: WsDecoder,
-    read_buf: Box<[u8]>,
+    read_buf: ReadBuffer<'c>,
     /// What the decoder did not take yet.
     unread: Range<usize>,
     mask_state: u32,
-    output: RexOutput,
+    output: RexOutput<InflaterMemory>,
 }
 
 impl<'c> WsClient<'c> {
     /// Offers the server to compress if there is an `inflater`, for [`Self::next_output`].
     pub async fn connect_stream(
         mut stream: Stream<'c>,
+        buffers: &'c ReadBuffers,
         host_header: &str,
         path: &str,
         subprotocol: &str,
-        read_buf_bytes: usize,
         seed: u32,
         mut inflater: Option<Inflater>,
     ) -> Result<Self, NetError> {
@@ -160,14 +165,13 @@ impl<'c> WsClient<'c> {
             .map_err(|_| NetError::HandshakeTimeout)?
             .map_err(|_| NetError::Io)?;
 
-        let mut read_buf = Vec::new();
-        read_buf.try_reserve_exact(read_buf_bytes).map_err(|_| NetError::Io)?;
-        read_buf.resize(read_buf_bytes, 0);
+        let read_buf = buffers.any().and_then(|part| part.hold(|| (), || [0; READ]));
+        let mut read_buf = read_buf.ok_or(NetError::Io)?;
         let mut len = 0;
         let deadline = Instant::now() + Duration::from_secs(10);
         let end = loop {
             // An answer that does not fit is none.
-            let n = with_deadline(deadline, stream.read(&mut read_buf[len..]))
+            let n = with_deadline(deadline, stream.read(&mut read_buf.both().1[len..]))
                 .await
                 .map_err(|_| NetError::HandshakeTimeout)?
                 .map_err(|_| NetError::Io)?;
@@ -175,20 +179,20 @@ impl<'c> WsClient<'c> {
                 return Err(NetError::Handshake);
             }
             len += n;
-            match parse_upgrade_response(&read_buf[..len]) {
+            match parse_upgrade_response(&read_buf.second()[..len]) {
                 Ok(Some(end)) => break end,
                 Ok(None) => {}
                 Err(_) => return Err(NetError::Handshake),
             }
         };
-        if !is_compression_accepted(&read_buf[..end]) {
+        if !is_compression_accepted(&read_buf.second()[..end]) {
             inflater = None;
         }
 
         Ok(Self {
             stream,
             decoder: WsDecoder::new(),
-            read_buf: read_buf.into_boxed_slice(),
+            read_buf,
             unread: end..len,
             mask_state: st,
             output: RexOutput::new(inflater),
@@ -206,25 +210,33 @@ impl<'c> WsClient<'c> {
 
     /// Takes the next part of what [`Self::fill`] read, or returns `None` once that has to read more.
     pub fn next_event(&mut self) -> Result<Option<WsEvent<'_>>, NetError> {
-        let mut input = &self.read_buf[self.unread.clone()];
+        let mut input = &self.read_buf.second()[self.unread.clone()];
         let event = self.decoder.next(&mut input).map_err(|_| NetError::Protocol);
         self.unread.start = self.unread.end - input.len();
         event
     }
 
-    /// The same, if the messages are a terminal's output from Rex.
-    pub fn next_output(&mut self) -> Result<Option<StreamEvent>, NetError> {
-        let mut input = &self.read_buf[self.unread.clone()];
-        let event = self.decoder.next_output(&mut self.output, &mut input);
+    /// Waits until [`Self::next_output`] can decompress.
+    pub async fn ready(&self) {
+        if let Some(inflater) = self.output.inflater() {
+            inflater.ready().await;
+        }
+    }
+
+    /// The same as [`Self::next_event`], if the messages are a terminal's output from Rex, which goes to `out`.
+    pub fn next_output(&mut self, out: &mut Out<'_>) -> Result<Option<StreamEvent>, NetError> {
+        let mut input = &self.read_buf.second()[self.unread.clone()];
+        let event = self.decoder.next_output(&mut self.output, &mut input, out);
         self.unread.start = self.unread.end - input.len();
         event.map_err(|_| NetError::Protocol)
     }
 
     /// Waits for more, unless there is no room for it. Dropping this future loses nothing.
     pub async fn fill(&mut self) -> Result<(), NetError> {
-        self.read_buf.copy_within(self.unread.clone(), 0);
+        let ((), read_buf) = self.read_buf.both();
+        read_buf.copy_within(self.unread.clone(), 0);
         self.unread = 0..self.unread.len();
-        let room = &mut self.read_buf[self.unread.end..];
+        let room = &mut read_buf[self.unread.end..];
         if room.is_empty() {
             return Ok(());
         }
@@ -245,35 +257,55 @@ impl<'c> WsClient<'c> {
         x.to_le_bytes()
     }
 
-    async fn send(&mut self, frame: &[u8], timeout: Duration) -> Result<(), NetError> {
-        with_timeout(timeout, self.stream.write_all(frame))
-            .await
-            .map_err(|_| NetError::Timeout)?
-            .map_err(|_| NetError::Io)?;
-        with_timeout(timeout, self.stream.flush())
-            .await
-            .map_err(|_| NetError::Timeout)?
-            .map_err(|_| NetError::Io)
+    /// Sends the `parts` as one message.
+    async fn send(
+        &mut self,
+        opcode: u8,
+        parts: &[&[u8]],
+        timeout: Duration,
+    ) -> Result<(), NetError> {
+        let mask = self.next_mask();
+        let len = parts.iter().map(|part| part.len()).sum();
+        let write = async {
+            let mut buf = Vec::<u8, PIECE>::new();
+            let _ = buf.extend_from_slice(&frame_header(opcode, len, mask));
+            let mut at = 0;
+            for &part in parts {
+                let mut part = part;
+                while !part.is_empty() {
+                    let start = buf.len();
+                    let (now, later) = part.split_at(part.len().min(PIECE - start));
+                    let _ = buf.extend_from_slice(now);
+                    apply_mask(&mut buf[start..], at, mask);
+                    at += now.len();
+                    part = later;
+                    if buf.is_full() {
+                        self.stream.write_all(&buf).await?;
+                        buf.clear();
+                    }
+                }
+            }
+            self.stream.write_all(&buf).await?;
+            self.stream.flush().await
+        };
+        with_timeout(timeout, write).await.map_err(|_| NetError::Timeout)?.map_err(|_| NetError::Io)
     }
 
     pub async fn send_pong(&mut self, ping: Short) {
-        let answer = encode_pong(ping.as_bytes(), self.next_mask());
-        let _ = self.send(&answer, Duration::from_secs(2)).await;
+        let _ = self.send(OP_PONG, &[ping.as_bytes()], Duration::from_secs(2)).await;
     }
 
-    pub async fn send_text(&mut self, text: &str) -> Result<(), NetError> {
-        let frame = encode_text(text, self.next_mask());
-        self.send(&frame, Duration::from_secs(10)).await
+    pub async fn send_text(&mut self, parts: [&str; 3]) -> Result<(), NetError> {
+        self.send(OP_TEXT, &parts.map(str::as_bytes), Duration::from_secs(10)).await
     }
 
     pub async fn send_binary(&mut self, data: &[u8]) -> Result<(), NetError> {
-        let frame = encode_binary(data, self.next_mask());
-        self.send(&frame, Duration::from_secs(10)).await
+        self.send(OP_BINARY, &[data], Duration::from_secs(10)).await
     }
 
     pub async fn send_close(&mut self) {
-        let frame = encode_close(1000, self.next_mask());
-        let _ = self.send(&frame, Duration::from_secs(2)).await;
+        const NORMAL: u16 = 1000;
+        let _ = self.send(OP_CLOSE, &[&NORMAL.to_be_bytes()], Duration::from_secs(2)).await;
     }
 
     /// Waits for a message, which has to fit into `to`. Returns its length.

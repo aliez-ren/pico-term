@@ -28,6 +28,7 @@ for tests in "" selftest; do
     ${tests:+--features "pico-term-core/$tests"} -- -D warnings
   (
     cd firmware
-    cargo clippy --quiet --release ${tests:+--features "$tests"} -- -D warnings
+    # Only the tests have a heap, so the firmware itself does not build with their feature.
+    cargo clippy --quiet --release ${tests:+--bin "$tests" --features "$tests"} -- -D warnings
   )
 done

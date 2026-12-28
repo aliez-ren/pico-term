@@ -5,13 +5,11 @@
 //! `herdr.tab` ask the app to give a terminal a place, and it drops those that were killed, so
 //! there is no need to write it. Until the app does, the terminals are listed as it will have them.
 
-use alloc::format;
-use alloc::string::{String, ToString};
-
 use crate::config::ServerId;
 use crate::fixed::{cut, whole};
-use crate::json::{Json, Reader, Str, array_at, str_at, string_at};
-use crate::panes::{Id, MAX_PANES, NewBlock, PaneRef, Panes, Title};
+use crate::json::{Json, Reader, Str, array_at, cut_at, str_at};
+use crate::panes::{Id, NewBlock, PaneRef, Panes, Title};
+use crate::protocol::Path;
 use crate::text;
 
 /// Name of the document.
@@ -42,9 +40,9 @@ impl<'a> Terminal<'a> {
     }
 
     /// Where its program is, with `~` for the home folder.
-    pub(crate) fn folder(self) -> String {
+    pub(crate) fn folder(self) -> Path {
         let foreground = self.foreground();
-        shorten_home(&string_at(if foreground.is_null() { self.0 } else { foreground }, "cwd"))
+        shorten_home(&cut_at::<256>(if foreground.is_null() { self.0 } else { foreground }, "cwd"))
     }
 
     /// What the app calls a space without a name, by its first terminal.
@@ -64,22 +62,17 @@ impl<'a> Terminal<'a> {
 }
 
 /// `/home/me/src` as `~/src`. Other users' folders look the same, but they are rare.
-fn shorten_home(path: &str) -> String {
+fn shorten_home(path: &str) -> Path {
     let below_home = ["/home/", "/Users/"].into_iter().find_map(|homes| {
         let user = path.strip_prefix(homes)?;
         Some(user.find('/').map_or("", |end| &user[end..]))
     });
-    below_home.map_or_else(|| path.to_string(), |rest| format!("~{rest}"))
+    below_home.map_or_else(|| cut(path), |rest| cut(format_args!("~{rest}")))
 }
 
 /// The machine in `machine/t7`, or nothing for a terminal of the server itself.
 pub(crate) fn machine(address: &str) -> &str {
     address.rsplit_once('/').map_or("", |(machine, _)| machine)
-}
-
-/// What the machine calls `id` itself is `machine/id` on the server, unless it is the server.
-fn qualify(machine: &str, id: &str) -> String {
-    if machine.is_empty() { id.to_string() } else { format!("{machine}/{id}") }
 }
 
 /// What the machine calls that itself.
@@ -91,8 +84,8 @@ pub(crate) fn local_id<'a>(machine: &str, id: &'a str) -> &'a str {
 }
 
 /// The session of a space, or of the terminals of the machine that have none if `space` is empty.
-pub(crate) fn session_id(machine: &str, space: &str) -> String {
-    format!("{machine}/{space}")
+pub(crate) fn session_id(machine: &str, space: &str) -> Id {
+    cut(format_args!("{machine}/{space}"))
 }
 
 /// The machine and the space in a [`session_id`].
@@ -101,13 +94,14 @@ pub(crate) fn parse_session_id(session_id: &str) -> (&str, &str) {
 }
 
 /// The tab that the app makes for a terminal with a space but no tab.
-pub(crate) fn window_id(address: &str) -> String {
-    let machine = machine(address);
-    let local = address.rsplit('/').next().unwrap_or(address);
-    qualify(machine, &format!("adopt:tb:{local}"))
+pub(crate) fn window_id(address: &str) -> Id {
+    let (machine, local) = address.rsplit_once('/').unwrap_or(("", address));
+    let gap = if machine.is_empty() { "" } else { "/" };
+    cut(format_args!("{machine}{gap}adopt:tb:{local}"))
 }
 
-/// The same as [`qualify`]. `None` if it is too long.
+/// What the machine calls `id` itself is `machine/id` on the server, unless it is the server. `None` if
+/// that is too long.
 fn qualified(machine: &str, id: Str<'_>) -> Option<Id> {
     if machine.is_empty() { whole(id) } else { whole(format_args!("{machine}/{id}")) }
 }
@@ -183,6 +177,17 @@ impl<'a> Placing<'a> {
     /// Moves the terminals of the panes below `node` to the tab, in the order of the panes. A node is a
     /// pane, or what is split into several.
     fn take_panes(&mut self, node: Json<'_>, depth: usize, tab: &mut DocTab<'_>) {
+        self.take_pane(node, tab);
+        if let Some(depth) = depth.checked_sub(1) {
+            for child in array_at(node, "children") {
+                self.take_panes(child, depth, tab);
+            }
+        }
+    }
+
+    /// Not a part of the above, which is on the stack once for each split.
+    #[inline(never)]
+    fn take_pane(&mut self, node: Json<'_>, tab: &mut DocTab<'_>) {
         let title = str_at(node, "title").filter(|title| !title.is_empty());
         let title: Option<Title> = title.map(cut);
         let content = node.get("content").unwrap_or(Json::NULL);
@@ -215,35 +220,27 @@ impl<'a> Placing<'a> {
                 self.hidden += 1;
             }
         }
-        if let Some(depth) = depth.checked_sub(1) {
-            for child in array_at(node, "children") {
-                self.take_panes(child, depth, tab);
-            }
-        }
     }
 
     /// The app gives those with a label a place, in the order of their addresses.
     fn take_labeled(&mut self, list: &Reader<'_>) {
-        let terminal = |panes: &Panes, at| Terminal(list.json_at(panes.listed_at(at)));
-        let mut labeled: heapless::Vec<Id, MAX_PANES> = heapless::Vec::new();
-        for at in self.panes.blocks_in(self.unplaced) {
-            if terminal(self.panes, at).label("herdr.space").is_some()
-                && let Some(address) = whole(self.panes.pane(at).block_id())
-            {
-                let _ = labeled.push(address);
-            }
-        }
-        labeled.sort_unstable();
-        for address in labeled {
-            let Some(at) = self.panes.find(self.server, &address) else {
+        let mut done = Id::new();
+        loop {
+            let id_of = |at: usize| self.panes.pane(at).block_id();
+            let after = self.panes.blocks_in(self.unplaced).filter(|&at| id_of(at) > done.as_str());
+            let Some(at) = after.min_by_key(|&at| id_of(at)) else {
+                return;
+            };
+            done = cut(id_of(at));
+            let terminal = Terminal(list.json_at(self.panes.listed_at(at)));
+            let Some(space) = terminal.label("herdr.space") else {
                 continue;
             };
-            let terminal = terminal(self.panes, at);
             let tab = match terminal.label("herdr.tab") {
                 Some(tab) => qualified(self.machine, tab),
-                None => whole(window_id(&address)),
+                None => Some(window_id(&done)),
             };
-            let session = terminal.label("herdr.space").and_then(|space| self.session(space, ""));
+            let session = self.session(space, "");
             let place = session.zip(tab);
             let place =
                 place.and_then(|(session, id)| self.tab(session, &id, &terminal.tab_name()));
@@ -278,6 +275,7 @@ impl<'a> Placing<'a> {
 
 /// Puts the terminals of a machine where the app has them, which [`add_unplaced`] added. `document` is
 /// that of the app, see [`DOCUMENT`]. [`finish`] has to follow. Returns how much there was no room for.
+#[inline(never)]
 pub(crate) fn place(
     panes: &mut Panes,
     server: ServerId,
@@ -305,6 +303,7 @@ pub(crate) fn place(
 
 /// Places the terminals that the document does not have by what the server's list says of them. Those that
 /// still have no place come last.
+#[inline(never)]
 pub(crate) fn finish(panes: &mut Panes, server: ServerId, machine: &str, list: &Reader<'_>) {
     let Some(mut placing) = Placing::new(panes, server, machine) else {
         return;

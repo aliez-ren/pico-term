@@ -1,9 +1,11 @@
 //! The history of Rex, which is text with ANSI escape sequences in the PSRAM.
 
+use core::ops::Range;
+
 use pico_term_vt::num::{to_u8, to_u16};
 use pico_term_vt::{CursorShape, Rgb, char_width, grapheme_width};
 
-use super::terminal::{MAX_ROW_CELLS, RowCell, scroll_thumb};
+use super::terminal::{MAX_ROW_CELLS, RowCell};
 use super::{DisplaySink, StripRenderer, is_light_rgb};
 
 /// Adds blank cells from `col` up to `to_col` or the end of the longest row.
@@ -196,41 +198,41 @@ fn advance_ansi_style(line: &str, style: &mut AnsiStyle, light_theme: bool) {
     }
 }
 
+/// History that is drawn line by line, as the style of one line goes on in the next one.
+pub struct TextHistory {
+    style: AnsiStyle,
+    default_colors: (Rgb, Rgb),
+    joins_characters: bool,
+}
+
+impl TextHistory {
+    #[must_use]
+    pub fn new(default_colors: (Rgb, Rgb), joins_characters: bool) -> Self {
+        Self { style: AnsiStyle::default(), default_colors, joins_characters }
+    }
+
+    /// Takes the style from a line before those on the screen.
+    pub fn skip(&mut self, line: &str) {
+        let light_theme = is_light_rgb(self.default_colors.1);
+        advance_ansi_style(line, &mut self.style, light_theme);
+    }
+}
+
 impl StripRenderer {
-    /// Renders a read-only colored scrollback viewport read from PSRAM (`format: "vt"`),
-    /// preserving ANSI 16/256/TrueColor SGR styles, with a 2px right-edge scrollbar thumb.
-    #[expect(clippy::too_many_arguments, reason = "all that decides what the screen shows")]
-    pub fn draw_scrollback<D: DisplaySink>(
+    /// Renders the next line of the history (`format: "vt"`), preserving ANSI 16/256/TrueColor SGR
+    /// styles, with a 2px right-edge scrollbar thumb.
+    pub fn draw_text_history<D: DisplaySink>(
         &mut self,
         sink: &mut D,
-        context_lines: &[alloc::string::String],
-        visible_lines: &[alloc::string::String],
-        top_line: usize,
-        total_lines: usize,
-        default_colors: (Rgb, Rgb),
-        joins_characters: bool,
+        history: &mut TextHistory,
+        line: &str,
+        row: usize,
+        thumb: &Range<usize>,
     ) {
-        let (_, default_bg) = default_colors;
-        let default_bg_565 = default_bg.to_rgb565();
-        let light_theme = is_light_rgb(default_bg);
-
-        let rows = usize::from(self.font.rows());
-
-        // Seed ANSI style from a few lines immediately preceding the visible viewport.
-        let mut style = AnsiStyle::default();
-        for ctx in context_lines {
-            advance_ansi_style(ctx, &mut style, light_theme);
-        }
-
-        let thumb = scroll_thumb(top_line, total_lines, rows);
-
-        for r in 0..rows {
-            self.fill_strip(default_bg_565);
-            if let Some(line) = visible_lines.get(r) {
-                self.draw_ansi_scrollback_line(line, &mut style, default_colors, joins_characters);
-            }
-            self.push_history_row(sink, r, &thumb);
-        }
+        self.fill_strip(history.default_colors.1.to_rgb565());
+        let TextHistory { style, default_colors, joins_characters } = history;
+        self.draw_ansi_scrollback_line(line, style, *default_colors, *joins_characters);
+        self.push_history_row(sink, row, thumb);
     }
 
     fn draw_ansi_scrollback_line(

@@ -2,13 +2,16 @@
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use pico_term_vt::{Rgb, Test, test_list};
 
 use crate::app::AppMode;
 use crate::backend;
 use crate::psram::PsramStore;
-use crate::scrollback::{PsramScrollback, SCROLLBACK_PSRAM_BASE, SCROLLBACK_SEGMENT_BYTES};
+use crate::scrollback::{
+    MAX_LINE, PsramScrollback, SCROLLBACK_PSRAM_BASE, SCROLLBACK_SEGMENT_BYTES,
+};
 use crate::selftest::Board;
 
 use super::fakes::{Blob, BlobHal, blob, test_hal};
@@ -58,11 +61,14 @@ fn assert_holds_newest_lines(blob: Blob) -> usize {
     load_all(&mut hal, &mut sb);
     let want = hal.blob.newest_lines();
     assert_eq!(sb.line_count, want.len());
+    let mut buf = [0; MAX_LINE];
     for (i, (start, len)) in want.into_iter().enumerate() {
         // Only this much of a line can be shown.
         let want = hal.blob.read(start, len.min(4096));
-        let got = sb.read_line_range(&mut hal.psram, i, i + 1);
-        assert!(got[0].as_bytes() == want, "line {i}: {:?}", got[0]);
+        let got = sb.read_line(&mut hal.psram, i, &mut buf);
+        // Without what is left of a character at the end.
+        let want = want.utf8_chunks().next().map_or("", |chunk| chunk.valid());
+        assert!(got == want, "line {i}: {got:?}");
     }
     hal.reads.iter().filter(|read| !read.1).count()
 }
@@ -98,12 +104,17 @@ fn scrollback_opens_with_only_the_newest_text(board: &Board) {
     assert!(label.starts_with(&format!("-{PAGE_STEP}/")), "{label}");
 
     // Loading older text leaves the view where it is.
-    let before = sb.read_visible_lines(&mut hal.psram);
+    let mut buf = [0; MAX_LINE];
+    let mut visible = |hal: &mut BlobHal, sb: &PsramScrollback| -> Vec<String> {
+        let lines = sb.top_line..sb.top_line + ROWS;
+        lines.map(|line| sb.read_line(&mut hal.psram, line, &mut buf).into()).collect()
+    };
+    let before = visible(&mut hal, &sb);
     load_all(&mut hal, &mut sb);
-    assert_eq!(sb.read_visible_lines(&mut hal.psram), before);
+    assert_eq!(visible(&mut hal, &sb), before);
     let last = 4096 - PAGE_STEP;
     let first = last + 1 - ROWS;
-    assert_eq!(sb.position_label(), format!("L{first}-{last}/4096"));
+    assert_eq!(sb.position_label().as_str(), format!("L{first}-{last}/4096"));
     // 4096 lines take ~70 KiB, so the rest of the 700 KiB is never read.
     assert!(hal.reads.len() < 12, "{} reads", hal.reads.len());
 }

@@ -1,7 +1,9 @@
 //! The syllables of Pinyin.
 
-use alloc::vec;
-use alloc::vec::Vec;
+use heapless::Vec;
+
+/// What is typed before something is chosen has fewer letters.
+pub(super) const MAX_LETTERS: usize = 40;
 
 /// Sorted table of standard Mandarin Pinyin syllables (including `nv`/`lv`/`nve`/`lve`).
 pub(super) const VALID_SYLLABLES: &[&str] = &[
@@ -47,8 +49,9 @@ pub(super) fn is_valid_syllable(s: &str) -> bool {
 /// Splits raw pinyin input (e.g. `"zhongwen"` or `"xi'an"`) into syllable byte ranges
 /// using DP minimizing syllable count (tie-breaking on longer first syllable).
 #[must_use]
-pub fn segment_pinyin(input: &str) -> Vec<(usize, usize)> {
+pub fn segment_pinyin(input: &str) -> Vec<(usize, usize), MAX_LETTERS> {
     let mut out = Vec::new();
+    let input = &input[..input.floor_char_boundary(MAX_LETTERS)];
     let bytes = input.as_bytes();
     let mut seg_start = 0usize;
 
@@ -68,8 +71,8 @@ pub fn segment_pinyin(input: &str) -> Vec<(usize, usize)> {
         }
 
         // DP over chunk[0..n]: cost = (num_invalid_chars, num_syllables)
-        let mut dp = vec![(u16::MAX, u16::MAX); n + 1];
-        let mut prev = vec![0usize; n + 1];
+        let mut dp = [(u16::MAX, u16::MAX); MAX_LETTERS + 1];
+        let mut prev = [0usize; MAX_LETTERS + 1];
         dp[0] = (0, 0);
 
         for i in 0..n {
@@ -98,15 +101,15 @@ pub fn segment_pinyin(input: &str) -> Vec<(usize, usize)> {
             }
         }
 
-        let mut rev = Vec::new();
+        let first = out.len();
         let mut cur = n;
         while cur > 0 {
             let p = prev[cur];
-            rev.push((seg_start + p, seg_start + cur));
+            // There is one for each letter at most.
+            let _ = out.push((seg_start + p, seg_start + cur));
             cur = p;
         }
-        rev.reverse();
-        out.extend(rev);
+        out[first..].reverse();
         seg_start = seg_end;
     }
 

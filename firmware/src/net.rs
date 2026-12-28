@@ -1,17 +1,13 @@
 //! One TCP connection, over Wi-Fi directly or through Tailscale.
 
-use alloc::boxed::Box;
-use alloc::string::String;
-use alloc::vec::Vec;
-use core::alloc::Layout;
-use core::pin::Pin;
-
 use embassy_net::tcp::{TcpReader, TcpSocket, TcpWriter};
 use embassy_net::{IpAddress, IpEndpoint, Stack};
 use embassy_time::{Duration, Timer, with_timeout};
 use embedded_io_async::{Error as _, ErrorKind, ErrorType, Read, Write};
+use pico_term_core::fixed::Line;
 
 use crate::room::TcpBuffers;
+use crate::stage::SharedStage;
 use crate::tailscale::{Tailscale, TailscaleStream};
 
 pub const KEEP_ALIVE: Duration = Duration::from_secs(15);
@@ -23,7 +19,7 @@ pub enum DialError {
     NoMemory,
     Timeout,
     Refused,
-    Tailscale(String),
+    Tailscale(Line),
 }
 
 /// How to reach servers.
@@ -31,6 +27,7 @@ pub enum DialError {
 pub struct Dialer {
     pub stack: Stack<'static>,
     pub tailscale: &'static Tailscale,
+    pub stage: SharedStage,
 }
 
 impl Dialer {
@@ -77,31 +74,6 @@ impl Dialer {
             Err(_) => Err(DialError::Timeout),
         }
     }
-}
-
-pub fn alloc_zeroed_box(len: usize) -> Option<Box<[u8]>> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(len).ok()?;
-    v.resize(len, 0);
-    Some(v.into_boxed_slice())
-}
-
-/// Makes a value on the heap without a copy on the stack. `None` when there is no memory.
-#[inline(never)]
-#[expect(unsafe_code, reason = "`Box::try_new` is not stable")]
-pub fn try_boxed<T>(make: impl FnOnce() -> T) -> Option<Pin<Box<T>>> {
-    const { assert!(size_of::<T>() > 0) };
-    // SAFETY: a `T` has a size, see above.
-    let place = unsafe { alloc::alloc::alloc(Layout::new::<T>()) }.cast::<T>();
-    if place.is_null() {
-        return None;
-    }
-    // SAFETY: there is room for a `T`, which only this knows of, and a box frees it with its layout.
-    let boxed = unsafe {
-        place.write(make());
-        Box::from_raw(place)
-    };
-    Some(Pin::from(boxed))
 }
 
 /// A socket with its buffers, which have to go after it.

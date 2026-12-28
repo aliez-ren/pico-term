@@ -3,10 +3,9 @@
 //!
 //! A line has 62 cells in the larger font, and a full-width character takes two of them.
 
-use alloc::format;
-use alloc::string::String;
-
+use crate::fixed::Line;
 use crate::i18n::{Language, Text, language};
+use crate::words;
 
 macro_rules! texts {
     ($($name:ident: $en:literal, $zh_hans:literal, $zh_hant:literal, $ja:literal;)*) => {
@@ -23,12 +22,12 @@ macro_rules! formats {
         $en:literal, $zh_hans:literal, $zh_hant:literal, $ja:literal;)*) => {
         $(
             #[must_use]
-            pub fn $name($($arg: $type),*) -> String {
+            pub fn $name($($arg: $type),*) -> Line {
                 match language() {
-                    Language::En => format!($en),
-                    Language::ZhHans => format!($zh_hans),
-                    Language::ZhHant => format!($zh_hant),
-                    Language::Ja => format!($ja),
+                    Language::En => words!($en),
+                    Language::ZhHans => words!($zh_hans),
+                    Language::ZhHant => words!($zh_hant),
+                    Language::Ja => words!($ja),
                 }
             }
         )*

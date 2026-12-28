@@ -6,13 +6,8 @@
 //! UF2 file over USB, as with BOOTSEL held down. So if the power fails on the way, that is all it
 //! takes to repair it.
 
-use alloc::boxed::Box;
-use alloc::string::String;
-use alloc::vec;
-use alloc::vec::Vec;
 use core::hint::black_box;
 use core::num::NonZeroUsize;
-use core::pin::Pin;
 use core::ptr::read_volatile;
 
 use embassy_futures::select::{Either, select};
@@ -24,13 +19,15 @@ use embassy_rp::{pac, rom_data};
 use embassy_time::{Duration, Timer, with_timeout};
 use embedded_io_async::Write;
 use embedded_tls::{TlsConfig, TlsConnection, TlsContext, TlsError};
-use pico_term_core::http::{HeadReader, Url, release_tag};
+use heapless::String;
+use pico_term_core::fixed::{Line, cut};
+use pico_term_core::http::{HeadReader, MAX_LINE, Url, release_tag};
 use pico_term_core::key::Key;
 use pico_term_core::psram::PsramStore;
 use pico_term_core::text;
 use pico_term_core::update::{
-    CRC_START, FLASH_BYTES, Firmware, INFO_LEN, SECTOR, Sector, Unpacker, crc, crc_step,
-    firmware_info,
+    CRC_START, FLASH_BYTES, Firmware, INFO_LEN, SECTOR, Sector, Unpacker, UpdateError, crc,
+    crc_step, firmware_info,
 };
 use pico_term_vt::num::to_u32;
 use tailfeather::control::tls::{
@@ -38,10 +35,9 @@ use tailfeather::control::tls::{
 };
 
 use crate::display::PicoCalcDisplay;
-use crate::net::{DialError, Dialer, alloc_zeroed_box, try_boxed};
+use crate::net::{DialError, Dialer};
 use crate::psram::{READ_CHUNK, ram_psram_read};
 use crate::random::Rng;
-use crate::room;
 use crate::tailscale::{self, WallClock};
 use crate::{core1, keyboard};
 
@@ -71,44 +67,53 @@ pub enum Step<'a> {
     Got(usize, usize),
 }
 
-/// For one connection after the other.
-struct Buffers {
-    rsa: Pin<Box<RsaWorkspace>>,
-    rx: Box<[u8]>,
-    tx: Box<[u8]>,
+/// For one connection after the other, and what comes of them.
+pub struct Buffers {
+    rsa: RsaWorkspace,
+    rx: [u8; TLS_READ_BUFFER],
+    tx: [u8; TLS_WRITE_BUFFER],
+    sector: [u8; SECTOR],
+    pub firmware: Firmware,
 }
 
 impl Buffers {
-    fn new() -> Option<Self> {
-        Some(Self {
-            rsa: try_boxed(RsaWorkspace::new)?,
-            rx: alloc_zeroed_box(TLS_READ_BUFFER)?,
-            tx: alloc_zeroed_box(TLS_WRITE_BUFFER)?,
-        })
+    #[expect(clippy::large_stack_arrays, reason = "it is made in the room")]
+    pub const fn new() -> Self {
+        Self {
+            rsa: RsaWorkspace::new(),
+            rx: [0; TLS_READ_BUFFER],
+            tx: [0; TLS_WRITE_BUFFER],
+            sector: [0; SECTOR],
+            firmware: Firmware::EMPTY,
+        }
     }
 }
 
+type Address = String<MAX_LINE>;
+
 enum Answer {
-    Moved(String),
-    Firmware(Firmware),
+    Moved(Address),
+    /// It is in the buffers.
+    Firmware,
 }
 
-/// Reads the newest release from GitHub into the PSRAM, unless it is what runs.
+/// Reads the newest release from GitHub into the PSRAM, unless it is what runs. The `buffers` say then what
+/// it is.
 pub async fn download<P: PsramStore>(
     dialer: Dialer,
     psram: &mut P,
+    buffers: &mut Buffers,
     mut progress: impl FnMut(Step<'_>),
-) -> Result<Firmware, String> {
+) -> Result<(), Line> {
     let work = async {
         if psram.capacity() < FLASH_BYTES {
             return Err(text::NEEDS_PSRAM.into());
         }
         tailscale::need_clock(dialer.stack).await?;
-        let mut buffers = Buffers::new().ok_or(text::NOT_ENOUGH_MEMORY.get())?;
-        let mut url = String::from(LATEST);
+        let mut url: Address = cut(LATEST);
         for _ in 0..=MAX_REDIRECTS {
-            match get(dialer, &url, &mut buffers, psram, &mut progress).await? {
-                Answer::Firmware(firmware) => return Ok(firmware),
+            match get(dialer, &url, buffers, psram, &mut progress).await? {
+                Answer::Firmware => return Ok(()),
                 Answer::Moved(to) => url = to,
             }
             if let Some(tag) = release_tag(&url) {
@@ -138,12 +143,12 @@ async fn get<P: PsramStore>(
     buffers: &mut Buffers,
     psram: &mut P,
     progress: &mut impl FnMut(Step<'_>),
-) -> Result<Answer, String> {
-    let url = Url::parse(url).ok_or(text::GITHUB_UNEXPECTED.get())?;
+) -> Result<Answer, Line> {
+    let url = Url::parse(url).ok_or(text::GITHUB_UNEXPECTED)?;
     let query = dialer.stack.dns_query(url.host, DnsQueryType::A);
     let addresses = with_timeout(Duration::from_secs(10), query).await;
     let address = addresses.ok().and_then(Result::ok).and_then(|found| found.first().copied());
-    let address = address.ok_or(text::GITHUB_NO_ADDRESS.get())?;
+    let address = address.ok_or(text::GITHUB_NO_ADDRESS)?;
     let socket = dialer.dial_alone(IpEndpoint::new(address, 443)).await;
     let socket = socket.map_err(|error| match error {
         DialError::NoMemory => text::NOT_ENOUGH_MEMORY.into(),
@@ -151,7 +156,7 @@ async fn get<P: PsramStore>(
         DialError::Tailscale(error) => error,
     })?;
 
-    let Buffers { rsa, rx, tx } = buffers;
+    let Buffers { rsa, rx, tx, sector, firmware } = buffers;
     let mut tls = TlsConnection::<_, Suite>::new(socket, rx, tx);
     // The servers with the files have RSA certificates.
     let config = TlsConfig::new().with_server_name(url.host).enable_rsa_signatures();
@@ -167,30 +172,34 @@ async fn get<P: PsramStore>(
         Ok(Err(_)) => return Err(text::CONNECTION_WAS_LOST.into()),
         Err(_) => return Err(text::GITHUB_NO_ANSWER.into()),
     }
-    let lost = |_: TlsError| String::from(text::CONNECTION_WAS_LOST);
-    tls.write_all(url.request().as_bytes()).await.map_err(lost)?;
+    let lost = |_: TlsError| Line::from(text::CONNECTION_WAS_LOST);
+    for part in url.request() {
+        tls.write_all(part.as_bytes()).await.map_err(lost)?;
+    }
     tls.flush().await.map_err(lost)?;
 
     let mut head = HeadReader::default();
+    // Until the file begins.
+    let mut room = Some((firmware, sector));
     let mut unpacker = None;
     let (mut done, mut total) = (0, 0);
     loop {
         let read = with_timeout(Duration::from_secs(20), tls.read_buffered()).await;
-        let mut read = read.map_err(|_| text::SERVER_STOPPED_SENDING.get())?.map_err(lost)?;
+        let mut read = read.map_err(|_| text::SERVER_STOPPED_SENDING)?.map_err(lost)?;
         let mut bytes = read.pop_all();
         if bytes.is_empty() {
             return Err(text::CONNECTION_WAS_LOST.into());
         }
         if unpacker.is_none() {
-            let answer = head.push(bytes).map_err(|_| text::GITHUB_UNEXPECTED.get())?;
+            let answer = head.push(bytes).map_err(|_| text::GITHUB_UNEXPECTED)?;
             let Some((head, rest)) = answer else { continue };
             match (head.status, head.location) {
                 (200, _) => {
-                    unpacker = {
-                        let inflater = room::inflater().ok_or(text::NOT_ENOUGH_MEMORY.get())?;
-                        Some(Unpacker::new(inflater))
-                    };
-                    total = head.length.ok_or(text::GITHUB_UNEXPECTED.get())?;
+                    let inflater = dialer.stage.inflater().ok_or(text::NOT_ENOUGH_MEMORY)?;
+                    unpacker = room
+                        .take()
+                        .map(|(firmware, sector)| Unpacker::new(inflater, firmware, sector));
+                    total = head.length.ok_or(text::GITHUB_UNEXPECTED)?;
                 }
                 (301 | 302 | 303 | 307 | 308, Some(to)) => return Ok(Answer::Moved(to)),
                 (404, _) => return Err(text::NO_RELEASE.into()),
@@ -199,13 +208,13 @@ async fn get<P: PsramStore>(
             bytes = rest;
         }
         if let Some(unpacker) = &mut unpacker {
-            unpacker.push(psram, bytes).map_err(|error| String::from(error.message()))?;
+            unpacker.push(psram, bytes).map_err(UpdateError::message)?;
             done += bytes.len();
             progress(Step::Got(done, total));
         }
         if let Some(unpacker) = unpacker.take_if(|unpacker| unpacker.is_complete()) {
-            let firmware = unpacker.finish(psram).map_err(|error| String::from(error.message()))?;
-            return Ok(Answer::Firmware(firmware));
+            unpacker.finish(psram).map_err(UpdateError::message)?;
+            return Ok(Answer::Firmware);
         }
     }
 }
@@ -213,14 +222,21 @@ async fn get<P: PsramStore>(
 /// The flash, to read it.
 pub type InstalledFlash = Flash<'static, FLASH, Blocking, FLASH_BYTES>;
 
-/// The sectors that are not in the flash yet.
-pub fn changes(firmware: &Firmware, flash: &mut InstalledFlash) -> Vec<Sector> {
-    let mut installed = vec![0; SECTOR];
-    let is_new = |sector: &&Sector| {
-        let at = sector.index * to_u32(SECTOR);
-        flash.blocking_read(at, &mut installed).is_err() || crc(&installed) != sector.crc
-    };
-    firmware.sectors.iter().filter(is_new).copied().collect()
+impl Buffers {
+    /// Leaves out the sectors that are in the flash already, but for the first one. Returns how many are
+    /// not.
+    pub fn leave_out(&mut self, flash: &mut InstalledFlash) -> usize {
+        let Self { sector: installed, firmware, .. } = self;
+        let mut new = 0;
+        firmware.sectors.retain(|sector| {
+            let at = sector.index * to_u32(SECTOR);
+            let is_new =
+                flash.blocking_read(at, installed).is_err() || crc(installed) != sector.crc;
+            new += usize::from(is_new);
+            is_new || sector.index == 0
+        });
+        new
+    }
 }
 
 /// The flash without its cache.
@@ -247,19 +263,18 @@ struct Plan<'a> {
 
 type Reboot = extern "C" fn(u32, u32, u32, u32) -> i32;
 
-/// Writes what [`changes`] found from the PSRAM, which has the firmware, to the flash, and restarts.
+/// Writes the sectors from the PSRAM to the flash, and restarts.
 /// Draws how far it is at [`BAR_Y`].
 #[expect(unsafe_code, reason = "it stops all else that `write_flash` wants stopped")]
-pub fn install(firmware: &Firmware, sectors: &[Sector], display: &mut PicoCalcDisplay) -> ! {
-    // The first one always, see above.
-    let has_first = sectors.first().is_some_and(|sector| sector.index == 0);
-    let others = &sectors[usize::from(has_first)..];
-    let mut buf = vec![0u8; SECTOR];
+pub fn install(buffers: &mut Buffers, display: &mut PicoCalcDisplay) -> ! {
+    let Buffers { sector: buf, firmware, .. } = buffers;
+    // `Unpacker::finish` saw to it that there is a first one.
+    let (first, others) = firmware.sectors.split_first().expect("a firmware");
     let mut plan = Plan {
-        first: firmware.sectors[0],
+        first: *first,
         others,
         count: NonZeroUsize::MIN.saturating_add(others.len()),
-        buf: buf.as_mut_slice().try_into().expect("it is one sector"),
+        buf,
         connect: rom_data::connect_internal_flash::ptr(),
         exit_xip: rom_data::flash_exit_xip::ptr(),
         erase: rom_data::flash_range_erase::ptr(),

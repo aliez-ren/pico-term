@@ -1,7 +1,5 @@
 //! The languages of the app. What it says is in [`text`](crate::text).
 
-use alloc::borrow::Cow;
-use alloc::string::String;
 use core::fmt;
 use core::sync::atomic::{AtomicU8, Ordering};
 
@@ -85,18 +83,6 @@ impl Text {
 impl fmt::Display for Text {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.get())
-    }
-}
-
-impl From<Text> for Cow<'_, str> {
-    fn from(text: Text) -> Self {
-        Self::Borrowed(text.get())
-    }
-}
-
-impl From<Text> for String {
-    fn from(text: Text) -> Self {
-        Self::from(text.get())
     }
 }
 

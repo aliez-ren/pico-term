@@ -1,11 +1,11 @@
 //! As much of HTTP/1.1 as it takes to download a file: one `GET` for each connection, and redirects.
 
-use alloc::format;
-use alloc::string::String;
-use alloc::vec::Vec;
+use heapless::{String, Vec};
+
+use crate::fixed::whole;
 
 /// Where GitHub redirects a download to has about 920 bytes. Longer lines are skipped.
-const MAX_LINE: usize = 2048;
+pub const MAX_LINE: usize = 2048;
 /// GitHub sends almost 6 KB.
 const MAX_HEAD: usize = 32 * 1024;
 
@@ -29,13 +29,11 @@ impl<'a> Url<'a> {
         is_good.then_some(Self { host, path })
     }
 
-    /// The server closes the connection after its answer.
+    /// The parts of it. The server closes the connection after its answer.
     #[must_use]
-    pub fn request(&self) -> String {
-        let Self { host, path } = self;
-        format!(
-            "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: pico-term\r\nAccept: */*\r\nConnection: close\r\n\r\n"
-        )
+    pub const fn request(&self) -> [&'a str; 5] {
+        const REST: &str = "\r\nUser-Agent: pico-term\r\nAccept: */*\r\nConnection: close\r\n\r\n";
+        ["GET ", self.path, " HTTP/1.1\r\nHost: ", self.host, REST]
     }
 }
 
@@ -50,7 +48,7 @@ pub fn release_tag(url: &str) -> Option<&str> {
 pub struct Head {
     pub status: u16,
     /// Where the file is instead.
-    pub location: Option<String>,
+    pub location: Option<String<MAX_LINE>>,
     /// The bytes of the file.
     pub length: Option<usize>,
 }
@@ -63,7 +61,8 @@ pub struct BadAnswer;
 #[derive(Default)]
 pub struct HeadReader {
     head: Head,
-    line: Vec<u8>,
+    /// Full if it is too long.
+    line: Vec<u8, MAX_LINE>,
     len: usize,
 }
 
@@ -79,19 +78,17 @@ impl HeadReader {
                 return Err(BadAnswer);
             }
             if byte != b'\n' {
-                // One more than allowed, to tell.
-                if self.line.len() <= MAX_LINE {
-                    self.line.push(byte);
-                }
+                let _ = self.line.push(byte);
                 continue;
             }
             let line = core::mem::take(&mut self.line);
+            let is_full = line.is_full();
             let line = line.strip_suffix(b"\r").unwrap_or(&line);
             if self.head.status == 0 {
                 self.head.status = status(line).ok_or(BadAnswer)?;
             } else if line.is_empty() {
                 return Ok(Some((core::mem::take(&mut self.head), &bytes[at + 1..])));
-            } else if line.len() < MAX_LINE {
+            } else if !is_full {
                 self.field(line)?;
             }
         }
@@ -106,7 +103,7 @@ impl HeadReader {
             return Ok(());
         };
         if name.eq_ignore_ascii_case("location") {
-            self.head.location = Some(String::from(value.trim()));
+            self.head.location = whole(value.trim());
         } else if name.eq_ignore_ascii_case("content-length") {
             self.head.length = value.trim().parse().ok();
         } else if name.eq_ignore_ascii_case("transfer-encoding") && self.head.status == 200 {
@@ -126,6 +123,9 @@ fn status(line: &[u8]) -> Option<u16> {
 /// Runs on the board. See `scripts/test.sh`.
 #[cfg(feature = "selftest")]
 pub mod tests {
+    use alloc::format;
+    use alloc::vec::Vec;
+
     use super::*;
     use pico_term_vt::{Test, test_list};
 
@@ -135,7 +135,9 @@ pub mod tests {
     fn addresses_are_taken_apart() {
         let url = Url::parse("https://github.com/a/b?c=d%20e").unwrap();
         assert_eq!(url.host, "github.com");
-        assert!(url.request().starts_with("GET /a/b?c=d%20e HTTP/1.1\r\nHost: github.com\r\n"));
+        assert!(
+            url.request().concat().starts_with("GET /a/b?c=d%20e HTTP/1.1\r\nHost: github.com\r\n")
+        );
         for bad in [
             "http://a.b/c",
             "https://a.b",
@@ -169,7 +171,7 @@ pub mod tests {
                     rest.extend_from_slice(after);
                 }
             }
-            let location = Some(String::from("https://a.b/c"));
+            let location = whole("https://a.b/c");
             assert_eq!(found, Some(Head { status: 302, location, length: Some(5) }));
             assert_eq!(rest, b"UF2\n\n");
         }

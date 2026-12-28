@@ -2,14 +2,12 @@
 //! of rows, and what there is to say in the last line, like the status bar of the terminal.
 //! Everything keeps to the cells of the font.
 
-use alloc::borrow::Cow;
-use alloc::string::String;
-use alloc::vec::Vec;
-
 use crate::agent::Agent;
-use crate::config::ServerKind;
+use crate::config::{ServerKind, Typed};
+use crate::fixed::{Line, Words, cut};
 use crate::font::FontSize;
 use crate::i18n::Text;
+use crate::words;
 
 /// What a text is, which decides its color.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -32,7 +30,7 @@ pub enum Tone {
 /// A text that can be edited, or a value that can be changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Field<'a> {
-    pub value: Cow<'a, str>,
+    pub value: Words<'a>,
     /// Shown instead of an empty value.
     pub placeholder: &'a str,
     /// The character that the cursor is on, if this is a text being edited.
@@ -70,14 +68,14 @@ pub struct Row<'a> {
     pub icon: Option<(char, Tone)>,
     /// Before the label.
     pub logo: Option<Logo>,
-    pub label: Cow<'a, str>,
+    pub label: Words<'a>,
     pub tone: Tone,
     /// Follows the label, if there is room.
-    pub detail: Cow<'a, str>,
+    pub detail: Words<'a>,
     /// Before the badge, and less important than the label.
-    pub note: Cow<'a, str>,
+    pub note: Words<'a>,
     /// On the right.
-    pub badge: Cow<'a, str>,
+    pub badge: Words<'a>,
     pub badge_tone: Tone,
     pub field: Option<Field<'a>>,
     /// Whether it is the second line of the row above, and selected with it.
@@ -85,11 +83,11 @@ pub struct Row<'a> {
 }
 
 impl<'a> Row<'a> {
-    pub fn new(label: impl Into<Cow<'a, str>>) -> Self {
+    pub fn new(label: impl Into<Words<'a>>) -> Self {
         Self { label: label.into(), ..Self::default() }
     }
 
-    pub fn heading(label: impl Into<Cow<'a, str>>) -> Self {
+    pub fn heading(label: impl Into<Words<'a>>) -> Self {
         Self::new(label).tone(Tone::Title)
     }
 
@@ -106,27 +104,27 @@ impl<'a> Row<'a> {
     }
 
     #[must_use]
-    pub fn detail(mut self, detail: impl Into<Cow<'a, str>>) -> Self {
+    pub fn detail(mut self, detail: impl Into<Words<'a>>) -> Self {
         self.detail = detail.into();
         self
     }
 
     #[must_use]
-    pub fn badge(mut self, badge: impl Into<Cow<'a, str>>, tone: Tone) -> Self {
+    pub fn badge(mut self, badge: impl Into<Words<'a>>, tone: Tone) -> Self {
         (self.badge, self.badge_tone) = (badge.into(), tone);
         self
     }
 
     /// A value that `←` and `→` change, or `Enter`.
     #[must_use]
-    pub fn value(mut self, value: impl Into<Cow<'a, str>>) -> Self {
+    pub fn value(mut self, value: impl Into<Words<'a>>) -> Self {
         self.field = Some(Field { value: value.into(), ..Field::default() });
         self
     }
 
     /// A value in line with those that can be changed.
     #[must_use]
-    pub fn fixed(mut self, value: impl Into<Cow<'a, str>>) -> Self {
+    pub fn fixed(mut self, value: impl Into<Words<'a>>) -> Self {
         self.field = Some(Field { value: value.into(), fixed: true, ..Field::default() });
         self
     }
@@ -135,20 +133,30 @@ impl<'a> Row<'a> {
 /// A key and what it does.
 pub type Hint<'a> = (&'a str, Text);
 
+/// All of a screen but its rows, which go to a [`Rows`] one after another, as there is no room for all of
+/// them.
+#[derive(Clone)]
 pub struct View<'a> {
-    pub title: Cow<'a, str>,
+    pub title: Words<'a>,
     /// At the right of the last line.
-    pub status: Cow<'a, str>,
+    pub status: Words<'a>,
     pub status_tone: Tone,
     /// After the status.
     pub battery: Option<Battery>,
-    pub rows: Vec<Row<'a>>,
     pub selected: Option<usize>,
     /// At the left of the last line, where it is more important than all else.
-    pub info: Cow<'a, str>,
+    pub info: Words<'a>,
     pub info_tone: Tone,
     /// After the title. The most important ones first: those that do not fit are left out.
     pub hints: &'a [Hint<'a>],
+}
+
+/// Takes the rows of a [`View`].
+pub type Rows<'r, 'a> = &'r mut dyn FnMut(Row<'a>);
+
+/// Tells the compiler that the closure makes a view of the rows that it gives away.
+pub(crate) const fn with_rows<'a, F: Fn(Rows<'_, 'a>) -> View<'a>>(make: F) -> F {
+    make
 }
 
 /// A logo, if any, and a text after it, both in the same color.
@@ -249,27 +257,26 @@ pub fn scroll_to(top: &mut usize, selected: usize, visible: usize, total: usize)
 
 /// As much of `text` as fits in `cells`, with `…` if that is not all.
 #[must_use]
-pub fn fit(text: &str, cells: usize, font: FontSize) -> Cow<'_, str> {
+pub fn fit(text: &str, cells: usize, font: FontSize) -> Words<'_> {
     if font.text_cells(text) <= cells {
-        return Cow::Borrowed(text);
+        return Words::Given(text);
     }
     let Some(room) = cells.checked_sub(font.char_cells('…')) else {
-        return Cow::Borrowed("");
+        return Words::Given("");
     };
     let mut taken = 0;
     let end = text.char_indices().find(|&(_, ch)| {
         taken += font.char_cells(ch);
         taken > room
     });
-    let mut short = String::from(text[..end.map_or(text.len(), |(at, _)| at)].trim_end());
-    short.push('…');
-    Cow::Owned(short)
+    let short = text[..end.map_or(text.len(), |(at, _)| at)].trim_end();
+    Words::Made(words!("{short}…"))
 }
 
 /// A line of text with a cursor.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TextInput {
-    text: String,
+    text: Typed,
     /// In bytes.
     cursor: usize,
 }
@@ -278,7 +285,8 @@ impl TextInput {
     /// With the cursor at the end.
     #[must_use]
     pub fn new(text: &str) -> Self {
-        Self { text: String::from(text), cursor: text.len() }
+        let text: Typed = cut(text);
+        Self { cursor: text.len(), text }
     }
 
     #[must_use]
@@ -319,8 +327,8 @@ impl TextInput {
     }
 
     fn insert(&mut self, c: char) {
-        if self.text.len() + c.len_utf8() <= crate::config::MAX_TEXT {
-            self.text.insert(self.cursor, c);
+        // Unless it is full.
+        if self.text.insert(self.cursor, c).is_ok() {
             self.cursor += c.len_utf8();
         }
     }
@@ -330,9 +338,13 @@ impl TextInput {
     pub fn field<'a>(&'a self, placeholder: &'a str, selected: bool, secret: bool) -> Field<'a> {
         let value = if secret && !selected {
             // Half-width, so that each dot takes one cell.
-            Cow::Owned("･".repeat(self.text.chars().count().min(16)))
+            let mut dots = Line::new();
+            for _ in self.text.chars().take(16) {
+                let _ = dots.push('･');
+            }
+            Words::Made(dots)
         } else {
-            Cow::Borrowed(self.text.as_str())
+            Words::Given(&self.text)
         };
         let cursor = selected.then(|| self.text[..self.cursor].chars().count());
         Field { value, placeholder, cursor, fixed: false }

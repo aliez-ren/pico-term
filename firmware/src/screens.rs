@@ -1,8 +1,5 @@
 //! What is on the screen outside of the app: the start, a crash, choosing a network, and updating.
 
-use alloc::collections::VecDeque;
-use alloc::string::String;
-use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::pin::{Pin, pin};
 
@@ -10,13 +7,14 @@ use embassy_futures::select::{Either, select};
 use embassy_net::Stack;
 use embassy_time::{Duration, Instant, Ticker, Timer, with_timeout};
 use pico_term_core::app::PicoTermApp;
+use pico_term_core::fixed::Line;
 use pico_term_core::key::Key;
 use pico_term_core::renderer::StripRenderer;
-use pico_term_core::update::{Firmware, SECTOR, Sector};
+use pico_term_core::update::SECTOR;
 use pico_term_core::{splash, text};
 
 use crate::display::PicoCalcDisplay;
-use crate::hal::MultiServerHal;
+use crate::hal::{MultiServerHal, ToConnect};
 use crate::hw::{FirmwareDictSource, HwCtx};
 use crate::keyboard::PicoCalcKeyboard;
 use crate::net::Dialer;
@@ -35,7 +33,7 @@ pub(crate) async fn run_wifi_page(
     retry: bool,
 ) {
     let opened = Instant::now();
-    let mut hal = MultiServerHal::new(hw, stack, pool, VecDeque::new());
+    let mut hal = MultiServerHal::new(hw, stack, pool, ToConnect::new());
     let wrong_password = !retry && hal.hw.cfg.has_wifi();
     app.init_wifi_config(&mut hal, message, wrong_password);
     while app.step(&mut hal).await {
@@ -53,16 +51,18 @@ pub(crate) async fn run_update(
     app: &mut PicoTermApp<FirmwareDictSource>,
     hw: &mut HwCtx,
     dialer: Dialer,
+    buffers: &mut update::Buffers,
 ) {
     hw.mark_active().await;
-    let message = match get_update(app, hw, dialer).await {
-        Ok(Some((firmware, sectors))) => {
-            app.draw_splash(&mut hw.display, &text::installing(&firmware.version), splash::STILL);
+    let message = match get_update(app, hw, dialer, buffers).await {
+        Ok(true) => {
+            let version = &buffers.firmware.version;
+            app.draw_splash(&mut hw.display, &text::installing(version), splash::STILL);
             app.draw_status_bar(&mut hw.display, text::DO_NOT_SWITCH_OFF.get(), "");
             let _ = with_timeout(Duration::from_secs(2), hw.wifi_ctrl.leave()).await;
-            update::install(&firmware, &sectors, &mut hw.display)
+            update::install(buffers, &mut hw.display)
         }
-        Ok(None) => return,
+        Ok(false) => return,
         Err(message) => message,
     };
     app.draw_splash(&mut hw.display, &message, splash::STILL);
@@ -81,13 +81,13 @@ async fn next_key() -> Key {
     }
 }
 
-/// Returns the firmware that is in the PSRAM and what of it is new, unless the user does not want
-/// it.
+/// Puts the firmware into the PSRAM. The `buffers` say what of it is new. Returns whether the user wants it.
 async fn get_update(
     app: &mut PicoTermApp<FirmwareDictSource>,
     hw: &mut HwCtx,
     dialer: Dialer,
-) -> Result<Option<(Firmware, Vec<Sector>)>, String> {
+    buffers: &mut update::Buffers,
+) -> Result<bool, Line> {
     app.draw_splash(&mut hw.display, text::LOOKING_FOR_UPDATE.get(), now_ms());
     app.draw_status_bar(&mut hw.display, text::CONNECTING.get(), text::ESC_STOP.get());
     let mut shown = 0;
@@ -114,20 +114,19 @@ async fn get_update(
         let (app, display) = &mut *screen.borrow_mut();
         app.draw_splash_name(*display, ms);
     };
-    let firmware = while_waving(pin!(update::download(dialer, psram, progress)), wave).await?;
-    let sectors = update::changes(&firmware, &mut hw.flash);
-    if sectors.is_empty() {
-        return Err(text::runs_already(&firmware.version));
+    while_waving(pin!(update::download(dialer, psram, buffers, progress)), wave).await?;
+    let sectors = buffers.leave_out(&mut hw.flash);
+    let version = &buffers.firmware.version;
+    if sectors == 0 {
+        return Err(text::runs_already(version));
     }
-    let kb = sectors.len() * SECTOR / 1024;
-    let message = text::ask_install(&firmware.version, update::VERSION);
+    let kb = sectors * SECTOR / 1024;
+    let message = text::ask_install(version, update::VERSION);
     app.draw_splash(&mut hw.display, &message, splash::STILL);
     app.draw_status_bar(&mut hw.display, &text::enter_installs(kb), text::ESC_NOT_NOW.get());
     loop {
         match next_key().await {
-            Key::Enter if keyboard::battery_lasts(UPDATE_MIN_BATTERY) => {
-                return Ok(Some((firmware, sectors)));
-            }
+            Key::Enter if keyboard::battery_lasts(UPDATE_MIN_BATTERY) => return Ok(true),
             Key::Enter => {
                 app.draw_status_bar(
                     &mut hw.display,
@@ -135,7 +134,7 @@ async fn get_update(
                     text::ESC_NOT_NOW.get(),
                 );
             }
-            Key::Esc | Key::F(1) => return Ok(None),
+            Key::Esc | Key::F(1) => return Ok(false),
             _ => {}
         }
     }

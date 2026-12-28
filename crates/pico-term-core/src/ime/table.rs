@@ -1,9 +1,8 @@
 //! The dictionaries in the firmware. `scripts/build-ime-dicts.py` makes them and describes their format.
 
-use alloc::string::String;
-use alloc::vec::Vec;
-
 use pico_term_vt::num::{to_u8, to_u16};
+
+use crate::fixed::Line;
 
 /// Keys with their words, the best one first.
 #[derive(Clone, Copy)]
@@ -36,6 +35,7 @@ pub static JA: Table = Table { data: asset!("ime_ja.bin"), has_classes: true };
 
 /// More than any key has.
 const MAX_KEY: usize = 40;
+pub type Key = heapless::Vec<u8, MAX_KEY>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Word {
@@ -67,11 +67,11 @@ impl Table {
     }
 
     /// The keys that start with `prefix`, in order.
-    pub fn starting_with(self, prefix: &[u8]) -> impl Iterator<Item = (Vec<u8>, Words)> {
+    pub fn starting_with(self, prefix: &[u8]) -> impl Iterator<Item = (Key, Words)> {
         let mut keys = self.seek(prefix);
         core::iter::from_fn(move || {
             let here = keys.as_mut().filter(|keys| keys.key().starts_with(prefix))?;
-            let found = (here.key().to_vec(), here.words());
+            let found = (here.key().iter().copied().collect(), here.words());
             if !here.next() {
                 keys = None;
             }
@@ -179,24 +179,24 @@ impl Iterator for Words {
     }
 }
 
-/// Adds the character to a key. Returns whether tables can have it.
+/// Adds the character to a key. Returns whether tables can have that.
 #[must_use]
-pub fn encode(ch: char, out: &mut Vec<u8>) -> bool {
+pub fn encode(ch: char, out: &mut Key) -> bool {
     match ch as u32 {
-        cp @ 0x3040..0x30A0 => out.push(to_u8((cp - 0x3040) as usize)),
+        cp @ 0x3040..0x30A0 => out.push(to_u8((cp - 0x3040) as usize)).is_ok(),
         cp @ 0x3000..0xA000 => {
-            out.extend(to_u16((0x8000 | (cp - 0x3000)) as usize).to_be_bytes());
+            let bytes = to_u16((0x8000 | (cp - 0x3000)) as usize).to_be_bytes();
+            out.extend_from_slice(&bytes).is_ok()
         }
-        _ => return false,
+        _ => false,
     }
-    true
 }
 
-/// The key, unless it has characters that tables do not.
+/// The key, unless tables do not have such a one.
 #[must_use]
-pub fn encoded(text: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(text.len());
-    text.chars().all(|ch| encode(ch, &mut out)).then_some(out)
+pub fn encoded(text: impl IntoIterator<Item = char>) -> Option<Key> {
+    let mut out = Key::new();
+    text.into_iter().all(|ch| encode(ch, &mut out)).then_some(out)
 }
 
 pub fn decode(text: &[u8]) -> impl Iterator<Item = char> {
@@ -213,13 +213,15 @@ pub fn decode(text: &[u8]) -> impl Iterator<Item = char> {
 }
 
 #[must_use]
-pub fn decoded(text: &[u8]) -> String {
+pub fn decoded(text: &[u8]) -> Line {
     decode(text).collect()
 }
 
 /// Runs on the board. See `scripts/test.sh`.
 #[cfg(feature = "selftest")]
 pub mod tests {
+    use alloc::vec::Vec;
+
     use super::*;
     use pico_term_vt::{Test, test_list};
 
@@ -261,8 +263,8 @@ pub mod tests {
         assert!(found.len() > 5 && found.iter().all(|key| key.starts_with(b"zhuang")));
         assert_eq!(ZH.starting_with(b"zz").count(), 0);
         assert_eq!(ZH.starting_with(b"").count(), 21583);
-        let word = HANT.find(&encoded("头发").unwrap()).next().unwrap();
+        let word = HANT.find(&encoded("头发".chars()).unwrap()).next().unwrap();
         assert_eq!(decoded(word.text), "頭髮");
-        assert_eq!(encoded("ok"), None);
+        assert_eq!(encoded("ok".chars()), None);
     }
 }

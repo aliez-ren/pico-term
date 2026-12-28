@@ -1,13 +1,11 @@
 //! The full Chinese dictionary, a `PRDB` file of the SD card, and its cache in the PSRAM.
 
-use alloc::boxed::Box;
-use alloc::string::{String, ToString};
-use alloc::vec;
-use alloc::vec::Vec;
-
+use heapless::{String, Vec};
 use pico_term_vt::num::to_u16;
 
-use crate::psram::PsramStore;
+use crate::fixed::whole;
+use crate::psram::{DICTIONARY_PSRAM_AREA, PsramStore};
+use crate::work::WORK;
 
 const PRDB_MAGIC: &[u8; 4] = b"PRDB";
 const PRDB_HEADER_LEN: usize = 48;
@@ -44,33 +42,28 @@ impl DictSource for SliceDictSource {
     }
 }
 
-/// Two-way set-associative 4 KiB page cache over a `PsramStore` (upper 4 MB of PicoCalc's
-/// 8 MB PIO PSRAM) accelerating random lookups into a large SD-card `RIME.BIN`.
-pub struct PsramCachedDict<B, P> {
+/// Two-way set-associative 4 KiB page cache over a `PsramStore` ([`DICTIONARY_PSRAM_AREA`]
+/// of the PIO PSRAM) accelerating random lookups into a large SD-card `RIME.BIN`.
+pub struct PsramCachedDict<B, P, const SLOTS: usize = CACHE_SLOTS> {
     backing: B,
     psram: P,
     base_addr: usize,
     /// File page held by each slot. A page goes to one of two neighbouring slots, and the first
     /// one's [`NEWER_WAY`] bit tells which was used last. With one slot per page, a word whose
     /// lookup needs two pages of the same slot would read the card every time.
-    tags: Vec<u16>,
-    page_buf: Box<[u8; 4096]>,
+    tags: [u16; SLOTS],
 }
 
 const NEWER_WAY: u16 = 1 << 15;
 const INVALID_PAGE_TAG: u16 = NEWER_WAY - 1;
 pub(super) const CACHE_PAGE_SIZE: usize = 4096;
+const CACHE_SLOTS: usize =
+    (DICTIONARY_PSRAM_AREA.end - DICTIONARY_PSRAM_AREA.start) / CACHE_PAGE_SIZE;
 
-impl<B: DictSource, P: PsramStore> PsramCachedDict<B, P> {
-    pub fn new(backing: B, psram: P, base_addr: usize, num_pages: usize) -> Self {
-        let slots = (num_pages & !1).max(2);
-        Self {
-            backing,
-            psram,
-            base_addr,
-            tags: vec![INVALID_PAGE_TAG; slots],
-            page_buf: Box::new([0u8; CACHE_PAGE_SIZE]),
-        }
+impl<B: DictSource, P: PsramStore, const SLOTS: usize> PsramCachedDict<B, P, SLOTS> {
+    pub fn new(backing: B, psram: P, base_addr: usize) -> Self {
+        const { assert!(SLOTS >= 2 && SLOTS.is_multiple_of(2)) };
+        Self { backing, psram, base_addr, tags: [INVALID_PAGE_TAG; SLOTS] }
     }
 
     pub fn psram_mut(&mut self) -> &mut P {
@@ -78,7 +71,7 @@ impl<B: DictSource, P: PsramStore> PsramCachedDict<B, P> {
     }
 }
 
-impl<B: DictSource, P: PsramStore> DictSource for PsramCachedDict<B, P> {
+impl<B: DictSource, P: PsramStore, const SLOTS: usize> DictSource for PsramCachedDict<B, P, SLOTS> {
     fn len(&self) -> usize {
         self.backing.len()
     }
@@ -112,13 +105,16 @@ impl<B: DictSource, P: PsramStore> DictSource for PsramCachedDict<B, P> {
             if hit.is_none() {
                 let page_off = (page_idx as usize) * CACHE_PAGE_SIZE;
                 let avail = (total_len - page_off).min(CACHE_PAGE_SIZE);
-                if !self.backing.read_at(page_off, &mut self.page_buf[..avail]) {
+                let Some(space) = WORK.all() else {
+                    return false;
+                };
+                let Some(mut page) = space.place(|| [0; CACHE_PAGE_SIZE]) else {
+                    return false;
+                };
+                if !self.backing.read_at(page_off, &mut page[..avail]) {
                     return false;
                 }
-                if avail < CACHE_PAGE_SIZE {
-                    self.page_buf[avail..].fill(0);
-                }
-                self.psram.write(psram_page_addr, &self.page_buf[..]);
+                self.psram.write(psram_page_addr, &page[..]);
                 self.tags[slot] = page_idx;
             }
             self.tags[first] = self.tags[first] & !NEWER_WAY | (to_u16(way) * NEWER_WAY);
@@ -301,76 +297,81 @@ impl<S: DictSource> PrdbDict<S> {
         None
     }
 
-    fn decode_candidates(&mut self, rec: KeyRecord, max_out: usize, out: &mut Vec<(String, u16)>) {
-        if rec.blob_len == 0 || max_out == 0 {
-            return;
-        }
-        let mut blob = vec![0u8; rec.blob_len as usize];
-        let off = (self.hdr.blob_off as usize) + (rec.blob_off as usize);
-        if !self.source.read_at(off, &mut blob) {
-            return;
-        }
-        let mut pos = 0usize;
-        let mut count = 0usize;
-        while pos + 3 <= blob.len() && count < (rec.cand_count as usize).min(max_out) {
-            let wlen = blob[pos] as usize;
-            let weight = u16::from_le_bytes([blob[pos + 1], blob[pos + 2]]);
-            pos += 3;
-            if pos + wlen > blob.len() {
-                break;
+    /// Calls `found` with up to `max_out` words of the key and their weights.
+    fn decode_candidates(
+        &mut self,
+        rec: KeyRecord,
+        max_out: usize,
+        found: &mut dyn FnMut(&str, u16),
+    ) {
+        let start = (self.hdr.blob_off as usize) + (rec.blob_off as usize);
+        let end = start + usize::from(rec.blob_len);
+        let mut pos = start;
+        for _ in 0..usize::from(rec.cand_count).min(max_out) {
+            let mut head = [0; 3];
+            if pos + head.len() > end || !self.source.read_at(pos, &mut head) {
+                return;
             }
-            if let Ok(s) = core::str::from_utf8(&blob[pos..pos + wlen]) {
-                out.push((s.to_string(), weight));
-                count += 1;
+            pos += head.len();
+            let mut word = [0; u8::MAX as usize];
+            let word = &mut word[..usize::from(head[0])];
+            if pos + word.len() > end || !self.source.read_at(pos, word) {
+                return;
             }
-            pos += wlen;
+            pos += word.len();
+            if let Ok(word) = core::str::from_utf8(word) {
+                found(word, u16::from_le_bytes([head[1], head[2]]));
+            }
         }
     }
 
-    pub fn lookup_full(&mut self, key: &str, max_out: usize) -> Vec<(String, u16)> {
-        let mut out = Vec::new();
+    pub fn lookup_full(&mut self, key: &str, max_out: usize, found: &mut dyn FnMut(&str, u16)) {
         if let Some(rec) = self.lookup_exact_table(
             self.hdr.full_index_off,
             self.hdr.full_dir_off,
             self.hdr.full_count,
             key.as_bytes(),
         ) {
-            self.decode_candidates(rec, max_out, &mut out);
+            self.decode_candidates(rec, max_out, found);
         }
-        out
     }
 
-    pub fn lookup_abbr(&mut self, key: &str, max_out: usize) -> Vec<(String, u16)> {
-        let mut out = Vec::new();
+    pub fn lookup_abbr(&mut self, key: &str, max_out: usize, found: &mut dyn FnMut(&str, u16)) {
         if let Some(rec) = self.lookup_exact_table(
             self.hdr.abbr_index_off,
             self.hdr.abbr_dir_off,
             self.hdr.abbr_count,
             key.as_bytes(),
         ) {
-            self.decode_candidates(rec, max_out, &mut out);
+            self.decode_candidates(rec, max_out, found);
         }
-        out
     }
 
-    /// Finds top candidates whose full pinyin key starts with `prefix` (strictly longer).
+    /// Calls `found` with words whose full pinyin key starts with `prefix` (strictly longer), in the order
+    /// of the keys.
     pub fn lookup_prefix(
         &mut self,
         prefix: &str,
         max_keys: usize,
         max_per_key: usize,
-    ) -> Vec<(String, u16)> {
-        let pbytes = prefix.as_bytes();
+        found: &mut dyn FnMut(&str, u16),
+    ) {
+        let _ = self.try_lookup_prefix(prefix.as_bytes(), max_keys, max_per_key, found);
+    }
+
+    /// `None` if there is nothing to look for, or it cannot be read.
+    fn try_lookup_prefix(
+        &mut self,
+        pbytes: &[u8],
+        max_keys: usize,
+        max_per_key: usize,
+        found: &mut dyn FnMut(&str, u16),
+    ) -> Option<()> {
         if pbytes.is_empty() || pbytes.len() >= 32 || self.hdr.full_count == 0 {
-            return Vec::new();
+            return None;
         }
-        let Some((b_start, b_end)) = Self::bucket_for_prefix(pbytes) else {
-            return Vec::new();
-        };
-        let Some((mut lo, mut hi)) = self.read_dir_range(self.hdr.full_dir_off, b_start, b_end)
-        else {
-            return Vec::new();
-        };
+        let (b_start, b_end) = Self::bucket_for_prefix(pbytes)?;
+        let (mut lo, mut hi) = self.read_dir_range(self.hdr.full_dir_off, b_start, b_end)?;
         hi = hi.min(self.hdr.full_count);
         let range_end = hi;
 
@@ -381,12 +382,8 @@ impl<S: DictSource> PrdbDict<S> {
         let mut kbuf = [0u8; 32];
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let Some(rec) = self.read_record(self.hdr.full_index_off, mid) else {
-                return Vec::new();
-            };
-            let Some(klen) = self.read_key_bytes(rec, &mut kbuf) else {
-                return Vec::new();
-            };
+            let rec = self.read_record(self.hdr.full_index_off, mid)?;
+            let klen = self.read_key_bytes(rec, &mut kbuf)?;
             if &kbuf[..klen] < pbytes {
                 lo = mid + 1;
             } else {
@@ -394,38 +391,50 @@ impl<S: DictSource> PrdbDict<S> {
             }
         }
 
-        let mut out = Vec::new();
         let mut visited = 0usize;
         let mut idx = lo;
         while idx < range_end && visited < max_keys {
-            let Some(rec) = self.read_record(self.hdr.full_index_off, idx) else {
-                break;
-            };
-            let Some(klen) = self.read_key_bytes(rec, &mut kbuf) else {
-                break;
-            };
+            let rec = self.read_record(self.hdr.full_index_off, idx)?;
+            let klen = self.read_key_bytes(rec, &mut kbuf)?;
             if !kbuf[..klen].starts_with(pbytes) {
                 break;
             }
             if klen > pbytes.len() {
-                self.decode_candidates(rec, max_per_key, &mut out);
+                self.decode_candidates(rec, max_per_key, found);
                 visited += 1;
             }
             idx += 1;
         }
-        sort_by_weight(&mut out);
-        out
+        Some(())
     }
 }
 
-/// Puts the heaviest first, and those of the same weight in the order of the dictionary.
-pub(super) fn sort_by_weight(words: &mut [(String, u16)]) {
-    words.sort_by_key(|&(_, weight)| core::cmp::Reverse(weight));
+/// Words, the heaviest first, and those of the same weight in the order of the dictionary.
+#[derive(Default)]
+pub(super) struct Heaviest(Vec<(String<64>, u16), 24>);
+
+impl Heaviest {
+    pub(super) fn add(&mut self, word: &str, weight: u16) {
+        let at = self.0.partition_point(|(_, other)| *other >= weight);
+        if self.0.is_full() && at < self.0.len() {
+            self.0.pop();
+        }
+        if let Some(word) = whole(word) {
+            let _ = self.0.insert(at, (word, weight));
+        }
+    }
+
+    pub(super) fn words(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|(word, _)| word.as_str())
+    }
 }
 
 /// Runs on the board. See `scripts/test.sh`.
 #[cfg(feature = "selftest")]
 pub mod tests {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
     use super::*;
     use crate::selftest::{Board, BoardPsram};
     use pico_term_vt::{Test, test_list};
@@ -453,36 +462,53 @@ pub mod tests {
         }
     }
 
-    fn cached_dict(
+    /// What `look` finds.
+    fn all(look: impl FnOnce(&mut dyn FnMut(&str, u16))) -> Vec<(String, u16)> {
+        let mut out = Vec::new();
+        look(&mut |word, weight| out.push((String::from(word), weight)));
+        out
+    }
+
+    fn cached_dict<const SLOTS: usize>(
         board: &Board,
-        pages: usize,
-    ) -> PrdbDict<PsramCachedDict<CountingSource, BoardPsram>> {
+    ) -> PrdbDict<PsramCachedDict<CountingSource, BoardPsram, SLOTS>> {
         let backing = CountingSource(SliceDictSource(PRDB), 0);
         let psram = board.psram(8 * 1024 * 1024);
-        PrdbDict::open(PsramCachedDict::new(backing, psram, 4 * 1024 * 1024, pages)).unwrap()
+        PrdbDict::open(PsramCachedDict::new(backing, psram, DICTIONARY_PSRAM_AREA.start)).unwrap()
     }
 
     fn psram_cached_dict_matches_slice_dict(board: &Board) {
-        let mut plain = PrdbDict::open(SliceDictSource(PRDB)).unwrap();
         // The dictionary has ~55 pages: small caches keep evicting them.
-        for pages in [2, 6, 16, 1024] {
-            let mut cached = cached_dict(board, pages);
-            for word in ["n", "ni", "nihao", "zhongg", "w", "wo", "women", "sh", "shurufa", "nihao"]
-            {
-                assert_eq!(cached.lookup_full(word, 48), plain.lookup_full(word, 48), "{word}");
-                assert_eq!(cached.lookup_abbr(word, 12), plain.lookup_abbr(word, 12), "{word}");
-                assert_eq!(
-                    cached.lookup_prefix(word, 8, 3),
-                    plain.lookup_prefix(word, 8, 3),
-                    "{word}"
-                );
-            }
+        matches_slice_dict(&mut cached_dict::<2>(board));
+        matches_slice_dict(&mut cached_dict::<6>(board));
+        matches_slice_dict(&mut cached_dict::<16>(board));
+        matches_slice_dict(&mut cached_dict::<1024>(board));
+    }
+
+    fn matches_slice_dict(cached: &mut PrdbDict<impl DictSource>) {
+        let mut plain = PrdbDict::open(SliceDictSource(PRDB)).unwrap();
+        for word in ["n", "ni", "nihao", "zhongg", "w", "wo", "women", "sh", "shurufa", "nihao"] {
+            assert_eq!(
+                all(|found| cached.lookup_full(word, 48, found)),
+                all(|found| plain.lookup_full(word, 48, found)),
+                "{word}"
+            );
+            assert_eq!(
+                all(|found| cached.lookup_abbr(word, 12, found)),
+                all(|found| plain.lookup_abbr(word, 12, found)),
+                "{word}"
+            );
+            assert_eq!(
+                all(|found| cached.lookup_prefix(word, 8, 3, found)),
+                all(|found| plain.lookup_prefix(word, 8, 3, found)),
+                "{word}"
+            );
         }
     }
 
     fn two_pages_of_the_same_slot_stay_cached_together(board: &Board) {
         let backing = CountingSource(SliceDictSource(PRDB), 0);
-        let mut cache = PsramCachedDict::new(backing, board.psram(64 * 1024), 0, 8);
+        let mut cache = PsramCachedDict::<_, _, 8>::new(backing, board.psram(64 * 1024), 0);
         let read = |page: usize| {
             let before = cache.backing.1;
             let mut out = [0u8; 16];
@@ -511,7 +537,7 @@ pub mod tests {
         }
         // Prefixes of one or two letters skip the search, longer ones do not.
         for prefix in ["n", "ni", "nih", "zh", "zho"] {
-            let hits = dict.lookup_prefix(prefix, usize::MAX, 1);
+            let hits = all(|found| dict.lookup_prefix(prefix, usize::MAX, 1, found));
             let mut keys = 0;
             for i in 0..dict.hdr.full_count {
                 let rec = dict.read_record(dict.hdr.full_index_off, i).unwrap();

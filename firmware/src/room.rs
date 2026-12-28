@@ -1,20 +1,11 @@
-//! Memory that the relays of Tailscale, its login, and what decompresses take turns with, as there is
-//! not enough for all of them at once.
-
-use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+//! Memory of a fixed size for what comes and goes: the buffers of connections, and Tailscale or an update.
 
 use embassy_time::Timer;
-use pico_term_core::rex_output::Inflater;
-use pico_term_core::room::{Held, Placed, Room, Space};
-use tailfeather_reactor::runtime;
+use pico_term_core::config::PicoConfig;
+use pico_term_core::room::{Held, Room, Space};
 use tailfeather_reactor::tcp::{Lender, Lent, MTU};
 
 use crate::server_pool::MAX_CONCURRENT_SERVERS;
-
-/// Two relays with 38 KiB each, or a sync, or an [`Inflater`].
-pub const SIZE: usize = 78 * 1024;
-static ROOM: Room<SIZE, 2> = Room::new();
 
 /// The most that can arrive per round trip: four full packets of Tailscale, as more of them would not fit
 /// into its queue.
@@ -60,97 +51,72 @@ impl TcpBuffers {
     }
 }
 
+/// Where a connection to a server puts what it reads.
+pub const READ: usize = 1536;
+/// For the control stream of a server, and that of a terminal.
+pub type ReadBuffers = Room<{ 2 * READ }, 2>;
+pub type ReadBuffer<'r> = Held<'r, (), [u8; READ]>;
+
 /// [`TcpBuffers`] for a connection through Tailscale, which gives them back when it is gone.
 #[expect(unsafe_code, reason = "the connection knows how long it needs them")]
 pub const LENDER: Lender = Lender {
-    lend: || {
-        let mut held = BUFFERS.any()?.hold(|| [0; RECEIVE], || [0; SEND])?;
-        let (receive, send) = held.both();
-        // SAFETY: they stay where they are, and as `held` is forgotten nobody else gets them until
-        // they are given back.
-        let (receive, send): (&'static mut [u8], &'static mut [u8]) = unsafe {
-            (
-                core::slice::from_raw_parts_mut(receive.as_mut_ptr(), RECEIVE),
-                core::slice::from_raw_parts_mut(send.as_mut_ptr(), SEND),
-            )
-        };
-        let which = held.part();
-        core::mem::forget(held);
-        Some(Lent { receive, send, which })
-    },
+    lend: || lend::<RECEIVE, SEND, _, _>(&BUFFERS),
     // SAFETY: the library does this when the connection with the buffers is gone.
     give_back: |which| unsafe { BUFFERS.free(which) },
 };
 
-/// Tailscale is on, so nobody else gets it.
-static FOR_TAILSCALE: AtomicBool = AtomicBool::new(false);
-/// A sync waits until the relays are out.
-static FOR_SYNC: AtomicBool = AtomicBool::new(false);
+/// As much as a relay may send at once.
+const RELAY_RECEIVE: usize = 4096;
+const RELAY_SEND: usize = 2048;
+/// Two relays and the control server.
+const TAILSCALE_CONNECTIONS: usize = 3;
+static TAILSCALE_BUFFERS: Room<
+    { (RELAY_RECEIVE + RELAY_SEND) * TAILSCALE_CONNECTIONS },
+    TAILSCALE_CONNECTIONS,
+> = Room::new();
 
-pub fn give_to_tailscale(on: bool) {
-    FOR_TAILSCALE.store(on, Relaxed);
+/// The same for Tailscale's own connections.
+#[expect(unsafe_code, reason = "the connection knows how long it needs them")]
+pub const TAILSCALE_LENDER: Lender = Lender {
+    lend: || lend::<RELAY_RECEIVE, RELAY_SEND, _, _>(&TAILSCALE_BUFFERS),
+    // SAFETY: the library does this when the connection with the buffers is gone.
+    give_back: |which| unsafe { TAILSCALE_BUFFERS.free(which) },
+};
+
+/// They are not free again before [`Room::free`].
+#[expect(unsafe_code, reason = "the connection knows how long it needs them")]
+fn lend<const RX: usize, const TX: usize, const N: usize, const PARTS: usize>(
+    room: &'static Room<N, PARTS>,
+) -> Option<Lent> {
+    let mut held = room.any()?.hold(|| [0; RX], || [0; TX])?;
+    let (receive, send) = held.both();
+    // SAFETY: they stay where they are, and as `held` is forgotten nobody else gets them until they
+    // are given back.
+    let (receive, send): (&'static mut [u8], &'static mut [u8]) = unsafe {
+        (
+            core::slice::from_raw_parts_mut(receive.as_mut_ptr(), RX),
+            core::slice::from_raw_parts_mut(send.as_mut_ptr(), TX),
+        )
+    };
+    let which = held.part();
+    core::mem::forget(held);
+    Some(Lent { receive, send, which })
 }
 
-/// Waits until Tailscale has stopped.
-pub async fn without_tailscale() {
-    while FOR_TAILSCALE.load(Relaxed) {
+/// What Tailscale keeps while it is on, 54.4 KiB. It is off during an update.
+pub static ALONE: Room<{ 109 * 512 }, 1> = Room::new();
+
+/// Waits until nobody else has it.
+pub async fn alone() -> Space<'static> {
+    loop {
+        if let Some(space) = ALONE.all() {
+            return space;
+        }
         Timer::after_millis(20).await;
     }
 }
 
-/// `None` while Tailscale is on, or something else decompresses.
-pub fn inflater() -> Option<Inflater> {
-    if FOR_TAILSCALE.load(Relaxed) { None } else { Inflater::new(ROOM.all()?) }
-}
-
-/// The room for Tailscale.
-pub struct Shared;
-
-pub struct Part(Space<'static>);
-
-impl runtime::Space for Part {
-    type Placed<'s, T: 's> = Placed<'s, T>;
-
-    fn place<T>(&self, make: impl FnOnce() -> T) -> Option<Pin<Placed<'_, T>>> {
-        self.0.place(make)
-    }
-}
-
-impl runtime::Room for Shared {
-    type Space<'r> = Part;
-
-    async fn relay(&self, which: usize) -> Part {
-        loop {
-            if !FOR_SYNC.load(Relaxed)
-                && let Some(space) = ROOM.part(which)
-            {
-                return Part(space);
-            }
-            Timer::after_millis(20).await;
-        }
-    }
-
-    async fn wanted(&self) {
-        while !FOR_SYNC.load(Relaxed) {
-            Timer::after_millis(50).await;
-        }
-    }
-
-    async fn sync(&self) -> Part {
-        /// Also when the sync is given up.
-        struct Asking;
-        impl Drop for Asking {
-            fn drop(&mut self) {
-                FOR_SYNC.store(false, Relaxed);
-            }
-        }
-        FOR_SYNC.store(true, Relaxed);
-        let _asking = Asking;
-        loop {
-            if let Some(space) = ROOM.all() {
-                return Part(space);
-            }
-            Timer::after_millis(5).await;
-        }
-    }
+/// The file with the configuration, to read it before anything else needs the room.
+pub fn config_file() -> Option<Held<'static, (), [u8; PicoConfig::MAX_FILE]>> {
+    ALONE.all()?.hold(|| (), || [0; PicoConfig::MAX_FILE])
 }

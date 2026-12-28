@@ -12,9 +12,10 @@ use crate::i18n::Text;
 use crate::prediction::Prediction;
 use crate::tailscale::Qr;
 use crate::ui::{Bar, BarItem, Battery, Field, Hint, Logo, Row, Tone, View, view_rows};
+use crate::words;
 
 use super::history::escape_sequence;
-use super::{DisplaySink, SCREEN_H, SCREEN_W, StripRenderer, take_line};
+use super::{DisplaySink, SCREEN_H, SCREEN_W, StripRenderer, TextHistory, take_line};
 
 pub const TESTS: &[Test] = &test_list![
     no_black_gap_after_narrow_text_in_colored_bar,
@@ -147,7 +148,7 @@ fn input_method_bar_is_on_the_grid() {
 
             let numbered = view.candidates.iter().enumerate();
             let candidates: Vec<_> =
-                numbered.map(|(at, it)| alloc::format!("{}{}", at + 1, it.text)).collect();
+                numbered.map(|(at, it)| alloc::format!("{}{it}", at + 1)).collect();
             let text = alloc::format!(" {} | {}", view.preedit_display, candidates.join(" "));
             let cols = usize::from(font.cols());
             let blanks = cols - font.text_cells(&text) - 3;
@@ -160,6 +161,7 @@ fn input_method_bar_is_on_the_grid() {
                 line.0.iter().map(is_drawn).eq(same.buf[..line.0.len()].iter().map(is_drawn)),
                 "{text}"
             );
+            drop(view);
             ime.handle_key(Key::Char('='));
         }
     }
@@ -170,8 +172,9 @@ fn scrollback_renders_ansi_truecolor_and_256_colors() {
     let mut sink = CaptureSink::new();
     let default_colors = (Rgb { r: 220, g: 220, b: 220 }, Rgb::BLACK);
     // Full block `█` with TrueColor RGB (240, 114, 54) on row 0
-    let lines = alloc::vec![alloc::string::String::from("\x1b[38;2;240;114;54m█\x1b[0m")];
-    renderer.draw_scrollback(&mut sink, &[], &lines, 0, 1, default_colors, true);
+    let line = "\x1b[38;2;240;114;54m█\x1b[0m";
+    let mut history = TextHistory::new(default_colors, true);
+    renderer.draw_text_history(&mut sink, &mut history, line, 0, &(0..1));
     let expected = Rgb { r: 240, g: 114, b: 54 }.to_rgb565();
     assert_eq!(sink.row0[0], expected);
 }
@@ -197,16 +200,8 @@ fn escape_sequences_end_where_they_should() {
 fn scrollback_shows_cursor_moves_as_blank_cells() {
     fn draw(line: &str) -> alloc::vec::Vec<u16> {
         let mut sink = CaptureSink::new();
-        let lines = [alloc::string::String::from(line)];
-        StripRenderer::new().draw_scrollback(
-            &mut sink,
-            &[],
-            &lines,
-            0,
-            1,
-            (Rgb::WHITE, Rgb::BLACK),
-            true,
-        );
+        let mut history = TextHistory::new((Rgb::WHITE, Rgb::BLACK), true);
+        StripRenderer::new().draw_text_history(&mut sink, &mut history, line, 0, &(0..1));
         sink.row0
     }
     for (moves, spaces) in [
@@ -294,17 +289,9 @@ fn blocks_keep_to_their_cells() {
 
 fn widths_are_those_of_the_terminal() {
     let scrollback = |font, line: &str| {
-        let lines = alloc::vec![alloc::string::String::from(line)];
+        let mut history = TextHistory::new((Rgb::WHITE, Rgb::BLACK), true);
         let mut sink = CaptureSink::new();
-        renderer(font).draw_scrollback(
-            &mut sink,
-            &[],
-            &lines,
-            0,
-            1,
-            (Rgb::WHITE, Rgb::BLACK),
-            true,
-        );
+        renderer(font).draw_text_history(&mut sink, &mut history, line, 0, &(0..1));
         sink.row0
     };
     for font in FontSize::ALL {
@@ -368,19 +355,30 @@ impl DisplaySink for Screen {
     }
 }
 
-fn draw(font: FontSize, view: &View<'_>, top: &mut usize) -> Screen {
+fn draw<'a>(
+    font: FontSize,
+    rows: &[Row<'a>],
+    view: impl Fn() -> View<'a>,
+    top: &mut usize,
+) -> Screen {
     let mut screen = Screen(alloc::vec![0; SCREEN_W * 5 * font.line_h()]);
-    renderer(font).draw_view(&mut screen, view, top);
+    renderer(font).draw_view(
+        &mut screen,
+        &|give| {
+            rows.iter().cloned().for_each(give);
+            view()
+        },
+        top,
+    );
     screen
 }
 
-fn view(rows: Vec<Row<'_>>, selected: Option<usize>) -> View<'_> {
+fn view(selected: Option<usize>) -> View<'static> {
     View {
         title: "T".into(),
         status: "".into(),
         status_tone: Tone::Dim,
         battery: None,
-        rows,
         selected,
         info: "".into(),
         info_tone: Tone::Dim,
@@ -447,7 +445,7 @@ fn views_keep_to_the_grid() {
             Row { logo, ..Row::new("x").tone(Tone::Good).detail("y").badge("z", Tone::Dim) },
             Row { logo, ..Row::new("").detail("y") },
         ];
-        let screen = draw(font, &view(rows, None), &mut 0);
+        let screen = draw(font, &rows, || view(None), &mut 0);
         // A line down, a gap, a corner, a dot, then the label.
         let blank: Vec<_> = (0..13).map(|cell| screen.is_blank(font, 1, cell)).collect();
         assert!(blank[0] && !blank[1] && blank[3] && blank[4] && !blank[5]);
@@ -472,7 +470,7 @@ fn views_keep_to_the_grid() {
         // The line goes on to what is below a row, unless that is hidden.
         let row = |above, goes_on| Row { tree: Some((above, true)), goes_on, ..Row::new("x") };
         let rows = alloc::vec![row(&[], Some(true)), row(&[false], None), row(&[], Some(false))];
-        let screen = draw(font, &view(rows, None), &mut 0);
+        let screen = draw(font, &rows, || view(None), &mut 0);
         let stem = |line: usize, y: usize| screen.cell(font, line, 3)[(y + 1) * font.cell_w() - 1];
         let bottom = font.line_h() - 1;
         assert_eq!(
@@ -487,14 +485,14 @@ fn views_keep_to_the_grid() {
         // The second line of a row is selected with it.
         let second = || Row { continues: true, ..Row::new("") };
         let rows = alloc::vec![Row::new(""), second(), Row::new(""), second()];
-        let screen = draw(font, &view(rows, Some(2)), &mut 0);
+        let screen = draw(font, &rows, || view(Some(2)), &mut 0);
         let cells = [1, 2, 3, 4].map(|row| screen.cell(font, row, 9));
         assert!(cells[0] == cells[1] && cells[1] != cells[2] && cells[2] == cells[3]);
 
         let mut top = 0;
-        let rows = (0..200).map(|i| Row::new(alloc::format!("{i}"))).collect();
-        draw(font, &view(rows, Some(150)), &mut top);
-        assert_eq!(top, 152 - view_rows(font));
+        let rows = (0..100).map(|i| Row::new(words!("{i}"))).collect::<Vec<_>>();
+        draw(font, &rows, || view(Some(80)), &mut top);
+        assert_eq!(top, 82 - view_rows(font));
     }
 }
 
@@ -507,7 +505,7 @@ fn headers_have_the_title_and_the_keys() {
         // Those that do not fit are left out.
         let hints: &[Hint<'_>] =
             &[("A", Text::name("b")), (&long, Text::name("c")), ("D", Text::name("e"))];
-        let screen = draw(font, &View { hints, ..view(Vec::new(), None) }, &mut 0);
+        let screen = draw(font, &[], || View { hints, ..view(None) }, &mut 0);
         let cells = |color: u16| {
             (0..end).filter(|&cell| screen.cell(font, 0, cell).contains(&color)).collect::<Vec<_>>()
         };
@@ -522,16 +520,16 @@ fn footers_make_room_for_information() {
         let palette = renderer(font).palette();
         let cols = usize::from(font.cols());
         let footer = |info: &str, charging: bool| {
-            let view = View {
+            let make = || View {
                 status: "net".into(),
                 status_tone: Tone::Session,
                 battery: Some(Battery { percent: 50, charging }),
                 info: info.into(),
                 info_tone: Tone::Warn,
-                ..view(Vec::new(), None)
+                ..view(None)
             };
             let mut line = LastLine(Vec::new());
-            renderer(font).draw_view(&mut line, &view, &mut 0);
+            renderer(font).draw_view(&mut line, &|_| make(), &mut 0);
             Screen(line.0)
         };
         // Which cells of the line have this color.
@@ -616,7 +614,7 @@ fn fields_scroll_to_the_cursor() {
                 fixed: false,
             };
             let row = Row { field: Some(field), ..Row::new("Host") };
-            let screen = draw(font, &view(alloc::vec![row], Some(0)), &mut 0);
+            let screen = draw(font, &[row], || view(Some(0)), &mut 0);
             // The label takes four cells, and five are around it.
             let cells = 9..usize::from(font.cols()) - 1;
             cells.map(|cell| screen.cell(font, 1, cell)).collect::<Vec<_>>()

@@ -16,11 +16,11 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
     - **10 px**, the default: 25,142 characters, `5×10` cells, `10×10` CJK, **`64×31`** terminal
     - Both are built into the firmware (576 KB, made by `scripts/build-fonts.py`). The font has box drawing, blocks, arrows and other symbols only two cells wide, but programs give them one in a terminal: there `font/drawn.rs` has its own for one cell. Box drawing is the middle of the font's glyph. Symbols that it does not have are drawn in full if a blank follows, and are a box otherwise. It also draws what the font lacks, such as Greek letters, Powerline and Nerd Font icons
   - Input methods (`ime.rs`, with one module for each in `ime/`), which reuse the single bottom status bar and remember what was chosen (`userdb.bin`). Their dictionaries take 953 KiB of the flash, made by `scripts/build-ime-dicts.py`:
-    - Chinese by full Pinyin (全拼) with the words of Rime `rime-ice`, 24,000 of them built in, or 888,253 with the optional `rime.bin` on the SD card, cached in the upper 4 MB of the PSRAM
+    - Chinese by full Pinyin (全拼) with the words of Rime `rime-ice`, 24,000 of them built in, or 888,253 with the optional `rime.bin` on the SD card, cached in the PSRAM
     - Traditional Chinese, as written in Taiwan, from the same dictionaries by Pinyin or Zhuyin (注音). [OpenCC](https://github.com/BYVoid/OpenCC)'s words tell which character it is: 头发 is 頭髮, and 发现 is 發現
     - Japanese by Latin letters (ローマ字), with 45,000 words of [Mozc](https://github.com/google/mozc). It converts whole sentences, by what its words and their sequence cost
   - English, Simplified Chinese, Traditional Chinese and Japanese (`i18n.rs`). All that the app says is in `text.rs`: a text without one of them does not compile, and a test checks that the fonts have its characters and that it fits on a line
-  - 8 MB PIO PSRAM block store abstraction (`psram.rs`: 0–0.5 MB live output held back during requests, 0.5–1 MB messages from the servers, which are read there (`inbox.rs`), 1–1.25 MB the terminal screen that is not visible, 1.25–3 MB the snapshot of a pane that opens, or the terminals that herdr-core lists while no pane is open, 3–4 MB scrollback history, 4–8 MB page cache of the Chinese dictionary)
+  - 8 MB PIO PSRAM block store abstraction (`psram.rs`: 0–0.5 MB live output held back during requests, 0.5–1 MB messages from the servers, which are read there (`inbox.rs`), 1–1.25 MB the terminal screen that is not visible, 1.25–3 MB the snapshot of a pane that opens, or the terminals that herdr-core lists while no pane is open, 3–4 MB scrollback history, 4–4.3 MB the tasks that are not in the SRAM while others run (`stage.rs`), 4.3–8 MB page cache of the Chinese dictionary)
 - **`crates/picocalc-chassis`**: The PicoCalc's case and clickable 67-key keyboard and on/off key (sticky modifiers, highlighting of keys that are down), traced from the official product render. A static library with a C API, drawn around the emulator's LCD.
 - **Emulator**: [picocalc-sim](https://github.com/sg/picocalc-sim) (MIT), pinned by `flake.nix` and patched with `patches/picocalc-sim/`. It runs the real `pico-term.uf2` instruction by instruction on an emulated RP2350: both cores, 520 KB SRAM, PIO, DMA, PSRAM, SD card, keyboard controller, LCD, and CYW43439.
 - **`firmware/`**: Standalone RP2350 Embassy firmware (`embassy-rp`, `cyw43`, `embassy-net`, `sunset`, `embedded-sdmmc`):
@@ -32,9 +32,9 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
   - SPI0 FAT32 SD-card driver (`GP16–GP19`, `GP22`) for `/PICOTERM/CONFIG.JSN`, optional `/PICOTERM/SSH.KEY`, `/PICOTERM/RIME.BIN`, and `/PICOTERM/USERDB.BIN`
   - CYW43439 Wi-Fi (`PIO0`, `GP23/GP24/GP25/GP29`) with live AP scanning + DHCPv4 + on-device runtime setup UI (no compile-time credentials)
   - Embedded `#![no_std]` SSH client (`sunset` 0.6.0, Curve25519 + Ed25519 / password) multiplexing `rex __internal dial-stdio` channels (no `--allow-anonymous` or plain HTTP port required), with plain TCP WebSocket fallback; for herdr-core, one `hc connect` channel
-  - Tailscale ([tailfeather](https://github.com/no-std-rs/tailfeather), pinned by `flake.nix` and patched with `patches/tailfeather/`): WireGuard directly to a device or over a relay, about 50 KiB of heap while it is on
-  - Memory of its own for each of the four servers that can be connected at once, and TCP buffers for five connections (`room.rs`), so that there is always enough to connect
-  - 78 KiB of memory (`room.rs`) that takes turns, so that it is always enough: for the relays of Tailscale, or for logging in and reading its devices, during which the relays are gone for a few seconds. While Tailscale is off, updates and the terminal output of Rex are decompressed there; while it is on, Rex sends that output uncompressed, and an update turns Tailscale off until it is done
+  - Tailscale ([tailfeather](https://github.com/no-std-rs/tailfeather), pinned by `flake.nix` and patched with `patches/tailfeather/`): WireGuard directly to a device or over a relay, with 55 KiB of memory of its own, which is for updates while it is off
+  - No heap: there is no allocator, so whatever would allocate does not build, and nothing runs out of memory later. Everything has a place of a fixed size
+  - Large tasks take turns in 95 KiB of SRAM and are in the PSRAM meanwhile (`stage.rs`): the connections to the four servers, the relays of Tailscale, logging in there, and decompression. Those that work at the same time have places next to each other, so that they rarely have to move. The buffers of TCP connections stay in the SRAM (`room.rs`), enough for five connections to servers and three of Tailscale itself. What is moved includes the keys of SSH sessions; they are in the PSRAM until something overwrites them, or the power is off
 
 ## Quick Start
 
@@ -202,7 +202,7 @@ The report is only in memory, so take a picture of it before you switch the powe
 cargo test          # crates/picocalc-chassis, the only crate for the computer
 ```
 
-Everything else is built only for the RP2350, so `test.sh` builds the tests as firmware (`firmware/src/bin/selftest.rs`) and runs them in the emulator, on the same libghostty-vt, heap and PSRAM driver as the real thing. Each `tests` module lists its tests in `TESTS` or `BOARD_TESTS`; one missing from the list does not compile. The tests run in up to 16 emulators at the same time, each with a part of them, and `test.sh` checks that no test was left out.
+Everything else is built only for the RP2350, so `test.sh` builds the tests as firmware (`firmware/src/bin/selftest.rs`) and runs them in the emulator, on the same libghostty-vt and PSRAM driver as the real thing. Only the tests have a heap. Each `tests` module lists its tests in `TESTS` or `BOARD_TESTS`; one missing from the list does not compile. The tests run in up to 16 emulators at the same time, each with a part of them, and `test.sh` checks that no test was left out.
 
 `./scripts/fmt.sh` formats all crates (`--check` only looks), and `./scripts/clippy.sh` runs clippy on them, with `clippy::pedantic` and no warnings allowed. The devShell sets Git up to run both before each commit that changes Rust (`.githooks/pre-commit`); `git commit --no-verify` skips them. No lint is off for a whole crate: an exception is an `#[expect(..., reason = "...")]` where it is needed, also for `unsafe`.
 
@@ -213,7 +213,7 @@ Everything else is built only for the RP2350, so `test.sh` builds the tests as f
 ./scripts/test-tailscale/run.sh login four      # results in poc/tailscale/
 ```
 
-Runs the firmware in the emulator against [Headscale](https://github.com/juanfont/headscale), two relays and an official Tailscale client with a Rex server behind it, all on this computer. It needs the `rex` command, reads the QR code from the screen, and measures the heap and the stack. Several scenarios run at the same time, so all of them take about as long as the longest, `idle`.
+Runs the firmware in the emulator against [Headscale](https://github.com/juanfont/headscale), two relays and an official Tailscale client with a Rex server behind it, all on this computer. It needs the `rex` command, reads the QR code from the screen, and measures the stack. Several scenarios run at the same time, so all of them take about as long as the longest, `idle`.
 
 ### 6a. Testing Both Kinds of Servers
 

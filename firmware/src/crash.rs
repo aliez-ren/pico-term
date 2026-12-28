@@ -81,7 +81,7 @@ fn crash(what: fmt::Arguments) -> ! {
     let this_core = embassy_rp::multicore::current_core() as u8;
     let first = CRASHED.compare_exchange(NOBODY, this_core, Relaxed, Relaxed);
     // The other core is about to restart, once its report is complete. It may be why this one
-    // crashed, as it takes memory of the heap for that.
+    // crashed, as it takes memory of others for that.
     while first.is_err_and(|first| first != this_core) {
         cortex_m::asm::wfi();
     }
@@ -140,7 +140,7 @@ fn panic(info: &PanicInfo) -> ! {
     }
 }
 
-/// The stack may be what is broken, so this takes the start of the heap, which nothing needs again.
+/// The stack may be what is broken, so this takes the start of a large room, which nothing needs again.
 #[unsafe(naked)]
 #[unsafe(export_name = "HardFault")]
 #[unsafe(link_section = ".HardFault.user")]
@@ -149,12 +149,12 @@ extern "C" fn hard_fault() -> ! {
         "mov r0, sp",
         "movs r1, #0",
         "msr MSPLIM, r1",
-        "movw r1, #:lower16:({heap} + {size})",
-        "movt r1, #:upper16:({heap} + {size})",
+        "movw r1, #:lower16:({room} + {size})",
+        "movt r1, #:upper16:({room} + {size})",
         "bic r1, r1, #7",
         "mov sp, r1",
         "b {fault}",
-        heap = sym crate::heap::MEMORY,
+        room = sym crate::room::ALONE,
         size = const 8 * 1024,
         fault = sym fault,
     )

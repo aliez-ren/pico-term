@@ -3,45 +3,47 @@
 //! Each worker task independently maintains one encrypted SSH (`sunset`) or plain TCP
 //! WebSocket tunnel + `/api/control` heartbeat & event stream, while sharing a single
 //! active `/api/data` terminal stream across the device. State and SSH buffers are part of
-//! the task, and TCP buffers are in `room.rs`, so that there is always memory to connect.
+//! the task, and buffers to receive are in `room.rs`, so that there is always memory to connect.
 
-use alloc::collections::VecDeque;
-use alloc::rc::Rc;
-use alloc::string::{String, ToString};
-use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
+use core::fmt::{Display, Write};
 use core::ops::Range;
 
 use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_net::IpEndpoint;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
-use embassy_sync::channel::{Channel, TrySendError};
+use embassy_sync::channel::Channel;
+use embassy_sync::mutex::{Mutex, MutexGuard};
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 
-use pico_term_core::app::DataPoll;
 use pico_term_core::config::{RexServerProfile, ServerId, ServerKind};
 use pico_term_core::events::News;
+use pico_term_core::fixed::{Line, whole};
 use pico_term_core::i18n::Text;
 use pico_term_core::inbox::{self, Inbox, Spare};
 use pico_term_core::json::Json;
 use pico_term_core::protocol::{
-    CONTROL_PATH, CONTROL_SUBPROTOCOL, ControlIncoming, DATA_PATH, DATA_SUBPROTOCOL,
-    decode_control_incoming, decode_data_welcome, encode_control_hello, encode_control_request,
-    encode_data_hello, parse_rex_notification, parse_rex_size, parse_rex_status,
+    CONTROL_PATH, CONTROL_SUBPROTOCOL, ControlIncoming, DATA_PATH, DATA_SUBPROTOCOL, REQUEST_END,
+    decode_control_incoming, decode_data_welcome, encode_control_hello, encode_data_hello,
+    parse_rex_notification, parse_rex_size, parse_rex_status, request_start,
 };
+use pico_term_core::rex_output::Out;
 use pico_term_core::text;
 use pico_term_core::tree::ServerConnState;
 use pico_term_core::ws::{StreamEvent, WsEvent};
 use pico_term_vt::num::to_u32;
+use sunset::SignKey;
 
 use crate::herdr_client::serve_herdr_slot;
-use crate::hw::SharedPsram;
+use crate::hw::{HwCtx, SharedPsram};
+use crate::live::{Live, Output};
 use crate::net::Dialer;
-use crate::room;
+use crate::room::ReadBuffers;
 use crate::ssh::{
     DEFAULT_DIAL_STDIO_CMD, HC_CONNECT_CMD, SshConfig, SshFailReason, SshTunnel, run_ssh_tunnel,
 };
+use crate::stage::SharedStage;
 use crate::ws_client::{
     ANSWER_TIMEOUT, NetError, Stream, WsClient, parse_ipv4_endpoint_with_default_port,
 };
@@ -49,55 +51,72 @@ use crate::ws_client::{
 /// Maximum simultaneous Rex server connections kept alive in RP2350 SRAM.
 pub const MAX_CONCURRENT_SERVERS: usize = inbox::SERVERS;
 
-/// Heap buffers for reads from the control and data WebSockets.
-const CTRL_READ_BUF: usize = 1024;
-const DATA_READ_BUF: usize = 2048;
-
 /// The longest SSH packet: 4 KiB of data, as sunset allows, with what is around it. Others, such as the
 /// lists of algorithms and a banner, have to fit as well.
 const SSH_IN: usize = 5 * 1024;
 const SSH_OUT: usize = 1536;
 
-/// Terminal output held in SRAM during an RPC. Little builds up until the app's queue in PSRAM is
-/// full: the app empties `data_ch` into it faster than output arrives.
-pub const MAX_PENDING_DATA: usize = 8 * 1024;
+/// With less room for it, no more output is read.
+const MIN_ROOM: usize = 1024;
+
+/// The parameters of a call: what is typed at once, where each byte can take six in JSON.
+const MAX_REQUEST: usize = 4 * 1024;
+
+/// The most of an OpenSSH private key.
+const MAX_KEY: usize = 4 * 1024;
 
 /// How long the app has to make room before output is dropped.
 const FULL_WAIT: Duration = Duration::from_millis(50);
 
-/// herdr-core sends at most 256 KiB of a stream that we did not say to have consumed. It hears of
-/// it in steps of this size.
-pub const LIVE_CREDIT_STEP: u32 = 32 * 1024;
-
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub enum WorkerCmd {
-    Connect {
-        profile: RexServerProfile,
-        ssh_key: Rc<str>,
-        sd_mounted: bool,
-    },
+    /// To [`ServerSlot::profile`].
+    Connect,
     Disconnect,
+    /// Calls the method with the [request](ServerPool::request).
     Rpc {
         /// See [`ServerSlot::asked`].
         call: u32,
         method: &'static str,
-        /// JSON.
-        params: String,
     },
-    /// See `PlatformHal::open_data_stream`.
+    /// Opens the terminal stream that the request says, see `PlatformHal::open_data_stream`.
     OpenData {
-        request: String,
+        call: u32,
     },
     CloseData,
-    /// Input for the terminal stream (herdr-core only).
-    Write(Vec<u8>),
+    /// There is input for the terminal stream (herdr-core only).
+    Write,
 }
 
-#[derive(Clone)]
+/// What the app asks for, in JSON.
+type Request = heapless::String<MAX_REQUEST>;
+
+/// To log in with, the same for all servers.
+pub struct SshKey {
+    /// `None` if there is no file, or an error if we cannot use what is in it.
+    pub key: Option<Result<SignKey, ()>>,
+    pub sd_mounted: bool,
+}
+
+impl SshKey {
+    /// Not inlined, so that only this has room for the file on the stack.
+    #[inline(never)]
+    pub fn load(&mut self, hw: &HwCtx) {
+        let mut file = heapless::Vec::<u8, MAX_KEY>::new();
+        hw.load_ssh_key(&mut file);
+        let text = core::str::from_utf8(&file).unwrap_or_default();
+        let text = text.trim_start_matches('\u{feff}').trim();
+        self.key = (!text.is_empty()).then(|| SignKey::from_openssh(text).map_err(drop));
+        self.sd_mounted = hw.sd.is_some();
+        file.fill(0);
+        core::hint::black_box(&file);
+    }
+}
+
 pub struct SlotStatus {
     /// `None` if the slot is free.
     pub server_id: Option<ServerId>,
-    pub label: String,
+    pub label: Line,
     pub conn_state: ServerConnState,
     pub has_event: bool,
     pub last_used: u64,
@@ -108,7 +127,7 @@ impl SlotStatus {
     const fn empty() -> Self {
         Self {
             server_id: None,
-            label: String::new(),
+            label: Line::new(),
             conn_state: ServerConnState::Disconnected,
             has_event: false,
             last_used: 0,
@@ -119,18 +138,14 @@ impl SlotStatus {
 
 pub struct ServerSlot {
     pub cmd_ch: Channel<NoopRawMutex, WorkerCmd, 4>,
+    /// What to connect to.
+    profile: RefCell<RexServerProfile>,
     /// The call that the app waits for. It gives up on one that takes too long.
     asked: Cell<Option<u32>>,
     /// Where the answer to it is, see [`Inbox::hand_over`].
     pub rpc_resp: Signal<NoopRawMutex, Result<Range<usize>, ()>>,
     pub open_data_resp: Signal<NoopRawMutex, Result<(), ()>>,
     pub close_data_done: Signal<NoopRawMutex, ()>,
-    pub data_ch: Channel<NoopRawMutex, DataPoll, 6>,
-    /// Terminal output was dropped. All of it is until the data stream is closed, as a new
-    /// snapshot has to replace it.
-    pub data_lost: Cell<bool>,
-    /// Bytes of history in the data stream that were dropped on arrival.
-    pub dropped_history: Cell<usize>,
     pub status: RefCell<SlotStatus>,
 }
 
@@ -138,13 +153,11 @@ impl ServerSlot {
     pub const fn new() -> Self {
         Self {
             cmd_ch: Channel::new(),
+            profile: RefCell::new(RexServerProfile::EMPTY),
             asked: Cell::new(None),
             rpc_resp: Signal::new(),
             open_data_resp: Signal::new(),
             close_data_done: Signal::new(),
-            data_ch: Channel::new(),
-            data_lost: Cell::new(false),
-            dropped_history: Cell::new(0),
             status: RefCell::new(SlotStatus::empty()),
         }
     }
@@ -196,6 +209,11 @@ impl ServerSlot {
         self.asked.set(None);
     }
 
+    /// Whether the app still waits for the answer to a call.
+    pub fn is_asked(&self, call: u32) -> bool {
+        self.asked.get() == Some(call)
+    }
+
     /// Answers a call, if the app still waits for it. `inbox` has the answer.
     pub fn answer(
         &self,
@@ -204,7 +222,7 @@ impl ServerSlot {
         call: u32,
         result: Result<Range<usize>, ()>,
     ) {
-        if self.asked.get() != Some(call) {
+        if !self.is_asked(call) {
             return;
         }
         self.asked.set(None);
@@ -214,13 +232,17 @@ impl ServerSlot {
         self.rpc_resp.signal(result);
     }
 
-    pub fn drain_data_channel(&self) {
-        while self.data_ch.try_receive().is_ok() {}
+    /// The same for a terminal stream.
+    pub fn answer_open(&self, call: u32, is_open: bool) {
+        if self.is_asked(call) {
+            self.asked.set(None);
+            self.status.borrow_mut().data_open = is_open;
+            self.open_data_resp.signal(if is_open { Ok(()) } else { Err(()) });
+        }
     }
 
     /// Gives the slot something new to do, instead of all that it had.
     fn restart(&self, cmd: WorkerCmd) {
-        self.drain_data_channel();
         while self.cmd_ch.try_receive().is_ok() {}
         let _ = self.cmd_ch.try_send(cmd);
     }
@@ -230,15 +252,12 @@ pub struct ServerPool {
     pub slots: [ServerSlot; MAX_CONCURRENT_SERVERS],
     /// Of all servers.
     pub news: RefCell<News>,
-    /// Bytes of the open terminal stream that the app took and herdr-core does not know of yet.
-    pub live_consumed: Cell<u32>,
-    /// Set when they reach [`LIVE_CREDIT_STEP`].
-    pub live_credit: Signal<NoopRawMutex, ()>,
+    pub live: Live,
+    request: Mutex<NoopRawMutex, Request>,
+    pub ssh_key: RefCell<SshKey>,
     use_counter: RefCell<u64>,
     calls: Cell<u32>,
     spare: Spare,
-    /// The same one for all servers.
-    ssh_key: RefCell<Option<Rc<str>>>,
 }
 
 impl ServerPool {
@@ -246,22 +265,31 @@ impl ServerPool {
         Self {
             slots: [const { ServerSlot::new() }; MAX_CONCURRENT_SERVERS],
             news: RefCell::new(News::new()),
-            live_consumed: Cell::new(0),
-            live_credit: Signal::new(),
+            live: Live::new(),
+            request: Mutex::new(Request::new()),
+            ssh_key: RefCell::new(SshKey { key: None, sd_mounted: false }),
             use_counter: RefCell::new(0),
             calls: Cell::new(0),
             spare: Spare::new(),
-            ssh_key: RefCell::new(None),
         }
     }
 
-    /// Notes that the app took `bytes` of the open terminal stream.
-    pub fn consume_live(&self, bytes: usize) {
-        let consumed = self.live_consumed.get().saturating_add(to_u32(bytes));
-        self.live_consumed.set(consumed);
-        if consumed >= LIVE_CREDIT_STEP {
-            self.live_credit.signal(());
-        }
+    /// Puts down what the app asks for next. Fails if it is too long, or the one before is still on its
+    /// way to a server that takes no more.
+    pub fn write_request(&self, params: &dyn Display) -> Result<(), ()> {
+        let mut request = self.request.try_lock().map_err(|_| ())?;
+        request.clear();
+        write!(request, "{params}").map_err(|_| ())
+    }
+
+    /// What the app asked for with `call`, unless it gave up on that.
+    pub async fn request(
+        &self,
+        slot: &ServerSlot,
+        call: u32,
+    ) -> Option<MutexGuard<'_, NoopRawMutex, Request>> {
+        let request = self.request.lock().await;
+        slot.is_asked(call).then_some(request)
     }
 
     fn next_use_seq(&self) -> u64 {
@@ -276,23 +304,10 @@ impl ServerPool {
 
     /// Starts (or ensures) connection to `profile` in a slot.
     /// Returns the slot index assigned.
-    pub fn start_connect(
-        &self,
-        profile: RexServerProfile,
-        ssh_key: &str,
-        sd_mounted: bool,
-    ) -> usize {
+    pub fn start_connect(&self, profile: &RexServerProfile) -> usize {
         let sid = profile.server_id();
         let label = profile.tree_label();
         let seq = self.next_use_seq();
-
-        let mut shared = self.ssh_key.borrow_mut();
-        let ssh_key = match &*shared {
-            Some(key) if **key == *ssh_key => key.clone(),
-            _ => shared.insert(ssh_key.into()).clone(),
-        };
-        drop(shared);
-        let connect = WorkerCmd::Connect { profile, ssh_key, sd_mounted };
 
         // 1. Reuse existing slot for the same endpoint if already present.
         if let Some(idx) = self.find_slot_by_id(sid) {
@@ -304,7 +319,8 @@ impl ServerPool {
             drop(st);
             if need_connect {
                 slot.set_state(ServerConnState::Connecting);
-                let _ = slot.cmd_ch.try_send(connect);
+                slot.profile.borrow_mut().clone_from(profile);
+                let _ = slot.cmd_ch.try_send(WorkerCmd::Connect);
             }
             return idx;
         }
@@ -330,11 +346,12 @@ impl ServerPool {
         st.last_used = seq;
         drop(st);
         slot.set_state(ServerConnState::Connecting);
-        slot.restart(connect);
+        slot.profile.borrow_mut().clone_from(profile);
+        slot.restart(WorkerCmd::Connect);
         idx
     }
 
-    pub fn update_label(&self, server_id: ServerId, new_label: String) {
+    pub fn update_label(&self, server_id: ServerId, new_label: Line) {
         if let Some(idx) = self.find_slot_by_id(server_id) {
             let mut st = self.slots[idx].status.borrow_mut();
             if st.label != new_label {
@@ -438,8 +455,8 @@ impl Control<'_, '_> {
 
     /// Says hello, and waits for the answer.
     async fn greet(&mut self) -> Result<(), ()> {
-        let hello = encode_control_hello("other", "picocalc");
-        self.ws.send_text(&hello).await.map_err(|_| ())?;
+        let hello = whole::<320>(encode_control_hello("other", "picocalc")).ok_or(())?;
+        self.ws.send_text([&hello, "", ""]).await.map_err(|_| ())?;
         let welcome = async {
             loop {
                 match self.next().await.map_err(|_| ())? {
@@ -454,33 +471,39 @@ impl Control<'_, '_> {
 }
 
 /// Opens streams of terminal output, next to a control stream of the same kind.
-enum DataOpener<'t, 'c, 'buf> {
+struct DataOpener<'t, 'c, 'buf> {
+    transport: Transport<'t, 'c, 'buf>,
+    buffers: &'c ReadBuffers,
+    stage: SharedStage,
+}
+
+enum Transport<'t, 'c, 'buf> {
     Ssh(&'t SshTunnel<'c, 'buf>),
-    Tcp { dialer: Dialer, endpoint: IpEndpoint, host_header: String },
+    Tcp { dialer: Dialer, endpoint: IpEndpoint, host_header: &'t str },
 }
 
 impl<'c> DataOpener<'_, 'c, '_> {
     /// Whether unread terminal output also holds up the control stream.
     const fn shares_transport(&self) -> bool {
-        matches!(self, Self::Ssh(_))
+        matches!(self.transport, Transport::Ssh(_))
     }
 
     async fn open(&self) -> Result<WsClient<'c>, NetError> {
-        let (stream, host_header) = match self {
-            Self::Ssh(tunnel) => (Stream::Ssh(tunnel.open_dial_stdio().await?), "localhost"),
-            Self::Tcp { dialer, endpoint, host_header } => {
+        let (stream, host_header) = match &self.transport {
+            Transport::Ssh(tunnel) => (Stream::Ssh(tunnel.open_dial_stdio().await?), "localhost"),
+            Transport::Tcp { dialer, endpoint, host_header } => {
                 let socket = dialer.dial(*endpoint).await?;
-                (Stream::Tcp(socket), host_header.as_str())
+                (Stream::Tcp(socket), *host_header)
             }
         };
         WsClient::connect_stream(
             stream,
+            self.buffers,
             host_header,
             DATA_PATH,
             DATA_SUBPROTOCOL,
-            DATA_READ_BUF,
             mask_seed() ^ 0x1357_9BDF,
-            room::inflater(),
+            self.stage.inflater(),
         )
         .await
     }
@@ -492,87 +515,30 @@ async fn close_data_ws(ws: WsClient<'_>) {
     }
 }
 
-/// Terminal output on its way to the app, which takes it from [`ServerSlot::data_ch`].
-pub struct Output<'a> {
-    slot: &'a ServerSlot,
-    /// What `data_ch` has no room for.
-    pub waiting: VecDeque<DataPoll>,
-}
-
-impl<'a> Output<'a> {
-    pub const fn new(slot: &'a ServerSlot) -> Self {
-        Self { slot, waiting: VecDeque::new() }
-    }
-
-    /// Moves it to the app while that has room.
-    pub fn flush(&mut self) {
-        while let Some(item) = self.waiting.pop_front() {
-            if let Err(TrySendError::Full(item)) = self.slot.data_ch.try_send(item) {
-                self.waiting.push_front(item);
-                return;
-            }
-        }
-    }
-
-    /// Waits until [`Self::flush`] can move something. Unlike `data_ch.send(item)`, dropping this
-    /// future in a `select` loses nothing.
-    pub async fn can_move(&self) {
-        if self.waiting.is_empty() {
-            core::future::pending::<()>().await;
-        }
-        core::future::poll_fn(|cx| self.slot.data_ch.poll_ready_to_send(cx)).await;
-    }
-
-    /// How much of it waits.
-    pub fn bytes(&self) -> usize {
-        let len = |item: &DataPoll| if let DataPoll::Chunk(chunk) = item { chunk.len() } else { 0 };
-        self.waiting.iter().map(len).sum()
-    }
-
-    /// Tells the app, after all the output, that there is no more.
-    pub fn end(&mut self) {
-        self.waiting.push_back(DataPoll::Closed);
-        self.slot.status.borrow_mut().data_open = false;
-    }
-
-    /// Drops all of it, as the stream is closed.
-    pub fn clear(&mut self) {
-        self.waiting.clear();
-        self.slot.drain_data_channel();
-        self.slot.data_lost.set(false);
-        self.slot.dropped_history.set(0);
-        self.slot.status.borrow_mut().data_open = false;
-    }
-}
-
 /// The stream of terminal output, if one is open.
 struct DataStream<'a, 'c> {
+    slot: &'a ServerSlot,
     ws: Option<WsClient<'c>>,
     output: Output<'a>,
 }
 
 impl DataStream<'_, '_> {
-    /// Passes on what has arrived, until so many bytes wait for the app.
-    async fn pass_on(&mut self, max: usize) {
-        let slot = self.output.slot;
-        loop {
-            self.output.flush();
-            if self.output.bytes() >= max {
-                return;
-            }
-            let Some(ws) = &mut self.ws else {
-                return;
-            };
-            let event = ws.next_output();
-            slot.dropped_history.set(ws.dropped_history());
+    /// Whether the app has to take some of it first.
+    fn is_full(&self) -> bool {
+        self.output.room() < MIN_ROOM
+    }
+
+    /// Passes on what has arrived, as much as there is room for.
+    async fn pass_on(&mut self) {
+        while let Some(ws) = &mut self.ws {
+            ws.ready().await;
+            let output = self.output;
+            let mut put = |bytes: &[u8]| output.push(bytes);
+            let event = ws.next_output(&mut Out::new(output.room(), &mut put));
+            output.set_dropped_history(ws.dropped_history());
             match event {
-                Ok(None) => return,
+                Ok(None | Some(StreamEvent::Full)) => return,
                 Ok(Some(StreamEvent::Ping(ping))) => ws.send_pong(ping).await,
-                Ok(Some(StreamEvent::Output(chunk))) => {
-                    if !slot.data_lost.get() {
-                        self.output.waiting.push_back(DataPoll::Chunk(chunk));
-                    }
-                }
                 Ok(Some(StreamEvent::Close)) | Err(_) => self.end(),
             }
         }
@@ -580,14 +546,15 @@ impl DataStream<'_, '_> {
 
     /// Waits until [`Self::pass_on`] has something to do. Reads no more while the app has no room.
     async fn wait(&mut self) {
-        if !self.output.waiting.is_empty() {
-            self.output.can_move().await;
-        } else if let Some(ws) = &mut self.ws {
-            if ws.fill().await.is_err() {
-                self.end();
+        let is_full = self.is_full();
+        match &mut self.ws {
+            Some(_) if is_full => self.output.has_room(MIN_ROOM).await,
+            Some(ws) => {
+                if ws.fill().await.is_err() {
+                    self.end();
+                }
             }
-        } else {
-            core::future::pending::<()>().await;
+            None => core::future::pending().await,
         }
     }
 
@@ -595,10 +562,12 @@ impl DataStream<'_, '_> {
     fn end(&mut self) {
         self.ws = None;
         self.output.end();
+        self.slot.status.borrow_mut().data_open = false;
     }
 
     async fn close(&mut self) {
-        self.output.clear();
+        self.output.close();
+        self.slot.status.borrow_mut().data_open = false;
         if let Some(mut ws) = self.ws.take() {
             ws.send_close().await;
             close_data_ws(ws).await;
@@ -614,16 +583,17 @@ enum RpcError {
 }
 
 async fn exec_control_rpc(
+    pool: &ServerPool,
     control: &mut Control<'_, '_>,
     data: &mut DataStream<'_, '_>,
     shares_transport: bool,
     id: u64,
-    method: &str,
-    params: &str,
+    (call, method): (u32, &str),
 ) -> Result<Range<usize>, RpcError> {
-    let slot = data.output.slot;
-    let text = encode_control_request(id, method, params);
-    control.ws.send_text(&text).await.map_err(|_| RpcError::ControlLost)?;
+    let request = pool.request(control.slot, call).await.ok_or(RpcError::Failed)?;
+    let sent = control.ws.send_text([&request_start(id, method), &request, REQUEST_END]).await;
+    drop(request);
+    sent.map_err(|_| RpcError::ControlLost)?;
 
     let deadline = Instant::now() + ANSWER_TIMEOUT;
     loop {
@@ -643,9 +613,9 @@ async fn exec_control_rpc(
             return Err(RpcError::Failed);
         }
 
-        // The app moves output from `data_ch` to PSRAM while it waits for this RPC, so little waits.
-        data.pass_on(MAX_PENDING_DATA).await;
-        let full = data.output.bytes() >= MAX_PENDING_DATA;
+        // The app moves output to PSRAM while it waits for this RPC, so there soon is room.
+        data.pass_on().await;
+        let (full, output) = (data.is_full(), data.output);
         let read_data = async {
             match data.ws.as_mut() {
                 Some(ws) if !full => ws.fill().await,
@@ -658,17 +628,19 @@ async fn exec_control_rpc(
                 _ => core::future::pending().await,
             }
         };
-        let read = select3(control.ws.fill(), read_data, data.output.can_move());
+        let has_room = async {
+            if !full {
+                core::future::pending::<()>().await;
+            }
+            output.has_room(MIN_ROOM).await;
+        };
+        let read = select3(control.ws.fill(), read_data, has_room);
         match with_timeout(deadline - now, read).await {
             Err(_) => return Err(RpcError::Failed),
             Ok(Either3::First(Err(_))) => return Err(RpcError::ControlLost),
             Ok(Either3::Second(Err(_))) => data.end(),
             // The app has to open the stream again, but that beats a stuck connection.
-            Ok(Either3::Second(Ok(()))) if full => {
-                data.output.waiting.clear();
-                slot.drain_data_channel();
-                slot.data_lost.set(true);
-            }
+            Ok(Either3::Second(Ok(()))) if full => output.lose(),
             Ok(_) => {}
         }
     }
@@ -677,13 +649,12 @@ async fn exec_control_rpc(
 async fn open_data_stream_pumped<'c>(
     opener: &DataOpener<'_, 'c, '_>,
     control: &mut Control<'_, '_>,
-    ticket: &str,
+    hello: &[u8],
 ) -> Result<WsClient<'c>, ()> {
     let open_fut = async {
         let mut ws = opener.open().await.map_err(|_| ())?;
-        let hello = encode_data_hello(ticket).map_err(|_| ())?;
         let mut welcome = [0; 64];
-        let ok = ws.send_binary(&hello).await.is_ok()
+        let ok = ws.send_binary(hello).await.is_ok()
             && ws
                 .receive(&mut welcome)
                 .await
@@ -718,6 +689,7 @@ fn mask_seed() -> u32 {
 /// explicit `Disconnect`, or `Err(reason)` if the transport dropped.
 async fn serve_connected_slot(
     pool: &ServerPool,
+    slot_idx: usize,
     mut control: Control<'_, '_>,
     opener: DataOpener<'_, '_, '_>,
 ) -> Result<Option<WorkerCmd>, SshFailReason> {
@@ -727,7 +699,8 @@ async fn serve_connected_slot(
     }
 
     slot.set_state(ServerConnState::Connected);
-    let mut data = DataStream { ws: None, output: Output::new(slot) };
+    let mut data =
+        DataStream { slot, ws: None, output: Output { live: &pool.live, slot: slot_idx } };
     let ended = serve_commands(pool, &mut control, &mut data, &opener).await;
     data.close().await;
     if ended.is_ok() {
@@ -743,11 +716,10 @@ async fn serve_commands<'c>(
     data: &mut DataStream<'_, 'c>,
     opener: &DataOpener<'_, 'c, '_>,
 ) -> Result<Option<WorkerCmd>, SshFailReason> {
-    let slot = data.output.slot;
+    let slot = data.slot;
     let mut next_id: u64 = 1;
     loop {
-        // One chunk that the app has no room for is enough to stop reading.
-        data.pass_on(1).await;
+        data.pass_on().await;
         let next = select3(slot.cmd_ch.receive(), control.ws.fill(), data.wait());
         let cmd = match next.await {
             Either3::First(cmd) => cmd,
@@ -763,10 +735,10 @@ async fn serve_commands<'c>(
         };
         match cmd {
             WorkerCmd::Disconnect => return Ok(None),
-            WorkerCmd::Connect { .. } => return Ok(Some(cmd)),
-            WorkerCmd::Rpc { call, method, params } => {
-                let shares = opener.shares_transport();
-                let res = exec_control_rpc(control, data, shares, next_id, method, &params).await;
+            WorkerCmd::Connect => return Ok(Some(cmd)),
+            WorkerCmd::Rpc { call, method } => {
+                let (shares, call_method) = (opener.shares_transport(), (call, method));
+                let res = exec_control_rpc(pool, control, data, shares, next_id, call_method).await;
                 next_id += 1;
                 let lost = matches!(res, Err(RpcError::ControlLost));
                 slot.answer(pool, control.inbox, call, res.map_err(|_| ()));
@@ -774,19 +746,27 @@ async fn serve_commands<'c>(
                     return Err(SshFailReason::Detail(text::CONTROL_LOST.into()));
                 }
             }
-            WorkerCmd::OpenData { request: ticket } => {
+            WorkerCmd::OpenData { call } => {
                 data.close().await;
-                let result = open_data_stream_pumped(opener, control, &ticket).await;
-                slot.open_data_resp.signal(result.map(|ws| {
-                    data.ws = Some(ws);
-                    slot.status.borrow_mut().data_open = true;
-                }));
+                let ticket = pool.request(slot, call).await;
+                let hello = ticket.and_then(|ticket| encode_data_hello(&ticket).ok());
+                let result = match &hello {
+                    Some(hello) => open_data_stream_pumped(opener, control, hello).await,
+                    None => Err(()),
+                };
+                data.ws = result.ok();
+                if slot.is_asked(call) && data.ws.is_some() {
+                    data.output.open();
+                } else {
+                    data.close().await;
+                }
+                slot.answer_open(call, data.ws.is_some());
             }
             WorkerCmd::CloseData => {
                 data.close().await;
                 slot.close_data_done.signal(());
             }
-            WorkerCmd::Write(_) => {}
+            WorkerCmd::Write => {}
         }
     }
 }
@@ -794,15 +774,16 @@ async fn serve_commands<'c>(
 /// The control stream of a Rex server.
 async fn open_control<'c>(
     stream: Stream<'c>,
+    buffers: &'c ReadBuffers,
     host_header: &str,
     slot_idx: usize,
 ) -> Result<WsClient<'c>, NetError> {
     WsClient::connect_stream(
         stream,
+        buffers,
         host_header,
         CONTROL_PATH,
         CONTROL_SUBPROTOCOL,
-        CTRL_READ_BUF,
         mask_seed() ^ (to_u32(slot_idx) * 0x9E37),
         None,
     )
@@ -816,9 +797,7 @@ async fn run_server(
     slot_idx: usize,
     (inbox, lines): (&mut Inbox<SharedPsram>, &mut Inbox<SharedPsram>),
     dialer: Dialer,
-    profile: RexServerProfile,
-    ssh_key: Rc<str>,
-    sd_mounted: bool,
+    profile: &RexServerProfile,
 ) -> Result<Option<WorkerCmd>, SshFailReason> {
     let slot = &pool.slots[slot_idx];
     inbox.clear();
@@ -833,25 +812,24 @@ async fn run_server(
     if !profile.is_ws() && profile.user.trim().is_empty() {
         return Err(SshFailReason::MissingUser);
     }
+    let buffers = ReadBuffers::new();
     if let Some(ws_addr) = profile.ws_addr() {
         let endpoint = parse_ipv4_endpoint_with_default_port(ws_addr, 7297)
             .map_err(|_| SshFailReason::Detail(text::BAD_WS_HOST.into()))?;
         let connect = async {
             let stream = Stream::Tcp(dialer.dial(endpoint).await?);
-            open_control(stream, ws_addr, slot_idx).await
+            open_control(stream, &buffers, ws_addr, slot_idx).await
         };
         let ctrl_ws = match select(connect, slot.cmd_ch.receive()).await {
-            Either::First(connected) => connected
-                .map_err(|err: NetError| SshFailReason::Detail(err.describe().to_string()))?,
+            Either::First(connected) => {
+                connected.map_err(|err: NetError| SshFailReason::Detail(err.describe()))?
+            }
             Either::Second(interrupt) => return Ok(Some(interrupt)),
         };
-        let opener = DataOpener::Tcp { dialer, endpoint, host_header: String::from(ws_addr) };
-        return serve_connected_slot(
-            pool,
-            Control { slot, news: &pool.news, ws: ctrl_ws, inbox },
-            opener,
-        )
-        .await;
+        let transport = Transport::Tcp { dialer, endpoint, host_header: ws_addr };
+        let opener = DataOpener { transport, buffers: &buffers, stage: dialer.stage };
+        let control = Control { slot, news: &pool.news, ws: ctrl_ws, inbox };
+        return serve_connected_slot(pool, slot_idx, control, opener).await;
     }
 
     let endpoint = parse_ipv4_endpoint_with_default_port(profile.host.trim(), 22)
@@ -866,9 +844,8 @@ async fn run_server(
     let ssh_cfg = SshConfig {
         user: profile.user.trim(),
         pass: &profile.pass,
-        key: &ssh_key,
+        key: &pool.ssh_key,
         host_key: &profile.host_key,
-        sd_mounted,
         cmd: if herdr_core { HC_CONNECT_CMD } else { DEFAULT_DIAL_STDIO_CMD },
     };
     run_ssh_tunnel(sock, ssh_cfg, &mut ssh_in, &mut ssh_out, async |tunnel| {
@@ -877,15 +854,17 @@ async fn run_server(
             _ => SshFailReason::ChannelFailed,
         })?;
         if herdr_core {
-            return serve_herdr_slot(pool, slot, ctrl_io, inbox, lines).await;
+            return serve_herdr_slot(pool, slot_idx, ctrl_io, inbox, lines).await;
         }
-        let ctrl_ws = open_control(Stream::Ssh(ctrl_io), "localhost", slot_idx).await;
+        let ctrl_ws = open_control(Stream::Ssh(ctrl_io), &buffers, "localhost", slot_idx).await;
         let ctrl_ws = ctrl_ws.map_err(|error| match error {
             NetError::HandshakeTimeout | NetError::Timeout => SshFailReason::WsHandshakeTimeout,
             _ => SshFailReason::WsHandshakeFailed,
         })?;
         let control = Control { slot, news: &pool.news, ws: ctrl_ws, inbox };
-        serve_connected_slot(pool, control, DataOpener::Ssh(&tunnel)).await
+        let transport = Transport::Ssh(&tunnel);
+        let opener = DataOpener { transport, buffers: &buffers, stage: dialer.stage };
+        serve_connected_slot(pool, slot_idx, control, opener).await
     })
     .await
 }
@@ -908,7 +887,7 @@ pub async fn server_worker_task(
     dialer: Dialer,
 ) -> ! {
     let slot = &pool.slots[slot_idx];
-    let mut inbox = Inbox::new(psram.clone(), slot_idx);
+    let mut inbox = Inbox::new(psram, slot_idx);
     let mut lines = Inbox::for_lines(psram, slot_idx);
     let mut pending_cmd: Option<WorkerCmd> = None;
 
@@ -918,8 +897,8 @@ pub async fn server_worker_task(
             None => slot.cmd_ch.receive().await,
         };
 
-        let (profile, ssh_key, sd_mounted) = match cmd {
-            WorkerCmd::Connect { profile, ssh_key, sd_mounted } => (profile, ssh_key, sd_mounted),
+        match cmd {
+            WorkerCmd::Connect => {}
             WorkerCmd::Disconnect => {
                 slot.set_state(ServerConnState::Disconnected);
                 continue;
@@ -928,25 +907,29 @@ pub async fn server_worker_task(
                 slot.answer(pool, &mut inbox, call, Err(()));
                 continue;
             }
-            WorkerCmd::Write(_) => continue,
-            WorkerCmd::OpenData { .. } => {
-                slot.open_data_resp.signal(Err(()));
+            WorkerCmd::Write => continue,
+            WorkerCmd::OpenData { call } => {
+                slot.answer_open(call, false);
                 continue;
             }
             WorkerCmd::CloseData => {
                 slot.close_data_done.signal(());
                 continue;
             }
-        };
+        }
 
         // In a block, as each worker would keep what is left of the result during the pause below.
         let state = {
-            // With its buffers this is most of the task, so each server has its memory from the start.
+            // With its buffers this is most of the task, so it is where servers take turns.
             let inboxes = (&mut inbox, &mut lines);
-            let ended =
-                run_server(pool, slot_idx, inboxes, dialer, profile, ssh_key, sd_mounted).await;
-            // Release any active data state.
-            slot.drain_data_channel();
+            let profile = slot.profile.borrow().clone();
+            let space = dialer.stage.server(slot_idx);
+            let run = || run_server(pool, slot_idx, inboxes, dialer, &profile);
+            let ended = match space.as_ref().and_then(|space| space.place(run)) {
+                Some(run) => run.await,
+                None => Err(SshFailReason::Detail(text::NO_PSRAM.into())),
+            };
+            Output { live: &pool.live, slot: slot_idx }.close();
             match ended {
                 Ok(Some(next)) => {
                     pending_cmd = Some(next);

@@ -1,46 +1,50 @@
 //! Simplified Chinese as Traditional Chinese, as it is written in Taiwan.
 
-use alloc::string::String;
-use alloc::vec::Vec;
+use crate::fixed::{Line, cut};
 
-use super::table::{HANT, decode, decoded, encoded};
+use super::table::{HANT, decoded, encoded};
 
 /// Characters of the longest word in the table.
 const MAX_WORD: usize = 6;
 
-/// The ways to write a word. One character may be several: 发 is 發 or 髮.
-#[must_use]
-pub fn forms(word: &str) -> Vec<String> {
+/// Calls `found` with the ways to write a word. One character may be several: 发 is 發 or 髮.
+pub fn forms(word: &str, found: &mut dyn FnMut(&str)) {
     let mut chars = word.chars();
     if let (Some(_), None) = (chars.next(), chars.next())
-        && let Some(key) = encoded(word)
+        && let Some(key) = encoded(word.chars())
     {
-        let forms: Vec<_> = HANT.find(&key).map(|form| decoded(form.text)).collect();
-        if !forms.is_empty() {
-            return forms;
+        let mut is_there = false;
+        for form in HANT.find(&key) {
+            is_there = true;
+            found(&decoded(form.text));
+        }
+        if is_there {
+            return;
         }
     }
-    alloc::vec![convert(word)]
+    found(&convert(word));
 }
 
-/// The longest words that the table has tell which of its forms a character takes.
+/// The longest words that the table has tell which of its forms a character takes. What is too long for
+/// a line is cut.
 #[must_use]
-pub fn convert(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len());
-    let mut rest = chars.as_slice();
-    while !rest.is_empty() {
-        let found = (1..=rest.len().min(MAX_WORD)).rev().find_map(|len| {
-            let key = encoded(&rest[..len].iter().collect::<String>())?;
-            Some((len, HANT.find(&key).next()?))
+pub fn convert(text: &str) -> Line {
+    let mut out = Line::new();
+    let mut rest = text;
+    while let Some(first) = rest.chars().next() {
+        let ends = rest.char_indices().map(|(at, ch)| at + ch.len_utf8()).take(MAX_WORD);
+        let ends: heapless::Vec<usize, MAX_WORD> = ends.collect();
+        let found = ends.iter().rev().find_map(|&end| {
+            let key = encoded(rest[..end].chars())?;
+            Some((end, HANT.find(&key).next()?))
         });
-        let len = if let Some((len, word)) = found {
-            out.extend(decode(word.text));
-            len
-        } else {
-            out.push(rest[0]);
-            1
+        let (len, word) = match found {
+            Some((len, word)) => (len, decoded(word.text)),
+            None => (first.len_utf8(), cut(first)),
         };
+        if out.push_str(&word).is_err() {
+            break;
+        }
         rest = &rest[len..];
     }
     out
@@ -49,6 +53,9 @@ pub fn convert(text: &str) -> String {
 /// Runs on the board. See `scripts/test.sh`.
 #[cfg(feature = "selftest")]
 pub mod tests {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
     use super::*;
     use pico_term_vt::{Test, test_list};
 
@@ -69,6 +76,11 @@ pub mod tests {
         ] {
             assert_eq!(convert(simplified), traditional);
         }
+        let forms = |word| {
+            let mut all: Vec<String> = Vec::new();
+            super::forms(word, &mut |form| all.push(String::from(form)));
+            all
+        };
         assert_eq!(forms("发"), ["發", "髮"]);
         assert_eq!(forms("好"), ["好"]);
         assert_eq!(forms("头发"), ["頭髮"]);

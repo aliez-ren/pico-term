@@ -225,23 +225,23 @@ impl<C: Read + Write> Connection<'_, C> {
         let head = ResponseHead::parse(&message);
         let Some((_, _, call)) = self.call.take_if(|(id, ..)| head.id == Some(*id)) else {
             // Nobody waits for this stream any more.
-            return match head.channel() {
+            return match head.channel {
                 Some(channel) => self.send(&encode_frame(channel, CLOSE, &[])).await,
                 None => Ok(()),
             };
         };
         match call {
-            Call::Rpc if head.is_ok() => {
+            Call::Rpc if head.is_ok => {
                 self.slot.rpc_resp.signal(Ok(message));
                 return Ok(());
             }
-            Call::Subscribe if head.channel().is_some() => {
-                self.events.channel = head.channel();
+            Call::Subscribe if head.channel.is_some() => {
+                self.events.channel = head.channel;
                 // Not before: the app makes calls at once, and the first would take the place of this.
                 self.slot.set_state(ServerConnState::Connected);
             }
-            Call::OpenData if head.channel().is_some() => {
-                self.live = head.channel();
+            Call::OpenData if head.channel.is_some() => {
+                self.live = head.channel;
                 self.slot.status.borrow_mut().data_open = true;
                 self.slot.open_data_resp.signal(Ok(()));
             }

@@ -9,65 +9,31 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use alloc::{format, vec};
 
-use serde::Deserialize;
-
+use crate::json::{Json, array_at, string_at};
 use crate::text;
 use crate::tree::{BlockNode, LayerNode, SessionNode, WindowNode};
 
 /// Name of the document.
 pub(crate) const DOCUMENT: &str = "herdr-app";
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
-pub(crate) struct Document {
-    spaces: Vec<Space>,
-}
+/// How deep the splits of a tab may be in each other.
+const MAX_DEPTH: usize = 32;
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct Space {
-    id: String,
-    /// Empty if nobody gave it one.
-    name: String,
-    tabs: Vec<Tab>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct Tab {
-    id: String,
-    name: String,
-    root: Node,
-}
-
-/// A pane, or what is split into several.
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct Node {
-    id: String,
-    title: Option<String>,
-    content: Option<Content>,
-    children: Vec<Node>,
-}
-
-#[derive(Deserialize)]
-struct Content {
-    terminal: Option<String>,
-    /// Something of the app's own, such as a file.
-    #[serde(rename = "mod")]
-    module: Option<String>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
 pub(crate) struct Labels {
-    #[serde(rename = "herdr.space")]
     space: String,
-    #[serde(rename = "herdr.tab")]
     tab: String,
     /// What the app calls the two: `space / tab`.
-    #[serde(rename = "where")]
     names: String,
+}
+
+impl Labels {
+    pub(crate) fn read(labels: Json<'_>) -> Self {
+        Self {
+            space: string_at(labels, "herdr.space"),
+            tab: string_at(labels, "herdr.tab"),
+            names: string_at(labels, "where"),
+        }
+    }
 }
 
 /// A terminal to find the place of.
@@ -139,62 +105,72 @@ fn new_window(window_id: String, label: String, blocks: Vec<BlockNode>) -> Windo
     WindowNode { window_id, label, layers: vec![LayerNode { layout: None, blocks }] }
 }
 
-/// Moves the terminals of the panes below `node` to `blocks`, in the order of the panes.
+/// Moves the terminals of the panes below `node` to `blocks`, in the order of the panes. A node is a
+/// pane, or what is split into several.
 fn take_panes(
     machine: &str,
-    node: Node,
+    node: Json<'_>,
+    depth: usize,
     terminals: &mut Vec<Terminal>,
     space_name: &mut String,
     blocks: &mut Vec<BlockNode>,
 ) {
-    let title = node.title.filter(|title| !title.is_empty());
-    match node.content {
-        Some(Content { terminal: Some(address), .. }) => {
-            let address = qualify(machine, &address);
-            // The app did not drop those yet that ended.
-            if let Some(at) = terminals.iter().position(|t| t.block.block_id == address) {
-                let mut terminal = terminals.remove(at);
-                if space_name.is_empty() {
-                    *space_name = terminal.space_name();
-                }
-                if let Some(title) = title {
-                    terminal.block.title = title;
-                    terminal.block.folder_len = 0;
-                }
-                blocks.push(terminal.block);
+    let title = Some(string_at(node, "title")).filter(|title| !title.is_empty());
+    let content = node.get("content").unwrap_or(Json::NULL);
+    // Or something of the app's own, such as a file.
+    let (address, module) = (string_at(content, "terminal"), string_at(content, "mod"));
+    if !address.is_empty() {
+        let address = qualify(machine, &address);
+        // The app did not drop those yet that ended.
+        if let Some(at) = terminals.iter().position(|t| t.block.block_id == address) {
+            let mut terminal = terminals.remove(at);
+            if space_name.is_empty() {
+                *space_name = terminal.space_name();
             }
+            if let Some(title) = title {
+                terminal.block.title = title;
+                terminal.block.folder_len = 0;
+            }
+            blocks.push(terminal.block);
         }
-        Some(Content { module: Some(name), .. }) => blocks.push(BlockNode {
-            block_id: qualify(machine, &node.id),
-            title: title.unwrap_or_else(|| name.clone()),
+    } else if !module.is_empty() {
+        blocks.push(BlockNode {
+            block_id: qualify(machine, &string_at(node, "id")),
+            title: title.unwrap_or_else(|| module.clone()),
             folder_len: 0,
-            creator_name: name,
+            creator_name: module,
             agent: None,
             status: None,
             focused: false,
             is_terminal: false,
-        }),
-        _ => {}
+        });
     }
-    for child in node.children {
-        take_panes(machine, child, terminals, space_name, blocks);
+    if let Some(depth) = depth.checked_sub(1) {
+        for child in array_at(node, "children") {
+            take_panes(machine, child, depth, terminals, space_name, blocks);
+        }
     }
 }
 
 /// Puts the terminals of a machine where the app has them. Returns the spaces, and what is in none.
+/// `document` is that of the app, see [`DOCUMENT`].
 pub(crate) fn arrange(
     machine: &str,
-    document: Document,
+    document: Json<'_>,
     mut terminals: Vec<Terminal>,
 ) -> (Vec<SessionNode>, Option<SessionNode>) {
     let mut sessions = Vec::new();
-    for space in document.spaces {
-        let mut session = new_session(machine, &space.id, space.name);
-        for tab in space.tabs {
+    for space in array_at(document, "spaces") {
+        // The name is empty if nobody gave it one.
+        let mut session = new_session(machine, &string_at(space, "id"), string_at(space, "name"));
+        for tab in array_at(space, "tabs") {
             let mut blocks = Vec::new();
-            take_panes(machine, tab.root, &mut terminals, &mut session.label, &mut blocks);
+            let root = tab.get("root").unwrap_or(Json::NULL);
+            let label = &mut session.label;
+            take_panes(machine, root, MAX_DEPTH, &mut terminals, label, &mut blocks);
             if !blocks.is_empty() {
-                session.windows.push(new_window(qualify(machine, &tab.id), tab.name, blocks));
+                let id = qualify(machine, &string_at(tab, "id"));
+                session.windows.push(new_window(id, string_at(tab, "name"), blocks));
             }
         }
         sessions.push(session);

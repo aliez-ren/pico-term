@@ -15,7 +15,7 @@ use crate::config::ThemeMode;
 use crate::events::{
     ProgramStatus, RexNotification, SizeChange, StatusChange, status_summary, truncate_summary,
 };
-use crate::json::{Json, Str};
+use crate::json::{Json, Str, array_at, number_at, str_at, string_at};
 use crate::text;
 use crate::tree::{BlockNode, LayerNode, LayoutTree, SessionNode, WindowNode};
 
@@ -93,23 +93,6 @@ pub fn encode_control_request(id: u64, method: &str, payload: &str) -> String {
     format!(
         "{{\"type\":\"request\",\"id\":\"{id}\",\"method\":\"{method}\",\"payload\":{payload}}}"
     )
-}
-
-fn str_at<'a>(value: Json<'a>, key: &str) -> Option<Str<'a>> {
-    value.get(key)?.as_str()
-}
-
-/// The string at `key`, or an empty one.
-fn string_at(value: Json<'_>, key: &str) -> String {
-    str_at(value, key).map_or_default(|text| text.to_string())
-}
-
-fn array_at<'a>(value: Json<'a>, key: &str) -> impl Iterator<Item = Json<'a>> {
-    value.get(key).unwrap_or(Json::NULL).items()
-}
-
-fn u32_at(value: Json<'_>, key: &str) -> Option<u32> {
-    value.get(key)?.as_u64()?.try_into().ok()
 }
 
 /// The title of a block, or else its label.
@@ -403,11 +386,10 @@ pub fn parse_rex_status(server_id: &str, event: Json<'_>) -> Option<StatusChange
 #[must_use]
 pub fn parse_rex_size(server_id: &str, event: Json<'_>) -> Option<SizeChange> {
     let event = BlockEvent::parse(event).filter(|event| event.name == "size_changed")?;
-    let number = |key| u16::try_from(event.payload.get(key)?.as_u64()?).ok();
     Some(SizeChange {
         server_id: server_id.to_string(),
-        cols: number("columns")?,
-        rows: number("rows")?,
+        cols: number_at(event.payload, "columns")?,
+        rows: number_at(event.payload, "rows")?,
         block_id: event.block_id,
     })
 }
@@ -506,7 +488,7 @@ impl TerminalBlockMeta {
 
 pub fn parse_terminal_title_resp(answer: Json<'_>, meta: &mut TerminalBlockMeta) {
     meta.osc_title = string_at(answer, "title").trim().to_string();
-    meta.title_owner_pid = answer.get("owner").and_then(|owner| u32_at(owner, "pid"));
+    meta.title_owner_pid = answer.get("owner").and_then(|owner| number_at(owner, "pid"));
 }
 
 pub fn parse_terminal_process_resp(answer: Json<'_>, meta: &mut TerminalBlockMeta) {
@@ -516,7 +498,7 @@ pub fn parse_terminal_process_resp(answer: Json<'_>, meta: &mut TerminalBlockMet
     // The script that an interpreter runs says the most.
     let names = ["script", "argv0", "name"].map(|key| string_at(foreground, key));
     meta.set_program(names.iter().map(|name| Some(name.as_str())));
-    meta.fg_pid = u32_at(foreground, "pid");
+    meta.fg_pid = number_at(foreground, "pid");
     meta.cwd = shorten_home(&string_at(foreground, "cwd"), &string_at(answer, "home"));
 }
 

@@ -1,6 +1,7 @@
 //! Reads JSON where it is, without memory for what is in it: what a server sends can be anything, and
-//! only little of it matters.
+//! only little of it matters. To write some, there is [`Quoted`].
 
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt::{self, Display, Write};
 use core::ops::Range;
@@ -42,6 +43,11 @@ impl<'a> Json<'a> {
     }
 
     #[must_use]
+    pub fn is_true(self) -> bool {
+        self.0 == "true"
+    }
+
+    #[must_use]
     pub fn as_str(self) -> Option<Str<'a>> {
         Some(Str(self.0.strip_prefix('"')?.strip_suffix('"')?))
     }
@@ -50,6 +56,26 @@ impl<'a> Json<'a> {
     pub fn as_u64(self) -> Option<u64> {
         self.0.parse().ok()
     }
+}
+
+/// The string at `key` of an object.
+pub(crate) fn str_at<'a>(value: Json<'a>, key: &str) -> Option<Str<'a>> {
+    value.get(key)?.as_str()
+}
+
+/// The same, or an empty one.
+pub(crate) fn string_at(value: Json<'_>, key: &str) -> String {
+    str_at(value, key).map_or_default(|text| text.to_string())
+}
+
+/// The elements of the array at `key` of an object.
+pub(crate) fn array_at<'a>(value: Json<'a>, key: &str) -> impl Iterator<Item = Json<'a>> {
+    value.get(key).unwrap_or(Json::NULL).items()
+}
+
+/// The number at `key` of an object, if it is not too large.
+pub(crate) fn number_at<N: TryFrom<u64>>(value: Json<'_>, key: &str) -> Option<N> {
+    value.get(key)?.as_u64()?.try_into().ok()
 }
 
 /// The values in an object or an array, one after another.
@@ -190,6 +216,26 @@ fn unescape(text: &[u8]) -> (char, usize) {
     (simple, 2)
 }
 
+/// A string to write into JSON, or `null`.
+pub struct Quoted<'a>(pub Option<&'a str>);
+
+impl Display for Quoted<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(text) = self.0 else {
+            return f.write_str("null");
+        };
+        f.write_char('"')?;
+        for c in text.chars() {
+            match c {
+                '"' | '\\' => write!(f, "\\{c}")?,
+                '\0'..' ' => write!(f, "\\u{:04x}", u32::from(c))?,
+                _ => f.write_char(c)?,
+            }
+        }
+        f.write_char('"')
+    }
+}
+
 /// A long string from a message, in the memory of that message.
 pub struct Text {
     message: Vec<u8>,
@@ -230,7 +276,7 @@ impl Text {
 /// Runs on the board. See `scripts/test.sh`.
 #[cfg(feature = "selftest")]
 pub mod tests {
-    use alloc::string::{String, ToString};
+    use alloc::format;
 
     use super::*;
     use pico_term_vt::{Test, test_list};
@@ -262,6 +308,8 @@ pub mod tests {
             assert_eq!(find(Json::parse(message.as_bytes()).unwrap()).unwrap(), text);
             let taken = Text::take(message.into_bytes(), |json| json.get("text")?.as_str());
             assert_eq!(taken.unwrap().as_str(), text);
+            let written: String = serde_json::from_str(&format!("{}", Quoted(Some(text)))).unwrap();
+            assert_eq!(written, text);
         }
         for (raw, text) in [
             (r#""\u0041\u00e9\uD83D\uDE00\/""#, "Aé😀/"),

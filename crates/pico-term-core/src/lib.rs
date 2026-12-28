@@ -15,6 +15,7 @@ pub mod http;
 pub mod i18n;
 pub mod ime;
 pub mod key;
+mod open_pane;
 pub mod page_trim;
 pub mod pages;
 pub mod prediction;

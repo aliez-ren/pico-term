@@ -1,6 +1,6 @@
 [package]
 name = "pico-term-fw"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "RP2350 (Pico 2 W / PicoCalc) Embassy firmware for pico-term"

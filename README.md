@@ -151,7 +151,8 @@ They come from the release `dict-1` on GitHub, where the number is that of their
 
 ```sh
 ./scripts/build-ime-dicts.py                    # poc/dicts/*.DIC and *.DIC.gz, with numpy for Japanese
-gh release create dict-1 poc/dicts/*.DIC.gz     # with a new number if the format changes
+# With a new number if the format changes. The latest release has to stay that of the firmware, for updates.
+gh release create dict-1 --latest=false poc/dicts/*.DIC.gz
 ```
 
 `RIME.BIN` of earlier versions is not used any more. What you chose is saved to `/PICOTERM/USERDB.BIN`.

@@ -80,6 +80,7 @@ impl PsramQueue {
 pub mod tests {
     use super::*;
     use crate::selftest::Board;
+    use pico_term_vt::num::to_u8;
     use pico_term_vt::{Test, test_list};
 
     pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
@@ -96,7 +97,7 @@ pub mod tests {
         for round in 0..200 {
             let bytes: Vec<u8> = (0..round % 41).map(|i| next_in.wrapping_add(i)).collect();
             if queue.push(&mut psram, &bytes) {
-                next_in = next_in.wrapping_add(bytes.len() as u8);
+                next_in = next_in.wrapping_add(to_u8(bytes.len()));
             } else {
                 assert!(bytes.len() > queue.free(&psram));
             }

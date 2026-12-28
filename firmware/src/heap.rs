@@ -1,5 +1,7 @@
 //! The heap: most of the on-chip SRAM, for terminals, connections, Tailscale and the IME.
 
+#![expect(unsafe_code, reason = "that is what an allocator is")]
+
 use core::alloc::{GlobalAlloc, Layout};
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -7,6 +9,7 @@ use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use embedded_alloc::LlffHeap;
 
 pub const SIZE: usize = 407 * 1024;
+/// Only for the heap, and for the stack of a fault, after which nothing uses the heap.
 pub static mut MEMORY: [MaybeUninit<u8>; SIZE] = [MaybeUninit::uninit(); SIZE];
 
 #[global_allocator]
@@ -18,20 +21,25 @@ struct Heap {
     heap: LlffHeap,
 }
 
+// SAFETY: it is that of `LlffHeap`, which also has a critical section for each call.
 unsafe impl GlobalAlloc for Heap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller promises the same.
         let ptr = unsafe { self.heap.alloc(layout) };
         HEAP_PEAK.fetch_max(self.heap.used(), Relaxed);
         ptr
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: the caller promises the same.
         unsafe { self.heap.dealloc(ptr, layout) }
     }
 }
 
 /// To be called once, before anything else.
 pub fn init() {
+    assert_eq!(HEAP.heap.free() + HEAP.heap.used(), 0, "the heap is there already");
+    // SAFETY: it had no memory yet, and this is for nothing else.
     unsafe { HEAP.heap.init(&raw mut MEMORY as usize, SIZE) }
 }
 

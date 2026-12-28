@@ -1,18 +1,22 @@
 #!/usr/bin/env bash
-# Runs clippy before a commit that changes Rust. The devShell in flake.nix turns this on.
-# It checks the files as they are on disk, also what is not staged. Skip it with `git commit --no-verify`.
+# Checks the format and runs clippy before a commit that changes Rust. The devShell in flake.nix turns
+# this on. It checks the files as they are on disk, also what is not staged. Skip it with
+# `git commit --no-verify`.
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
-if git diff --cached --quiet -- '*.rs' '*Cargo.toml' '*Cargo.lock' clippy.toml firmware/.cargo; then
+if git diff --cached --quiet -- \
+  '*.rs' '*Cargo.toml' '*Cargo.lock' clippy.toml rustfmt.toml firmware/.cargo; then
   exit 0
 fi
 
 # Git's variables for this commit would mislead the Git that cargo and nix run.
 unset $(git rev-parse --local-env-vars)
 
-if [[ -n "${LIBGHOSTTY_VT:-}" ]] && command -v cargo-clippy >/dev/null; then
-  exec ./scripts/clippy.sh
+# The format first, as that takes no time.
+checks='./scripts/fmt.sh --check && ./scripts/clippy.sh'
+if [[ -n "${LIBGHOSTTY_VT:-}" ]] && command -v cargo-clippy cargo-fmt >/dev/null; then
+  exec bash -c "$checks"
 fi
 # From an editor or another shell.
-exec nix develop -c ./scripts/clippy.sh
+exec nix develop -c bash -c "$checks"

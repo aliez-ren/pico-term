@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use pico_term_vt::Rgb;
+use pico_term_vt::num::to_u32;
 
 use crate::font::FontSize;
 use crate::psram::{PsramStore, SCROLLBACK_PSRAM_AREA};
@@ -68,7 +69,7 @@ impl LineView {
 
     /// The view above the live screen.
     pub(crate) fn above_live(font: FontSize) -> Self {
-        Self::FromEnd(u32::from(font.rows()) + font.page_step() as u32)
+        Self::FromEnd(u32::from(font.rows()) + to_u32(font.page_step()))
     }
 
     /// Stays at the same line from now on, although output follows.
@@ -79,12 +80,12 @@ impl LineView {
     }
 
     pub(crate) fn top(self, lines: &Range<u32>, font: FontSize) -> u32 {
-        let live = lines.end.saturating_sub(font.rows().into()).max(lines.start);
+        let last = lines.end.saturating_sub(font.rows().into()).max(lines.start);
         match self {
             Self::Line(line) => line,
             Self::FromEnd(count) => lines.end.saturating_sub(count),
         }
-        .clamp(lines.start, live)
+        .clamp(lines.start, last)
     }
 
     /// `lines` is `None` while they arrive. Returns whether the user goes on browsing.
@@ -98,11 +99,11 @@ impl LineView {
         let lines = lines.unwrap_or(Self::UNKNOWN);
         let top = self.top(&lines, font);
         let top = match scroll {
-            Scroll::Up(by) => top.saturating_sub(by as u32).max(lines.start),
+            Scroll::Up(by) => top.saturating_sub(to_u32(by)).max(lines.start),
             Scroll::Down(by) => {
                 let live = lines.end.saturating_sub(font.rows().into());
                 match scroll_down(top as usize, by, live as usize) {
-                    Some(top) => top as u32,
+                    Some(top) => to_u32(top),
                     None => return false,
                 }
             }
@@ -230,8 +231,8 @@ impl PsramScrollback {
         }
         self.first_line = (self.first_line + SCROLLBACK_MAX_LINES - 1) % SCROLLBACK_MAX_LINES;
         let mut entry = [0u8; SCROLLBACK_INDEX_ENTRY];
-        entry[..4].copy_from_slice(&((start - self.window_start) as u32).to_le_bytes());
-        entry[4..].copy_from_slice(&((end - start) as u32).to_le_bytes());
+        entry[..4].copy_from_slice(&to_u32(start - self.window_start).to_le_bytes());
+        entry[4..].copy_from_slice(&to_u32(end - start).to_le_bytes());
         psram.write(self.index_addr(0), &entry);
         self.line_count += 1;
         // Keep showing the same text.
@@ -313,7 +314,7 @@ impl PsramScrollback {
         }
         let window = (self.total - self.window_start) as u64;
         let lines = self.line_count as u64 * window / loaded as u64;
-        (lines as usize).clamp(self.line_count, SCROLLBACK_MAX_LINES)
+        usize::try_from(lines).unwrap_or(usize::MAX).clamp(self.line_count, SCROLLBACK_MAX_LINES)
     }
 
     pub(crate) fn position_label(&self) -> String {

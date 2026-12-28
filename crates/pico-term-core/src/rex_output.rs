@@ -3,10 +3,7 @@
 //! screen and the live output and cannot be left out, but it can be megabytes, and the app would
 //! only throw it away.
 
-use alloc::alloc::alloc_zeroed;
-use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::alloc::Layout;
 use core::ops::Range;
 
 use miniz_oxide::inflate::TINFLStatus;
@@ -27,7 +24,8 @@ const MESSAGE_TAIL: [u8; 4] = [0, 0, 0xFF, 0xFF];
 pub struct Damaged;
 
 pub struct Inflater {
-    state: Box<DecompressorOxide>,
+    /// Only one, but a box could not be made without a panic when there is no memory.
+    state: Vec<DecompressorOxide>,
     window: Vec<u8>,
     /// Where in `window` the next output goes.
     at: usize,
@@ -45,16 +43,10 @@ impl Inflater {
         let mut window = Vec::new();
         window.try_reserve_exact(WINDOW).ok()?;
         window.resize(WINDOW, 0);
-        // Not `DecompressorOxide::new()`, which has all 10 KiB on the stack first.
-        // SAFETY: it consists of integers and an enum whose first variant is 0, and `new` sets
-        // all of it to 0 too. The box frees it with the same layout.
-        let state = unsafe {
-            let ptr = alloc_zeroed(Layout::new::<DecompressorOxide>());
-            if ptr.is_null() {
-                return None;
-            }
-            Box::from_raw(ptr.cast::<DecompressorOxide>())
-        };
+        let mut state = Vec::new();
+        state.try_reserve_exact(1).ok()?;
+        // Right there, as it is too large for the stack.
+        state.resize_with(1, DecompressorOxide::new);
         Some(Self { state, window, at: 0, done: false })
     }
 
@@ -71,13 +63,21 @@ impl Inflater {
     }
 
     /// Decompresses some of `input`. Returns how much of it, and where in `window` the output is.
+    ///
+    /// # Errors
+    /// If the input is damaged.
     pub fn inflate(&mut self, input: &[u8]) -> Result<(usize, Range<usize>), Damaged> {
         if self.done {
             return Ok((input.len(), 0..0));
         }
         let start = self.at;
-        let (status, read, written) =
-            decompress(&mut self.state, input, &mut self.window, start, TINFL_FLAG_HAS_MORE_INPUT);
+        let (status, read, written) = decompress(
+            &mut self.state[0],
+            input,
+            &mut self.window,
+            start,
+            TINFL_FLAG_HAS_MORE_INPUT,
+        );
         match status {
             TINFLStatus::Done => self.done = true,
             TINFLStatus::NeedsMoreInput | TINFLStatus::HasMoreOutput => {}
@@ -88,7 +88,7 @@ impl Inflater {
     }
 
     fn end_message(&mut self) {
-        self.state.init();
+        self.state[0].init();
         self.done = false;
     }
 }
@@ -250,6 +250,9 @@ impl RexOutput {
     }
 
     /// Returns the next output for the app, or `None` if that takes another [`Self::push`].
+    ///
+    /// # Errors
+    /// If the stream is damaged, or there is not enough memory.
     pub fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, Damaged> {
         let mut out = Vec::new();
         self.damaged |= self.fill(&mut out).is_err();
@@ -281,9 +284,9 @@ impl RexOutput {
                 return Err(Damaged);
             };
             // More output may be left even if all input was read.
-            let (read, inflated) = inflater.inflate(input)?;
+            let (read, output) = inflater.inflate(input)?;
             self.input_at += read;
-            if read == 0 && inflated.is_empty() {
+            if read == 0 && output.is_empty() {
                 if !input.is_empty() {
                     return Err(Damaged);
                 }
@@ -302,7 +305,7 @@ impl RexOutput {
                     }
                 }
             }
-            self.inflated = inflated;
+            self.inflated = output;
         }
         Ok(())
     }
@@ -313,6 +316,7 @@ impl RexOutput {
 pub mod tests {
     use super::*;
     use crate::ws::{WsDecoder, WsError, WsMessage};
+    use pico_term_vt::num::{to_u8, to_u32};
     use pico_term_vt::{Test, test_list};
 
     pub const TESTS: &[Test] = &test_list![
@@ -340,11 +344,11 @@ pub mod tests {
         match at {
             ..RECORDS => SNAPSHOT[at],
             RECORDS..HEADER => {
-                let [a, b, c, d] = (HISTORY as u32).to_le_bytes();
+                let [a, b, c, d] = to_u32(HISTORY).to_le_bytes();
                 [4, 0, a, b, c, d, 0, 0, 0, 0][at - RECORDS]
             }
             HEADER..FINISH => match at - HEADER {
-                i if i / 8 % 5 == 0 => (i / 40 % 251) as u8,
+                i if i / 8 % 5 == 0 => to_u8(i / 40 % 251),
                 i => b"history "[i % 8],
             },
             FINISH..LIVE_AT => SNAPSHOT[RECORDS + at - FINISH],

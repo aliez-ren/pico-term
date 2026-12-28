@@ -30,6 +30,7 @@ use pico_term_core::protocol::{
 use pico_term_core::rex_output::Inflater;
 use pico_term_core::text;
 use pico_term_core::ws::WsMessage;
+use pico_term_vt::num::to_u32;
 
 use crate::heap;
 use crate::herdr_client::serve_herdr_slot;
@@ -217,7 +218,7 @@ impl ServerPool {
 
     /// Notes that the app took `bytes` of the open terminal stream.
     pub fn consume_live(&self, bytes: usize) {
-        let consumed = self.live_consumed.get().saturating_add(bytes as u32);
+        let consumed = self.live_consumed.get().saturating_add(to_u32(bytes));
         self.live_consumed.set(consumed);
         if consumed >= LIVE_CREDIT_STEP {
             self.live_credit.signal(());
@@ -421,7 +422,7 @@ impl<'c> DataOpener<'_, 'c, '_> {
             DATA_SUBPROTOCOL,
             96 * 1024,
             DATA_READ_BUF,
-            (Instant::now().as_ticks() as u32) ^ 0x1357_9BDF,
+            mask_seed() ^ 0x1357_9BDF,
             new_inflater(),
         )
         .await
@@ -597,9 +598,15 @@ async fn open_data_stream_pumped<'c>(
     }
 }
 
+/// Another one for each connection.
+fn mask_seed() -> u32 {
+    (Instant::now().as_ticks() & 0xFFFF_FFFF) as u32
+}
+
 /// Runs the connected `/api/control` + optional `/api/data` actor loop for one slot.
 /// Returns `Ok(Some(cmd))` if interrupted by a newer `Connect` command, `Ok(None)` on
 /// explicit `Disconnect`, or `Err(reason)` if the transport dropped.
+#[expect(clippy::too_many_lines, reason = "one loop, whose parts share the connections")]
 async fn serve_connected_slot(
     slot: &ServerSlot,
     mut ctrl_ws: WsClient<'_>,
@@ -788,6 +795,7 @@ async fn serve_connected_slot(
 }
 
 /// Runs one server connection until it ends, or until a command arrives that ends it.
+#[expect(clippy::too_many_lines, reason = "the ways to connect, one after another")]
 async fn run_server(
     pool: &'static ServerPool,
     slot_idx: usize,
@@ -816,7 +824,7 @@ async fn run_server(
                         CONTROL_SUBPROTOCOL,
                         64 * 1024,
                         CTRL_READ_BUF,
-                        (Instant::now().as_ticks() as u32) ^ (slot_idx as u32 * 0x9E37),
+                        mask_seed() ^ (to_u32(slot_idx) * 0x9E37),
                         None,
                     )
                     .await
@@ -876,7 +884,7 @@ async fn run_server(
                                 CONTROL_SUBPROTOCOL,
                                 64 * 1024,
                                 CTRL_READ_BUF,
-                                (Instant::now().as_ticks() as u32) ^ (slot_idx as u32 * 0x517C),
+                                mask_seed() ^ (to_u32(slot_idx) * 0x517C),
                                 None,
                             )
                             .await

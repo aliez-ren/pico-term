@@ -124,6 +124,7 @@ impl Agent {
         two_cells(font, self.logo_8(), self.logo_10())
     }
 
+    #[expect(clippy::too_many_lines, reason = "a table of pictures")]
     const fn logo_8(self) -> [u8; 7] {
         match self {
             // The creature that Claude Code starts with.
@@ -349,6 +350,7 @@ impl Agent {
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "a table of pictures")]
     const fn logo_10(self) -> [u16; 9] {
         match self {
             Self::Claude => [

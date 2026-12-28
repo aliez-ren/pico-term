@@ -2,6 +2,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use pico_term_vt::num::{to_u8, to_u16};
 
 /// Keys with their words, the best one first.
 #[derive(Clone, Copy)]
@@ -14,6 +15,7 @@ pub struct Table {
 /// See `ASSETS` in the firmware's memory.x.
 macro_rules! asset {
     ($name:literal) => {{
+        #[expect(unsafe_code, reason = "the linker has to put it there")]
         #[unsafe(link_section = ".assets")]
         static ASSET: [u8; include_bytes!(concat!("../../assets/", $name)).len()] =
             *include_bytes!(concat!("../../assets/", $name));
@@ -180,8 +182,10 @@ impl Iterator for Words {
 #[must_use]
 pub fn encode(ch: char, out: &mut Vec<u8>) -> bool {
     match ch as u32 {
-        cp @ 0x3040..0x30A0 => out.push((cp - 0x3040) as u8),
-        cp @ 0x3000..0xA000 => out.extend((0x8000 | (cp - 0x3000) as u16).to_be_bytes()),
+        cp @ 0x3040..0x30A0 => out.push(to_u8((cp - 0x3040) as usize)),
+        cp @ 0x3000..0xA000 => {
+            out.extend(to_u16((0x8000 | (cp - 0x3000)) as usize).to_be_bytes());
+        }
         _ => return false,
     }
     true

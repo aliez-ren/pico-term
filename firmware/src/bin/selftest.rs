@@ -6,7 +6,7 @@
 
 extern crate alloc;
 
-#[allow(dead_code)] // `stop` is for updates.
+#[expect(dead_code, reason = "`stop` is for updates")]
 #[path = "../core1.rs"]
 mod core1;
 #[path = "../heap.rs"]
@@ -20,10 +20,11 @@ use core::cell::RefCell;
 use core::fmt::Write;
 use core::pin::pin;
 
-use cortex_m_rt::{ExceptionFrame, entry, exception};
+use cortex_m_rt::entry;
 use embassy_rp::block::ImageDef;
 use embassy_rp::multicore::{CoreId, current_core};
-use embassy_rp::peripherals::{PIN_0, PIO1, UART0};
+use embassy_rp::pac;
+use embassy_rp::peripherals::PIO1;
 use embassy_rp::pio::{InterruptHandler, Pio};
 use embassy_rp::uart::UartTx;
 use embassy_time::Instant;
@@ -33,6 +34,7 @@ use pico_term_core::renderer::{DisplaySink, StripRenderer};
 use pico_term_core::selftest::{BOARD_TESTS, Board, TESTS};
 use pico_term_vt::{Rgb, Terminal};
 
+#[expect(unsafe_code, reason = "the linker has to put it there")]
 #[unsafe(link_section = ".start_block")]
 #[used]
 pub static IMAGE_DEF: ImageDef = ImageDef::secure_exe();
@@ -41,19 +43,16 @@ embassy_rp::bind_interrupts!(struct Irqs {
     PIO1_IRQ_0 => InterruptHandler<PIO1>;
 });
 
-struct Console(UartTx<'static, embassy_rp::uart::Blocking>);
-
-impl Console {
-    /// Works after a crash too, whatever had UART0 before.
-    fn new() -> Self {
-        let (uart, pin) = unsafe { (UART0::steal(), PIN_0::steal()) };
-        Self(UartTx::new_blocking(uart, pin, embassy_rp::uart::Config::default()))
-    }
-}
+/// UART0, once `main` has set it up. It works after a crash too, whatever the crash was in.
+struct Console;
 
 impl Write for Console {
     fn write_str(&mut self, text: &str) -> core::fmt::Result {
-        self.0.blocking_write(text.as_bytes()).map_err(|_| core::fmt::Error)
+        for byte in text.bytes() {
+            while pac::UART0.uartfr().read().txff() {}
+            pac::UART0.uartdr().write(|data| data.set_data(byte));
+        }
+        Ok(())
     }
 }
 
@@ -61,7 +60,8 @@ impl Write for Console {
 fn main() -> ! {
     heap::init();
     let p = embassy_rp::init(embassy_rp::config::Config::default());
-    let mut console = Console::new();
+    let _uart = UartTx::new_blocking(p.UART0, p.PIN_0, embassy_rp::uart::Config::default());
+    let mut console = Console;
 
     let pio1 = Pio::new(p.PIO1, Irqs);
     let psram = psram::PioPsram::init(pio1, p.PIN_21, p.PIN_2, p.PIN_3, p.PIN_20);
@@ -101,10 +101,13 @@ fn main() -> ! {
 }
 
 /// As the app has Core 1 work, but nothing else runs on this core meanwhile.
+#[expect(unsafe_code, reason = "Core 1 borrows what the future does")]
 fn on_core_1<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+    // SAFETY: `block_on` keeps the future until it is done.
     embassy_futures::block_on(unsafe { core1::run(work) })
 }
 
+#[expect(unsafe_code, reason = "Core 1 borrows what the future does")]
 fn core_1_does_the_work() {
     assert_eq!(current_core(), CoreId::Core0);
     assert_eq!(on_core_1(current_core), CoreId::Core1);
@@ -121,6 +124,7 @@ fn core_1_does_the_work() {
     // Dropped halfway, it is done with what it borrowed.
     let mut done = false;
     {
+        // SAFETY: `pin!` drops it at the end of this block.
         let mut work = pin!(unsafe {
             core1::run(|| {
                 embassy_time::block_for(embassy_time::Duration::from_millis(20));
@@ -132,8 +136,10 @@ fn core_1_does_the_work() {
     assert!(done);
 }
 
+#[expect(unsafe_code, reason = "Core 1 borrows what the future does")]
 fn core_1_takes_turns() {
     let mut done = false;
+    // SAFETY: `pin!` drops it at the end of this function.
     let mut first = pin!(unsafe {
         core1::run(|| {
             embassy_time::block_for(embassy_time::Duration::from_millis(20));
@@ -142,15 +148,18 @@ fn core_1_takes_turns() {
     });
     assert!(embassy_futures::poll_once(first.as_mut()).is_pending());
     // Who can do it here does not wait, the others do.
+    // SAFETY: `block_on` keeps the future until it is done.
     let here = embassy_futures::block_on(unsafe { core1::run_or_do(current_core) });
     assert_eq!(here, CoreId::Core0);
     {
+        // SAFETY: `pin!` drops it at the end of this block.
         let mut second = pin!(unsafe { core1::run(|| done = true) });
         assert!(embassy_futures::poll_once(second.as_mut()).is_pending());
         assert_eq!(embassy_futures::block_on(first), CoreId::Core1);
         embassy_futures::block_on(second);
     }
     assert!(done);
+    // SAFETY: `block_on` keeps the future until it is done.
     let there = embassy_futures::block_on(unsafe { core1::run_or_do(current_core) });
     assert_eq!(there, CoreId::Core1);
 }
@@ -185,8 +194,8 @@ fn core_1_draws_like_core_0() {
         let lines = alloc::vec![String::from(OUTPUT.trim_end()); font.rows().into()];
         let mut draw = || {
             let mut pixels = Pixels(0);
-            let (fg, bg) = (Rgb::WHITE, Rgb::BLACK);
-            renderer.draw_scrollback(&mut pixels, &lines, &lines, 9, 99, fg, bg, true);
+            let colors = (Rgb::WHITE, Rgb::BLACK);
+            renderer.draw_scrollback(&mut pixels, &lines, &lines, 9, 99, colors, true);
             pixels.0
         };
         let expected = draw();
@@ -207,7 +216,7 @@ impl DisplaySink for Pixels {
 
 fn fail(reason: &dyn core::fmt::Display) -> ! {
     cortex_m::interrupt::disable();
-    let _ = writeln!(Console::new(), "FAILED\r\n{reason}\r\nTests stopped\r");
+    let _ = writeln!(Console, "FAILED\r\n{reason}\r\nTests stopped\r");
     loop {
         cortex_m::asm::wfi();
     }
@@ -218,7 +227,13 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     fail(info)
 }
 
-#[exception]
-unsafe fn HardFault(frame: &ExceptionFrame) -> ! {
-    fail(&format_args!("{frame:?}"))
+/// On its own, as `exception` makes two functions of it, only one of which is unsafe.
+#[expect(unsafe_code, reason = "`cortex-m-rt` asks for it")]
+mod fault {
+    use cortex_m_rt::{ExceptionFrame, exception};
+
+    #[exception]
+    unsafe fn HardFault(frame: &ExceptionFrame) -> ! {
+        super::fail(&format_args!("{frame:?}"))
+    }
 }

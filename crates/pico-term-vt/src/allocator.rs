@@ -1,6 +1,8 @@
 //! Bridges Rust's global `alloc` allocator to `GhosttyAllocator` with live/peak
 //! byte tracking so we can observe exact RAM consumption on RP2350.
 
+#![expect(unsafe_code, reason = "functions for a library with a C interface")]
+
 use alloc::alloc::{Layout, alloc, dealloc};
 use core::ffi::c_void;
 use core::ptr;
@@ -40,6 +42,7 @@ unsafe extern "C" fn rust_alloc(
     let Some(layout) = layout_from(len, alignment) else {
         return ptr::null_mut();
     };
+    // SAFETY: `layout_from` refuses a length of 0.
     let ptr = unsafe { alloc(layout) };
     if !ptr.is_null() {
         let new_live = LIVE_BYTES.fetch_add(len, Ordering::Relaxed) + len;
@@ -70,6 +73,7 @@ unsafe extern "C" fn rust_free(
         return;
     }
     if let Some(layout) = layout_from(memory_len, alignment) {
+        // SAFETY: it is from `rust_alloc`, with the same length and alignment.
         unsafe { dealloc(memory.cast(), layout) };
         LIVE_BYTES.fetch_sub(memory_len, Ordering::Relaxed);
     }
@@ -80,9 +84,8 @@ static VTABLE: GhosttyAllocatorVtable = GhosttyAllocatorVtable {
     resize: None,
     remap: None,
     free: rust_free,
-    reserved: [ptr::null_mut(); 4],
+    reserved: [0; 4],
 };
 
 /// Global `GhosttyAllocator` backed by Rust's `#[global_allocator]`.
-pub static RUST_ALLOCATOR: GhosttyAllocator =
-    GhosttyAllocator { ctx: ptr::null_mut(), vtable: &raw const VTABLE };
+pub static RUST_ALLOCATOR: GhosttyAllocator = GhosttyAllocator { ctx: 0, vtable: &VTABLE };

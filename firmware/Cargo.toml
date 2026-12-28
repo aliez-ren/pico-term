@@ -14,7 +14,8 @@ required-features = ["selftest"]
 
 [dependencies]
 cortex-m = "0.7"
-cortex-m-rt = "0.7"
+# Has a stack overflow of Core 0 fault at once, whatever is below the memory. `embassy-rp` does so for Core 1.
+cortex-m-rt = { version = "0.7", features = ["set-msplim"] }
 critical-section = "1.2"
 embedded-alloc = "0.6"
 static_cell = "2.1"
@@ -35,6 +36,8 @@ embassy-rp = { version = "0.10", features = [
     "binary-info",
     "executor-thread",
     "executor-interrupt",
+    # The registers, without raw pointers.
+    "unstable-pac",
 ] }
 embassy-net = { version = "0.9", features = [
     "proto-ipv4",
@@ -83,12 +86,15 @@ embedded-tls = { path = "vendor/tailfeather/embedded-tls" }
 miniz_oxide = "0.9"
 
 # Not in the workspace of ../Cargo.toml.
+[lints.rust]
+unsafe_code = "warn"
+
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
-# Coordinates and sizes, which fit, and words cut short on purpose. `try_from` would only add panics.
-cast_possible_truncation = "allow"
-# Matters of taste.
-too_many_lines = "allow"
+# An exception is an `expect` with a reason, as close as possible to what needs it.
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+undocumented_unsafe_blocks = "warn"
 
 # Speed matters more than size for everything. What makes that fit is in .cargo/config.toml.
 [profile.release]

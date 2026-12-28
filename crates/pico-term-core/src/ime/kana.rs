@@ -7,6 +7,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
+use pico_term_vt::num::{to_u8, to_u16};
 
 use super::UserDb;
 use super::table::{JA, Word, asset, decode, encode, encoded};
@@ -272,7 +273,7 @@ pub fn convert(kana: &[char], after: u8, chosen: &UserDb) -> Sentence {
             };
             let node = Node {
                 source,
-                kana: (range.start as u8, range.end as u8),
+                kana: (to_u8(range.start), to_u8(range.end)),
                 right,
                 cost: so_far + cost,
                 before,
@@ -285,7 +286,7 @@ pub fn convert(kana: &[char], after: u8, chosen: &UserDb) -> Sentence {
                     nodes[usize::from(*i)] = node;
                 }
                 None => {
-                    ends[range.end].push(nodes.len() as u16);
+                    ends[range.end].push(to_u16(nodes.len()));
                     nodes.push(node);
                 }
             }

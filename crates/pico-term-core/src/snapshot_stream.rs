@@ -213,6 +213,9 @@ impl SnapshotAssembler {
 
     /// The terminal as it was in [`SnapshotEvent::Ready`], for a caller that did not keep it. Works
     /// after [`SnapshotEvent::Finished`] too.
+    ///
+    /// # Errors
+    /// If [`Self::can_decode_again`] is false, or there is not enough memory.
     pub fn decode_again<P: PsramStore>(&self, psram: &mut P) -> Result<Terminal, SnapshotError> {
         match &self.phase {
             Phase::SkippingToFinish { viewport: Some(viewport), .. } => {
@@ -227,6 +230,13 @@ impl SnapshotAssembler {
     /// In viewport-only mode (`max_history_pages == Some(0)`), emits [`SnapshotEvent::Ready`]
     /// as soon as `TAG_READY` arrives (so the terminal renders in ~200ms even for multi-MB
     /// scrollback panes), followed by [`SnapshotEvent::Finished`] once `TAG_FINISH` passes.
+    ///
+    /// # Errors
+    /// If the snapshot is damaged or too large, or there is not enough memory.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one record after another, with what they have in common"
+    )]
     pub fn push<P: PsramStore>(
         &mut self,
         psram: &mut P,

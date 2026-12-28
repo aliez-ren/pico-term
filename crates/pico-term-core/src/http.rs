@@ -69,6 +69,9 @@ pub struct HeadReader {
 
 impl HeadReader {
     /// Returns the head once it is complete, and what of `bytes` comes after it.
+    ///
+    /// # Errors
+    /// If it is no HTTP answer, or its head is too long.
     pub fn push<'a>(&mut self, bytes: &'a [u8]) -> Result<Option<(Head, &'a [u8])>, BadAnswer> {
         for (at, &byte) in bytes.iter().enumerate() {
             self.len += 1;

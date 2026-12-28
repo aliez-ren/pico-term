@@ -29,6 +29,7 @@ use embedded_sdmmc::{
 };
 use pico_term_core::config::PicoConfig;
 use pico_term_core::ime::DictSource;
+use pico_term_vt::num::to_u32;
 
 type SdSpiDev = ExclusiveDevice<Spi<'static, SPI0, Blocking>, Output<'static>, Delay>;
 type SdBlockDev = SdCard<SdSpiDev, Delay>;
@@ -132,7 +133,7 @@ impl SdCardStorage {
         if end > self.rime_len {
             return false;
         }
-        if self.mgr.file_seek_from_start(file, offset as u32).is_err() {
+        if self.mgr.file_seek_from_start(file, to_u32(offset)).is_err() {
             return false;
         }
         let mut done = 0usize;

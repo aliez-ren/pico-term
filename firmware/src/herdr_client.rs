@@ -18,6 +18,7 @@ use pico_term_core::herdr::{
 use pico_term_core::i18n::Text;
 use pico_term_core::protocol::{RexNotification, ServerConnState};
 use pico_term_core::text;
+use pico_term_vt::num::to_u32;
 
 use crate::server_pool::{
     LIVE_CREDIT_STEP, RpcReply, ServerPool, ServerSlot, WorkerCmd, flush_pending_data,
@@ -207,7 +208,8 @@ impl<C: Read + Write> Connection<'_, C> {
                 self.close_live().await?;
                 let params: Value = serde_json::from_str(&request).unwrap_or_default();
                 let terminal = String::from(params["terminal"].as_str().unwrap_or(""));
-                let number = |name| params[name].as_u64().unwrap_or(0) as u16;
+                let number =
+                    |name| params[name].as_u64().and_then(|n| n.try_into().ok()).unwrap_or(0);
                 let size = (number("cols"), number("rows"));
                 self.start_call(Call::OpenData { terminal, size }, "terminal.attach", &request)
                     .await
@@ -314,7 +316,7 @@ impl<C: Read + Write> Connection<'_, C> {
                     self.on_event();
                 }
             }
-            self.events.consumed += bytes.len() as u32;
+            self.events.consumed += to_u32(bytes.len());
             if self.events.consumed >= LIVE_CREDIT_STEP {
                 let consumed = core::mem::take(&mut self.events.consumed);
                 return self.send_credit(channel, consumed).await;

@@ -8,17 +8,18 @@ extern crate alloc;
 
 pub mod allocator;
 pub mod ffi;
-mod shims;
+pub mod num;
+mod raw;
 mod store;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::ffi::c_void;
+use core::cell::RefCell;
 use core::ops::Range;
-use core::ptr;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 pub use allocator::{memory_stats, reset_peak_memory};
+use num::to_u32;
+use raw::{Row, cell_get};
 use store::{Context, History};
 pub use store::{HistoryPage, PsramStore};
 
@@ -33,6 +34,8 @@ pub enum VtError {
 }
 
 impl VtError {
+    /// # Errors
+    /// If the library says that something went wrong.
     #[inline]
     pub fn check(code: ffi::GhosttyResult) -> Result<(), Self> {
         match code {
@@ -120,43 +123,23 @@ pub struct CellInfo {
     pub invisible: bool,
 }
 
-unsafe extern "C" fn on_terminal_bell(_terminal: ffi::GhosttyTerminal, userdata: *mut c_void) {
-    if !userdata.is_null() {
-        let flag = unsafe { &*(userdata as *const AtomicBool) };
-        flag.store(true, Ordering::Relaxed);
-    }
-}
-
 /// Owned `GhosttyTerminal` backed by Rust's global allocator.
 pub struct Terminal {
-    raw: ffi::GhosttyTerminal,
-    /// Heap-pinned bell flag so `GHOSTTY_TERMINAL_OPT_USERDATA` stays valid across moves.
-    bell_pending: Box<AtomicBool>,
+    raw: raw::Terminal,
     changed: bool,
     /// See [`Terminal::keep_history`].
     history: Option<Box<History>>,
 }
 
-// Safety: `raw` belongs to this alone, and libghostty-vt has no state besides it. The allocator works
-// on both cores.
-unsafe impl Send for Terminal {}
-
 impl Terminal {
+    /// # Errors
+    /// If there is not enough memory, or the size is 0.
     pub fn new(cols: u16, rows: u16) -> Result<Self, VtError> {
-        let mut raw: ffi::GhosttyTerminal = ptr::null_mut();
-        VtError::check(unsafe {
-            ffi::ghostty_terminal_new(
-                &raw const allocator::RUST_ALLOCATOR,
-                &raw mut raw,
-                cols,
-                rows,
-            )
-        })?;
-        Ok(Self::from_raw(raw))
+        Ok(Self::from_raw(raw::Terminal::new(cols, rows)?))
     }
 
-    fn from_raw(raw: ffi::GhosttyTerminal) -> Self {
-        Self { raw, bell_pending: Box::new(AtomicBool::new(false)), changed: true, history: None }
+    fn from_raw(raw: raw::Terminal) -> Self {
+        Self { raw, changed: true, history: None }
     }
 
     /// Restores a terminal from a `GHOSTSNP` binary snapshot.
@@ -166,20 +149,14 @@ impl Terminal {
     ///   and keep no local scrollback for later output either.
     /// - `Some(n)`: decode up to `n` scrollback history pages after `ready()`.
     /// - `None`: decode all history pages through FINISH.
+    ///
+    /// # Errors
+    /// If the snapshot is damaged or cut, or there is not enough memory.
     pub fn from_snapshot(
         bytes: &[u8],
         max_history_pages: Option<usize>,
     ) -> Result<(Self, usize), VtError> {
-        let mut decoder: ffi::GhosttySnapshotDecoder = ptr::null_mut();
-        VtError::check(unsafe {
-            ffi::ghostty_snapshot_decoder_new_buf(
-                &raw const allocator::RUST_ALLOCATOR,
-                &raw mut decoder,
-                bytes.as_ptr(),
-                bytes.len(),
-            )
-        })?;
-        Self::decode(&DecoderGuard(decoder), max_history_pages)
+        Self::decode(raw::Decoder::from_bytes(bytes)?, max_history_pages)
     }
 
     /// Like [`Terminal::from_snapshot`] with `Some(0)`, for a snapshot that is not in SRAM. If the
@@ -187,82 +164,38 @@ impl Terminal {
     ///
     /// `read` fills the start of a buffer and returns that length: 0 at the end of the snapshot,
     /// `None` if reading failed.
+    ///
+    /// # Errors
+    /// If the snapshot is damaged or cut, `read` failed, or there is not enough memory.
     pub fn from_snapshot_reader<P, F>(
         psram: &mut P,
         parked: Range<usize>,
-        read: F,
+        mut read: F,
     ) -> Result<Self, VtError>
     where
         P: PsramStore,
         F: FnMut(&mut P, &mut [u8]) -> Option<usize>,
     {
-        struct Source<P, F> {
-            psram: *mut P,
-            read: F,
-        }
-
-        unsafe extern "C" fn call<P, F: FnMut(&mut P, &mut [u8]) -> Option<usize>>(
-            userdata: *mut c_void,
-            buffer: *mut u8,
-            capacity: usize,
-            out_read: *mut usize,
-        ) -> bool {
-            // `userdata` is the `source` below, which outlives the decoder. Nothing else uses the
-            // PSRAM until this returns.
-            let source = unsafe { &mut *userdata.cast::<Source<P, F>>() };
-            let buffer = unsafe { core::slice::from_raw_parts_mut(buffer, capacity) };
-            match (source.read)(unsafe { &mut *source.psram }, buffer) {
-                Some(n) => {
-                    unsafe { *out_read = n.min(capacity) };
-                    true
-                }
-                None => false,
-            }
-        }
-
-        let psram: *mut P = psram;
+        let psram = &RefCell::new(psram);
         let mut context = Context::new(psram, parked, None);
         let store = context.as_page_store();
-        let mut source = Source { psram, read };
-        let reader = ffi::GhosttyReader { read: call::<P, F>, userdata: (&raw mut source).cast() };
-        let mut decoder: ffi::GhosttySnapshotDecoder = ptr::null_mut();
-        VtError::check(unsafe {
-            ffi::ghostty_snapshot_decoder_new(
-                &raw const allocator::RUST_ALLOCATOR,
-                &raw mut decoder,
-                reader,
-            )
-        })?;
-        let guard = DecoderGuard(decoder);
-        unsafe { ffi::ghostty_snapshot_decoder_set_page_store(decoder, &raw const store) };
+        let mut source = |buffer: &mut [u8]| read(*psram.borrow_mut(), buffer);
         // With a store, this leaves no scrollback.
-        Self::decode_ready(&guard)
+        Self::decode_ready(&mut raw::Decoder::from_source(&mut source, &store)?)
     }
 
     /// Decodes what the snapshot has before its history.
-    fn decode_ready(guard: &DecoderGuard) -> Result<Self, VtError> {
+    fn decode_ready(decoder: &mut raw::Decoder<'_>) -> Result<Self, VtError> {
         // Disable Kitty image storage on embedded targets.
-        let zero_u64: u64 = 0;
-        let _ = unsafe {
-            ffi::ghostty_snapshot_decoder_set(
-                guard.0,
-                ffi::GHOSTTY_SNAPSHOT_DECODER_OPT_KITTY_IMAGE_STORAGE_LIMIT,
-                (&raw const zero_u64).cast(),
-            )
-        };
-
-        let mut term_raw: ffi::GhosttyTerminal = ptr::null_mut();
-        VtError::check(unsafe { ffi::ghostty_snapshot_decoder_ready(guard.0, &raw mut term_raw) })?;
-        Ok(Self::from_raw(term_raw))
+        decoder.set(ffi::GHOSTTY_SNAPSHOT_DECODER_OPT_KITTY_IMAGE_STORAGE_LIMIT, &0);
+        Ok(Self::from_raw(decoder.ready()?))
     }
 
     fn decode(
-        guard: &DecoderGuard,
+        mut decoder: raw::Decoder<'_>,
         max_history_pages: Option<usize>,
     ) -> Result<(Self, usize), VtError> {
-        let decoder = guard.0;
-
-        let mut terminal = Self::decode_ready(guard)?;
+        let mut terminal = Self::decode_ready(&mut decoder)?;
 
         // The snapshot also restores the server's scrollback limit (~64 MiB). Left in place,
         // live output adds a ~32 KiB page every ~40 rows until the RP2350 heap is exhausted.
@@ -270,45 +203,28 @@ impl Terminal {
             terminal.set_scrollback_limit(0)?;
         }
 
-        let mut pages_decoded = 0usize;
-        loop {
-            if let Some(limit) = max_history_pages
-                && pages_decoded >= limit
-            {
-                break;
-            }
-            let res = unsafe { ffi::ghostty_snapshot_decoder_next(decoder) };
-            if res == ffi::GHOSTTY_NO_VALUE {
-                break;
-            }
-            VtError::check(res)?;
+        let mut pages_decoded = 0;
+        while max_history_pages.is_none_or(|limit| pages_decoded < limit)
+            && decoder.next(&mut terminal.raw)?
+        {
             pages_decoded += 1;
         }
 
-        let mut consumed: usize = 0;
-        let _ = unsafe {
-            ffi::ghostty_snapshot_decoder_get(
-                decoder,
-                ffi::GHOSTTY_SNAPSHOT_DECODER_DATA_SOURCE_OFFSET,
-                (&raw mut consumed).cast(),
-            )
-        };
-
-        Ok((terminal, consumed))
+        Ok((terminal, decoder.get(ffi::GHOSTTY_SNAPSHOT_DECODER_DATA_SOURCE_OFFSET, 0)))
     }
 
     /// Limits how much scrollback the terminal keeps. Rex server allows ~64 MiB.
+    ///
+    /// # Errors
+    /// If the library refuses it.
     pub fn set_scrollback_limit(&mut self, max_bytes: usize) -> Result<(), VtError> {
-        VtError::check(unsafe {
-            ffi::ghostty_terminal_set(
-                self.raw,
-                ffi::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
-                (&raw const max_bytes).cast(),
-            )
-        })
+        self.raw.set(ffi::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, &max_bytes)
     }
 
     /// Sets the colors that programs get unless they choose others. `palette` has the first ones.
+    ///
+    /// # Errors
+    /// If the library refuses one.
     pub fn set_default_colors(
         &mut self,
         foreground: Rgb,
@@ -318,7 +234,7 @@ impl Terminal {
     ) -> Result<(), VtError> {
         self.changed = true;
         let mut all = [ffi::GhosttyColorRgb::default(); 256];
-        self.get_into(ffi::GHOSTTY_TERMINAL_DATA_COLOR_PALETTE, &mut all);
+        self.raw.get_into(ffi::GHOSTTY_TERMINAL_DATA_COLOR_PALETTE, &mut all);
         for (to, from) in all.iter_mut().zip(palette) {
             *to = (*from).into();
         }
@@ -327,36 +243,27 @@ impl Terminal {
             (ffi::GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, background),
             (ffi::GHOSTTY_TERMINAL_OPT_COLOR_CURSOR, cursor),
         ] {
-            let color: ffi::GhosttyColorRgb = color.into();
-            VtError::check(unsafe {
-                ffi::ghostty_terminal_set(self.raw, option, (&raw const color).cast())
-            })?;
+            self.raw.set(option, &color.into())?;
         }
-        VtError::check(unsafe {
-            ffi::ghostty_terminal_set(
-                self.raw,
-                ffi::GHOSTTY_TERMINAL_OPT_COLOR_PALETTE,
-                (&raw const all).cast(),
-            )
-        })
+        self.raw.set(ffi::GHOSTTY_TERMINAL_OPT_COLOR_PALETTE, &all)
     }
 
     /// Whether a full-screen program shows its alternate screen.
     #[must_use]
     pub fn on_alternate_screen(&self) -> bool {
-        self.get(ffi::GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, 0i32) != 0
+        self.raw.get(ffi::GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, 0) != 0
     }
 
     /// Encodes this terminal like Rex server does for `/api/data`. Fails with
     /// [`VtError::OutOfSpace`] if the snapshot takes more than `max_bytes`.
+    ///
+    /// # Errors
+    /// If it takes more than `max_bytes`, or there is not enough memory.
     pub fn encode_snapshot(&self, max_bytes: usize) -> Result<Vec<u8>, VtError> {
         let mut buf = Vec::new();
         buf.try_reserve_exact(max_bytes).map_err(|_| VtError::OutOfMemory)?;
         buf.resize(max_bytes, 0);
-        let mut len = 0usize;
-        VtError::check(unsafe {
-            ffi::ghostty_snapshot_encode_buf(self.raw, buf.as_mut_ptr(), buf.len(), &raw mut len)
-        })?;
+        let len = self.raw.encode(&mut buf)?;
         buf.truncate(len);
         Ok(buf)
     }
@@ -364,21 +271,8 @@ impl Terminal {
     /// Registers the `libghostty-vt` BEL (`0x07`) callback so live terminal bells
     /// (excluding OSC terminators like `\x1b]0;title\x07`) can be polled via [`Self::take_bell`].
     pub fn enable_bell(&mut self) {
-        self.bell_pending.store(false, Ordering::Relaxed);
-        let userdata: *const AtomicBool = &raw const *self.bell_pending;
-        let bell_fn: ffi::GhosttyTerminalBellFn = on_terminal_bell;
-        unsafe {
-            let _ = ffi::ghostty_terminal_set(
-                self.raw,
-                ffi::GHOSTTY_TERMINAL_OPT_USERDATA,
-                userdata.cast(),
-            );
-            let _ = ffi::ghostty_terminal_set(
-                self.raw,
-                ffi::GHOSTTY_TERMINAL_OPT_BELL,
-                bell_fn as *const c_void,
-            );
-        }
+        self.raw.take_bell();
+        self.raw.enable_bell();
     }
 
     /// Returns `true` if one or more BEL (`0x07`) events fired since the last check,
@@ -386,7 +280,7 @@ impl Terminal {
     #[inline]
     #[must_use]
     pub fn take_bell(&self) -> bool {
-        self.bell_pending.swap(false, Ordering::Relaxed)
+        self.raw.take_bell()
     }
 
     /// For a terminal whose program does not switch between the screens, and that has no history.
@@ -394,7 +288,7 @@ impl Terminal {
     pub fn vt_write(&mut self, data: &[u8]) {
         if !data.is_empty() {
             self.changed = true;
-            unsafe { ffi::ghostty_terminal_vt_write(self.raw, data.as_ptr(), data.len()) };
+            self.raw.write(data);
         }
     }
 
@@ -406,42 +300,42 @@ impl Terminal {
         parked: Range<usize>,
         data: &[u8],
     ) {
-        self.with_store(psram, parked, |term| term.vt_write(data));
+        if !data.is_empty() {
+            self.changed = true;
+            self.with_store(psram, parked, |raw| raw.write(data));
+        }
     }
 
     /// `psram` and `parked` as in [`Self::vt_write_with`].
+    ///
+    /// # Errors
+    /// If there is not enough memory, or the size is 0.
     pub fn resize<P: PsramStore>(
         &mut self,
         psram: &mut P,
         parked: Range<usize>,
-        (cols, rows): (u16, u16),
-        (cell_width_px, cell_height_px): (u32, u32),
+        size: (u16, u16),
+        cell_px: (u32, u32),
     ) -> Result<(), VtError> {
         self.changed = true;
-        self.with_store(psram, parked, |term| {
-            VtError::check(unsafe {
-                ffi::ghostty_terminal_resize(term.raw, cols, rows, cell_width_px, cell_height_px)
-            })
-        })
+        self.with_store(psram, parked, |raw| raw.resize(size, cell_px))
     }
 
     fn with_store<P: PsramStore, R>(
         &mut self,
         psram: &mut P,
         parked: Range<usize>,
-        work: impl FnOnce(&mut Self) -> R,
+        work: impl FnOnce(&mut raw::Terminal) -> R,
     ) -> R {
-        let mut history = self.history.take();
-        let mut context = Context::new(psram, parked, history.as_deref_mut());
-        let store = context.as_page_store();
-        unsafe { ffi::ghostty_terminal_set_page_store(self.raw, &raw const store) };
-        let result = work(self);
-        unsafe { ffi::ghostty_terminal_set_page_store(self.raw, ptr::null()) };
-        self.history = history;
-        result
+        let psram = RefCell::new(psram);
+        let mut context = Context::new(&psram, parked, self.history.as_deref_mut());
+        self.raw.with_store(&context.as_page_store(), work)
     }
 
     /// Keeps what scrolls out of the primary screen in this part of the PSRAM, as much as fits.
+    ///
+    /// # Errors
+    /// If there is not enough memory.
     pub fn keep_history(&mut self, area: Range<usize>) -> Result<(), VtError> {
         self.history = Some(Box::new(History::new(area)?));
         // As few pages as the terminal can work with.
@@ -453,12 +347,15 @@ impl Terminal {
     #[must_use]
     pub fn lines(&self) -> Range<u32> {
         let stored = self.history.as_ref().map_or(0..0, |history| history.rows());
-        let rows = self.get(ffi::GHOSTTY_TERMINAL_DATA_TOTAL_ROWS, 0usize);
-        stored.start..stored.end + rows as u32
+        let rows = self.raw.get(ffi::GHOSTTY_TERMINAL_DATA_TOTAL_ROWS, 0usize);
+        stored.start..stored.end + to_u32(rows)
     }
 
     /// Reads the part of the history with this line. Returns `None` for a line that is still in
     /// SRAM, so that [`Screen::line`] has it.
+    ///
+    /// # Errors
+    /// If the page cannot be read, or there is not enough memory.
     pub fn load_history<P: PsramStore>(
         &self,
         psram: &mut P,
@@ -485,8 +382,8 @@ impl Terminal {
     pub fn default_colors(&self) -> (Rgb, Rgb) {
         let mut fg = ffi::GhosttyColorRgb::default();
         let mut bg = ffi::GhosttyColorRgb::default();
-        if !self.get_into(ffi::GHOSTTY_TERMINAL_DATA_COLOR_FOREGROUND, &mut fg)
-            || !self.get_into(ffi::GHOSTTY_TERMINAL_DATA_COLOR_BACKGROUND, &mut bg)
+        if !self.raw.get_into(ffi::GHOSTTY_TERMINAL_DATA_COLOR_FOREGROUND, &mut fg)
+            || !self.raw.get_into(ffi::GHOSTTY_TERMINAL_DATA_COLOR_BACKGROUND, &mut bg)
         {
             return (Rgb { r: 255, g: 255, b: 255 }, Rgb::BLACK);
         }
@@ -519,49 +416,8 @@ impl Terminal {
 
     fn mode(&self, mode: u16) -> bool {
         let mut config = ffi::GhosttyTerminalModeConfig { mode, value: false };
-        self.get_into(ffi::GHOSTTY_TERMINAL_DATA_MODE, &mut config);
+        self.raw.get_into(ffi::GHOSTTY_TERMINAL_DATA_MODE, &mut config);
         config.value
-    }
-
-    /// Reads `data`, whose type `T` must be, into `out`. Returns whether it has a value.
-    fn get_into<T>(&self, data: ffi::GhosttyTerminalData, out: &mut T) -> bool {
-        let out: *mut T = out;
-        unsafe { ffi::ghostty_terminal_get(self.raw, data, out.cast()) == ffi::GHOSTTY_SUCCESS }
-    }
-
-    fn get<T>(&self, data: ffi::GhosttyTerminalData, mut value: T) -> T {
-        self.get_into(data, &mut value);
-        value
-    }
-}
-
-impl Drop for Terminal {
-    fn drop(&mut self) {
-        if !self.raw.is_null() {
-            unsafe {
-                let _ = ffi::ghostty_terminal_set(
-                    self.raw,
-                    ffi::GHOSTTY_TERMINAL_OPT_BELL,
-                    ptr::null(),
-                );
-                let _ = ffi::ghostty_terminal_set(
-                    self.raw,
-                    ffi::GHOSTTY_TERMINAL_OPT_USERDATA,
-                    ptr::null(),
-                );
-                ffi::ghostty_terminal_free(self.raw);
-            }
-            self.raw = ptr::null_mut();
-        }
-    }
-}
-
-struct DecoderGuard(ffi::GhosttySnapshotDecoder);
-impl Drop for DecoderGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { ffi::ghostty_snapshot_decoder_free(self.0) };
-        }
     }
 }
 
@@ -583,18 +439,18 @@ pub struct Screen<'a> {
 impl<'a> Screen<'a> {
     fn new(term: &'a Terminal) -> Self {
         let mut palette = [ffi::GhosttyColorRgb::default(); 256];
-        term.get_into(ffi::GHOSTTY_TERMINAL_DATA_COLOR_PALETTE, &mut palette);
-        let (default_fg, default_bg) = term.default_colors();
-        let colors_hash = [default_fg, default_bg]
+        term.raw.get_into(ffi::GHOSTTY_TERMINAL_DATA_COLOR_PALETTE, &mut palette);
+        let (fg, bg) = term.default_colors();
+        let colors_hash = [fg, bg]
             .into_iter()
             .chain(palette.iter().map(|&color| color.into()))
             .fold(0, |hash, Rgb { r, g, b }| mix(hash, u32::from_be_bytes([0, r, g, b]).into()));
         Self {
             term,
-            cols: term.get(ffi::GHOSTTY_TERMINAL_DATA_COLS, 0),
-            rows: term.get(ffi::GHOSTTY_TERMINAL_DATA_ROWS, 0),
-            default_fg,
-            default_bg,
+            cols: term.raw.get(ffi::GHOSTTY_TERMINAL_DATA_COLS, 0),
+            rows: term.raw.get(ffi::GHOSTTY_TERMINAL_DATA_ROWS, 0),
+            default_fg: fg,
+            default_bg: bg,
             palette,
             colors_hash,
         }
@@ -615,13 +471,13 @@ impl<'a> Screen<'a> {
     pub fn cursor(&self) -> CursorInfo {
         let term = self.term;
         let mut color = ffi::GhosttyColorRgb::default();
-        let has_color = term.get_into(ffi::GHOSTTY_TERMINAL_DATA_COLOR_CURSOR, &mut color);
+        let has_color = term.raw.get_into(ffi::GHOSTTY_TERMINAL_DATA_COLOR_CURSOR, &mut color);
         CursorInfo {
-            visible: term.get(ffi::GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE, false)
-                && term.get(ffi::GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE, false),
-            x: term.get(ffi::GHOSTTY_TERMINAL_DATA_CURSOR_X, 0),
-            y: term.get(ffi::GHOSTTY_TERMINAL_DATA_CURSOR_Y, 0),
-            shape: match term.get(
+            visible: term.raw.get(ffi::GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE, false)
+                && term.raw.get(ffi::GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE, false),
+            x: term.raw.get(ffi::GHOSTTY_TERMINAL_DATA_CURSOR_X, 0),
+            y: term.raw.get(ffi::GHOSTTY_TERMINAL_DATA_CURSOR_Y, 0),
+            shape: match term.raw.get(
                 ffi::GHOSTTY_TERMINAL_DATA_CURSOR_VISUAL_STYLE,
                 ffi::GHOSTTY_CURSOR_STYLE_BLOCK,
             ) {
@@ -635,60 +491,47 @@ impl<'a> Screen<'a> {
     }
 
     /// The cells of row `y` of the screen, from left to right.
+    ///
+    /// # Errors
+    /// If there is no such row.
     pub fn row(&self, y: u16) -> Result<RowCells<'_>, VtError> {
-        self.cells(self.grid_ref(ffi::GHOSTTY_POINT_TAG_VIEWPORT, y.into())?)
+        Ok(self.cells(self.term.raw.row(ffi::GHOSTTY_POINT_TAG_VIEWPORT, y.into())?))
     }
 
     /// The cells of a line, numbered as in [`Terminal::lines`]. `page` is what
     /// [`Terminal::load_history`] returned for it.
+    ///
+    /// # Errors
+    /// If there is no such line, or it is not in `page`.
     pub fn line<'b>(
         &'b self,
         page: Option<&'b HistoryPage>,
         line: u32,
     ) -> Result<RowCells<'b>, VtError> {
-        let at = if let Some(page) = page {
-            page.grid_ref(line).ok_or(VtError::NoValue)?
+        let row = if let Some(page) = page {
+            page.row(line)?
         } else {
             let stored = self.term.history.as_ref().map_or(0, |history| history.rows().end);
             let y = line.checked_sub(stored).ok_or(VtError::NoValue)?;
-            self.grid_ref(ffi::GHOSTTY_POINT_TAG_SCREEN, y)?
+            self.term.raw.row(ffi::GHOSTTY_POINT_TAG_SCREEN, y)?
         };
-        self.cells(at)
+        Ok(self.cells(row))
     }
 
-    fn grid_ref(&self, tag: ffi::GhosttyPointTag, y: u32) -> Result<ffi::GhosttyGridRef, VtError> {
-        let mut at = ffi::GhosttyGridRef { node: ptr::null_mut(), x: 0, y: 0 };
-        let point = ffi::GhosttyPoint {
-            tag,
-            value: ffi::GhosttyPointValue { coordinate: ffi::GhosttyPointCoordinate { x: 0, y } },
-        };
-        VtError::check(unsafe {
-            ffi::ghostty_terminal_grid_ref(self.term.raw, point, &raw mut at)
-        })?;
-        Ok(at)
-    }
-
-    /// `at` is the start of a row, whose page has to stay while `self` is borrowed.
-    fn cells(&self, at: ffi::GhosttyGridRef) -> Result<RowCells<'_>, VtError> {
-        let mut view = ffi::GhosttyCellsView { ptr: ptr::null(), len: 0 };
-        VtError::check(unsafe { ffi::ghostty_grid_ref_row_cells(&raw const at, &raw mut view) })?;
-        Ok(RowCells {
-            screen: self,
-            // The terminal keeps them as they are while `self` borrows it.
-            cells: unsafe { core::slice::from_raw_parts(view.ptr, view.len) },
-            at,
-            last: None,
-            last_style: None,
-        })
+    fn cells<'b>(&'b self, row: Row<'b>) -> RowCells<'b> {
+        RowCells { screen: self, row, x: 0, last: None, last_style: None }
     }
 
     /// Hashes what row `y` shows, together with `seed`. Reads far less than [`Self::row`] does.
+    ///
+    /// # Errors
+    /// If there is no such row.
     pub fn row_hash(&self, y: u16, seed: u64) -> Result<u64, VtError> {
-        let mut row = self.row(y)?;
+        let row = self.row(y)?;
         let mut hash = mix(self.colors_hash, seed);
         let mut last = None;
         let mut last_style = None;
-        for (x, &raw) in row.cells.iter().enumerate() {
+        for (x, &raw) in row.row.cells.iter().enumerate() {
             hash = mix(hash, raw);
             if last.replace(raw) == Some(raw) {
                 continue;
@@ -696,8 +539,7 @@ impl<'a> Screen<'a> {
             // A style's number may come to mean another style.
             let style_id = cell_get(raw, ffi::GHOSTTY_CELL_DATA_STYLE_ID, 0u16);
             if last_style.replace(style_id) != Some(style_id) {
-                row.at.x = x as u16;
-                let style = row.style(style_id);
+                let style = row.row.style(x);
                 for color in [style.fg_color, style.bg_color] {
                     let [a, b, c] = color.value;
                     hash = mix(hash, u32::from_be_bytes([color.tag, a, b, c]).into());
@@ -717,9 +559,9 @@ fn mix(hash: u64, word: u64) -> u64 {
 
 pub struct RowCells<'a> {
     screen: &'a Screen<'a>,
-    cells: &'a [ffi::GhosttyCell],
-    /// The next cell. A row is in one page, so its cells only differ in `x`.
-    at: ffi::GhosttyGridRef,
+    row: Row<'a>,
+    /// The next cell.
+    x: usize,
     /// The previous cell and its style: most cells look like the one before them.
     last: Option<(ffi::GhosttyCell, CellInfo)>,
     last_style: Option<(u16, ffi::GhosttyStyle)>,
@@ -727,13 +569,13 @@ pub struct RowCells<'a> {
 
 impl RowCells<'_> {
     pub fn next_cell(&mut self) -> Option<CellInfo> {
-        let raw = *self.cells.get(self.at.x as usize)?;
+        let raw = *self.row.cells.get(self.x)?;
         let info = match self.last {
             Some((last, info)) if last == raw => info,
             _ => self.read_cell(raw),
         };
         self.last = Some((raw, info));
-        self.at.x += 1;
+        self.x += 1;
         Some(info)
     }
 
@@ -742,8 +584,7 @@ impl RowCells<'_> {
         match self.last_style {
             Some((id, style)) if id == style_id => style,
             _ => {
-                let mut style = ffi::GhosttyStyle::DEFAULT;
-                let _ = unsafe { ffi::ghostty_grid_ref_style(&raw const self.at, &raw mut style) };
+                let style = self.row.style(self.x);
                 self.last_style = Some((style_id, style));
                 style
             }
@@ -828,22 +669,13 @@ pub fn grapheme_width(text: &str) -> (usize, usize) {
             code_points[len] = ch.into();
             len += 1;
         }
-        let mut width = 0;
-        let used = unsafe {
-            ffi::ghostty_unicode_grapheme_width(code_points.as_ptr(), len, &raw mut width)
-        };
+        let (used, width) = raw::grapheme_width(&code_points[..len]);
         if used < wanted || wanted == MAX {
             let bytes = text.chars().take(used).map(char::len_utf8).sum();
             return (bytes, width.into());
         }
         wanted *= 2;
     }
-}
-
-/// Reads one field of a cell, whose type `T` must be. Returns `value` if the cell has none.
-fn cell_get<T>(cell: ffi::GhosttyCell, data: ffi::GhosttyCellData, mut value: T) -> T {
-    let _ = unsafe { ffi::ghostty_cell_get(cell, data, (&raw mut value).cast()) };
-    value
 }
 
 /// The name of a test and the function to run, which panics if the test fails.
@@ -863,6 +695,7 @@ macro_rules! test_list {
 #[cfg(feature = "selftest")]
 pub mod tests {
     use super::*;
+    use crate::num::to_u8;
 
     pub const TESTS: &[Test] = &crate::test_list![
         terminal_write_and_render,
@@ -981,7 +814,7 @@ pub mod tests {
             assert!(lines.start == 0 || lines.len() > 80, "{lines:?} after line {i}");
             most = most.max(lines.len());
             if i % 97 == 0 || i == 999 {
-                for line in lines.clone().step_by(7).chain([(i as u32)]) {
+                for line in lines.clone().step_by(7).chain([to_u32(i)]) {
                     let text = history_text(&term, &mut ram, line);
                     let expected = if line as usize <= i {
                         alloc::format!("line {line} 中")
@@ -1064,7 +897,7 @@ pub mod tests {
     }
 
     fn scrollback_rows(term: &Terminal) -> usize {
-        term.get(ffi::GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS, usize::MAX)
+        term.raw.get(ffi::GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS, usize::MAX)
     }
 
     fn row_text(term: &Terminal, y: u16) -> alloc::string::String {
@@ -1168,7 +1001,7 @@ pub mod tests {
         }
 
         // Each cell has a style of its own.
-        let color = |x: u16, y: u16| Rgb { r: x as u8, g: y as u8, b: 7 };
+        let color = |x: u16, y: u16| Rgb { r: to_u8(x.into()), g: to_u8(y.into()), b: 7 };
         for y in 0..ROWS {
             for x in 0..COLS {
                 let (row, col) = (y + 1, x + 1);

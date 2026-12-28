@@ -6,6 +6,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use pico_term_vt::num::{to_u8, to_u16};
 
 use crate::rex_output::RexOutput;
 
@@ -75,6 +76,9 @@ pub fn is_compression_accepted(header: &[u8]) -> bool {
 /// Checks whether `buf` contains a complete HTTP response header (`\r\n\r\n`).
 /// Returns `Ok(Some(header_end_offset))` if HTTP 101 Switching Protocols succeeded,
 /// `Ok(None)` if more bytes are needed, or `Err(WsError::BadHandshake)` if rejected.
+///
+/// # Errors
+/// If the server refuses, or its answer is too long.
 pub fn parse_upgrade_response(buf: &[u8]) -> Result<Option<usize>, WsError> {
     let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
         if buf.len() > 4096 {
@@ -104,10 +108,10 @@ pub fn encode_client_frame(opcode: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8>
     let mut out = Vec::with_capacity(header_len + len);
     out.push(0x80 | (opcode & 0x0F));
     if len < 126 {
-        out.push(0x80 | (len as u8));
+        out.push(0x80 | to_u8(len));
     } else if len <= 65535 {
         out.push(0x80 | 0x7E);
-        out.extend_from_slice(&(len as u16).to_be_bytes());
+        out.extend_from_slice(&to_u16(len).to_be_bytes());
     } else {
         out.push(0x80 | 0x7F);
         out.extend_from_slice(&(len as u64).to_be_bytes());
@@ -193,6 +197,9 @@ impl WsDecoder {
 
     /// Fallible variant of [`push_bytes`] that returns `Err(WsError::FrameTooLarge)`
     /// on allocator OOM instead of panicking on memory-constrained microcontrollers.
+    ///
+    /// # Errors
+    /// If there is not enough memory.
     pub fn try_push_bytes(&mut self, data: &[u8]) -> Result<(), WsError> {
         if self.buf.capacity() - self.buf.len() < data.len() {
             // Grow to the size of the frame being received. Doubling instead asks for one block
@@ -245,6 +252,9 @@ impl WsDecoder {
     /// Streaming decoder for binary data channels (`/api/data`): yields unmasked
     /// server->client binary frame payloads incrementally as bytes arrive without
     /// ever buffering a whole 64 KiB+ WebSocket frame in SRAM.
+    ///
+    /// # Errors
+    /// If the server breaks the protocol, or a frame is too large.
     pub fn next_stream_event(&mut self) -> Result<Option<WsMessage>, WsError> {
         loop {
             if let Some(output) = &mut self.rex_output
@@ -302,6 +312,9 @@ impl WsDecoder {
     }
 
     /// Pops the next complete WebSocket message if available in the internal buffer.
+    ///
+    /// # Errors
+    /// If the server breaks the protocol, or a frame is too large.
     pub fn next_message(&mut self) -> Result<Option<WsMessage>, WsError> {
         loop {
             let Some(FrameHeader { b0, masked, start, len }) = self.frame_header()? else {

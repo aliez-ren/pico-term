@@ -280,11 +280,11 @@ impl Qr {
             true,
         )
         .ok()?;
-        let side = code.size();
-        let size = usize::try_from(side).ok()?;
+        let modules = code.size();
+        let size = usize::try_from(modules).ok()?;
         let mut bits = vec![0; (size * size).div_ceil(8)].into_boxed_slice();
-        let modules = (0..side).flat_map(|row| (0..side).map(move |col| (col, row)));
-        for (at, (col, row)) in modules.enumerate() {
+        let places = (0..modules).flat_map(|row| (0..modules).map(move |col| (col, row)));
+        for (at, (col, row)) in places.enumerate() {
             if code.get_module(col, row) {
                 bits[at / 8] |= 1 << (at % 8);
             }

@@ -9,6 +9,7 @@
 
 use alloc::vec::Vec;
 use pico_term_vt::VtError;
+use pico_term_vt::num::to_u32;
 
 use crate::psram::PsramStore;
 use crate::snapshot_stream::{RECORD_HEADER_LEN, SnapshotError, TAG_PAGE};
@@ -24,7 +25,7 @@ const fn crc32c_table() -> [u32; 256] {
     let mut table = [0u32; 256];
     let mut i = 0;
     while i < 256 {
-        let mut c = i as u32;
+        let mut c = to_u32(i);
         let mut bit = 0;
         while bit < 8 {
             c = if c & 1 != 0 { (c >> 1) ^ 0x82F6_3B78 } else { c >> 1 };
@@ -128,6 +129,9 @@ impl PageSpill {
     }
 
     /// Stores as much of `bytes` as still belongs to this record and returns that length.
+    ///
+    /// # Errors
+    /// If the PSRAM fails.
     pub fn push<P: PsramStore>(
         &mut self,
         psram: &mut P,
@@ -199,6 +203,9 @@ impl PageSpill {
     /// Returns its length.
     ///
     /// Hyperlinks are dropped, as the embedded libghostty-vt build has no room for them.
+    ///
+    /// # Errors
+    /// If the page is damaged, or the PSRAM fails.
     pub fn finish<P: PsramStore>(
         self,
         psram: &mut P,
@@ -256,7 +263,7 @@ impl PageSpill {
         header[6..8].fill(0);
         let mut record = [0u8; RECORD_HEADER_LEN];
         record[..2].copy_from_slice(&TAG_PAGE.to_le_bytes());
-        record[2..6].copy_from_slice(&((end - self.addr) as u32).to_le_bytes());
+        record[2..6].copy_from_slice(&to_u32(end - self.addr).to_le_bytes());
         let crc = crc32c_update(crc32c_update(!0, &record[..6]), &header);
         let crc = !(crc32c_over_zeros(crc, end - body) ^ body_crc);
         record[6..].copy_from_slice(&crc.to_le_bytes());
@@ -333,7 +340,7 @@ fn clean_grid(grid: &mut [u8], rows: u16) -> Result<Vec<u16>, SnapshotError> {
                 let unlinked = word & !(HYPERLINK_FLAG | HYPERLINK_ID);
                 cell.copy_from_slice(&unlinked.to_le_bytes());
             }
-            let style = (word >> 26) as u16;
+            let style = (word >> 26 & 0xFFFF) as u16;
             if style != last {
                 last = style;
                 if let Err(i) = used.binary_search(&style)

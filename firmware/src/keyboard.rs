@@ -14,6 +14,7 @@ use embassy_sync::channel::Channel;
 use embassy_time::{Duration, Instant, Timer};
 use pico_term_core::key::Key;
 use pico_term_core::ui::Battery;
+use pico_term_vt::num::to_u8;
 
 static KEY_CH: Channel<CriticalSectionRawMutex, Key, 16> = Channel::new();
 /// Cached battery percentage (`0..=100`), or `0xFF` if not yet read.
@@ -38,7 +39,7 @@ const STANDBY_POLL_EVERY: Duration = Duration::from_millis(100);
 /// Sets the brightness in percent.
 pub fn set_lights(screen: u8, keys: u8) {
     for (light, percent) in LIGHTS.iter().zip([screen, keys]) {
-        light.store((u16::from(percent.min(100)) * 255 / 100) as u8, Ordering::Relaxed);
+        light.store(to_u8(usize::from(percent.min(100)) * 255 / 100), Ordering::Relaxed);
     }
 }
 

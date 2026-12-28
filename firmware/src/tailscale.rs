@@ -17,9 +17,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use core::convert::Infallible;
-use core::mem::MaybeUninit;
 use core::net::Ipv4Addr;
-use core::ptr::addr_of_mut;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use critical_section::Mutex;
@@ -34,6 +32,7 @@ use embassy_rp::trng::Trng;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
+use static_cell::StaticCell;
 use tailfeather::node::PersistState;
 use tailfeather::state::{SLOT_SIZE, SlotStorage, TwoSlot};
 use tailfeather::tunnel::crypto::hash;
@@ -105,14 +104,14 @@ pub struct Tailscale {
 }
 
 /// Connections, whose buffers are on the heap. It is here also while Tailscale is off.
-static mut TCP: MaybeUninit<TcpStack> = MaybeUninit::uninit();
+static TCP: StaticCell<TcpStack> = StaticCell::new();
 
 impl Tailscale {
     /// To be called once.
     pub fn new() -> Self {
         let tcp = Tcp::new(NetStack::with_buffer_sizes(1, TCP_RX_BUF, TCP_TX_BUF));
         Self {
-            tcp: unsafe { (*addr_of_mut!(TCP)).write(tcp) },
+            tcp: TCP.init(tcp),
             on: Cell::new(false),
             on_web: Cell::new(false),
             wanted: RefCell::new(Vec::new()),
@@ -196,7 +195,7 @@ impl Tailscale {
                 &reactor,
                 address,
                 port,
-                49152 + RoscRng.next_u32() as u16 % 16384,
+                49152 + (RoscRng.next_u32() % 16384) as u16,
             );
             match with_timeout(Duration::from_secs(15), tcp).await {
                 Ok(Ok(stream)) => {
@@ -566,8 +565,9 @@ impl embedded_tls::TlsClock for WallClock {
     }
 
     /// A chain of certificates can take three quarters of a second.
+    #[expect(unsafe_code, reason = "Core 1 borrows what the future does")]
     async fn compute(work: &mut (dyn FnMut() + Send)) {
-        // Safety: the connection only awaits this, and nobody forgets the future of a task.
+        // SAFETY: the connection only awaits this, and nobody forgets the future of a task.
         unsafe { core1::run(work) }.await;
     }
 }
@@ -626,7 +626,8 @@ async fn set_clock(stack: Stack<'static>) -> Result<(), &'static str> {
             }
         };
         if let Ok(now) = with_timeout(Duration::from_secs(2), answer).await {
-            BOOT_TIME.store((now - Instant::now().as_secs()) as u32, Relaxed);
+            let booted = now.saturating_sub(Instant::now().as_secs());
+            BOOT_TIME.store(booted.try_into().unwrap_or(0), Relaxed);
             return Ok(());
         }
     }

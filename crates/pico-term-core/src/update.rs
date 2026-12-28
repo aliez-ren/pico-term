@@ -5,6 +5,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use pico_term_vt::num::{to_u8, to_u32};
 
 use crate::i18n::Text;
 use crate::psram::PsramStore;
@@ -54,7 +55,7 @@ pub const CRC_START: u32 = !0;
 
 /// CRC-32 without a table, so that it also works while the flash cannot be read.
 #[inline(always)]
-#[allow(clippy::inline_always)] // It has to be where it is used, in RAM.
+#[expect(clippy::inline_always, reason = "it has to be where it is used, in RAM")]
 #[must_use]
 pub const fn crc_step(crc: u32, byte: u8) -> u32 {
     let mut crc = crc ^ byte as u32;
@@ -71,7 +72,7 @@ static CRC_TABLE: [u32; 256] = {
     let mut table = [0; 256];
     let mut byte = 0;
     while byte < 256 {
-        table[byte] = crc_step(0, byte as u8);
+        table[byte] = crc_step(0, to_u8(byte));
         byte += 1;
     }
     table
@@ -83,7 +84,9 @@ pub fn crc(bytes: &[u8]) -> u32 {
 }
 
 fn crc_more(crc: u32, bytes: &[u8]) -> u32 {
-    bytes.iter().fold(crc, |crc, &byte| (crc >> 8) ^ CRC_TABLE[usize::from(crc as u8 ^ byte)])
+    bytes
+        .iter()
+        .fold(crc, |crc, &byte| (crc >> 8) ^ CRC_TABLE[usize::from(crc.to_le_bytes()[0] ^ byte)])
 }
 
 /// One sector of the flash and the checksum of what belongs there.
@@ -217,7 +220,7 @@ impl Receiver {
         let Some(index) = self.index.take() else {
             return Ok(());
         };
-        let sector = Sector { index: index as u32, crc: crc(&self.sector) };
+        let sector = Sector { index: to_u32(index), crc: crc(&self.sector) };
         let stored = psram.write(index * SECTOR, &self.sector)
             && psram.read(index * SECTOR, &mut self.sector)
             && crc(&self.sector) == sector.crc;
@@ -280,6 +283,8 @@ impl Unpacker {
         self.trailer.len() == GZIP_TRAILER
     }
 
+    /// # Errors
+    /// If it is no firmware for this device, or damaged, or the PSRAM fails.
     pub fn push<P: PsramStore>(
         &mut self,
         psram: &mut P,
@@ -306,6 +311,8 @@ impl Unpacker {
         Ok(())
     }
 
+    /// # Errors
+    /// If something is missing or damaged, or it is not our firmware.
     pub fn finish<P: PsramStore>(self, psram: &mut P) -> Result<Firmware, UpdateError> {
         let &[c0, c1, c2, c3, l0, l1, l2, l3] = self.trailer.as_slice() else {
             return Err(UpdateError::Incomplete);
@@ -361,12 +368,12 @@ pub mod tests {
             put(4, 0x9E5D_5157);
             put(8, HAS_FAMILY);
             put(12, address);
-            put(16, PAGE as u32);
-            put(20, number as u32);
-            put(24, addresses.len() as u32);
+            put(16, to_u32(PAGE));
+            put(20, to_u32(number));
+            put(24, to_u32(addresses.len()));
             put(28, FAMILY_RP2350_ARM_S);
             put(508, 0x0AB1_6F30);
-            block[32..32 + PAGE].fill(number as u8 + 1);
+            block[32..32 + PAGE].fill(to_u8((number + 1) % 256));
             if let (0, Some(version)) = (number, version) {
                 block[40..40 + INFO_LEN].copy_from_slice(&firmware_info(version));
             }

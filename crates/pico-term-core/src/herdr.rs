@@ -8,6 +8,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use pico_term_vt::Terminal;
+use pico_term_vt::num::to_u32;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::{Value, json};
@@ -63,7 +64,7 @@ pub fn encode_frame(channel: u32, kind: u8, payload: &[u8]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(HEADER + payload.len());
     frame.extend_from_slice(&channel.to_le_bytes());
     frame.push(kind);
-    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&to_u32(payload.len()).to_le_bytes());
     frame.extend_from_slice(payload);
     frame
 }
@@ -768,7 +769,7 @@ pub mod tests {
 
     fn messages_too_long_to_keep_are_skipped() {
         let mut input = encode_frame(0, DATA, &[]);
-        input[5..].copy_from_slice(&(MAX_MESSAGE as u32 + 1).to_le_bytes());
+        input[5..].copy_from_slice(&(to_u32(MAX_MESSAGE) + 1).to_le_bytes());
         input.resize(HEADER + MAX_MESSAGE + 1, b'x');
         input.extend(encode_frame(7, DATA, b"next"));
         let (events, stream) = decode(&input, 2048);

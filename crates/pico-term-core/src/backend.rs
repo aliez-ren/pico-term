@@ -145,7 +145,8 @@ pub(crate) async fn open_stream<H: PlatformHal>(
 pub(crate) fn new_terminal(theme: ThemeMode, font: FontSize) -> Option<Terminal> {
     let rgb = |hex: &str| {
         let n = u32::from_str_radix(hex.rsplit('#').next()?, 16).ok()?;
-        Some(Rgb { r: (n >> 16) as u8, g: (n >> 8) as u8, b: n as u8 })
+        let [_, r, g, b] = n.to_be_bytes();
+        Some(Rgb { r, g, b })
     };
     let colors = TerminalSetThemeArgs::for_mode(theme);
     let mut palette = [Rgb::BLACK; 16];

@@ -10,15 +10,15 @@
 //! PSRAM is accessed via explicit `PsramStore::read/write` block operations
 //! (caching `GHOSTSNP` snapshots and scrollback outside SRAM).
 
-use core::ptr::{read_volatile, write_volatile};
-
 use embassy_rp::gpio::Drive;
+use embassy_rp::pac;
 use embassy_rp::peripherals::{self, PIN_2, PIN_3, PIN_20, PIN_21};
 use embassy_rp::pio::program::pio_asm;
 use embassy_rp::pio::{Config, Direction, Pio, ShiftDirection, StateMachine};
 use fixed::FixedU32;
 use fixed::types::extra::U8;
 use pico_term_core::psram::{PICOCALC_PSRAM_BYTES, PsramStore};
+use pico_term_vt::num::to_u32;
 
 const CMD_READ_ID: u8 = 0x9F;
 const CMD_RSTEN: u8 = 0x66;
@@ -123,34 +123,25 @@ done:
 /// The first word of a transfer: how many bits to send after the first 16, and to receive, then the
 /// command and the upper byte of the address.
 const fn command(send_bits: usize, receive_bits: usize, command: u8, addr: usize) -> u32 {
-    (send_bits << 24 | receive_bits << 16 | (command as usize) << 8 | addr >> 16) as u32
+    to_u32(send_bits << 24 | receive_bits << 16 | (command as usize) << 8 | addr >> 16)
 }
 
-/// The registers of the state machine, for functions that may not call `embassy-rp`, see below.
-const PIO1: usize = 0x5030_0000;
-const FSTAT: *const u32 = (PIO1 + 0x04) as *const u32;
-const TXF0: *mut u32 = (PIO1 + 0x10) as *mut u32;
-const RXF0: *const u32 = (PIO1 + 0x20) as *const u32;
-const RX_EMPTY: u32 = 1 << 8;
-const TX_FULL: u32 = 1 << 16;
+/// The registers of the state machine that `PioPsram` has, for functions that may not call
+/// `embassy-rp`, see below.
+const PIO: pac::pio::Pio = pac::PIO1;
 
 #[inline(always)]
-#[allow(clippy::inline_always)]
+#[expect(clippy::inline_always, reason = "code in RAM uses it")]
 fn send(word: u32) {
-    // Safety: as everything here, with the PIO that `PioPsram` has.
-    unsafe {
-        while read_volatile(FSTAT) & TX_FULL != 0 {}
-        write_volatile(TXF0, word);
-    }
+    while PIO.fstat().read().txfull() & 1 != 0 {}
+    PIO.txf(0).write_value(word);
 }
 
 #[inline(always)]
-#[allow(clippy::inline_always)]
+#[expect(clippy::inline_always, reason = "code in RAM uses it")]
 fn receive() -> u32 {
-    unsafe {
-        while read_volatile(FSTAT) & RX_EMPTY != 0 {}
-        read_volatile(RXF0)
-    }
+    while PIO.fstat().read().rxempty() & 1 != 0 {}
+    PIO.rxf(0).read()
 }
 
 /// The most that [`ram_psram_read`] reads: what the FIFO has room for.
@@ -163,53 +154,45 @@ const WRITE_CHUNK: usize = 24;
 // either: `scripts/build-uf2.sh` checks that they need nothing from there.
 
 /// Reads 1 to [`READ_CHUNK`] bytes.
+#[expect(
+    unsafe_code,
+    reason = "in RAM and with a name for `scripts/build-uf2.sh`, which checks it"
+)]
 #[unsafe(link_section = ".data.ram_func")]
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn ram_psram_read(addr: usize, to: *mut u8, len: usize) {
+pub extern "Rust" fn ram_psram_read(addr: usize, to: &mut [u8]) {
     cortex_m::interrupt::free(|_| {
-        send(command(40, ((len + 3) & !3) * 8, CMD_FAST_READ, addr));
+        send(command(40, ((to.len() + 3) & !3) * 8, CMD_FAST_READ, addr));
         // The byte after the address is for the chip to wait.
-        send((addr << 16) as u32);
+        send(to_u32(addr << 16));
     });
-    let mut at = 0;
-    while at < len {
-        let mut word = receive().swap_bytes();
-        unsafe {
-            if len - at >= 4 {
-                to.add(at).cast::<u32>().write_unaligned(word);
-            } else {
-                let mut i = at;
-                while i < len {
-                    write_volatile(to.add(i), word as u8);
-                    word >>= 8;
-                    i += 1;
-                }
-            }
+    // All parts alike, as the compiler would write out a loop for whole words, in RAM that is scarce.
+    for part in to.chunks_mut(4) {
+        for (to, byte) in part.iter_mut().zip(receive().to_be_bytes()) {
+            *to = byte;
         }
-        at += 4;
     }
 }
 
 /// Writes 1 to [`WRITE_CHUNK`] bytes, but not two more than a multiple of four: that would fill the
 /// last word, see the program.
+#[expect(
+    unsafe_code,
+    reason = "in RAM and with a name for `scripts/build-uf2.sh`, which checks it"
+)]
 #[unsafe(link_section = ".data.ram_func")]
 #[unsafe(no_mangle)]
 #[inline(never)]
-unsafe extern "C" fn ram_psram_write(addr: usize, from: *const u8, len: usize) {
-    let byte = |i: usize| if i < len { u32::from(unsafe { from.add(i).read() }) } else { 0 };
+extern "Rust" fn ram_psram_write(addr: usize, from: &[u8]) {
+    let byte = |bytes: &[u8], i: usize| bytes.get(i).map_or(0, |&byte| u32::from(byte));
     cortex_m::interrupt::free(|_| {
-        send(command(32 + len * 8, 0, CMD_WRITE, addr));
+        send(command(32 + from.len() * 8, 0, CMD_WRITE, addr));
         // With the lower half of the address there is room for two bytes.
-        send((addr << 16) as u32 | byte(0) << 8 | byte(1));
-        let mut at = 2;
-        while at < len {
-            send(if len - at >= 4 {
-                unsafe { from.add(at).cast::<u32>().read_unaligned() }.swap_bytes()
-            } else {
-                byte(at) << 24 | byte(at + 1) << 16 | byte(at + 2) << 8
-            });
-            at += 4;
+        send(to_u32(addr << 16) | byte(from, 0) << 8 | byte(from, 1));
+        for part in from.get(2..).unwrap_or_default().chunks(4) {
+            let (high, low) = (byte(part, 0) << 24 | byte(part, 1) << 16, byte(part, 2) << 8);
+            send(high | low | byte(part, 3));
         }
     });
 }
@@ -224,7 +207,7 @@ impl PsramStore for PioPsram<'_> {
             return false;
         }
         for chunk in dst.chunks_mut(READ_CHUNK) {
-            unsafe { ram_psram_read(addr, chunk.as_mut_ptr(), chunk.len()) };
+            ram_psram_read(addr, chunk);
             addr += chunk.len();
         }
         true
@@ -238,7 +221,7 @@ impl PsramStore for PioPsram<'_> {
         while !left.is_empty() {
             let len = left.len().min(WRITE_CHUNK);
             let (chunk, after) = left.split_at(if len % 4 == 2 { len - 1 } else { len });
-            unsafe { ram_psram_write(addr, chunk.as_ptr(), chunk.len()) };
+            ram_psram_write(addr, chunk);
             addr += chunk.len();
             left = after;
         }

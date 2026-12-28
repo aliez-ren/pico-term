@@ -39,7 +39,6 @@ use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::RefCell;
-use core::mem::MaybeUninit;
 use core::pin::{Pin, pin};
 
 use cyw43::aligned_bytes;
@@ -48,6 +47,7 @@ use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select};
 use embassy_net::{Config as NetConfig, Stack, StackResources};
 use embassy_rp::block::ImageDef;
+use embassy_rp::flash::Flash;
 use embassy_rp::gpio::{Level, Output};
 use embassy_rp::i2c::I2c;
 use embassy_rp::peripherals::{DMA_CH0, DMA_CH2, I2C1, PIO0, PIO1, TRNG};
@@ -80,11 +80,14 @@ use crate::server_pool::{
     MAX_CONCURRENT_SERVERS, RpcReply, ServerPool, ServerSlot, WorkerCmd, server_worker_task,
 };
 use crate::tailscale::{Tailscale, tailscale_task};
+use crate::update::InstalledFlash;
 
+#[expect(unsafe_code, reason = "the linker has to put it there")]
 #[unsafe(link_section = ".start_block")]
 #[used]
 pub static IMAGE_DEF: ImageDef = ImageDef::secure_exe();
 
+#[expect(unsafe_code, reason = "the linker has to put it there")]
 #[unsafe(link_section = ".bi_entries")]
 #[used]
 pub static PICOTOOL_ENTRIES: [embassy_rp::binary_info::EntryAddr; 4] = [
@@ -184,6 +187,7 @@ const CONNECT_STAGGER: Duration = Duration::from_secs(4);
 struct HwCtx {
     display: PicoCalcDisplay,
     psram: SharedPsram,
+    flash: InstalledFlash,
     sd: Option<Rc<RefCell<SdCardStorage>>>,
     wifi_ctrl: cyw43::Control<'static>,
     cfg: PicoConfig,
@@ -583,10 +587,11 @@ impl PlatformHal for MultiServerHal<'_> {
         &mut self.hw.display
     }
 
+    #[expect(unsafe_code, reason = "Core 1 borrows what the future does")]
     async fn draw<R: Send>(&mut self, work: impl FnOnce(&mut PicoCalcDisplay) -> R + Send) -> R {
         let display = &mut self.hw.display;
         // Certificates take Core 1 longer than this takes here.
-        // Safety: the app only awaits this, and nobody forgets the app's futures.
+        // SAFETY: the app only awaits this, and nobody forgets the app's futures.
         unsafe { core1::run_or_do(move || work(display)) }.await
     }
 
@@ -896,9 +901,7 @@ async fn run_update(app: &mut PicoTermApp<FirmwareDictSource>, hw: &mut HwCtx, d
             app.draw_splash(&mut hw.display, &text::installing(&firmware.version), splash::STILL);
             app.draw_status_bar(&mut hw.display, text::DO_NOT_SWITCH_OFF.get(), "");
             let _ = with_timeout(Duration::from_secs(2), hw.wifi_ctrl.leave()).await;
-            hw.display.finish();
-            core1::stop();
-            unsafe { update::install(&firmware, sectors) }
+            update::install(&firmware, &sectors, &mut hw.display)
         }
         Ok(None) => return,
         Err(message) => message,
@@ -953,7 +956,7 @@ async fn get_update(
         app.draw_splash_name(*display, ms);
     };
     let firmware = while_waving(pin!(update::download(dialer, psram, progress)), wave).await?;
-    let sectors = update::changes(&firmware);
+    let sectors = update::changes(&firmware, &mut hw.flash);
     if sectors.is_empty() {
         return Err(text::runs_already(&firmware.version));
     }
@@ -1068,10 +1071,8 @@ fn init_ime_and_app(
     psram: &SharedPsram,
     cfg: &PicoConfig,
 ) -> &'static mut PicoTermApp<FirmwareDictSource> {
-    use core::sync::atomic::{AtomicBool, Ordering};
-    static APP_TAKEN: AtomicBool = AtomicBool::new(false);
-    static mut APP_SLOT: MaybeUninit<PicoTermApp<FirmwareDictSource>> = MaybeUninit::uninit();
-    assert!(!APP_TAKEN.swap(true, Ordering::AcqRel));
+    static APP: StaticCell<PicoTermApp<FirmwareDictSource>> = StaticCell::new();
+    let slot = APP.uninit();
 
     let userdb = sd_storage.map_or_else(
         || UserDb::new(256),
@@ -1090,12 +1091,11 @@ fn init_ime_and_app(
 
     let mut app = PicoTermApp::new(Ime::new(dict, userdb), AppConfig::rp2350());
     app.apply_config(cfg);
-    unsafe { (&mut *core::ptr::addr_of_mut!(APP_SLOT)).write(app) }
+    slot.write(app)
 }
 
 #[embassy_executor::main(executor = "embassy_rp::executor::Executor", entry = "cortex_m_rt::entry")]
 async fn main(spawner: Spawner) {
-    crash::guard_stack();
     flash::speed_up();
     heap::init();
     let p = embassy_rp::init(embassy_rp::config::Config::default());
@@ -1198,6 +1198,7 @@ async fn main(spawner: Spawner) {
     let mut hw = HwCtx {
         display,
         psram,
+        flash: Flash::new_blocking(p.FLASH),
         sd: sd_storage,
         wifi_ctrl: control,
         cfg,

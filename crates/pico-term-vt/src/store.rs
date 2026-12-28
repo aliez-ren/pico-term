@@ -3,13 +3,18 @@
 //! `libghostty-vt` refers to the parts of a page with offsets, so a page works at whatever address it
 //! is copied back to.
 
-use alloc::alloc::{Layout, alloc, dealloc};
+#![expect(unsafe_code, reason = "callbacks for a library with a C interface")]
+
 use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+use core::cell::RefCell;
 use core::ffi::{c_int, c_void};
+use core::marker::PhantomData;
 use core::ops::Range;
-use core::ptr::NonNull;
 use core::slice;
 
+use crate::num::{to_u16, to_u32};
+use crate::raw::Row;
 use crate::{VtError, ffi};
 
 /// Byte-addressable external block store (PIO QSPI PSRAM on PicoCalc).
@@ -21,32 +26,31 @@ pub trait PsramStore {
 
 /// What the callbacks of a [`ffi::GhosttyPageStore`] need.
 pub(crate) struct Context<'a, P> {
-    psram: *mut P,
+    psram: &'a RefCell<&'a mut P>,
     /// Half of it is for each screen.
     parked: Range<usize>,
     history: Option<&'a mut History>,
 }
 
 impl<'a, P: PsramStore> Context<'a, P> {
-    /// `psram` has to be valid, and used by nobody else while `libghostty-vt` runs a callback.
     pub(crate) fn new(
-        psram: *mut P,
+        psram: &'a RefCell<&'a mut P>,
         parked: Range<usize>,
         history: Option<&'a mut History>,
     ) -> Self {
         Self { psram, parked, history }
     }
 
-    /// Valid as long as `self` stays where it is and is not used otherwise.
-    pub(crate) fn as_page_store(&mut self) -> ffi::GhosttyPageStore {
+    pub(crate) fn as_page_store(&mut self) -> PageStore<'_> {
         let has_history = self.history.is_some();
-        ffi::GhosttyPageStore {
+        let store = ffi::GhosttyPageStore {
             userdata: (&raw mut *self).cast(),
             write: write::<P>,
             read: read::<P>,
             retire: has_history.then_some(retire::<P>),
             clear: has_history.then_some(clear::<P>),
-        }
+        };
+        PageStore { store, context: PhantomData }
     }
 
     /// The address of a screen's bytes, if there is room for them.
@@ -57,6 +61,18 @@ impl<'a, P: PsramStore> Context<'a, P> {
     }
 }
 
+/// Borrows a [`Context`], which its callbacks use.
+pub(crate) struct PageStore<'a> {
+    store: ffi::GhosttyPageStore,
+    context: PhantomData<&'a mut ()>,
+}
+
+impl PageStore<'_> {
+    pub(crate) fn as_ptr(&self) -> *const ffi::GhosttyPageStore {
+        &raw const self.store
+    }
+}
+
 unsafe extern "C" fn write<P: PsramStore>(
     userdata: *mut c_void,
     screen: c_int,
@@ -64,10 +80,12 @@ unsafe extern "C" fn write<P: PsramStore>(
     data: *const u8,
     len: usize,
 ) -> bool {
+    // SAFETY: `as_page_store` made it of this type, and nothing else uses it during a callback.
     let context = unsafe { &*userdata.cast::<Context<'_, P>>() };
+    // SAFETY: `libghostty-vt` passes a part of a page.
     let data = unsafe { slice::from_raw_parts(data, len) };
-    let psram = unsafe { &mut *context.psram };
-    context.address(screen, at, len).is_some_and(|addr| psram.write(addr, data))
+    let addr = context.address(screen, at, len);
+    addr.is_some_and(|addr| context.psram.borrow_mut().write(addr, data))
 }
 
 unsafe extern "C" fn read<P: PsramStore>(
@@ -77,10 +95,12 @@ unsafe extern "C" fn read<P: PsramStore>(
     data: *mut u8,
     len: usize,
 ) -> bool {
+    // SAFETY: `as_page_store` made it of this type, and nothing else uses it during a callback.
     let context = unsafe { &*userdata.cast::<Context<'_, P>>() };
+    // SAFETY: `libghostty-vt` passes a part of a page.
     let data = unsafe { slice::from_raw_parts_mut(data, len) };
-    let psram = unsafe { &mut *context.psram };
-    context.address(screen, at, len).is_some_and(|addr| psram.read(addr, data))
+    let addr = context.address(screen, at, len);
+    addr.is_some_and(|addr| context.psram.borrow_mut().read(addr, data))
 }
 
 unsafe extern "C" fn retire<P: PsramStore>(
@@ -91,19 +111,22 @@ unsafe extern "C" fn retire<P: PsramStore>(
     memory_len: usize,
     rows: usize,
 ) {
+    // SAFETY: `as_page_store` made it of this type, and nothing else uses it during a callback.
     let context = unsafe { &mut *userdata.cast::<Context<'_, P>>() };
-    let node = unsafe { slice::from_raw_parts(node, node_len) };
-    let memory = unsafe { slice::from_raw_parts(memory, memory_len) };
-    let psram = unsafe { &mut *context.psram };
+    // SAFETY: `libghostty-vt` passes both parts of a page, which it frees afterwards.
+    let (node, memory) = unsafe {
+        (slice::from_raw_parts(node, node_len), slice::from_raw_parts(memory, memory_len))
+    };
     if let Some(history) = &mut context.history {
-        history.push(psram, node, memory, rows as u32);
+        history.push(*context.psram.borrow_mut(), node, memory, to_u32(rows));
     }
 }
 
 unsafe extern "C" fn clear<P: PsramStore>(userdata: *mut c_void, rows: usize) {
+    // SAFETY: `as_page_store` made it of this type, and nothing else uses it during a callback.
     let context = unsafe { &mut *userdata.cast::<Context<'_, P>>() };
     if let Some(history) = &mut context.history {
-        history.clear(rows as u32);
+        history.clear(to_u32(rows));
     }
 }
 
@@ -158,8 +181,8 @@ impl History {
             self.pages.pop_front();
         }
         let mut header = [0; HEADER_LEN];
-        header[..4].copy_from_slice(&(node.len() as u32).to_le_bytes());
-        header[4..].copy_from_slice(&(memory.len() as u32).to_le_bytes());
+        header[..4].copy_from_slice(&to_u32(node.len()).to_le_bytes());
+        header[4..].copy_from_slice(&to_u32(memory.len()).to_le_bytes());
         let mut at = taken.start;
         let stored = taken.end <= self.area.end
             && [&header[..], node, memory].into_iter().all(|part| {
@@ -168,7 +191,7 @@ impl History {
                 stored
             });
         if stored {
-            self.pages.push_back((self.next_row, taken.start as u32));
+            self.pages.push_back((self.next_row, to_u32(taken.start)));
             self.end = taken.end;
         } else {
             // There must not be a gap.
@@ -198,13 +221,11 @@ impl History {
             u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
                 as usize
         };
-        let (mut node, mut memory) = (Bytes::new(len(0))?, Bytes::new(len(4))?);
-        if !psram.read(addr + HEADER_LEN, node.as_mut_slice())
-            || !psram.read(addr + HEADER_LEN + len(0), memory.as_mut_slice())
-        {
-            return Err(VtError::InvalidValue);
-        }
-        unsafe { ffi::ghostty_page_attach(node.ptr.as_ptr().cast(), memory.ptr.as_ptr()) };
+        let addr = addr + HEADER_LEN;
+        let mut node = read_blocks(psram, addr, len(0))?;
+        let mut memory = read_blocks(psram, addr + len(0), len(4))?;
+        // SAFETY: that is how `push` got them from `libghostty-vt`, and they are aligned as it wants.
+        unsafe { ffi::ghostty_page_attach(node.as_mut_ptr().cast(), memory.as_mut_ptr().cast()) };
         Ok(HistoryPage { rows: first..end, node, _memory: memory })
     }
 }
@@ -212,9 +233,9 @@ impl History {
 /// Some rows of the history, in SRAM.
 pub struct HistoryPage {
     rows: Range<u32>,
-    node: Bytes,
+    node: Vec<Block>,
     /// `node` points to it.
-    _memory: Bytes,
+    _memory: Vec<Block>,
 }
 
 impl HistoryPage {
@@ -224,40 +245,41 @@ impl HistoryPage {
         self.rows.clone()
     }
 
-    pub(crate) fn grid_ref(&self, row: u32) -> Option<ffi::GhosttyGridRef> {
-        let y = self.rows.contains(&row).then(|| (row - self.rows.start) as u16)?;
-        Some(ffi::GhosttyGridRef { node: self.node.ptr.as_ptr().cast(), x: 0, y })
+    pub(crate) fn row(&self, row: u32) -> Result<Row<'_>, VtError> {
+        if !self.rows.contains(&row) {
+            return Err(VtError::NoValue);
+        }
+        let y = to_u16((row - self.rows.start) as usize);
+        let node = self.node.as_ptr().cast_mut().cast();
+        // SAFETY: the page has this row, and stays as it is while `self` is borrowed.
+        unsafe { Row::new(&ffi::GhosttyGridRef { node, x: 0, y }) }
     }
 }
 
 /// Memory with the alignment that `libghostty-vt` wants for pages.
-struct Bytes {
-    ptr: NonNull<u8>,
-    layout: Layout,
-}
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+struct Block([u8; 16]);
 
-// Safety: it belongs to this alone, and so does what is in it.
-unsafe impl Send for Bytes {}
-unsafe impl Sync for Bytes {}
-
-impl Bytes {
-    fn new(len: usize) -> Result<Self, VtError> {
-        let layout = Layout::from_size_align(len, 16).map_err(|_| VtError::InvalidValue)?;
-        if len == 0 {
+/// Reads `len` bytes.
+fn read_blocks<P: PsramStore>(
+    psram: &mut P,
+    addr: usize,
+    len: usize,
+) -> Result<Vec<Block>, VtError> {
+    if len == 0 || addr.checked_add(len).is_none_or(|end| end > psram.capacity()) {
+        return Err(VtError::InvalidValue);
+    }
+    let count = len.div_ceil(size_of::<Block>());
+    let mut blocks = Vec::new();
+    blocks.try_reserve_exact(count).map_err(|_| VtError::OutOfMemory)?;
+    blocks.resize(count, Block([0; 16]));
+    for (i, block) in blocks.iter_mut().enumerate() {
+        let at = i * size_of::<Block>();
+        let part = (len - at).min(size_of::<Block>());
+        if !psram.read(addr + at, &mut block.0[..part]) {
             return Err(VtError::InvalidValue);
         }
-        let ptr = NonNull::new(unsafe { alloc(layout) }).ok_or(VtError::OutOfMemory)?;
-        unsafe { ptr.write_bytes(0, len) };
-        Ok(Self { ptr, layout })
     }
-
-    fn as_mut_slice(&mut self) -> &mut [u8] {
-        unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr(), self.layout.size()) }
-    }
-}
-
-impl Drop for Bytes {
-    fn drop(&mut self) {
-        unsafe { dealloc(self.ptr.as_ptr(), self.layout) };
-    }
+    Ok(blocks)
 }

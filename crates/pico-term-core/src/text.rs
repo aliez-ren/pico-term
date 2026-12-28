@@ -263,7 +263,6 @@ texts! {
     REX_NO_ANSWER: "SSH works, but rex does not answer", "SSH 正常，但 rex 没有响应", "SSH 正常，但 rex 沒有回應", "SSH は接続できましたが、rex が応答しません";
     REX_NOT_RUNNING: "SSH works, but rex is not running there", "SSH 正常，但那边没有运行 rex", "SSH 正常，但那邊沒有執行 rex", "SSH は接続できましたが、rex が動いていません";
     REX_UNEXPECTED: "Rex answers, but not as expected", "Rex 有响应，但内容不符合预期", "Rex 有回應，但內容不符預期", "Rex の応答が想定と異なります";
-    REX_NO_BOOTSTRAP: "Rex answers, but not with its sessions", "Rex 有响应，但没有返回会话", "Rex 有回應，但沒有傳回工作階段", "Rex は応答しましたが、セッションが届きません";
     NOT_ENOUGH_MEMORY: "Not enough memory", "内存不足", "記憶體不足", "メモリが足りません";
     CONTROL_DAMAGED: "Control stream damaged", "控制数据流已损坏", "控制資料流已損壞", "制御ストリームが壊れています";
     CONTROL_CLOSED: "Control WS closed", "控制连接已关闭", "控制連線已關閉", "制御用の接続が閉じられました";

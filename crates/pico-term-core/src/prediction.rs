@@ -4,6 +4,7 @@
 //! expected, and anything unexpected ends it, so that a password does not show up.
 
 use pico_term_vt::Terminal;
+use pico_term_vt::num::to_u16;
 
 const MAX_LEN: usize = 16;
 const ECHOES_NEEDED: u8 = 2;
@@ -56,7 +57,7 @@ impl Prediction {
             self.shown = self.echoes >= ECHOES_NEEDED && now_us - self.echoed_at_us <= TRUST_US;
         }
         let printable = ch == ' ' || ch.is_ascii_graphic();
-        if !printable || self.len == MAX_LEN || self.x + self.len as u16 + 1 >= cols {
+        if !printable || self.len == MAX_LEN || self.x + to_u16(self.len) + 1 >= cols {
             return self.reset();
         }
         self.typed[self.len] = ch as u8;

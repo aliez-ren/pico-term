@@ -198,7 +198,7 @@ cargo test          # crates/picocalc-chassis, the only crate for the computer
 
 Everything else is built only for the RP2350, so `test.sh` builds the tests as firmware (`firmware/src/bin/selftest.rs`) and runs them in the emulator, on the same libghostty-vt, heap and PSRAM driver as the real thing. Each `tests` module lists its tests in `TESTS` or `BOARD_TESTS`; one missing from the list does not compile.
 
-`./scripts/clippy.sh` runs clippy on all crates, with `clippy::pedantic` and no warnings allowed. The devShell sets Git up to run it before each commit that changes Rust (`.githooks/pre-commit`); `git commit --no-verify` skips it. The lints that are off are in `Cargo.toml` and `firmware/Cargo.toml`, with the reasons.
+`./scripts/fmt.sh` formats all crates (`--check` only looks), and `./scripts/clippy.sh` runs clippy on them, with `clippy::pedantic` and no warnings allowed. The devShell sets Git up to run both before each commit that changes Rust (`.githooks/pre-commit`); `git commit --no-verify` skips them. No lint is off for a whole crate: an exception is an `#[expect(..., reason = "...")]` where it is needed, also for `unsafe`.
 
 ### 6. Testing Tailscale
 

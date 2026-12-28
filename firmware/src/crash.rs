@@ -1,6 +1,11 @@
 //! Restarts after a panic or a fault, and keeps what happened in memory that the restart does not
 //! clear, for the next start to show.
 
+#![expect(
+    unsafe_code,
+    reason = "the report is in memory that Rust does not set, and a fault starts without a stack"
+)]
+
 use core::fmt::{self, Write};
 use core::mem::MaybeUninit;
 use core::panic::PanicInfo;
@@ -12,6 +17,7 @@ use core::sync::atomic::{
 };
 
 use cortex_m_rt::ExceptionFrame;
+use embassy_rp::pac;
 
 /// Unlikely to be in memory after power-on.
 const UNREAD: u32 = 0xC4A5_4ED1;
@@ -49,24 +55,20 @@ impl Write for Writer<'_> {
 /// Where the memory starts, and with flip-link the stack of Core 0 ends.
 const STACK_END: usize = 0x2000_0000;
 
-/// Has a stack overflow of Core 0 fault at once, whatever is below the memory. `embassy-rp` does so
-/// for Core 1.
-pub fn guard_stack() {
-    unsafe { cortex_m::register::msplim::write(STACK_END as u32) }
-}
-
 /// What the last run crashed with, until [`mark_read`].
 pub fn unread() -> Option<&'static str> {
-    unsafe {
+    // SAFETY: any bytes make a `Report`. While it is `UNREAD`, nobody writes to the rest of it.
+    let Report { len, text, .. } = unsafe {
         if read_volatile(&raw const (*report()).state) != UNREAD {
             return None;
         }
-        let Report { len, text, .. } = &*report();
-        core::str::from_utf8(text.get(..*len)?).ok()
-    }
+        &*report()
+    };
+    core::str::from_utf8(text.get(..*len)?).ok()
 }
 
 pub fn mark_read() {
+    // SAFETY: it is always there, and what `unread` returned does not have this part.
     unsafe { write_volatile(&raw mut (*report()).state, 0) }
 }
 
@@ -91,9 +93,11 @@ fn crash(what: fmt::Arguments) -> ! {
                 cortex_m::asm::wfi();
             }
         }
+        // SAFETY: only the first core that crashes gets here, and there is no report to be read.
         let mut writer = Writer { text: unsafe { &mut (*report()).text }, len: 0 };
         let _ = writer.write_fmt(what);
         let len = writer.len;
+        // SAFETY: as above.
         unsafe {
             write_volatile(&raw mut (*report()).len, len);
             compiler_fence(Release);
@@ -106,21 +110,14 @@ fn crash(what: fmt::Arguments) -> ! {
 /// Restarts all of the chip but its oscillators, as the Pico SDK's `watchdog_reboot` does. The
 /// memory keeps its contents. Inline, as `update` needs it in RAM.
 #[inline(always)]
-#[allow(clippy::inline_always)]
 pub fn restart() -> ! {
-    const PSM_WDSEL: *mut u32 = 0x4001_8008 as *mut u32;
     const ALL_BUT_ROSC_AND_XOSC: u32 = 0x01FF_FFF3;
-    const WATCHDOG_CTRL: *mut u32 = 0x400D_8000 as *mut u32;
-    const TRIGGER: u32 = 1 << 31;
-    /// Not 0 would have the boot ROM start something else.
-    const WATCHDOG_SCRATCH4: *mut u32 = 0x400D_801C as *mut u32;
 
     cortex_m::asm::dsb();
-    unsafe {
-        write_volatile(WATCHDOG_SCRATCH4, 0);
-        write_volatile(PSM_WDSEL, ALL_BUT_ROSC_AND_XOSC);
-        write_volatile(WATCHDOG_CTRL, TRIGGER);
-    }
+    // Not 0 would have the boot ROM start something else.
+    pac::WATCHDOG.scratch4().write_value(0);
+    pac::PSM.wdsel().write_value(pac::psm::regs::Wdsel(ALL_BUT_ROSC_AND_XOSC));
+    pac::WATCHDOG.ctrl().write(|ctrl| ctrl.set_trigger(true));
     loop {
         cortex_m::asm::nop();
     }
@@ -143,7 +140,7 @@ fn panic(info: &PanicInfo) -> ! {
 #[unsafe(naked)]
 #[unsafe(export_name = "HardFault")]
 #[unsafe(link_section = ".HardFault.user")]
-unsafe extern "C" fn hard_fault() -> ! {
+extern "C" fn hard_fault() -> ! {
     core::arch::naked_asm!(
         "mov r0, sp",
         "movs r1, #0",
@@ -167,10 +164,12 @@ extern "C" fn fault(frame: *const ExceptionFrame) -> ! {
     const BFARVALID: u32 = 1 << 15;
     const MEMORY: core::ops::Range<usize> = STACK_END..0x2008_2000;
 
+    // SAFETY: every Cortex-M33 has these registers, and reading them changes nothing.
     let (cfsr, address) = unsafe { (read_volatile(CFSR), read_volatile(BFAR)) };
     if cfsr & STKOF != 0 || !MEMORY.contains(&frame.addr()) {
         crash(format_args!("Stack overflow"));
     }
+    // SAFETY: it is in the memory, where the processor put it.
     let (pc, lr) = unsafe { ((*frame).pc(), (*frame).lr()) };
     if cfsr & BFARVALID == 0 {
         crash(format_args!("Fault at {pc:#010x}, called from {lr:#010x}\nCFSR {cfsr:#010x}"));

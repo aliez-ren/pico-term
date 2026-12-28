@@ -37,8 +37,6 @@ pub enum SshFailReason {
     WsHandshakeTimeout,
     WsHandshakeFailed,
     RexHelloFailed,
-    #[allow(dead_code)]
-    RexBootstrapFailed,
     Detail(String),
 }
 
@@ -58,7 +56,6 @@ impl SshFailReason {
             Self::WsHandshakeTimeout => text::REX_NO_ANSWER.into(),
             Self::WsHandshakeFailed => text::REX_NOT_RUNNING.into(),
             Self::RexHelloFailed => text::REX_UNEXPECTED.into(),
-            Self::RexBootstrapFailed => text::REX_NO_BOOTSTRAP.into(),
             Self::Detail(s) => s.clone(),
         }
     }
@@ -83,6 +80,10 @@ fn format_sunset_err(stage: &'static str, err: &sunset::Error) -> String {
 }
 
 /// Custom `getrandom` backend backed by RP2350's hardware ring oscillator RNG.
+///
+/// # Safety
+/// `dest` has to have room for `len` bytes, or be null.
+#[expect(unsafe_code, reason = "`getrandom` finds it by its name")]
 #[unsafe(no_mangle)]
 unsafe extern "Rust" fn __getrandom_v03_custom(
     dest: *mut u8,
@@ -91,7 +92,11 @@ unsafe extern "Rust" fn __getrandom_v03_custom(
     if dest.is_null() {
         return Err(getrandom::Error::new_custom(1));
     }
-    let slice = unsafe { core::slice::from_raw_parts_mut(dest, len) };
+    // SAFETY: `getrandom` has this much room there. It may not have set it to anything yet.
+    let slice = unsafe {
+        dest.write_bytes(0, len);
+        core::slice::from_raw_parts_mut(dest, len)
+    };
     let mut rng = RoscRng;
     rng.fill_bytes(slice);
     Ok(())
@@ -156,6 +161,7 @@ impl<'c> SshTunnel<'c, '_> {
 
 /// Performs SSH handshake & authentication over `sock` via `sunset`, and runs `app(SshTunnel)` concurrently with the SSH transport pump
 /// and event loop until any of them finishes or fails.
+#[expect(clippy::too_many_lines, reason = "one loop, whose parts share the connection")]
 pub async fn run_ssh_tunnel<'buf, F>(
     mut sock: Socket,
     cfg: SshConfig<'_>,

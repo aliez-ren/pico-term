@@ -2,6 +2,7 @@
 //! are, while a wave runs through them that replaces their characters and colors.
 
 use pico_term_vt::Rgb;
+use pico_term_vt::num::to_u8;
 
 use crate::config::ThemeMode;
 
@@ -189,7 +190,7 @@ pub const fn background(theme: ThemeMode) -> u16 {
 const fn gradient(stops: [Rgb; 4]) -> [u16; LEVELS] {
     const fn mix(from: u8, to: u8, part: usize) -> u8 {
         const WHOLE: usize = LEVELS - 1;
-        ((from as usize * (WHOLE - part) + to as usize * part) / WHOLE) as u8
+        to_u8((from as usize * (WHOLE - part) + to as usize * part) / WHOLE)
     }
     let mut colors = [0; LEVELS];
     let mut level = 0;

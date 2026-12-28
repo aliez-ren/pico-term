@@ -11,6 +11,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use pico_term_vt::num::to_u32;
 use pico_term_vt::{Rgb, Terminal, VtError, memory_stats};
 use serde_json::Value;
 
@@ -58,7 +59,7 @@ pub struct HalServerInfo {
 }
 
 /// Platform Hardware Abstraction Layer (implemented by the RP2350 Embassy HAL and by the tests).
-#[allow(async_fn_in_trait)]
+#[expect(async_fn_in_trait, reason = "nothing here asks for `Send` futures")]
 pub trait PlatformHal {
     type Display: DisplaySink;
     type Psram: PsramStore;
@@ -351,7 +352,7 @@ fn restore_snapshot<H: PlatformHal>(
 /// The renderer only draws our actual screen dims.
 fn fit_to_screen<H: PlatformHal>(hal: &mut H, term: &mut Terminal, font: FontSize) {
     let size = (font.cols(), font.rows());
-    let cell = (font.cell_w() as u32, font.line_h() as u32);
+    let cell = (to_u32(font.cell_w()), to_u32(font.line_h()));
     let _ = term.resize(hal.psram_mut(), PARKED_PSRAM_AREA, size, cell);
 }
 
@@ -2099,7 +2100,7 @@ impl<D: DictSource> PicoTermApp<D> {
                 // Older lines still to come push the visible ones down the scroll bar.
                 let total = sb.estimated_line_count();
                 let top = sb.top_line + (total - sb.line_count());
-                let (default_fg, default_bg) = sb.default_colors;
+                let default_colors = sb.default_colors;
                 let joins_characters = sb.joins_characters;
                 hal.draw(|display| {
                     renderer.draw_scrollback(
@@ -2108,8 +2109,7 @@ impl<D: DictSource> PicoTermApp<D> {
                         &lines,
                         top,
                         total,
-                        default_fg,
-                        default_bg,
+                        default_colors,
                         joins_characters,
                     );
                 })
@@ -2181,6 +2181,7 @@ impl<D: DictSource> PicoTermApp<D> {
         true
     }
 
+    #[expect(clippy::too_many_lines, reason = "one step, whose parts all need the open pane")]
     async fn step_terminal<H: PlatformHal>(&mut self, hal: &mut H) -> bool {
         let pane_clone = match &self.mode {
             AppMode::Terminal { pane, .. } => pane.clone(),
@@ -2579,6 +2580,7 @@ pub mod tests {
     use alloc::collections::VecDeque;
     use alloc::string::ToString;
     use core::fmt::Write;
+    use pico_term_vt::num::to_u16;
     use pico_term_vt::{Test, test_list};
 
     // The tests use this font if they do not say otherwise.
@@ -2613,6 +2615,10 @@ pub mod tests {
         homepage_switches_the_font,
         herdr_core_pane_stays_within_heap_budget,
     ];
+
+    fn to_usize(n: u64) -> usize {
+        n.try_into().unwrap()
+    }
 
     /// Keeps a hash of each strip's pixels, at its `y`. Each strip takes 1 ms.
     struct TestDisplay {
@@ -2932,7 +2938,7 @@ pub mod tests {
             method: &str,
             payload: &Value,
         ) -> Result<Value, ()> {
-            let max_bytes = payload["args"]["max_bytes"].as_u64().unwrap_or(0) as usize;
+            let max_bytes = payload["args"]["max_bytes"].as_u64().map_or(0, to_usize);
             match method {
                 "com.superlogical.terminal.modes" => Ok(serde_json::json!({"screen": "primary"})),
                 "com.superlogical.terminal.format" => {
@@ -2941,7 +2947,7 @@ pub mod tests {
                     Ok(serde_json::json!({"id": 1, "content": content, "total": total}))
                 }
                 "com.superlogical.terminal.blob_read" => {
-                    let offset = payload["args"]["offset"].as_u64().unwrap() as usize;
+                    let offset = to_usize(payload["args"]["offset"].as_u64().unwrap());
                     self.reads.push((offset, self.blob.is_char_boundary(offset)));
                     let (data, eof) = self.read(offset, max_bytes);
                     Ok(serde_json::json!({"data": data, "eof": eof}))
@@ -3016,7 +3022,7 @@ pub mod tests {
                 let request: Value = serde_json::from_str(request).unwrap();
                 self.output.clear();
                 if self.herdr.lines > 0 {
-                    let paint = self.herdr.paint(request["history"].as_u64().unwrap() as usize);
+                    let paint = self.herdr.paint(to_usize(request["history"].as_u64().unwrap()));
                     self.output.extend(paint.as_bytes().chunks(1000).map(<[u8]>::to_vec));
                 }
                 self.herdr.attached.push(request);
@@ -3361,7 +3367,7 @@ pub mod tests {
         hal.standby = false;
         assert!(block_on(app.step(&mut hal)));
         assert_eq!(hal.display.strips, before + ROWS + 1);
-        assert_eq!(row_text(&app, ROWS as u16 - 2), "line 99");
+        assert_eq!(row_text(&app, to_u16(ROWS) - 2), "line 99");
         assert!(app.notice.is_some());
         wait_us(&mut app, &mut hal, NOTICE_US + 10_000);
         assert!(app.notice.is_none());
@@ -3555,7 +3561,7 @@ pub mod tests {
             wait_us(&mut app, &mut hal, PREVIEW_PAUSE_US);
         }
         let peak = (board.heap_use)().1 - start;
-        assert!(row_text(&app, ROWS as u16 - 1).starts_with("wowowo"));
+        assert!(row_text(&app, to_u16(ROWS) - 1).starts_with("wowowo"));
         assert!(!hal.reads.is_empty(), "it came in one piece");
         assert!(peak <= PANE_HEAP_BUDGET, "{PANE_HEAP_BUDGET} bytes of heap allowed: {peak}");
     }
@@ -3605,7 +3611,7 @@ pub mod tests {
         (0..60).for_each(|y| feed(&mut app, line(y).as_bytes()));
         feed(&mut app, b"\x1b[?1049l");
         (0..60).for_each(|y| feed(&mut app, line(y).as_bytes()));
-        let live = used();
+        let running = used();
         let mut sb = block_on(open_history(&mut hal, &app)).unwrap().unwrap();
         while !sb.complete {
             block_on(backend::load_older_scrollback(&mut hal, &test_pane(), &mut sb)).unwrap();
@@ -3614,7 +3620,7 @@ pub mod tests {
 
         assert!(
             peak <= PANE_HEAP_BUDGET,
-            "{PANE_HEAP_BUDGET} bytes of heap allowed: {opened} opening a pane, {live} with output, {peak} with scrollback"
+            "{PANE_HEAP_BUDGET} bytes of heap allowed: {opened} opening a pane, {running} with output, {peak} with scrollback"
         );
     }
 
@@ -3852,6 +3858,7 @@ pub mod tests {
         assert_eq!((open_block(&app), toast(&app)), (Some("one"), text::NO_OTHER_PANE.into()));
     }
 
+    #[expect(clippy::too_many_lines, reason = "one story, from the first pane to the last")]
     fn panes_are_opened_closed_and_found(board: &Board) {
         let mut app = test_app();
         let mut hal = test_hal(blob(board, [""]));
@@ -4527,7 +4534,7 @@ pub mod tests {
             hal.herdr.attached.iter().map(|request| request["history"].as_u64().unwrap()).collect()
         };
         hal.herdr.lines = 3000;
-        let live = 3000 - ROWS;
+        let top = 3000 - ROWS;
         block_on(app.open_pane(&mut hal, herdr_pane())).unwrap();
         // The history is not seen on its way.
         let strips = hal.display.strips;
@@ -4536,33 +4543,33 @@ pub mod tests {
         }
         assert!(hal.display.strips <= strips + 1, "{} strips", hal.display.strips - strips);
         settle(&mut app, &mut hal);
-        assert_eq!((row_text(&app, 0), row_text(&app, 38)), (line(live), line(2999)));
+        assert_eq!((row_text(&app, 0), row_text(&app, 38)), (line(top), line(2999)));
 
         // A blank line is between the history and the screen.
         press(&mut app, &mut hal, Key::PageUp);
-        assert_eq!(history_top(&app, &mut hal), line(live + 1 - PAGE_STEP));
+        assert_eq!(history_top(&app, &mut hal), line(top + 1 - PAGE_STEP));
         // Output does not move the view.
         for i in 3000..3100 {
             hal.output.push_back(format!("\r\n{}", herdr_line(i)).into_bytes());
         }
         hal.herdr.lines += 100;
         settle(&mut app, &mut hal);
-        assert_eq!(history_top(&app, &mut hal), line(live + 1 - PAGE_STEP));
+        assert_eq!(history_top(&app, &mut hal), line(top + 1 - PAGE_STEP));
         for page in 2..=7 {
             press(&mut app, &mut hal, Key::PageUp);
             settle(&mut app, &mut hal);
-            assert_eq!(history_top(&app, &mut hal), line(live + 1 - page * PAGE_STEP));
+            assert_eq!(history_top(&app, &mut hal), line(top + 1 - page * PAGE_STEP));
         }
         assert_eq!(asked(&hal), [150]);
 
         // Older history replaces it. The keys pressed meanwhile count.
         press(&mut app, &mut hal, Key::PageUp);
-        assert_eq!(history_top(&app, &mut hal), line(live - 150));
+        assert_eq!(history_top(&app, &mut hal), line(top - 150));
         assert!(block_on(app.step(&mut hal)));
         assert_eq!(asked(&hal), [150, 1000]);
         press(&mut app, &mut hal, Key::Up);
         settle(&mut app, &mut hal);
-        assert_eq!(history_top(&app, &mut hal), line(live - 151));
+        assert_eq!(history_top(&app, &mut hal), line(top - 151));
         assert_eq!(asked(&hal), [150, 1000]);
 
         press(&mut app, &mut hal, Key::Home);

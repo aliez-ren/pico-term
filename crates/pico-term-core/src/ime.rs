@@ -21,6 +21,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
+use pico_term_vt::num::{to_u8, to_u16};
 
 use serde::{Deserialize, Serialize};
 
@@ -129,7 +130,7 @@ impl<B: DictSource, P: PsramStore> DictSource for PsramCachedDict<B, P> {
         let mut pos = offset;
         let mut written = 0usize;
         while written < out.len() {
-            let page_idx = (pos / CACHE_PAGE_SIZE) as u16;
+            let page_idx = to_u16(pos / CACHE_PAGE_SIZE);
             let in_page = pos % CACHE_PAGE_SIZE;
             let chunk = (CACHE_PAGE_SIZE - in_page).min(out.len() - written);
             let first = (page_idx as usize) % (self.tags.len() / 2) * 2;
@@ -150,7 +151,7 @@ impl<B: DictSource, P: PsramStore> DictSource for PsramCachedDict<B, P> {
                 self.psram.write(psram_page_addr, &self.page_buf[..]);
                 self.tags[slot] = page_idx;
             }
-            self.tags[first] = self.tags[first] & !NEWER_WAY | (way as u16 * NEWER_WAY);
+            self.tags[first] = self.tags[first] & !NEWER_WAY | (to_u16(way) * NEWER_WAY);
 
             self.psram.read(psram_page_addr + in_page, &mut out[written..written + chunk]);
             pos += chunk;
@@ -546,7 +547,7 @@ impl UserDb {
         let mut out = Vec::with_capacity(12 + self.entries.len() * 24);
         out.extend_from_slice(PRUD_MAGIC);
         out.extend_from_slice(&PRUD_VERSION.to_le_bytes());
-        out.extend_from_slice(&(self.entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&to_u16(self.entries.len()).to_le_bytes());
         out.extend_from_slice(&self.seq.to_le_bytes());
         for e in &self.entries {
             let kb = e.key.as_bytes();
@@ -554,8 +555,8 @@ impl UserDb {
             if kb.len() > MAX_USER_KEY || wb.len() > 63 {
                 continue;
             }
-            out.push(kb.len() as u8);
-            out.push(wb.len() as u8);
+            out.push(to_u8(kb.len()));
+            out.push(to_u8(wb.len()));
             out.extend_from_slice(&e.count.to_le_bytes());
             out.extend_from_slice(&e.last_seq.to_le_bytes());
             out.extend_from_slice(kb);

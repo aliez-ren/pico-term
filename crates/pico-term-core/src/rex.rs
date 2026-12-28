@@ -3,6 +3,7 @@
 
 use alloc::vec::Vec;
 
+use pico_term_vt::num::{to_u16, to_u32};
 use pico_term_vt::{Rgb, Terminal};
 use serde_json::Value;
 
@@ -226,8 +227,8 @@ pub(crate) async fn claim_pane<H: PlatformHal>(
             args: TerminalResizeArgs {
                 columns: font.cols(),
                 rows: font.rows(),
-                cell_width_px: font.cell_w() as u16,
-                cell_height_px: font.line_h() as u16,
+                cell_width_px: to_u16(font.cell_w()),
+                cell_height_px: to_u16(font.line_h()),
             },
         },
     )
@@ -281,7 +282,7 @@ pub(crate) async fn read_screen<H: PlatformHal>(
 ) -> Result<bool, ()> {
     let args = TerminalFormatArgs {
         format: "vt",
-        max_bytes: SCREEN_MAX_RESPONSE as u32,
+        max_bytes: to_u32(SCREEN_MAX_RESPONSE),
         trim: false,
         area: Some(TerminalArea::SCREEN),
         extra_cursor: true,
@@ -311,7 +312,7 @@ pub(crate) async fn read_screen<H: PlatformHal>(
         let Some(id) = id.filter(|_| offset < total) else {
             break;
         };
-        let args = TerminalBlobReadArgs { id, offset, max_bytes: SCREEN_MAX_RESPONSE as u32 };
+        let args = TerminalBlobReadArgs { id, offset, max_bytes: to_u32(SCREEN_MAX_RESPONSE) };
         let payload = TerminalBlobReadPayload {
             session_id: &pane.session_id,
             block_id: &pane.block_id,
@@ -484,7 +485,7 @@ pub(crate) async fn load_older_scrollback<H: PlatformHal>(
                     offset,
                     // Enough for the rest of the segment in one read unless it is mostly
                     // control characters. Reading past `end` only repeats known text.
-                    max_bytes: ((end - offset) * 2).clamp(256, SCROLLBACK_MAX_RESPONSE) as u32,
+                    max_bytes: to_u32(((end - offset) * 2).clamp(256, SCROLLBACK_MAX_RESPONSE)),
                 },
             },
         )

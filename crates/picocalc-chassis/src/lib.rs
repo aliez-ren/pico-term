@@ -93,31 +93,31 @@ const KEY_H: f32 = 26.6;
 // Colours (sampled from the same picture)
 // ---------------------------------------------------------------------------
 
-const COL_DESK: u32 = 0x1B1E20;
-const COL_SHELL_TOP: u32 = 0x43484A;
-const COL_SHELL_BOT: u32 = 0x3D4243;
-const COL_CHAMFER_TOP: u32 = 0x909397;
-const COL_CHAMFER_SIDE: u32 = 0x7E8386;
-const COL_CHAMFER_BOT: u32 = 0x6C7174;
-const COL_BACK_SHELL: u32 = 0x56707F;
-const COL_GLASS: u32 = 0x07090C;
-const COL_GAP: u32 = 0x030407;
-const COL_EDGE_LIGHT: u32 = 0x7D8386;
-const COL_EDGE_DARK: u32 = 0x24272A;
+const COL_DESK: u32 = 0x001B_1E20;
+const COL_SHELL_TOP: u32 = 0x0043_484A;
+const COL_SHELL_BOT: u32 = 0x003D_4243;
+const COL_CHAMFER_TOP: u32 = 0x0090_9397;
+const COL_CHAMFER_SIDE: u32 = 0x007E_8386;
+const COL_CHAMFER_BOT: u32 = 0x006C_7174;
+const COL_BACK_SHELL: u32 = 0x0056_707F;
+const COL_GLASS: u32 = 0x0007_090C;
+const COL_GAP: u32 = 0x0003_0407;
+const COL_EDGE_LIGHT: u32 = 0x007D_8386;
+const COL_EDGE_DARK: u32 = 0x0024_272A;
 
-const COL_KEY_TOP: u32 = 0x4A5052;
-const COL_KEY_BOT: u32 = 0x42474A;
-const COL_KEY_HOVER: u32 = 0x5C6467;
-const COL_KEY_PRESSED: u32 = 0x23678D;
-const COL_KEY_LATCHED: u32 = 0x1F5E4A;
-const COL_GLOW_PRESSED: u32 = 0x5CE1FF;
-const COL_GLOW_LATCHED: u32 = 0x35DB9A;
+const COL_KEY_TOP: u32 = 0x004A_5052;
+const COL_KEY_BOT: u32 = 0x0042_474A;
+const COL_KEY_HOVER: u32 = 0x005C_6467;
+const COL_KEY_PRESSED: u32 = 0x0023_678D;
+const COL_KEY_LATCHED: u32 = 0x001F_5E4A;
+const COL_GLOW_PRESSED: u32 = 0x005C_E1FF;
+const COL_GLOW_LATCHED: u32 = 0x0035_DB9A;
 
-const COL_WHITE: u32 = 0xE6E4E7;
-const COL_GREEN: u32 = 0x0CD391;
-const COL_YELLOW: u32 = 0xE9C84A;
-const COL_BADGE: u32 = 0xC3C2C6;
-const COL_LED: u32 = 0x50E65A;
+const COL_WHITE: u32 = 0x00E6_E4E7;
+const COL_GREEN: u32 = 0x000C_D391;
+const COL_YELLOW: u32 = 0x00E9_C84A;
+const COL_BADGE: u32 = 0x00C3_C2C6;
+const COL_LED: u32 = 0x0050_E65A;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dir {
@@ -257,12 +257,34 @@ pub struct PicoCalcChassis {
 #[must_use]
 pub fn buffer_size(lcd_scale: usize) -> (usize, usize) {
     let u = units_to_px(lcd_scale);
-    let even = |v: f32| (v.ceil() as usize).next_multiple_of(2);
+    let even = |v: f32| to_whole(v.ceil()).next_multiple_of(2);
     (even((CANVAS.2 - CANVAS.0) * u), even((CANVAS.3 - CANVAS.1) * u))
 }
 
 fn units_to_px(lcd_scale: usize) -> f32 {
-    (LCD_PX * lcd_scale) as f32 / LCD_SIDE
+    to_f32(LCD_PX * lcd_scale) / LCD_SIDE
+}
+
+/// Without the part after the point, and 0 for all that is less.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a cast from a float does just that"
+)]
+const fn to_whole(v: f32) -> usize {
+    v as usize
+}
+
+/// Like [`to_whole`], but also for numbers below 0.
+#[expect(clippy::cast_possible_truncation, reason = "a cast from a float does just that")]
+const fn to_offset(v: f32) -> isize {
+    v as isize
+}
+
+/// For numbers of pixels and keys, which are far below 2^24, where `f32` starts to skip some.
+#[expect(clippy::cast_precision_loss, reason = "see above")]
+const fn to_f32(n: usize) -> f32 {
+    n as f32
 }
 
 impl PicoCalcChassis {
@@ -303,7 +325,7 @@ impl PicoCalcChassis {
             draw_key(&mut self.painter, &self.fonts, k, KeyVisual::default());
         }
         let (lx, ly) = self.painter.to_px(LCD_ORIGIN.0, LCD_ORIGIN.1);
-        self.lcd_px = (lx.round() as usize, ly.round() as usize);
+        self.lcd_px = (to_whole(lx.round()), to_whole(ly.round()));
         self.base_buf = self.painter.buf.clone();
         self.drawn = vec![KeyVisual::default(); self.keys.len()];
         self.fresh = true;
@@ -450,14 +472,14 @@ fn build_picocalc_keys() -> Vec<KeyDef> {
     ];
     for (y, row) in wide_rows {
         for (i, (legend, code)) in row.into_iter().enumerate() {
-            let x = 123.8 + i as f32 * 42.8;
+            let x = 123.8 + to_f32(i) * 42.8;
             keys.push(KeyDef { shape: KeyShape::Rect((x, y, x + 38.8, y + 19.8)), legend, code });
         }
     }
 
     // --- 3. 10-column grid ---
     let mut grid = |col: usize, y: f32, legend, code| {
-        let x = COL_X0 + col as f32 * COL_PITCH;
+        let x = COL_X0 + to_f32(col) * COL_PITCH;
         keys.push(KeyDef { shape: KeyShape::Rect((x, y, x + KEY_W, y + KEY_H)), legend, code });
     };
 
@@ -541,8 +563,8 @@ fn sd_round_rect((x0, y0, x1, y1): Bounds, r: f32, x: f32, y: f32) -> f32 {
 fn sd_segment(a: (f32, f32), b: (f32, f32), x: f32, y: f32) -> f32 {
     let (px, py) = (x - a.0, y - a.1);
     let (bx, by) = (b.0 - a.0, b.1 - a.1);
-    let t = ((px * bx + py * by) / (bx * bx + by * by)).clamp(0.0, 1.0);
-    (px - bx * t).hypot(py - by * t)
+    let along = ((px * bx + py * by) / (bx * bx + by * by)).clamp(0.0, 1.0);
+    (px - bx * along).hypot(py - by * along)
 }
 
 fn sd_polygon(pts: &[(f32, f32)], x: f32, y: f32) -> f32 {
@@ -625,6 +647,7 @@ impl Face {
         self.font.as_ref().map_or(0.6, |f| f.metrics(c, 100.0).advance_width / 100.0)
     }
 
+    #[expect(clippy::cast_precision_loss, reason = "numbers of pixels, as for `to_f32`")]
     fn rasterize(&self, c: char, px: f32) -> GlyphBitmap {
         let Some(f) = &self.font else {
             return GlyphBitmap { left: 0.0, bottom: 0.0, w: 0, h: 0, coverage: Vec::new() };
@@ -643,8 +666,8 @@ impl Face {
 impl GlyphBitmap {
     /// Thickens strokes by up to one pixel per side.
     fn embolden(self, px: f32) -> Self {
-        let e = px.clamp(0.0, 1.0);
-        if e == 0.0 || self.w == 0 || self.h == 0 {
+        let strength = px.clamp(0.0, 1.0);
+        if strength == 0.0 || self.w == 0 || self.h == 0 {
             return self;
         }
         let (w, h) = (self.w + 2, self.h + 2);
@@ -654,13 +677,13 @@ impl GlyphBitmap {
             if x < self.w && y < self.h { f32::from(self.coverage[y * self.w + x]) } else { 0.0 }
         };
         let coverage = (0..w * h)
-            .map(|i| {
-                let (x, y) = (i % w, i / w);
+            .map(|at| {
+                let (x, y) = (at % w, at / w);
                 let around = src(x.wrapping_sub(1), y)
                     .max(src(x + 1, y))
                     .max(src(x, y.wrapping_sub(1)))
                     .max(src(x, y + 1));
-                src(x, y).max(around * e) as u8
+                u8::try_from(to_whole(src(x, y).max(around * strength))).unwrap_or(u8::MAX)
             })
             .collect();
         Self { left: self.left - 1.0, bottom: self.bottom - 1.0, w, h, coverage }
@@ -672,7 +695,7 @@ impl GlyphBitmap {
 // ---------------------------------------------------------------------------
 
 fn mix(a: u32, b: u32, t: f32) -> u32 {
-    let t = (t.clamp(0.0, 1.0) * 256.0) as u32;
+    let t = u32::try_from(to_whole(t.clamp(0.0, 1.0) * 256.0)).unwrap_or(256);
     let ch = |s: u32| (((a >> s) & 0xFF) * (256 - t) + ((b >> s) & 0xFF) * t) >> 8;
     0xFF00_0000 | (ch(16) << 16) | (ch(8) << 8) | ch(0)
 }
@@ -717,8 +740,8 @@ impl Painter {
         let (x0, y0) = self.to_px(b.0, b.1);
         let (x1, y1) = self.to_px(b.2, b.3);
         let range = |a: f32, b: f32, max: usize| {
-            let lo = (a.floor() - 1.0).max(0.0) as usize;
-            let hi = (b.ceil() + 1.0).max(0.0) as usize;
+            let lo = to_whole(a.floor() - 1.0);
+            let hi = to_whole(b.ceil() + 1.0);
             lo.min(max)..hi.min(max)
         };
         (range(x0, x1, self.w), range(y0, y1, self.h))
@@ -737,11 +760,11 @@ impl Painter {
         let (xs, ys) = self.clip(b);
         for py in ys {
             for px in xs.clone() {
-                let (x, y) = self.to_units(px as f32 + 0.5, py as f32 + 0.5);
-                let (col, a) = f(x, y);
-                if a > 0.0 {
+                let (x, y) = self.to_units(to_f32(px) + 0.5, to_f32(py) + 0.5);
+                let (col, alpha) = f(x, y);
+                if alpha > 0.0 {
                     let dst = &mut self.buf[py * self.w + px];
-                    *dst = mix(*dst, col, a);
+                    *dst = mix(*dst, col, alpha);
                 }
             }
         }
@@ -798,11 +821,12 @@ impl Painter {
         let (mut pen, base) = self.to_px(x, baseline);
         for c in text.chars() {
             let g = face.rasterize(c, size * self.u).embolden(face.spread * self.u);
-            let left = (pen + g.left).round() as i32;
-            let top = (base - g.bottom).round() as i32 - g.h as i32;
+            let left = to_offset((pen + g.left).round());
+            let top = to_offset((base - g.bottom).round() - to_f32(g.h));
             for (i, &cov) in g.coverage.iter().enumerate() {
-                let (gx, gy) = ((i % g.w) as i32, (i / g.w) as i32);
-                self.blend_px(left + gx, top + gy, col, cov);
+                let (gx, gy) = (i % g.w, i / g.w);
+                let x = gx.checked_add_signed(left);
+                self.blend_px(x, gy.checked_add_signed(top), col, cov);
             }
             pen += face.advance(c) * size * self.u;
         }
@@ -813,19 +837,24 @@ impl Painter {
         let (base, mut pen) = self.to_px(baseline_x, y);
         for c in text.chars() {
             let g = face.rasterize(c, size * self.u).embolden(face.spread * self.u);
-            let top = (pen + g.left).round() as i32;
-            let right = (base + g.bottom).round() as i32 + g.h as i32 - 1;
+            let top = to_offset((pen + g.left).round());
+            let right = to_offset((base + g.bottom).round());
             for (i, &cov) in g.coverage.iter().enumerate() {
-                let (gx, gy) = ((i % g.w) as i32, (i / g.w) as i32);
-                self.blend_px(right - gy, top + gx, col, cov);
+                let (gx, gy) = (i % g.w, i / g.w);
+                let x = (g.h - 1 - gy).checked_add_signed(right);
+                self.blend_px(x, gx.checked_add_signed(top), col, cov);
             }
             pen += face.advance(c) * size * self.u;
         }
     }
 
-    fn blend_px(&mut self, x: i32, y: i32, col: u32, cov: u8) {
-        if cov > 0 && x >= 0 && y >= 0 && (x as usize) < self.w && (y as usize) < self.h {
-            let dst = &mut self.buf[y as usize * self.w + x as usize];
+    /// `None` is left of the picture or above it.
+    fn blend_px(&mut self, x: Option<usize>, y: Option<usize>, col: u32, cov: u8) {
+        let (Some(x), Some(y)) = (x, y) else {
+            return;
+        };
+        if cov > 0 && x < self.w && y < self.h {
+            let dst = &mut self.buf[y * self.w + x];
             *dst = mix(*dst, col, f32::from(cov) / 255.0);
         }
     }
@@ -861,13 +890,13 @@ fn render_static_shell(p: &mut Painter, fonts: &Fonts) {
     // Soft contact shadow on the desk.
     p.shade(CANVAS, |x, y| {
         let d = sd_round_rect(BODY, BODY_R, x, y - 1.5);
-        (0x000000, 0.55 * (1.0 - d / 7.0).clamp(0.0, 1.0).powi(2))
+        (0x0000_0000, 0.55 * (1.0 - d / 7.0).clamp(0.0, 1.0).powi(2))
     });
 
     // Bits of the translucent blue back shell that peek out: power button and side ports.
     p.round_rect((271.2, 6.2, 302.0, 12.0), 1.2, COL_BACK_SHELL);
-    p.round_rect((3.4, 86.0, 9.0, 107.0), 1.6, 0x3A4850);
-    p.round_rect((356.0, 129.0, 361.0, 330.0), 0.8, 0x3A4850);
+    p.round_rect((3.4, 86.0, 9.0, 107.0), 1.6, 0x003A_4850);
+    p.round_rect((356.0, 129.0, 361.0, 330.0), 0.8, 0x003A_4850);
 
     // Front shell: dark outer lip, bright chamfer, then the flat gunmetal face.
     p.shade(BODY, |x, y| {
@@ -892,13 +921,13 @@ fn render_static_shell(p: &mut Painter, fonts: &Fonts) {
         col = mix(col, lit, band * (1.0 - 0.85 * corner.sqrt()));
 
         // Fine paint grain.
-        let h =
-            ((x * u) as u32).wrapping_mul(0x9E37_79B1) ^ ((y * u) as u32).wrapping_mul(0x85EB_CA77);
-        let grain = (h ^ (h >> 15)).wrapping_mul(0x2C1B_3C6D) >> 24;
+        let px = |v: f32| u32::try_from(to_whole(v * u)).unwrap_or(u32::MAX);
+        let h = px(x).wrapping_mul(0x9E37_79B1) ^ px(y).wrapping_mul(0x85EB_CA77);
+        let grain = ((h ^ (h >> 15)).wrapping_mul(0x2C1B_3C6D) >> 24) as u8;
         col = mix(
             col,
-            if grain & 1 == 0 { 0x000000 } else { 0xFFFFFF },
-            grain as f32 / 255.0 * 0.016,
+            if grain & 1 == 0 { 0x0000_0000 } else { 0x00FF_FFFF },
+            f32::from(grain) / 255.0 * 0.016,
         );
         (col, (depth * u + 0.5).clamp(0.0, 1.0))
     });
@@ -912,12 +941,12 @@ fn render_static_shell(p: &mut Painter, fonts: &Fonts) {
         let cov = (0.5 - sd_round_rect(lip, 3.6, x, y) * u).clamp(0.0, 1.0);
         // -1 on the top edge, +1 on the bottom edge, 0 along the sides.
         let ny = (y - y.clamp(lip.1 + 3.6, lip.3 - 3.6)) / 3.6;
-        let lit = if ny > 0.0 { COL_EDGE_LIGHT } else { 0x5C6163 };
-        (mix(0x3A3F41, lit, ny * ny), cov)
+        let lit = if ny > 0.0 { COL_EDGE_LIGHT } else { 0x005C_6163 };
+        (mix(0x003A_3F41, lit, ny * ny), cov)
     });
-    p.round_rect(grow(GLASS, 2.6), 3.0, 0x16191C);
-    p.round_rect(grow(GLASS, 1.6), 2.6, 0x30363A);
-    p.round_rect(grow(GLASS, 0.5), 2.0, 0x030407);
+    p.round_rect(grow(GLASS, 2.6), 3.0, 0x0016_191C);
+    p.round_rect(grow(GLASS, 1.6), 2.6, 0x0030_363A);
+    p.round_rect(grow(GLASS, 0.5), 2.0, 0x0003_0407);
     p.round_rect(GLASS, 1.8, COL_GLASS);
 
     // Power LED and vertical wordmark on the strip right of the LCD.
@@ -927,7 +956,7 @@ fn render_static_shell(p: &mut Painter, fonts: &Fonts) {
         (COL_LED, 0.22 * (1.0 - d / 9.0).max(0.0).powi(2))
     });
     p.circle(led, 3.7, COL_LED);
-    p.circle((led.0 - 0.9, led.1 - 1.0), 1.4, 0x86F58C);
+    p.circle((led.0 - 0.9, led.1 - 1.0), 1.4, 0x0086_F58C);
     let logo = "PicoCalc";
     let size = 40.0 / fonts.brand.measure(logo);
     p.text_down(&fonts.brand, logo, 317.9, 87.8, size, COL_WHITE);
@@ -939,7 +968,7 @@ fn render_static_shell(p: &mut Painter, fonts: &Fonts) {
 
 /// The `clockwork` pill logo, traced as rounded strokes from the official picture.
 fn render_badge(p: &mut Painter) {
-    const INK: u32 = 0x3F4548;
+    const INK: u32 = 0x003F_4548;
     const HALF: f32 = 0.74;
     const TOP: f32 = 23.9;
     const BASE: f32 = 29.4;
@@ -982,61 +1011,65 @@ fn render_badge(p: &mut Painter) {
 // Keycaps
 // ---------------------------------------------------------------------------
 
-fn draw_key(p: &mut Painter, fonts: &Fonts, k: &KeyDef, v: KeyVisual) {
+fn draw_key(p: &mut Painter, fonts: &Fonts, key: &KeyDef, look: KeyVisual) {
     let u = p.u;
-    let b = k.shape.bounds();
-    if matches!(k.legend, Legend::Power) {
+    let bounds = key.shape.bounds();
+    if matches!(key.legend, Legend::Power) {
         // It has no cap to light up.
-        if v.pressed || v.hovered {
-            let back = if v.pressed { COL_KEY_PRESSED } else { COL_KEY_HOVER };
-            p.round_rect(b, KEY_R, back);
+        if look.pressed || look.hovered {
+            let back = if look.pressed { COL_KEY_PRESSED } else { COL_KEY_HOVER };
+            p.round_rect(bounds, KEY_R, back);
         }
-        draw_legend(p, fonts, k, b, 0.0, v.pressed);
+        draw_legend(p, fonts, key, bounds, 0.0, look.pressed);
         return;
     }
-    let (mut top, mut bot, glow) = if v.pressed {
+    let (mut top, mut bot, glow) = if look.pressed {
         (mix(COL_KEY_PRESSED, 0, 0.25), COL_KEY_PRESSED, Some(COL_GLOW_PRESSED))
-    } else if v.latched {
+    } else if look.latched {
         (COL_KEY_LATCHED, mix(COL_KEY_LATCHED, 0, 0.12), Some(COL_GLOW_LATCHED))
     } else {
         (COL_KEY_TOP, COL_KEY_BOT, None)
     };
-    if v.hovered && !v.pressed {
+    if look.hovered && !look.pressed {
         top = mix(top, COL_KEY_HOVER, 0.7);
         bot = mix(bot, COL_KEY_HOVER, 0.5);
     }
 
     // Shell cut-out, then the cap inset by the visible gap.
-    p.shade(b, |x, y| {
-        let d = k.shape.sdf(x, y);
+    p.shade(bounds, |x, y| {
+        let d = key.shape.sdf(x, y);
         let cut = (0.5 - d * u).clamp(0.0, 1.0);
         let cap = (0.5 - (d + KEY_GAP) * u).clamp(0.0, 1.0);
-        let t = (y - b.1) / (b.3 - b.1);
-        let mut face = mix(top, bot, t);
+        let down = (y - bounds.1) / (bounds.3 - bounds.1);
+        let mut face = mix(top, bot, down);
         // Rounded shoulder: dark rim, with a faint highlight along the top edge.
         let rim = (1.0 - (-(d + KEY_GAP)) / 1.1).clamp(0.0, 1.0);
-        face = mix(face, 0x000000, rim * 0.22);
-        if k.shape.sdf(x, y - 1.8) > -KEY_GAP {
-            face = mix(face, 0xFFFFFF, 0.07);
+        face = mix(face, 0x0000_0000, rim * 0.22);
+        if key.shape.sdf(x, y - 1.8) > -KEY_GAP {
+            face = mix(face, 0x00FF_FFFF, 0.07);
         }
-        if let Some(g) = glow {
-            face = mix(face, g, rim);
+        if let Some(glow) = glow {
+            face = mix(face, glow, rim);
         }
         (mix(COL_GAP, face, cap), cut)
     });
 
-    let dy = if v.pressed { 0.5 } else { 0.0 };
-    draw_legend(p, fonts, k, b, dy, v.pressed);
+    let dy = if look.pressed { 0.5 } else { 0.0 };
+    draw_legend(p, fonts, key, bounds, dy, look.pressed);
 }
 
-#[expect(clippy::too_many_lines, reason = "one arm for each legend")]
+#[expect(
+    clippy::too_many_lines,
+    clippy::many_single_char_names,
+    reason = "one arm for each legend, with its own coordinates"
+)]
 fn draw_legend(p: &mut Painter, fonts: &Fonts, k: &KeyDef, b: Bounds, dy: f32, pressed: bool) {
     /// Helvetica cap height relative to the em size.
     const CAP: f32 = 0.72;
     let f = &fonts.label;
     let (cx, cy) = (f32::midpoint(b.0, b.2), f32::midpoint(b.1, b.3) + dy);
     let (x0, y0) = (b.0, b.1 + dy);
-    let white = if pressed { 0xFFFFFF } else { COL_WHITE };
+    let white = if pressed { 0x00FF_FFFF } else { COL_WHITE };
     let centered = |size: f32| cy + size * CAP / 2.0;
 
     match k.legend {
@@ -1061,8 +1094,8 @@ fn draw_legend(p: &mut Painter, fonts: &Fonts, k: &KeyDef, b: Bounds, dy: f32, p
                 }
                 // Homing bumps.
                 "F" | "J" => {
-                    p.stroke((cx - 3.8, y0 + 22.4), (cx + 3.8, y0 + 22.4), 0.45, 0x34393B);
-                    p.stroke((cx - 3.8, y0 + 21.7), (cx + 3.8, y0 + 21.7), 0.25, 0x596063);
+                    p.stroke((cx - 3.8, y0 + 22.4), (cx + 3.8, y0 + 22.4), 0.45, 0x0034_393B);
+                    p.stroke((cx - 3.8, y0 + 21.7), (cx + 3.8, y0 + 21.7), 0.25, 0x0059_6063);
                 }
                 _ => {}
             }
@@ -1095,7 +1128,7 @@ fn draw_legend(p: &mut Painter, fonts: &Fonts, k: &KeyDef, b: Bounds, dy: f32, p
             p.text(f, s, x + wa + gap, centered(SIZE), ssize, COL_GREEN);
         }
         Legend::Word(s, col, size) => {
-            let col = if pressed { 0xFFFFFF } else { col };
+            let col = if pressed { 0x00FF_FFFF } else { col };
             p.text(f, s, cx - f.measure(s) * size / 2.0, centered(size), size, col);
         }
         Legend::Dashes => {
@@ -1107,8 +1140,8 @@ fn draw_legend(p: &mut Painter, fonts: &Fonts, k: &KeyDef, b: Bounds, dy: f32, p
             p.text(f, s, x0 + 12.2, y0 + 20.4, 14.0, COL_GREEN);
             let sun = (x0 + 20.0, y0 + 6.6);
             p.circle(sun, 2.0, COL_YELLOW);
-            for i in 0..8 {
-                let (sin, cos) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+            for i in 0..8u8 {
+                let (sin, cos) = (f32::from(i) * std::f32::consts::FRAC_PI_4).sin_cos();
                 let at = |r: f32| (sun.0 + cos * r, sun.1 + sin * r);
                 p.stroke(at(2.9), at(4.0), 0.3, COL_YELLOW);
             }
@@ -1130,7 +1163,7 @@ fn draw_legend(p: &mut Painter, fonts: &Fonts, k: &KeyDef, b: Bounds, dy: f32, p
         Legend::Power => {
             const TEXT: &str = "ON/OFF";
             let size = 35.0 / fonts.brand.measure(TEXT);
-            let col = if pressed { white } else { 0xBDBCC0 };
+            let col = if pressed { white } else { 0x00BD_BCC0 };
             p.text(&fonts.brand, TEXT, 269.8, 26.4, size, col);
         }
         Legend::Space => {
@@ -1188,9 +1221,9 @@ mod tests {
     #[test]
     fn keys_do_not_overlap() {
         let keys = build_picocalc_keys();
-        for y in 320..580 {
-            for x in 20..345 {
-                let hits = keys.iter().filter(|k| k.shape.contains(x as f32, y as f32)).count();
+        for y in 320..580u16 {
+            for x in 20..345u16 {
+                let hits = keys.iter().filter(|k| k.shape.contains(x.into(), y.into())).count();
                 assert!(hits <= 1, "{hits} keys at ({x}, {y})");
             }
         }

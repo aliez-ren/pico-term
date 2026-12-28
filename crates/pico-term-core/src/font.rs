@@ -15,12 +15,10 @@
 //! first column of `▐` and the first row of `▄`. So a scroll bar covers the border that it is on,
 //! and box drawing, blocks, git graphs and trees fit together.
 
-// Glyphs that look the same stay on lines of their own, in the order of their code points.
-#![allow(clippy::match_same_arms)]
-
 use serde::{Deserialize, Serialize};
 
 use pico_term_vt::char_width;
+use pico_term_vt::num::{to_u8, to_u16};
 
 use crate::renderer::SCREEN_W;
 
@@ -97,13 +95,13 @@ impl FontSize {
     /// Columns of the terminal.
     #[must_use]
     pub const fn cols(self) -> u16 {
-        (SCREEN_W / self.cell_w()) as u16
+        to_u16(SCREEN_W / self.cell_w())
     }
 
     /// Rows of the terminal: all but the status bar.
     #[must_use]
     pub const fn rows(self) -> u16 {
-        self.screen_rows() as u16 - 1
+        to_u16(self.screen_rows()) - 1
     }
 
     /// Lines that `PageUp` and `PageDown` scroll by.
@@ -129,9 +127,11 @@ impl FontSize {
 }
 
 // See `ASSETS` in the firmware's memory.x.
+#[expect(unsafe_code, reason = "the linker has to put it there")]
 #[unsafe(link_section = ".assets")]
 static FONT_8: [u8; include_bytes!("../assets/fusion_8px.bin").len()] =
     *include_bytes!("../assets/fusion_8px.bin");
+#[expect(unsafe_code, reason = "the linker has to put it there")]
 #[unsafe(link_section = ".assets")]
 static FONT_10: [u8; include_bytes!("../assets/fusion_10px.bin").len()] =
     *include_bytes!("../assets/fusion_10px.bin");
@@ -234,7 +234,7 @@ const fn ascii_glyphs(size: FontSize) -> [Glyph; 0x7F - ASCII_FIRST] {
     let mut glyphs = [[0; MAX_LINE_H]; 0x7F - ASCII_FIRST];
     let mut i = 0;
     while i < glyphs.len() {
-        match font_glyph((ASCII_FIRST + i) as u8 as char, size) {
+        match font_glyph(to_u8(ASCII_FIRST + i) as char, size) {
             Some((rows, false)) => glyphs[i] = rows,
             _ => panic!("the font has no half-width glyph"),
         }
@@ -453,6 +453,10 @@ fn render_powerline_5x10(cp: u32) -> [u16; 10] {
 
 /// Renders all Powerline & Powerline Extra separators (`U+E0B0..=U+E0D7`) pixel-exact
 /// for `4x8` (cols 0..3 = bits 7..4 = `0xF0` full mask).
+#[expect(
+    clippy::match_same_arms,
+    reason = "in the order of their code points, and those that look the same too"
+)]
 fn render_powerline_4x8(cp: u32) -> [u8; 8] {
     match cp {
         // Core Powerline triangles & chevrons
@@ -680,6 +684,10 @@ fn render_block_element_4x8(cp: u32) -> [u8; 8] {
 /// Renders extended box-drawing, line-drawing, dentistry (`⎾⎿...⏌`), horizontal scan lines
 /// (`⎺⎻⎼⎽`), multi-line bracket pieces (`⎛⎜⎝...⎹`), ceiling/floor/crop/quine corners, and
 /// vertical bars (`❘❙❚￨`). Those that connect to `─` and `│` have their lines in column 2 and row 4.
+#[expect(
+    clippy::match_same_arms,
+    reason = "in the order of their code points, and those that look the same too"
+)]
 fn render_ext_box_4x8(cp: u32) -> [u8; 8] {
     match cp {
         // Ceilings, Floors, Crops (U+2308..=U+230F) & Not corners
@@ -796,6 +804,11 @@ fn render_sextant_4x8(cp: u32) -> [u8; 8] {
 /// Renders Symbols for Legacy Computing (`U+1FB70..=U+1FB92`, `U+1FB94..=U+1FBAF`):
 /// thin edge box borders (`🭼🭽🭾🭿`), 1/8 vertical/horizontal bars, upper/right partial blocks,
 /// half shades, checkerboards, triangular half blocks, and light diagonal box drawings (`🮠..🮯`).
+#[expect(
+    clippy::too_many_lines,
+    clippy::match_same_arms,
+    reason = "in the order of their code points, and those that look the same too"
+)]
 fn render_legacy_computing_4x8(cp: u32) -> [u8; 8] {
     const FULL: u8 = 0xF0;
     let mut r = [0u8; 8];
@@ -945,6 +958,11 @@ const fn font_twin(ch: char) -> Option<char> {
 
 /// Geometric, bullet, status, spinner and arrow symbols of one cell, which align with box drawing
 /// (`└`) in the interfaces of terminal programs, Greek letters, and the icons of the status bar.
+#[expect(
+    clippy::too_many_lines,
+    clippy::match_same_arms,
+    reason = "in the order of their code points, and those that look the same too"
+)]
 fn symbol_5x10(ch: char) -> Option<Glyph> {
     let rows = match ch {
         '∙' => [0, 0, 0, 0, 0x4000, 0, 0, 0, 0, 0],
@@ -1082,6 +1100,11 @@ fn symbol_5x10(ch: char) -> Option<Glyph> {
 }
 
 /// The same for `4x8`.
+#[expect(
+    clippy::too_many_lines,
+    clippy::match_same_arms,
+    reason = "in the order of their code points, and those that look the same too"
+)]
 fn symbol_4x8(ch: char) -> Option<[u8; 8]> {
     let rows = match ch {
         '∙' => [0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00],
@@ -1225,6 +1248,11 @@ fn symbol_4x8(ch: char) -> Option<[u8; 8]> {
 
 /// Symbols and Nerd Font icons for prompts and the interfaces of terminal programs. Those that are
 /// 5 px wide have another drawing for the 8 px font, whose cells have 4.
+#[expect(
+    clippy::too_many_lines,
+    clippy::match_same_arms,
+    reason = "in the order of their code points, and those that look the same too"
+)]
 fn extra_symbol(ch: char, size: FontSize) -> Option<[u8; 8]> {
     let by_size = |px8, px10| if matches!(size, FontSize::Px8) { px8 } else { px10 };
     let rows = match ch {

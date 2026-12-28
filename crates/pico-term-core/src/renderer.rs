@@ -7,6 +7,7 @@
 
 use core::ops::Range;
 
+use pico_term_vt::num::{to_u8, to_u16};
 use pico_term_vt::{
     CursorShape, HistoryPage, Rgb, RowCells, Terminal, VtError, char_width, grapheme_width,
 };
@@ -198,7 +199,7 @@ impl StripRenderer {
     /// Sends the line to the display.
     fn push_row<D: DisplaySink>(&self, sink: &mut D, row: usize) {
         let line_h = self.font.line_h();
-        sink.push_strip((row * line_h) as u16, line_h as u16, &self.buf[..SCREEN_W * line_h]);
+        sink.push_strip(to_u16(row * line_h), to_u16(line_h), &self.buf[..SCREEN_W * line_h]);
     }
 
     #[inline]
@@ -400,8 +401,6 @@ impl StripRenderer {
         let bg = p.bar_bg;
         let pre_fg = p.ime_pre_fg;
         let sep_fg = p.ime_sep_fg;
-        let hi_bg = p.sel_bg;
-        let hi_fg = p.sel_fg;
         let num_fg = p.ime_num_fg;
         let cand_fg = p.bar_fg;
         let nav_fg = p.bar_accent;
@@ -419,7 +418,7 @@ impl StripRenderer {
 
         // Fitted candidates (1..=5)
         for (i, cand) in view.candidates.iter().enumerate() {
-            let num_ch = (b'1' + (i as u8)) as char;
+            let num_ch = (b'1' + to_u8(i)) as char;
             let mut num_buf = [0u8; 4];
             let num_s = if view.numbered { num_ch.encode_utf8(&mut num_buf) } else { " " };
             let item_end = col + self.font.text_cells(num_s) + self.font.text_cells(&cand.text);
@@ -427,7 +426,7 @@ impl StripRenderer {
                 break;
             }
             let (num_fg, cand_fg, bg) = if Some(i) == view.highlighted {
-                (hi_fg, hi_fg, hi_bg)
+                (p.sel_fg, p.sel_fg, p.sel_bg)
             } else {
                 (num_fg, cand_fg, bg)
             };
@@ -507,15 +506,13 @@ impl StripRenderer {
     ) {
         let p = self.palette();
         let bg = p.bg;
-        let hdr_bg = p.hdr_bg;
-        let hdr_fg = p.hdr_fg;
         let msg_fg = p.pane_fg;
 
         let end = self.cols() - 1;
 
         // Row 0: Header strip
-        self.fill_strip(hdr_bg);
-        self.draw_text(header, 1, end, hdr_fg, hdr_bg);
+        self.fill_strip(p.hdr_bg);
+        self.draw_text(header, 1, end, p.hdr_fg, p.hdr_bg);
         self.push_row(sink, 0);
 
         // Rows 1..(screen_rows - 1): clean background with the message from row 2
@@ -534,6 +531,9 @@ impl StripRenderer {
     /// Renders the terminal rows that changed since the last call (or all).
     ///
     /// Returns how many rows it drew.
+    ///
+    /// # Errors
+    /// If the terminal cannot give a row.
     pub fn draw_terminal<D: DisplaySink>(
         &mut self,
         sink: &mut D,
@@ -547,7 +547,7 @@ impl StripRenderer {
         let mut cursor = screen.cursor();
         let predicted = prediction.shown();
         if let Some((x, _, text)) = predicted {
-            cursor.x = x + text.len() as u16;
+            cursor.x = x + to_u16(text.len());
         }
         let fallback_cursor = if is_light_rgb(default_bg) {
             Rgb { r: 37, g: 99, b: 205 }
@@ -788,7 +788,7 @@ fn push_blanks(
     bg: Rgb,
 ) {
     while *col < to_col.min(MAX_ROW_CELLS) && *n_cells < MAX_ROW_CELLS {
-        cells[*n_cells] = RowCell { col: *col as u16, fg, bg, ..RowCell::BLANK };
+        cells[*n_cells] = RowCell { col: to_u16(*col), fg, bg, ..RowCell::BLANK };
         *n_cells += 1;
         *col += 1;
     }
@@ -866,6 +866,7 @@ fn apply_sgr_params(style: &mut AnsiStyle, params_str: &str, light_theme: bool) 
         return;
     }
     // Parse semicolon/colon-separated numeric tokens into a small fixed stack buffer.
+    let color = |n: u16| ansi_256_color(to_u8(n.into()), light_theme);
     let mut nums = [0u16; 16];
     let mut count = 0usize;
     for tok in params_str.split([';', ':']) {
@@ -890,16 +891,16 @@ fn apply_sgr_params(style: &mut AnsiStyle, params_str: &str, light_theme: bool) 
             }
             24 => style.underline = false,
             27 => style.inverse = false,
-            30..=37 => style.fg = Some(ansi_256_color((nums[i] - 30) as u8, light_theme)),
+            30..=37 => style.fg = Some(color(nums[i] - 30)),
             39 => style.fg = None,
-            40..=47 => style.bg = Some(ansi_256_color((nums[i] - 40) as u8, light_theme)),
+            40..=47 => style.bg = Some(color(nums[i] - 40)),
             49 => style.bg = None,
-            90..=97 => style.fg = Some(ansi_256_color((nums[i] - 90 + 8) as u8, light_theme)),
-            100..=107 => style.bg = Some(ansi_256_color((nums[i] - 100 + 8) as u8, light_theme)),
+            90..=97 => style.fg = Some(color(nums[i] - 90 + 8)),
+            100..=107 => style.bg = Some(color(nums[i] - 100 + 8)),
             38 | 48 => {
                 let is_fg = nums[i] == 38;
                 if i + 2 < count && nums[i + 1] == 5 {
-                    let c = ansi_256_color(nums[i + 2].min(255) as u8, light_theme);
+                    let c = color(nums[i + 2]);
                     if is_fg {
                         style.fg = Some(c);
                     } else {
@@ -970,7 +971,7 @@ fn advance_ansi_style(line: &str, style: &mut AnsiStyle, light_theme: bool) {
 impl StripRenderer {
     /// Renders a read-only colored scrollback viewport read from PSRAM (`format: "vt"`),
     /// preserving ANSI 16/256/TrueColor SGR styles, with a 2px right-edge scrollbar thumb.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "all that decides what the screen shows")]
     pub fn draw_scrollback<D: DisplaySink>(
         &mut self,
         sink: &mut D,
@@ -978,10 +979,10 @@ impl StripRenderer {
         visible_lines: &[alloc::string::String],
         top_line: usize,
         total_lines: usize,
-        default_fg: Rgb,
-        default_bg: Rgb,
+        default_colors: (Rgb, Rgb),
         joins_characters: bool,
     ) {
+        let (_, default_bg) = default_colors;
         let default_bg_565 = default_bg.to_rgb565();
         let light_theme = is_light_rgb(default_bg);
 
@@ -998,13 +999,7 @@ impl StripRenderer {
         for r in 0..rows {
             self.fill_strip(default_bg_565);
             if let Some(line) = visible_lines.get(r) {
-                self.draw_ansi_scrollback_line(
-                    line,
-                    &mut style,
-                    default_fg,
-                    default_bg,
-                    joins_characters,
-                );
+                self.draw_ansi_scrollback_line(line, &mut style, default_colors, joins_characters);
             }
             self.push_history_row(sink, r, &thumb);
         }
@@ -1014,10 +1009,10 @@ impl StripRenderer {
         &mut self,
         line: &str,
         style: &mut AnsiStyle,
-        default_fg: Rgb,
-        default_bg: Rgb,
+        default_colors: (Rgb, Rgb),
         joins_characters: bool,
     ) {
+        let (text_color, default_bg) = default_colors;
         let mut row_cells = [RowCell::BLANK; MAX_ROW_CELLS];
         let mut n_cells = 0usize;
         let bytes = line.as_bytes();
@@ -1038,7 +1033,7 @@ impl StripRenderer {
                             &mut n_cells,
                             &mut col,
                             to,
-                            default_fg,
+                            text_color,
                             default_bg,
                         );
                     }
@@ -1056,7 +1051,7 @@ impl StripRenderer {
                 i += 1;
                 let next_col = (col + 8) & !7;
                 let bg = style.bg.unwrap_or(default_bg);
-                push_blanks(&mut row_cells, &mut n_cells, &mut col, next_col, default_fg, bg);
+                push_blanks(&mut row_cells, &mut n_cells, &mut col, next_col, text_color, bg);
                 continue;
             }
             // Like the terminal did.
@@ -1074,14 +1069,14 @@ impl StripRenderer {
                 continue;
             }
 
-            let mut fg_rgb = style.fg.unwrap_or(default_fg);
+            let mut fg_rgb = style.fg.unwrap_or(text_color);
             let mut bg_rgb = style.bg.unwrap_or(default_bg);
             if style.inverse {
                 core::mem::swap(&mut fg_rgb, &mut bg_rgb);
             }
             let wide = width == 2;
             row_cells[n_cells] = RowCell {
-                col: col as u16,
+                col: to_u16(col),
                 ch,
                 fg: fg_rgb,
                 bg: bg_rgb,
@@ -1572,7 +1567,7 @@ pub mod tests {
             let line_h = font.line_h();
             assert_eq!(
                 sink.strips,
-                alloc::vec![((SCREEN_H - line_h) as u16, line_h as u16, SCREEN_W * line_h)]
+                alloc::vec![(to_u16(SCREEN_H - line_h), to_u16(line_h), SCREEN_W * line_h)]
             );
         }
     }
@@ -1617,11 +1612,10 @@ pub mod tests {
     fn scrollback_renders_ansi_truecolor_and_256_colors() {
         let mut renderer = StripRenderer::new();
         let mut sink = CaptureSink::new();
-        let default_fg = Rgb { r: 220, g: 220, b: 220 };
-        let default_bg = Rgb { r: 0, g: 0, b: 0 };
+        let default_colors = (Rgb { r: 220, g: 220, b: 220 }, Rgb::BLACK);
         // Full block `█` with TrueColor RGB (240, 114, 54) on row 0
         let lines = alloc::vec![alloc::string::String::from("\x1b[38;2;240;114;54m█\x1b[0m")];
-        renderer.draw_scrollback(&mut sink, &[], &lines, 0, 1, default_fg, default_bg, true);
+        renderer.draw_scrollback(&mut sink, &[], &lines, 0, 1, default_colors, true);
         let expected = Rgb { r: 240, g: 114, b: 54 }.to_rgb565();
         assert_eq!(sink.row0[0], expected);
     }
@@ -1654,8 +1648,7 @@ pub mod tests {
                 &lines,
                 0,
                 1,
-                Rgb::WHITE,
-                Rgb::BLACK,
+                (Rgb::WHITE, Rgb::BLACK),
                 true,
             );
             sink.row0
@@ -1762,8 +1755,7 @@ pub mod tests {
                 &lines,
                 0,
                 1,
-                Rgb::WHITE,
-                Rgb::BLACK,
+                (Rgb::WHITE, Rgb::BLACK),
                 true,
             );
             sink.row0

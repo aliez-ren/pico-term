@@ -63,16 +63,20 @@ pub fn alloc_zeroed_box(len: usize) -> Option<Box<[u8]>> {
 
 /// Makes a value on the heap without a copy on the stack. `None` when there is no memory.
 #[inline(never)]
+#[expect(unsafe_code, reason = "`Box::try_new` is not stable")]
 pub fn try_boxed<T>(make: impl FnOnce() -> T) -> Option<Pin<Box<T>>> {
     const { assert!(size_of::<T>() > 0) };
+    // SAFETY: a `T` has a size, see above.
     let place = unsafe { alloc::alloc::alloc(Layout::new::<T>()) }.cast::<T>();
     if place.is_null() {
         return None;
     }
-    Some(unsafe {
+    // SAFETY: there is room for a `T`, which only this knows of, and a box frees it with its layout.
+    let boxed = unsafe {
         place.write(make());
-        Pin::from(Box::from_raw(place))
-    })
+        Box::from_raw(place)
+    };
+    Some(Pin::from(boxed))
 }
 
 /// A socket with its buffers, which have to go after it.
@@ -83,13 +87,18 @@ pub struct WifiSocket {
 }
 
 impl WifiSocket {
+    #[expect(unsafe_code, reason = "the socket borrows from the same struct")]
     fn try_new(stack: Stack<'static>, rx_len: usize) -> Option<Self> {
         let mut rx = alloc_zeroed_box(rx_len)?;
         let mut tx = alloc_zeroed_box(TX_BUF)?;
-        let rx_slice: &'static mut [u8] =
-            unsafe { core::slice::from_raw_parts_mut(rx.as_mut_ptr(), rx.len()) };
-        let tx_slice: &'static mut [u8] =
-            unsafe { core::slice::from_raw_parts_mut(tx.as_mut_ptr(), tx.len()) };
+        // SAFETY: only the socket uses them, nobody gets it out of the `WifiSocket`, and they are freed
+        // after it, as the fields are dropped in order. Moving the boxes leaves them where they are.
+        let (rx_slice, tx_slice): (&'static mut [u8], &'static mut [u8]) = unsafe {
+            (
+                core::slice::from_raw_parts_mut(rx.as_mut_ptr(), rx.len()),
+                core::slice::from_raw_parts_mut(tx.as_mut_ptr(), tx.len()),
+            )
+        };
         let sock = TcpSocket::new(stack, rx_slice, tx_slice);
         Some(Self { sock, _rx: rx, _tx: tx })
     }

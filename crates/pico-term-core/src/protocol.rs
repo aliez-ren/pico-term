@@ -143,6 +143,9 @@ pub fn encode_control_hello(
 }
 
 /// Encodes a `rex.control.v1` JSON RPC request frame.
+///
+/// # Errors
+/// If the payload cannot be JSON.
 pub fn encode_control_request<P: Serialize>(
     id: u64,
     method: &str,
@@ -168,6 +171,8 @@ fn block_title(block: &Value) -> Option<&str> {
     given("title").or_else(|| given("label"))
 }
 
+/// # Errors
+/// If it is no message that we know.
 pub fn decode_control_incoming(text: &str) -> Result<ControlIncoming, ProtocolError> {
     serde_json::from_str(text).map_err(|_| ProtocolError::Json)
 }
@@ -671,7 +676,7 @@ pub fn parse_terminal_title_resp(val: &Value, meta: &mut TerminalBlockMeta) {
         .get("owner")
         .and_then(|o| o.get("pid"))
         .and_then(serde_json::Value::as_u64)
-        .map(|p| p as u32);
+        .and_then(|pid| pid.try_into().ok());
 }
 
 pub fn parse_terminal_process_resp(val: &Value, meta: &mut TerminalBlockMeta) {
@@ -681,7 +686,7 @@ pub fn parse_terminal_process_resp(val: &Value, meta: &mut TerminalBlockMeta) {
         meta.set_program(
             ["script", "argv0", "name"].map(|key| fg.get(key).and_then(Value::as_str)),
         );
-        meta.fg_pid = fg.get("pid").and_then(serde_json::Value::as_u64).map(|p| p as u32);
+        meta.fg_pid = fg.get("pid").and_then(Value::as_u64).and_then(|pid| pid.try_into().ok());
         if let Some(cwd) = str_at(fg, "cwd") {
             meta.cwd = shorten_home(cwd, home);
         }
@@ -1321,6 +1326,7 @@ fn add_server_row() -> PickerRow {
 /// Builds the visible rows of the picker: `Server -> Session -> Pane`. The panes of a tab are joined
 /// by a line. How it is split makes no difference here, as only one pane fits on the screen.
 #[must_use]
+#[expect(clippy::too_many_lines, reason = "the levels of one tree, each inside of the last")]
 pub fn build_picker_rows(servers: &[ServerNode], collapsed_ids: &[String]) -> Vec<PickerRow> {
     let is_collapsed = |id: &String| collapsed_ids.contains(id);
     let mut out = Vec::new();
@@ -2009,6 +2015,9 @@ pub struct DataWelcome {
 }
 
 /// Encodes the 17-byte `/api/data` HELLO frame (`[0x01, ticket[16]]`).
+///
+/// # Errors
+/// If the ticket is not 16 bytes in Base64.
 pub fn encode_data_hello(ticket_b64url: &str) -> Result<[u8; 17], ProtocolError> {
     let decoded =
         URL_SAFE_NO_PAD.decode(ticket_b64url).map_err(|_| ProtocolError::InvalidTicket)?;
@@ -2032,6 +2041,9 @@ pub fn encode_data_resume(token: &[u8; 16], offset: u64) -> [u8; 25] {
 }
 
 /// Decodes the 32-byte `/api/data` WELCOME (or REJECT `0x82`) frame.
+///
+/// # Errors
+/// If the server rejects us, or it is no such frame.
 pub fn decode_data_welcome(bytes: &[u8]) -> Result<DataWelcome, ProtocolError> {
     if bytes.first() == Some(&0x82) {
         return Err(ProtocolError::Rejected(*bytes.get(1).unwrap_or(&0)));
@@ -2130,6 +2142,7 @@ pub mod tests {
         assert_eq!(title("", "", "", ""), parts("shell", ""));
     }
 
+    #[expect(clippy::too_many_lines, reason = "most of it is the message from the server")]
     fn parse_session_view_and_build_tree_rows() {
         let raw: Value = serde_json::json!({
             "view": {

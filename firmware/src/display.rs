@@ -12,16 +12,18 @@
 //! - DC   : GP14
 //! - RST  : GP15
 
-use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{Ordering, compiler_fence};
 
 use embassy_rp::Peri;
 use embassy_rp::gpio::{Level, Output};
+use embassy_rp::pac;
+use embassy_rp::pac::dma::vals::{DataSize, TreqSel};
 use embassy_rp::peripherals::{DMA_CH1, PIN_10, PIN_11, PIN_13, PIN_14, PIN_15, SPI1};
 use embassy_rp::spi::{Blocking, Config as SpiConfig, Spi};
 use embassy_time::{Duration, Timer};
 use pico_term_core::font::{FontSize, MAX_LINE_H};
 use pico_term_core::renderer::{DisplaySink, SCREEN_W};
+use pico_term_vt::num::{to_u16, to_u32};
 use static_cell::ConstStaticCell;
 
 /// Conservative SPI clock for panel register initialization commands.
@@ -29,39 +31,14 @@ const LCD_INIT_FREQ_HZ: u32 = 25_000_000;
 /// High-speed TX-only SPI clock for pixel data on RP2350 (150 MHz / 2 = 75 MHz).
 const LCD_DATA_FREQ_HZ: u32 = 75_000_000;
 
-/// RP2350 PL022 SPI1 hardware registers (only for the display).
-const SPI1_BASE: usize = 0x4008_8000;
-const SPI_CR0: *mut u32 = SPI1_BASE as *mut u32;
-const SPI_CR1: *mut u32 = (SPI1_BASE + 0x04) as *mut u32;
-const SPI_DR: *mut u32 = (SPI1_BASE + 0x08) as *mut u32;
-const SPI_SR: *const u32 = (SPI1_BASE + 0x0C) as *const u32;
-
-const CR0_DSS_MASK: u32 = 0x0F;
-const CR0_DSS_8BIT: u32 = 0b0111;
-const CR0_DSS_16BIT: u32 = 0b1111;
-const CR1_SSE: u32 = 1 << 1;
-const SR_TNF: u32 = 1 << 1;
-const SR_RNE: u32 = 1 << 2;
-const SR_BSY: u32 = 1 << 4;
+/// The registers of SPI1, which is only for the display.
+const SPI: pac::spi::Spi = pac::SPI1;
+/// What `dss` in them says for so many bits at a time.
+const DSS_8BIT: u8 = 0b0111;
+const DSS_16BIT: u8 = 0b1111;
 
 /// DMA channel 1, only for the display. Channels 0 and 2 are those of the Wi-Fi.
-const DMA_CH1_BASE: usize = 0x5000_0040;
-const DMA_READ_ADDR: *mut u32 = DMA_CH1_BASE as *mut u32;
-const DMA_WRITE_ADDR: *mut u32 = (DMA_CH1_BASE + 0x04) as *mut u32;
-const DMA_TRANS_COUNT: *mut u32 = (DMA_CH1_BASE + 0x08) as *mut u32;
-const DMA_CTRL_TRIG: *mut u32 = (DMA_CH1_BASE + 0x0C) as *mut u32;
-
-const DMA_BUSY: u32 = 1 << 26;
-/// Halfwords from memory to `SPI_DR` whenever it has room, chained to itself, which is to none.
-const DMA_SEND: u32 = {
-    const EN: u32 = 1;
-    const HALFWORDS: u32 = 1 << 2;
-    const INCR_READ: u32 = 1 << 4;
-    const CHAIN_TO_CH1: u32 = 1 << 13;
-    const TREQ_SPI1_TX: u32 = 26 << 17;
-    const IRQ_QUIET: u32 = 1 << 23;
-    EN | HALFWORDS | INCR_READ | CHAIN_TO_CH1 | TREQ_SPI1_TX | IRQ_QUIET
-};
+const DMA_CHANNEL: usize = 1;
 
 const MAX_ROWS: usize = FontSize::Px8.screen_rows();
 
@@ -116,35 +93,28 @@ impl PicoCalcDisplay {
         }
     }
 
-    // `&mut self`: only the display writes to its registers.
-    #[allow(clippy::unused_self)]
+    #[expect(clippy::unused_self, reason = "only the display writes to its registers")]
     #[inline]
-    fn set_word_bits(&mut self, dss: u32) {
-        unsafe {
-            while (read_volatile(SPI_SR) & SR_BSY) != 0 {}
-            let cr1 = read_volatile(SPI_CR1);
-            write_volatile(SPI_CR1, cr1 & !CR1_SSE);
-            let cr0 = read_volatile(SPI_CR0);
-            write_volatile(SPI_CR0, (cr0 & !CR0_DSS_MASK) | dss);
-            write_volatile(SPI_CR1, cr1 | CR1_SSE);
-        }
+    fn set_word_bits(&mut self, dss: u8) {
+        while SPI.sr().read().bsy() {}
+        SPI.cr1().modify(|cr1| cr1.set_sse(false));
+        SPI.cr0().modify(|cr0| cr0.set_dss(dss));
+        SPI.cr1().modify(|cr1| cr1.set_sse(true));
     }
 
-    #[allow(clippy::unused_self)]
+    #[expect(clippy::unused_self, reason = "only the display writes to its registers")]
     #[inline]
     fn write_bytes_fifo(&mut self, data: &[u8]) {
-        unsafe {
-            for &b in data {
-                while (read_volatile(SPI_SR) & SR_TNF) == 0 {}
-                write_volatile(SPI_DR, u32::from(b));
-                if (read_volatile(SPI_SR) & SR_RNE) != 0 {
-                    let _ = read_volatile(SPI_DR);
-                }
+        for &byte in data {
+            while !SPI.sr().read().tnf() {}
+            SPI.dr().write(|dr| dr.set_data(byte.into()));
+            if SPI.sr().read().rne() {
+                SPI.dr().read();
             }
-            while (read_volatile(SPI_SR) & SR_BSY) != 0 {}
-            while (read_volatile(SPI_SR) & SR_RNE) != 0 {
-                let _ = read_volatile(SPI_DR);
-            }
+        }
+        while SPI.sr().read().bsy() {}
+        while SPI.sr().read().rne() {
+            SPI.dr().read();
         }
     }
 
@@ -152,17 +122,24 @@ impl PicoCalcDisplay {
     fn send_strip(&mut self, len: usize) {
         self.dc.set_high();
         self.cs.set_low();
-        self.set_word_bits(CR0_DSS_16BIT);
+        self.set_word_bits(DSS_16BIT);
         self.sending = true;
         // The pixels have to be in memory first.
         compiler_fence(Ordering::Release);
         cortex_m::asm::dsb();
-        unsafe {
-            write_volatile(DMA_READ_ADDR, self.strip.as_ptr().addr() as u32);
-            write_volatile(DMA_WRITE_ADDR, SPI_DR.addr() as u32);
-            write_volatile(DMA_TRANS_COUNT, len as u32);
-            write_volatile(DMA_CTRL_TRIG, DMA_SEND);
-        }
+        let dma = pac::DMA.ch(DMA_CHANNEL);
+        dma.read_addr().write_value(to_u32(self.strip.as_ptr().addr()));
+        dma.write_addr().write_value(to_u32(SPI.dr().as_ptr().addr()));
+        dma.trans_count().write(|count| count.set_count(to_u32(len)));
+        // Halfwords from memory to SPI1 whenever it has room, chained to itself, which is to none.
+        dma.ctrl_trig().write(|ctrl| {
+            ctrl.set_en(true);
+            ctrl.set_data_size(DataSize::SIZE_HALFWORD);
+            ctrl.set_incr_read(true);
+            ctrl.set_chain_to(1);
+            ctrl.set_treq_sel(TreqSel::SPI1_TX);
+            ctrl.set_irq_quiet(true);
+        });
     }
 
     /// Waits until everything is on the screen.
@@ -170,16 +147,14 @@ impl PicoCalcDisplay {
         if !self.sending {
             return;
         }
-        unsafe {
-            while read_volatile(DMA_CTRL_TRIG) & DMA_BUSY != 0 {}
-            while read_volatile(SPI_SR) & SR_BSY != 0 {}
-            // What came in meanwhile means nothing.
-            while read_volatile(SPI_SR) & SR_RNE != 0 {
-                let _ = read_volatile(SPI_DR);
-            }
+        while pac::DMA.ch(DMA_CHANNEL).ctrl_trig().read().busy() {}
+        while SPI.sr().read().bsy() {}
+        // What came in meanwhile means nothing.
+        while SPI.sr().read().rne() {
+            SPI.dr().read();
         }
         compiler_fence(Ordering::Acquire);
-        self.set_word_bits(CR0_DSS_8BIT);
+        self.set_word_bits(DSS_8BIT);
         self.deselect();
         self.sending = false;
     }
@@ -342,7 +317,7 @@ impl DisplaySink for PicoCalcDisplay {
 
         self.finish();
         self.strip[..px_count].copy_from_slice(pixels);
-        self.set_window(0, y, (SCREEN_W - 1) as u16, y + height - 1);
+        self.set_window(0, y, to_u16(SCREEN_W - 1), y + height - 1);
         self.write_cmd(0x2C);
         self.send_strip(px_count);
     }

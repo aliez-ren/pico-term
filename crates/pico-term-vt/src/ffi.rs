@@ -1,7 +1,9 @@
 //! Low-level C ABI bindings for `libghostty-vt` 1.1.0.
-#![allow(non_camel_case_types, dead_code)]
+
+#![expect(unsafe_code, reason = "a library in Zig, behind a C interface")]
 
 use core::ffi::{c_int, c_void};
+use core::marker::PhantomData;
 
 pub type GhosttyResult = c_int;
 pub const GHOSTTY_SUCCESS: GhosttyResult = 0;
@@ -10,6 +12,34 @@ pub const GHOSTTY_INVALID_VALUE: GhosttyResult = -2;
 pub const GHOSTTY_OUT_OF_SPACE: GhosttyResult = -3;
 pub const GHOSTTY_NO_VALUE: GhosttyResult = -4;
 pub const GHOSTTY_UNSUPPORTED: GhosttyResult = -5;
+
+/// The number of an option or of data of an `Of`, which the library has as a `T`. Only this file makes
+/// them, so that nobody else has to know the types.
+pub struct Field<Of, T>(c_int, PhantomData<fn(Of) -> T>);
+
+impl<Of, T> Field<Of, T> {
+    const fn new(number: c_int) -> Self {
+        Self(number, PhantomData)
+    }
+
+    pub(crate) const fn number(self) -> c_int {
+        self.0
+    }
+}
+
+impl<Of, T> Clone for Field<Of, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Of, T> Copy for Field<Of, T> {}
+
+pub enum TerminalOption {}
+pub enum TerminalData {}
+pub enum CellData {}
+pub enum DecoderOption {}
+pub enum DecoderData {}
 
 // Opaque handles
 pub type GhosttyTerminal = *mut c_void;
@@ -65,17 +95,16 @@ pub struct GhosttyAllocatorVtable {
     pub resize: Option<GhosttyAllocatorResizeFn>,
     pub remap: Option<GhosttyAllocatorRemapFn>,
     pub free: GhosttyAllocatorFreeFn,
-    pub reserved: [*mut c_void; 4],
+    /// Null.
+    pub reserved: [usize; 4],
 }
 
 #[repr(C)]
 pub struct GhosttyAllocator {
-    pub ctx: *mut c_void,
-    pub vtable: *const GhosttyAllocatorVtable,
+    /// The first argument of all of them. Ours need none, so it is null.
+    pub ctx: usize,
+    pub vtable: &'static GhosttyAllocatorVtable,
 }
-
-unsafe impl Sync for GhosttyAllocatorVtable {}
-unsafe impl Sync for GhosttyAllocator {}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -126,35 +155,45 @@ pub const GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW: GhosttyCursorStyle = 3;
 
 // Terminal options & callbacks
 pub type GhosttyTerminalOption = c_int;
+// Pointers, which the library takes as they are.
 pub const GHOSTTY_TERMINAL_OPT_USERDATA: GhosttyTerminalOption = 1;
 pub const GHOSTTY_TERMINAL_OPT_BELL: GhosttyTerminalOption = 3;
-pub const GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND: GhosttyTerminalOption = 12;
-pub const GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND: GhosttyTerminalOption = 13;
-pub const GHOSTTY_TERMINAL_OPT_COLOR_CURSOR: GhosttyTerminalOption = 14;
-pub const GHOSTTY_TERMINAL_OPT_COLOR_PALETTE: GhosttyTerminalOption = 15;
-pub const GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES: GhosttyTerminalOption = 28;
+pub const GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND: Field<TerminalOption, GhosttyColorRgb> =
+    Field::new(12);
+pub const GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND: Field<TerminalOption, GhosttyColorRgb> =
+    Field::new(13);
+pub const GHOSTTY_TERMINAL_OPT_COLOR_CURSOR: Field<TerminalOption, GhosttyColorRgb> =
+    Field::new(14);
+pub const GHOSTTY_TERMINAL_OPT_COLOR_PALETTE: Field<TerminalOption, [GhosttyColorRgb; 256]> =
+    Field::new(15);
+pub const GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES: Field<TerminalOption, usize> = Field::new(28);
 
 pub type GhosttyTerminalBellFn =
     unsafe extern "C" fn(terminal: GhosttyTerminal, userdata: *mut c_void);
 
 // Terminal data
 pub type GhosttyTerminalData = c_int;
-pub const GHOSTTY_TERMINAL_DATA_COLS: GhosttyTerminalData = 1;
-pub const GHOSTTY_TERMINAL_DATA_ROWS: GhosttyTerminalData = 2;
-pub const GHOSTTY_TERMINAL_DATA_CURSOR_X: GhosttyTerminalData = 3;
-pub const GHOSTTY_TERMINAL_DATA_CURSOR_Y: GhosttyTerminalData = 4;
-pub const GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE: GhosttyTerminalData = 7;
-pub const GHOSTTY_TERMINAL_DATA_TOTAL_ROWS: GhosttyTerminalData = 14;
-pub const GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS: GhosttyTerminalData = 15;
-pub const GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN: GhosttyTerminalData = 6;
-pub const GHOSTTY_TERMINAL_DATA_COLOR_FOREGROUND: GhosttyTerminalData = 18;
-pub const GHOSTTY_TERMINAL_DATA_COLOR_BACKGROUND: GhosttyTerminalData = 19;
-pub const GHOSTTY_TERMINAL_DATA_COLOR_CURSOR: GhosttyTerminalData = 20;
-pub const GHOSTTY_TERMINAL_DATA_COLOR_PALETTE: GhosttyTerminalData = 21;
-pub const GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE: GhosttyTerminalData = 32;
-pub const GHOSTTY_TERMINAL_DATA_MODE: GhosttyTerminalData = 37;
+pub const GHOSTTY_TERMINAL_DATA_COLS: Field<TerminalData, u16> = Field::new(1);
+pub const GHOSTTY_TERMINAL_DATA_ROWS: Field<TerminalData, u16> = Field::new(2);
+pub const GHOSTTY_TERMINAL_DATA_CURSOR_X: Field<TerminalData, u16> = Field::new(3);
+pub const GHOSTTY_TERMINAL_DATA_CURSOR_Y: Field<TerminalData, u16> = Field::new(4);
+pub const GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE: Field<TerminalData, bool> = Field::new(7);
+pub const GHOSTTY_TERMINAL_DATA_TOTAL_ROWS: Field<TerminalData, usize> = Field::new(14);
+pub const GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS: Field<TerminalData, usize> = Field::new(15);
+pub const GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN: Field<TerminalData, c_int> = Field::new(6);
+pub const GHOSTTY_TERMINAL_DATA_COLOR_FOREGROUND: Field<TerminalData, GhosttyColorRgb> =
+    Field::new(18);
+pub const GHOSTTY_TERMINAL_DATA_COLOR_BACKGROUND: Field<TerminalData, GhosttyColorRgb> =
+    Field::new(19);
+pub const GHOSTTY_TERMINAL_DATA_COLOR_CURSOR: Field<TerminalData, GhosttyColorRgb> = Field::new(20);
+pub const GHOSTTY_TERMINAL_DATA_COLOR_PALETTE: Field<TerminalData, [GhosttyColorRgb; 256]> =
+    Field::new(21);
+pub const GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE: Field<TerminalData, bool> = Field::new(32);
+pub const GHOSTTY_TERMINAL_DATA_MODE: Field<TerminalData, GhosttyTerminalModeConfig> =
+    Field::new(37);
 /// From patches/libghostty-vt/0004-read-screen-from-terminal.patch.
-pub const GHOSTTY_TERMINAL_DATA_CURSOR_VISUAL_STYLE: GhosttyTerminalData = 1000;
+pub const GHOSTTY_TERMINAL_DATA_CURSOR_VISUAL_STYLE: Field<TerminalData, GhosttyCursorStyle> =
+    Field::new(1000);
 
 #[repr(C)]
 pub struct GhosttyTerminalModeConfig {
@@ -226,12 +265,12 @@ pub struct GhosttyCellsView {
 }
 
 pub type GhosttyCellData = c_int;
-pub const GHOSTTY_CELL_DATA_CODEPOINT: GhosttyCellData = 1;
-pub const GHOSTTY_CELL_DATA_CONTENT_TAG: GhosttyCellData = 2;
-pub const GHOSTTY_CELL_DATA_WIDE: GhosttyCellData = 3;
-pub const GHOSTTY_CELL_DATA_STYLE_ID: GhosttyCellData = 6;
-pub const GHOSTTY_CELL_DATA_COLOR_PALETTE: GhosttyCellData = 10;
-pub const GHOSTTY_CELL_DATA_COLOR_RGB: GhosttyCellData = 11;
+pub const GHOSTTY_CELL_DATA_CODEPOINT: Field<CellData, u32> = Field::new(1);
+pub const GHOSTTY_CELL_DATA_CONTENT_TAG: Field<CellData, GhosttyCellContentTag> = Field::new(2);
+pub const GHOSTTY_CELL_DATA_WIDE: Field<CellData, GhosttyCellWide> = Field::new(3);
+pub const GHOSTTY_CELL_DATA_STYLE_ID: Field<CellData, u16> = Field::new(6);
+pub const GHOSTTY_CELL_DATA_COLOR_PALETTE: Field<CellData, u8> = Field::new(10);
+pub const GHOSTTY_CELL_DATA_COLOR_RGB: Field<CellData, GhosttyColorRgb> = Field::new(11);
 
 pub type GhosttyCellWide = c_int;
 pub const GHOSTTY_CELL_WIDE_NARROW: GhosttyCellWide = 0;
@@ -247,11 +286,11 @@ pub const GHOSTTY_STYLE_COLOR_RGB: u8 = 2;
 
 // Snapshot decoder options & data
 pub type GhosttySnapshotDecoderOption = c_int;
-pub const GHOSTTY_SNAPSHOT_DECODER_OPT_COMPRESS_HISTORY: GhosttySnapshotDecoderOption = 3;
-pub const GHOSTTY_SNAPSHOT_DECODER_OPT_KITTY_IMAGE_STORAGE_LIMIT: GhosttySnapshotDecoderOption = 4;
+pub const GHOSTTY_SNAPSHOT_DECODER_OPT_KITTY_IMAGE_STORAGE_LIMIT: Field<DecoderOption, u64> =
+    Field::new(4);
 
 pub type GhosttySnapshotDecoderData = c_int;
-pub const GHOSTTY_SNAPSHOT_DECODER_DATA_SOURCE_OFFSET: GhosttySnapshotDecoderData = 2;
+pub const GHOSTTY_SNAPSHOT_DECODER_DATA_SOURCE_OFFSET: Field<DecoderData, usize> = Field::new(2);
 
 unsafe extern "C" {
     pub safe fn ghostty_unicode_codepoint_width(cp: u32) -> u8;

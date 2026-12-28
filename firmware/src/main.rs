@@ -198,7 +198,8 @@ async fn main(spawner: Spawner) {
 
     // 3. Initialize PicoCalc 8 MB PIO1 PSRAM (APS6404L)
     let pio1 = Pio::new(p.PIO1, Irqs);
-    let psram_raw = PioPsram::init(pio1, p.PIN_21, p.PIN_2, p.PIN_3, p.PIN_20);
+    let psram_raw =
+        PioPsram::init(pio1, p.DMA_CH3, p.PIN_21, p.PIN_20, (p.PIN_2, p.PIN_3, p.PIN_4, p.PIN_5));
     let psram = SharedPsram(Rc::new(RefCell::new(psram_raw)));
 
     // 3b. Mount optional SPI0 SD card (GP16-GP19, GP22) + load runtime config & IME

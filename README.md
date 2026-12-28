@@ -28,7 +28,7 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
   - Core 1 draws the terminal and the history and verifies TLS certificates (`core1.rs`), while Core 0 goes on with Wi-Fi, TCP, SSH, the keyboard and the rest. It has a stack of 10 KiB, too little to feed libghostty-vt
   - SPI1 320×320 ILI9488/ST7365P LCD driver (`GP10–GP15`), sending by DMA
   - STM32F103 I2C1 keyboard & backlight driver (`GP6/GP7`, `0x1F`)
-  - PIO1 8 MB APS6404L external PSRAM driver (`GP2/GP3/GP20/GP21`)
+  - PIO1 8 MB APS6404L external PSRAM driver (`GP2-GP5/GP20/GP21`), with four bits per clock and DMA if a check at the start finds that this works, and one bit otherwise. The settings say which: `QSPI` or `SPI`
   - SPI0 FAT32 SD-card driver (`GP16–GP19`, `GP22`) for `/PICOTERM/CONFIG.JSN`, optional `/PICOTERM/SSH.KEY`, `/PICOTERM/RIME.BIN`, and `/PICOTERM/USERDB.BIN`
   - CYW43439 Wi-Fi (`PIO0`, `GP23/GP24/GP25/GP29`) with live AP scanning + DHCPv4 + on-device runtime setup UI (no compile-time credentials)
   - Embedded `#![no_std]` SSH client (`sunset` 0.6.0, Curve25519 + Ed25519 / password) multiplexing `rex __internal dial-stdio` channels (no `--allow-anonymous` or plain HTTP port required), with plain TCP WebSocket fallback; for herdr-core, one `hc connect` channel

@@ -122,6 +122,8 @@ impl HwCtx {
 
     pub(crate) fn about(&self) -> Vec<(Text, String)> {
         let psram_mib = self.psram.capacity() / (1024 * 1024);
+        // With one bit per clock or four.
+        let psram_bus = if self.psram.0.borrow().is_quad() { "QSPI" } else { "SPI" };
         let sd_card = self.sd.as_ref().map_or_else(
             || text::SD_CARD_NONE.into(),
             |sd| {
@@ -136,7 +138,7 @@ impl HwCtx {
         alloc::vec![
             (text::VERSION, String::from(update::VERSION)),
             (text::SD_CARD, sd_card),
-            (text::PSRAM, format!("{psram_mib} MiB")),
+            (text::PSRAM, format!("{psram_mib} MiB {psram_bus}")),
         ]
     }
 

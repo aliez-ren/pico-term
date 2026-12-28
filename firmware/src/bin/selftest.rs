@@ -31,8 +31,10 @@ use embassy_rp::uart::Uart;
 use embassy_time::Instant;
 use pico_term_core::font::FontSize;
 use pico_term_core::prediction::Prediction;
+use pico_term_core::psram::PsramStore;
 use pico_term_core::renderer::{DisplaySink, StripRenderer};
 use pico_term_core::selftest::{BOARD_TESTS, Board, TESTS};
+use pico_term_vt::num::to_u8;
 use pico_term_vt::{Rgb, Terminal};
 
 #[expect(unsafe_code, reason = "the linker has to put it there")]
@@ -82,7 +84,14 @@ fn main() -> ! {
     assert!(part < parts, "there is no part {part} of {parts}");
 
     let pio1 = Pio::new(p.PIO1, Irqs);
-    let psram = psram::PioPsram::init(pio1, p.PIN_21, p.PIN_2, p.PIN_3, p.PIN_20);
+    let psram = psram::PioPsram::init(
+        pio1,
+        p.DMA_CH3,
+        p.PIN_21,
+        p.PIN_20,
+        (p.PIN_2, p.PIN_3, p.PIN_4, p.PIN_5),
+    );
+    let is_quad = psram.is_quad();
     let board = Board {
         psram: Rc::new(RefCell::new(psram)),
         heap_use: heap::usage,
@@ -113,6 +122,10 @@ fn main() -> ! {
     for (name, test) in BOARD_TESTS.iter().copied().flatten() {
         run(name, &|| test(&board));
     }
+    run("psram_has_four_bits_per_clock", &|| assert!(is_quad));
+    run("psram_takes_any_part_of_the_memory", &|| {
+        psram_takes_any_part_of_the_memory(&mut *board.psram.borrow_mut());
+    });
     core1::start(p.CORE1);
     run("core_1_does_the_work", &core_1_does_the_work);
     run("core_1_takes_turns", &core_1_takes_turns);
@@ -120,6 +133,32 @@ fn main() -> ! {
     let _ = writeln!(console, "All {passed} tests passed, of {all} in all parts\r");
     loop {
         cortex_m::asm::wfi();
+    }
+}
+
+/// The DMA has only what is aligned there, in pieces, and the rest goes another way.
+fn psram_takes_any_part_of_the_memory(psram: &mut dyn PsramStore) {
+    const ROOM: usize = 300;
+    // Across a page of the chip.
+    const ADDR: usize = 1024 - 100;
+    let bytes: [u8; ROOM] = core::array::from_fn(|i| to_u8(i * 167 / 8 % 256) ^ 0x5A);
+    for start in 0..4 {
+        for len in (0..=44).chain(116..=136).chain(236..=264) {
+            let part = start..start + len;
+            assert!(psram.write(ADDR, &[0xEE; ROOM]));
+            assert!(psram.write(ADDR + 5, &bytes[part.clone()]));
+            let mut expected = [0xEE; ROOM];
+            expected[5..5 + len].copy_from_slice(&bytes[part.clone()]);
+            let mut all = [0; ROOM];
+            assert!(psram.read(ADDR, &mut all));
+            assert!(all == expected, "wrote {len} bytes from {start}");
+            // Nothing around it changes.
+            let mut expected = [0x11; ROOM];
+            expected[part.clone()].copy_from_slice(&bytes[part.clone()]);
+            let mut found = [0x11; ROOM];
+            assert!(psram.read(ADDR + 5, &mut found[part]));
+            assert!(found == expected, "read {len} bytes to {start}");
+        }
     }
 }
 

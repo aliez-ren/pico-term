@@ -1,8 +1,7 @@
-//! The input methods: Chinese by Pinyin (Simplified or Traditional), Shuangpin or Zhuyin, and Japanese by
-//! Latin letters.
+//! The input methods: Chinese by Pinyin (Simplified or Traditional), Shuangpin or Zhuyin, or by the
+//! shape of its characters, and Japanese by Latin letters or Kana.
 //!
-//! - Dictionaries on the SD card, see [`dict`]. Without its own, a method cannot be used. That for
-//!   Japanese is still in the firmware ([`table`])
+//! - Dictionaries on the SD card, see [`dict`]. Without its own, a method cannot be used
 //! - Chinese by syllables, their beginning, or initials (简拼), and sentences of several words. All
 //!   methods for it share one dictionary, see [`shuangpin`] and [`zhuyin`]
 //! - Chinese by the shape of its characters (`codes`): Wubi (五笔) and Cangjie (倉頡)
@@ -13,10 +12,9 @@
 
 mod codes;
 pub mod dict;
-pub mod kana;
+pub(crate) mod kana;
 mod pinyin;
 pub mod shuangpin;
-pub mod table;
 #[cfg(feature = "selftest")]
 pub mod tests;
 mod userdb;
@@ -35,6 +33,7 @@ use crate::room::{Held, Room};
 use crate::words;
 
 use dict::{Dict, FULL, Heaviest, INITIALS, Script};
+use kana::Lattice;
 use pinyin::MAX_LETTERS;
 use shuangpin::Scheme;
 
@@ -60,15 +59,18 @@ const MAX_CANDIDATES: usize = 128;
 struct Candidates {
     all: heapless::Vec<Candidate, MAX_CANDIDATES>,
     texts: heapless::String<3072>,
+    /// There are no more for now.
+    most: usize,
 }
 
 /// There is one app, but the tests make the next one before the last one is gone.
 const APPS: usize = if cfg!(feature = "selftest") { 2 } else { 1 };
-static CANDIDATES: Room<{ size_of::<Candidates>().next_multiple_of(16) }, APPS> = Room::new();
+static CANDIDATES: Room<{ size_of::<(Lattice, Candidates)>().next_multiple_of(16) }, APPS> =
+    Room::new();
 
 impl Candidates {
     const fn new() -> Self {
-        Self { all: heapless::Vec::new(), texts: heapless::String::new() }
+        Self { all: heapless::Vec::new(), texts: heapless::String::new(), most: MAX_CANDIDATES }
     }
 
     fn clear(&mut self) {
@@ -90,8 +92,19 @@ impl Candidates {
         self.all.iter().map(|candidate| self.text(*candidate))
     }
 
+    /// Adds only up to so many of the words that `add` does.
+    fn push_some(&mut self, most: usize, add: impl FnOnce(&mut Self)) {
+        let before =
+            core::mem::replace(&mut self.most, (self.all.len() + most).min(MAX_CANDIDATES));
+        add(self);
+        self.most = before;
+    }
+
     /// Adds a word, unless the same is there already, or there is no more room.
     fn push(&mut self, text: &str, consumed: usize, class: u8) {
+        if self.all.len() >= self.most {
+            return;
+        }
         let consumed = to_u8(consumed);
         let is_it = |other: &Candidate| other.consumed == consumed && self.text(*other) == text;
         if text.len() > usize::from(u8::MAX) || self.all.iter().any(is_it) || self.all.is_full() {
@@ -145,7 +158,10 @@ pub enum InputMethod {
     Zhuyin,
     /// Traditional Chinese.
     Cangjie,
+    /// By Latin letters.
     Japanese,
+    /// With a key for each Kana.
+    JapaneseKana,
 }
 
 impl InputMethod {
@@ -162,10 +178,11 @@ impl InputMethod {
             Self::Zhuyin => "zhuyin",
             Self::Cangjie => "cangjie",
             Self::Japanese => "japanese",
+            Self::JapaneseKana => "japanese-kana",
         }
     }
 
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Pinyin,
         Self::Shuangpin(Scheme::Flypy),
         Self::Shuangpin(Scheme::Ziranma),
@@ -175,6 +192,7 @@ impl InputMethod {
         Self::Zhuyin,
         Self::Cangjie,
         Self::Japanese,
+        Self::JapaneseKana,
     ];
 
     /// The one for users of the app in this language, until they choose others.
@@ -200,6 +218,7 @@ impl InputMethod {
             Self::Zhuyin => "注音",
             Self::Cangjie => "倉頡（五代）",
             Self::Japanese => "日本語（ローマ字）",
+            Self::JapaneseKana => "日本語（かな）",
         })
     }
 
@@ -214,6 +233,7 @@ impl InputMethod {
             Self::Zhuyin => "注",
             Self::Cangjie => "倉",
             Self::Japanese => "あ",
+            Self::JapaneseKana => "か",
         }
     }
 
@@ -226,8 +246,12 @@ impl InputMethod {
             }
             Self::Wubi => Some(DictFile::Wubi),
             Self::Cangjie => Some(DictFile::Cangjie),
-            Self::Japanese => None,
+            Self::Japanese | Self::JapaneseKana => Some(DictFile::Japanese),
         }
+    }
+
+    const fn is_japanese(self) -> bool {
+        matches!(self, Self::Japanese | Self::JapaneseKana)
     }
 
     /// Whether each word has a code.
@@ -258,10 +282,11 @@ pub struct Ime<S: DictSource> {
     committed_key: Line,
     /// What the next word has to go with, in Japanese.
     committed_class: u8,
-    /// What is being typed: Pinyin (`a-z` and `'`), the keys of Shuangpin, a code, Zhuyin, or Hiragana with letters at the end.
+    /// What is being typed: Pinyin (`a-z` and `'`), the keys of Shuangpin, a code, Zhuyin, or
+    /// Hiragana with letters at the end.
     preedit: Line,
-    /// All ranked candidates for current `preedit`.
-    candidates: Held<'static, (), Candidates>,
+    /// All ranked candidates for current `preedit`, and the Japanese sentence that is one of them.
+    candidates: Held<'static, Lattice, Candidates>,
     /// Whether the user went on from typing to the candidates. In Zhuyin and Japanese, some keys do
     /// something else then.
     choosing: bool,
@@ -349,7 +374,7 @@ impl<S: DictSource> Ime<S> {
     /// If there are more of them than apps.
     #[must_use]
     pub fn new(dictionaries: S, userdb: UserDb) -> Self {
-        let candidates = CANDIDATES.any().map(|space| space.hold(|| (), Candidates::new));
+        let candidates = CANDIDATES.any().map(|space| space.hold(Lattice::new, Candidates::new));
         Self {
             dict: Dict::new(dictionaries),
             userdb,
@@ -413,6 +438,7 @@ impl<S: DictSource> Ime<S> {
     /// words.
     pub fn look_for_dictionaries(&mut self) -> [DictState; DictFile::ALL.len()] {
         self.dict.close();
+        self.candidates.both().0.clear();
         let states = DictFile::ALL.map(|file| self.dict.open(file));
         self.enabled &= self.has_dictionary(self.method);
         states
@@ -513,7 +539,10 @@ impl<S: DictSource> Ime<S> {
                 add(&kana::finished(&self.preedit));
             }
             InputMethod::Cangjie => self.preedit.chars().map(codes::cangjie_part).for_each(add),
-            InputMethod::Wubi | InputMethod::Zhuyin | InputMethod::Japanese => add(&self.preedit),
+            InputMethod::Wubi
+            | InputMethod::Zhuyin
+            | InputMethod::Japanese
+            | InputMethod::JapaneseKana => add(&self.preedit),
         }
         if self.font.text_cells(&out) <= max_cells {
             return out;
@@ -576,8 +605,7 @@ impl<S: DictSource> Ime<S> {
         Some(ImeBarView {
             preedit_display: self.format_preedit_display(),
             candidates: slice.iter().map(|it| self.candidates.second().text(*it)).collect(),
-            highlighted: (self.method != InputMethod::Japanese || self.choosing)
-                .then_some(highlighted),
+            highlighted: (!self.method.is_japanese() || self.choosing).then_some(highlighted),
             numbered: self.method != InputMethod::Zhuyin || self.choosing,
             has_prev_page: self.current_page > 0,
             has_next_page: self.current_page + 1 < self.page_starts.len(),
@@ -596,7 +624,7 @@ impl<S: DictSource> Ime<S> {
         self.candidates.both().1.clear();
         match self.method {
             _ if self.preedit.is_empty() => {}
-            InputMethod::Japanese => self.japanese_candidates(),
+            InputMethod::Japanese | InputMethod::JapaneseKana => self.japanese_candidates(),
             InputMethod::Wubi | InputMethod::Cangjie => self.code_candidates(),
             _ => self.chinese_candidates(),
         }
@@ -616,7 +644,7 @@ impl<S: DictSource> Ime<S> {
             userdb: &self.userdb,
             is_traditional: self.method.is_traditional(),
         };
-        let ((), cands) = self.candidates.both();
+        let (_, cands) = self.candidates.both();
 
         // 1. User-learned exact matches (highest priority!)
         words.user_words(&norm, usize::MAX, &mut |word| cands.push(word, total_len, kana::EDGE));
@@ -677,54 +705,48 @@ impl<S: DictSource> Ime<S> {
         if kana.is_empty() {
             return;
         }
-        let ((), cands) = self.candidates.both();
-        let mut push = |text: &str, class: u8, len: usize| {
-            cands.push(text, reading.ends[len - 1], class);
-        };
-        let userdb = &self.userdb;
+        let (lattice, cands) = self.candidates.both();
+        let (dict, userdb) = (&mut self.dict, &self.userdb);
         let user_words = |len: usize| userdb.lookup(&kana[..len].iter().collect::<Line>());
 
         // 1. All of it: what was chosen before, the best sentence, words, and as it is
         let all = kana.len();
-        let sentence = kana::convert(kana, self.committed_class, userdb);
+        let total_len = reading.ends[all - 1];
+        let sentence = lattice.convert(dict, kana, self.committed_class, userdb);
         for entry in user_words(all) {
-            push(entry.word, sentence.class, all);
+            cands.push(entry.word, total_len, sentence.class);
         }
-        push(&sentence.text, sentence.class, all);
-        for (word, class) in kana::words(kana) {
-            push(&word, class, all);
-        }
-        push(&kana.iter().collect::<Line>(), sentence.class, all);
-        push(&kana::katakana(kana), sentence.class, all);
+        cands.push(&sentence.text, total_len, sentence.class);
+        cands.push_some(MAX_CANDIDATES / 2, |cands| {
+            kana::words(dict, kana, &mut |word, class| cands.push(word, total_len, class));
+        });
+        cands.push(&kana.iter().collect::<Line>(), total_len, sentence.class);
+        cands.push(&kana::katakana(kana), total_len, sentence.class);
 
         // 2. Longer words that start like that
         if all >= 2 {
-            for (word, class) in kana::completions(kana) {
-                push(&word, class, all);
-            }
+            kana::completions(dict, kana, &mut |word, class| cands.push(word, total_len, class));
         }
 
         // 3. The start of it, first the first word of the sentence
         let first = sentence.first;
-        for len in core::iter::once(first).chain((1..all.min(12)).rev().filter(|&len| len != first))
-        {
-            if len >= all {
-                continue;
-            }
+        let others =
+            (1..all.min(12)).rev().filter(|&len| len != first && lattice.may_start_with(len));
+        for len in core::iter::once(first).filter(|&len| len < all).chain(others) {
+            let end = reading.ends[len - 1];
             for entry in user_words(len).iter().take(2) {
-                push(entry.word, sentence.class, len);
+                cands.push(entry.word, end, sentence.class);
             }
-            let limit = if len == first { 16 } else { 4 };
-            for (word, class) in kana::words(&kana[..len]).take(limit) {
-                push(&word, class, len);
-            }
+            cands.push_some(if len == first { 16 } else { 4 }, |cands| {
+                kana::words(dict, &kana[..len], &mut |word, class| cands.push(word, end, class));
+            });
         }
     }
 
     /// What a candidate is recorded under in the `UserDb`: Pinyin or Hiragana.
     fn key_of(&self, candidate: Candidate) -> Line {
         let is_in = |end: usize| end <= usize::from(candidate.consumed);
-        if self.method == InputMethod::Japanese {
+        if self.method.is_japanese() {
             let reading = kana::Reading::new(&self.preedit);
             let len = reading.ends.partition_point(|&end| is_in(end));
             return reading.kana[..len].iter().collect();
@@ -766,7 +788,7 @@ impl<S: DictSource> Ime<S> {
         let key = self.key_of(chosen);
         let consumed = usize::from(chosen.consumed);
         // Japanese sentences that were right at once would fill it in no time.
-        let is_news = self.method != InputMethod::Japanese || self.current_page > 0 || slot > 0;
+        let is_news = !self.method.is_japanese() || self.current_page > 0 || slot > 0;
         // Those who type codes know which one a word is.
         if !self.method.has_codes() && (is_news || self.has_user_word(&key)) {
             self.record(&key, &text);
@@ -795,6 +817,9 @@ impl<S: DictSource> Ime<S> {
     }
 
     fn map_punctuation(&mut self, c: char) -> Option<&'static str> {
+        if self.method == InputMethod::JapaneseKana {
+            return kana::mark_of(c);
+        }
         if self.method == InputMethod::Japanese {
             return Some(match c {
                 ',' => "、",
@@ -936,43 +961,62 @@ impl<S: DictSource> Ime<S> {
                     let _ = self.preedit.push(symbol);
                 }
             }
-            InputMethod::Japanese => {
-                let is_letter = c.is_ascii_lowercase() || c == '\'' && is_composing;
-                let mark = if is_letter || !is_composing { None } else { self.map_punctuation(c) };
-                if !is_letter && mark.is_none() {
-                    return None;
-                }
-                if self.choosing {
-                    // What was chosen is done.
-                    let mut text = Line::new();
-                    while self.is_composing() {
-                        if let ImeAction::Commit(done) = self.commit_highlighted() {
-                            text = done;
-                        }
-                    }
-                    if let Some(mark) = mark {
-                        let _ = text.push_str(mark);
-                    } else if c != '\'' {
-                        self.type_char(c);
-                    }
-                    return Some(ImeAction::Commit(text));
-                }
-                if is_full {
-                    // A letter could only make it longer, or a syllable of the letters before it.
-                } else if let Some(mark) = mark {
-                    self.preedit = words!("{}{mark}", kana::finished(&self.preedit));
-                } else {
-                    kana::type_letter(&mut self.preedit, c);
-                }
-            }
+            InputMethod::Japanese | InputMethod::JapaneseKana => return self.type_japanese(c),
         }
         self.choosing = false;
         self.refresh_candidates();
         Some(ImeAction::Consumed)
     }
 
+    /// Marks are a part of the sentence, too, once there is one.
+    fn type_japanese(&mut self, c: char) -> Option<ImeAction> {
+        let (is_composing, is_by_kana) =
+            (self.is_composing(), self.method == InputMethod::JapaneseKana);
+        if is_by_kana && self.choosing && matches!(c, '1'..='5') {
+            return None;
+        }
+        let is_letter = match self.method {
+            InputMethod::JapaneseKana => kana::is_key(c),
+            _ => c.is_ascii_lowercase() || c == '\'' && is_composing,
+        };
+        let mark = if is_letter || !is_composing { None } else { self.map_punctuation(c) };
+        if !is_letter && mark.is_none() {
+            return None;
+        }
+        if self.choosing {
+            // What was chosen is done.
+            let mut text = Line::new();
+            while self.is_composing() {
+                if let ImeAction::Commit(done) = self.commit_highlighted() {
+                    text = done;
+                }
+            }
+            if let Some(mark) = mark {
+                let _ = text.push_str(mark);
+            } else if c != '\'' || is_by_kana {
+                self.type_japanese(c);
+            }
+            return Some(ImeAction::Commit(text));
+        }
+        let is_full = self.preedit.chars().count() >= MAX_PREEDIT;
+        if is_by_kana && kana::is_mark(c) {
+            // It changes the last one, if there is one.
+            kana::type_kana(&mut self.preedit, c);
+        } else if is_full {
+            // A letter could only make it longer, or a syllable of the letters before it.
+        } else if let Some(mark) = mark {
+            self.preedit = words!("{}{mark}", kana::finished(&self.preedit));
+        } else if is_by_kana {
+            kana::type_kana(&mut self.preedit, c);
+        } else {
+            kana::type_letter(&mut self.preedit, c);
+        }
+        self.refresh_candidates();
+        Some(ImeAction::Consumed)
+    }
+
     fn handle_composing_key(&mut self, key: Key) -> ImeAction {
-        let is_japanese = self.method == InputMethod::Japanese;
+        let is_japanese = self.method.is_japanese();
         if self.method.has_codes()
             && let Key::Char(c) = key
             && let Some(done) = self.finish_code(c)

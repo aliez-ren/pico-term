@@ -20,7 +20,7 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
     - The same by Shuangpin (双拼), two keys for each syllable, in the schemes 小鹤, 自然码 and 微软
     - Traditional Chinese, as written in Taiwan, from the same dictionary by Pinyin or Zhuyin (注音). [OpenCC](https://github.com/BYVoid/OpenCC)'s words tell which character it is: 头发 is 頭髮, and 发现 is 發現
     - Simplified Chinese by Wubi 86 (五笔) and Traditional Chinese by Cangjie 5 (倉頡), with the codes of [rime-wubi86-jidian](https://github.com/KyleBing/rime-wubi86-jidian) and [Cangjie5](https://github.com/Jackchows/Cangjie5)
-    - Japanese by Latin letters (ローマ字), with 45,000 words of [Mozc](https://github.com/google/mozc). It converts whole sentences, by what its words and their sequence cost
+    - Japanese by Latin letters (ローマ字) or with a key for each Kana (かな), with 250,000 words of [Mozc](https://github.com/google/mozc). It converts whole sentences, by what its words and their sequence cost
   - English, Simplified Chinese, Traditional Chinese and Japanese (`i18n.rs`). All that the app says is in `text.rs`: a text without one of them does not compile, and a test checks that the fonts have its characters and that it fits on a line
   - 8 MB PIO PSRAM block store abstraction (`psram.rs`: 0–0.5 MB live output held back during requests, 0.5–1.4 MB messages from the servers, which are read there (`inbox.rs`), 1.4–1.7 MB the terminal screen that is not visible, 1.7–3.4 MB the snapshot of a pane that opens, or the terminals that herdr-core lists while no pane is open, 3.4–4.4 MB scrollback history, 4.4–4.75 MB the tasks that are not in the SRAM while others run (`stage.rs`), 4.75–5.5 MB what arrived over TCP until it is read, 5.5–8 MB page cache of the dictionary)
 - **`crates/picocalc-chassis`**: The PicoCalc's case and clickable 67-key keyboard and on/off key (sticky modifiers, highlighting of keys that are down), traced from the official product render. A static library with a C API, drawn around the emulator's LCD.
@@ -101,7 +101,7 @@ Controls (`?` in the list of panes shows most of them on the device; the first l
   | **`F5`** | To the pane that just reported something or whose agent waits for you, or else back and forth between the last two panes |
   | **`F6–F10`** | Switch to the pane with that tag |
   | `PageUp` (`Shift+↑`) | Scroll back: `↑` `↓` `PgUp` `PgDn` `Home` `End`, `Esc` returns. Programs on the alternate screen, such as `vim` and `less`, get the key instead |
-  | **`Ctrl+Space`**, ``Ctrl+` `` | Next input method of those that are on in the settings, and after the last one none: `简` Pinyin, `双` Shuangpin, `五` Wubi, `繁` Pinyin for Traditional Chinese, `注` Zhuyin, `倉` Cangjie, `あ` Japanese |
+  | **`Ctrl+Space`**, ``Ctrl+` `` | Next input method of those that are on in the settings, and after the last one none: `简` Pinyin, `双` Shuangpin, `五` Wubi, `繁` Pinyin for Traditional Chinese, `注` Zhuyin, `倉` Cangjie, `あ` Japanese, `か` Japanese by Kana |
   | `Alt+F1–F10` | `F1` to `F10` for the program |
   | `Ctrl+Tab` | `Shift+Tab` for the program, as the keyboard has `Home` there |
   | `Shift+Enter`, `Alt+Enter` | New line in programs where `Enter` sends |
@@ -116,6 +116,7 @@ Controls (`?` in the list of panes shows most of them on the device; the first l
   - **Cangjie**: as Wubi, but with up to five letters, which the bottom line shows as 日月金木, and only `Space`, a digit or a mark chooses.
   - **Zhuyin**: on the usual keyboard (大千), where digits and marks are symbols, too. `Space` is the first tone, and after a whole syllable it chooses, as `Enter` does. `1–5` choose only after an arrow key. The tones may be left out, and do not narrow down the candidates, as the dictionary has none. `<` and `>` are `，` and `。`.
   - **Japanese**: `Space` goes to the candidates and on to the next one, and `Enter` takes the one that is selected, or the Hiragana before that. Typing on takes it, too. If a candidate is only the start of the sentence, the rest comes next.
+  - **Japanese by Kana**: the keys are those of a Japanese keyboard, so digits are Kana and choose only after `Space` or an arrow key. `[` is ゛ and `]` is ゜, after the Kana. What this keyboard has elsewhere: `=` へ, `;` れ, `'` け, `\` む, `` ` `` ろ, and `_` or `|` ー. With `Shift`, `E` ぃ, `Z` っ, `#` ぁ, `$` ぅ, `%` ぇ, `^` ぉ, `&` ゃ, `*` ゅ, `(` ょ, `)` を, and the marks `<` 、 `>` 。 `?` ・ `{` 「 `}` 」 `~` 〜 `!` ！ `@` ？ `:` ：
 
 ### 2a. Run the Firmware on a Web Page
 
@@ -144,11 +145,12 @@ An input method needs its dictionary on the SD card. Without one, `Enter` on it 
 | `PINYIN.DIC` (26 MB, 14 MB to download) | Pinyin, also for Traditional Chinese, Shuangpin, and Zhuyin | [rime-ice](https://github.com/iDvel/rime-ice), [OpenCC](https://github.com/BYVoid/OpenCC) |
 | `WUBI.DIC` (1.5 MB, 0.7 MB to download) | Wubi 86 | [rime-wubi86-jidian](https://github.com/KyleBing/rime-wubi86-jidian) |
 | `CANGJIE.DIC` (0.2 MB, 0.1 MB to download) | Cangjie 5 | [Cangjie5](https://github.com/Jackchows/Cangjie5) |
+| `JAPANESE.DIC` (5.4 MB, 2.4 MB to download) | Japanese, by Latin letters and by Kana | [Mozc](https://github.com/google/mozc) |
 
 They come from the release `dict-1` on GitHub, where the number is that of their format (`firmware/src/update.rs`). The first page of a file is written last, so one that is not complete is none, and it is removed. Without Wi-Fi, copy them to `/PICOTERM/` on a FAT32 card. To make them:
 
 ```sh
-./scripts/build-ime-dicts.py                    # poc/dicts/*.DIC and *.DIC.gz
+./scripts/build-ime-dicts.py                    # poc/dicts/*.DIC and *.DIC.gz, with numpy for Japanese
 gh release create dict-1 poc/dicts/*.DIC.gz     # with a new number if the format changes
 ```
 
@@ -181,7 +183,7 @@ Or take `pico-term.uf2` from the [releases](https://github.com/aliez-ren/pico-te
 - **Update (`S`, then *Update*)**: gets the newest [release](https://github.com/aliez-ren/pico-term/releases) from GitHub over HTTPS, and installs it. It needs no server. It takes `pico-term.uf2.gz`, which is a third of the size of `pico-term.uf2`. If the newest release is what runs, nothing is downloaded.
   - The certificates have to lead to Let's Encrypt's roots, which are built in. Should GitHub change to others, that version has to be flashed over USB.
   - It is read completely into the PSRAM and checked first. Then the screen says which version it is and asks; until you press `Enter` nothing is changed.
-  - Only what differs is written, not the fonts and the dictionary as long as they are the same. Below 20 % of battery it has to be plugged in.
+  - Only what differs is written, not the fonts as long as they are the same. Below 20 % of battery it has to be plugged in.
   - If the power fails while it writes, nothing starts any more, but nothing is broken either: the Pico shows up as the `RP2350` drive over USB, and takes `pico-term.uf2` as in step 3. The settings are on the SD card.
 - **Panes with a long history**: Rex sends all of it when a pane is opened, and new output only after that. Until then the bottom right counts the KB that came, and the screen is read again every second and after each key.
 - **Other clients**: When another client gives the open terminal its own size, the screen here is garbled, and the last line says so. Any key takes the size back, and the program does not get that key. It is the same with Rex and herdr-core.
@@ -267,4 +269,4 @@ The workflow builds in a devShell of its own, `ci`, with only what the firmware 
 
 ## License
 
-GPL-3.0-only (`LICENSE`), as the built-in Pinyin dictionary is made from [rime-ice](https://github.com/iDvel/rime-ice), which is GPL-3.0. The licenses of what the other dictionaries are made from are in `crates/pico-term-core/assets/ime-licenses/`. The files in `firmware/vendor/`, among them the CYW43439 firmware, and the fonts in `crates/pico-term-core/assets/` have licenses of their own; `web/licenses.txt` lists what the web page is made of.
+GPL-3.0-only (`LICENSE`), as the Pinyin dictionary is made from [rime-ice](https://github.com/iDvel/rime-ice), which is GPL-3.0. The licenses of what the other dictionaries are made from are in `crates/pico-term-core/assets/ime-licenses/`. The files in `firmware/vendor/`, among them the CYW43439 firmware, and the fonts in `crates/pico-term-core/assets/` have licenses of their own; `web/licenses.txt` lists what the web page is made of.

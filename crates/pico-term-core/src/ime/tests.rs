@@ -29,6 +29,7 @@ pub const TESTS: &[Test] = &test_list![
     shuangpin_finds_the_words_of_pinyin,
     wubi_goes_on_by_itself,
     cangjie_waits_for_the_blank,
+    japanese_has_a_key_for_each_kana,
 ];
 
 fn segment_pinyin_handles_common_phrases_and_apostrophe() {
@@ -197,7 +198,7 @@ fn japanese_is_converted_and_chosen() {
 
     type_keys(&mut ime, "hashi");
     let words: Vec<_> = found(&ime).into_iter().map(String::from).collect();
-    for word in ["橋", "箸", "端", "はし", "ハシ"] {
+    for word in ["橋", "箸", "走り", "はし", "ハシ"] {
         assert!(words.iter().any(|other| other == word), "{word} in {words:?}");
     }
     let at = words.iter().position(|word| word == "箸").unwrap();
@@ -276,7 +277,7 @@ fn methods_take_turns() {
 }
 
 fn methods_need_their_dictionary() {
-    let mut ime = TestIme::new(SliceDictSource::new(&[]), UserDb::new(64));
+    let mut ime = TestIme::new(SliceDictSource::new(&FILES[3..]), UserDb::new(64));
     ime.set_methods(methods(&[InputMethod::Pinyin, InputMethod::Zhuyin]));
     assert_eq!(ime.handle_key(Key::Ctrl(' ')), ImeAction::NoDictionary);
     assert_eq!((ime.method(), ime.handle_key(Key::Char('n'))), (None, ImeAction::PassThrough));
@@ -286,7 +287,10 @@ fn methods_need_their_dictionary() {
         assert_eq!(ime.handle_key(Key::Ctrl(' ')), ImeAction::Consumed);
         assert_eq!(ime.method(), method);
     }
-    assert_eq!(ime.look_for_dictionaries(), [DictState::Missing; DictFile::ALL.len()]);
+    let [missing @ .., DictState::Ready] = ime.look_for_dictionaries() else {
+        panic!("the only one is that for Japanese")
+    };
+    assert_eq!(missing, [DictState::Missing; 3]);
     assert_eq!(ime.method(), Some(InputMethod::Japanese));
 
     let mut ime = new_ime();
@@ -371,4 +375,23 @@ fn cangjie_waits_for_the_blank() {
     assert_eq!(type_keys(&mut ime, "."), "腦。");
     assert_eq!(type_keys(&mut ime, "bvvwaaa"), "");
     assert_eq!(ime.bar_view().unwrap().preedit_display, "月女女田日");
+}
+
+fn japanese_has_a_key_for_each_kana() {
+    let mut ime = ime(InputMethod::JapaneseKana);
+    // Digits are Kana, but choose once there is something to choose from.
+    type_keys(&mut ime, "iyb[");
+    assert_eq!(ime.bar_view().unwrap().preedit_display, "にんご");
+    assert_eq!(type_keys(&mut ime, "\x1biyfb[\x1b"), "");
+    assert_eq!(type_keys(&mut ime, "if"), "");
+    assert_eq!(ime.preedit, "には");
+    assert_eq!(type_keys(&mut ime, "\x1bib \n"), type_keys(&mut ime, "ib 1"));
+    assert_eq!(type_keys(&mut ime, "3l t"), "あり");
+    assert_eq!((ime.preedit.as_str(), ime.choosing), ("か", false));
+    // Those with `Shift`, and marks, which are a part of the sentence.
+    assert_eq!(type_keys(&mut ime, "\x1bfE<0tlj:q>\n"), "はぃ、わかりま：た。");
+    assert_eq!(type_keys(&mut ime, "{!}@"), "「！」？");
+    // There is nothing to put them on, so these keys write nothing.
+    assert_eq!(type_keys(&mut ime, "[]"), "");
+    assert!(!ime.is_composing());
 }

@@ -42,7 +42,7 @@ impl<S: DictSource> Ime<S> {
     /// The dictionary has them in their order, also for the beginning of a code.
     pub(super) fn code_candidates(&mut self) {
         let len = self.preedit.len();
-        let ((), cands) = self.candidates.both();
+        let (_, cands) = self.candidates.both();
         let found = &mut |word: &str, _| cands.push(word, len, kana::EDGE);
         self.dict.lookup(CODES, &self.preedit, Script::Simplified, usize::MAX, found);
     }

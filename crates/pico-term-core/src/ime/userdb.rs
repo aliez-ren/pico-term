@@ -83,6 +83,12 @@ impl UserDb {
         self.len == 0
     }
 
+    /// Another number after each change.
+    #[must_use]
+    pub const fn version(&self) -> u32 {
+        self.seq
+    }
+
     /// Where each entry is, and the entry.
     fn places(&self) -> impl Iterator<Item = (usize, UserDbEntry<'_>)> {
         let data = self.entries.second();

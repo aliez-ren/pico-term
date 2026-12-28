@@ -4,10 +4,9 @@ for the folder `/PICOTERM/` of the SD card:
   - `PINYIN.DIC`: Chinese by Pinyin, from Rime `rime-ice` (GPL-3.0) and OpenCC (Apache-2.0)
   - `WUBI.DIC`: Simplified Chinese by Wubi 86, from 极点五笔 as in `rime-wubi86-jidian` (MIT)
   - `CANGJIE.DIC`: Chinese characters by Cangjie 5, from `Cangjie5` (MIT)
-With `--firmware`, those that the firmware still has and what its tests need go to
-`crates/pico-term-core/assets/`:
-  - `ime_ja.bin`, `ime_ja_joins.bin`: Japanese, from Mozc (BSD-3-Clause)
-  - `selftest/*.DIC`: the most frequent words of these dictionaries
+  - `JAPANESE.DIC`: Japanese by Hiragana, from Mozc (BSD-3-Clause)
+With `--firmware`, those with only the most frequent words, for the tests of the firmware, go to
+`crates/pico-term-core/assets/selftest/`.
 
 Japanese needs numpy.
 
@@ -42,21 +41,18 @@ some B+ trees of such pages, whose keys are sorted by their bytes:
     for each child but the first, a key as in a leaf, without candidates: not after any key of the child,
     and after all keys of the one before
   The rest of a page is zero, which no key starts with. The leaves of a tree follow each other.
-The trees of `PINYIN.DIC` are by the full Pinyin and by its initials. The others have one, by the code. Below
-what has a code are the most frequent of those whose code starts like that, so one lookup finds all.
+The trees of `PINYIN.DIC` are by the full Pinyin and by its initials. Those of `WUBI.DIC` and `CANGJIE.DIC` have
+one, by the code. Below what has a code are the most frequent of those whose code starts like that, so one lookup
+finds all.
 
-A table of the firmware has the same keys:
-  blocks:  u32
-  words:   u32
-  offsets: [u32; blocks], from the start of the file, of every 16th key, which shares nothing
-  keys, one after the other, with other candidates:
-      length:   u8, the bytes of the word, and 0x80 for the last candidate
-      cost:     u8, higher for rare words
-      classes:  [u8; 2]: as the word on the left of a join, and on the right
-      word
-  All keys and words are encoded: Hiragana is one byte, the code point - 0x3040, and what else is below
-  U+A000 two, 0x8000 | (code point - 0x3000), the higher first. A word of no bytes is its reading in
-  Katakana.
+A key of `JAPANESE.DIC` is a reading in Hiragana, one byte for each: the code point - 0x3040, and 0x60 for ー. The
+trees are:
+  the words with that reading: The weight is the class that counts for the word after it, and in the upper half
+    the one for the word before it. The first character of the word is not part of it: its code point is the
+    cost, higher for rare words.
+  a few of the most frequent words whose reading goes on after that: The weight is the first of the classes.
+After the trees, on a page of its own, is what it costs to put a word after another one, a u8 for each class of
+the first one and there for each class of the second one, and then both classes of a noun.
 """
 
 from __future__ import annotations
@@ -88,7 +84,7 @@ MOZC_BASE = (
 MOZC_FILES = [f"dictionary{i:02}.txt" for i in range(10)] + ["id.def", "connection_single_column.txt"]
 
 PAGE = 1024  # Of a dictionary
-KINDS = {"PINYIN.DIC": 1, "WUBI.DIC": 2, "CANGJIE.DIC": 3}
+KINDS = {"PINYIN.DIC": 1, "WUBI.DIC": 2, "CANGJIE.DIC": 3, "JAPANESE.DIC": 4}
 
 
 def load_font_codepoints(font_bin_path: str) -> set[int]:
@@ -233,12 +229,15 @@ def tree_entries(words_by_key: dict[str, list[tuple[str, int]]], most: int, trad
     return out
 
 
-def build_dictionary(name: str, trees: list[list[tuple[bytes, bytes]]], out_dir: str, compress: bool = True):
+def build_dictionary(
+    name: str, trees: list[list[tuple[bytes, bytes]]], out_dir: str, compress: bool = True, more: bytes = b""
+):
     pages, places = [], []
     for entries in trees:
         tree, place = build_tree(entries, 1 + len(pages))
         pages += tree
         places += place
+    pages += [more[at : at + PAGE] for at in range(0, len(more), PAGE)]
     kind = KINDS[name]
     header = struct.pack(f"<4sHBBI{len(places)}I", b"IDIC", 1, kind, len(trees), 1 + len(pages), *places)
     data = b"".join(page.ljust(PAGE, b"\0") for page in [header, *pages])
@@ -254,41 +253,9 @@ def build_dictionary(name: str, trees: list[list[tuple[bytes, bytes]]], out_dir:
         print(f"[ime] wrote {name}.gz: {len(data) / 1024:.0f} KiB")
 
 
-def encode(text: str) -> bytes | None:
-    """The bytes of a word in a table, or `None` if it has characters that do not go there."""
-    out = bytearray()
-    for ch in text:
-        cp = ord(ch)
-        if 0x3040 <= cp < 0x30A0:
-            out.append(cp - 0x3040)
-        elif 0x3000 <= cp < 0xA000:
-            out += struct.pack(">H", 0x8000 | (cp - 0x3000))
-        else:
-            return None
-    return bytes(out)
-
-
-def build_table(entries: dict[bytes, list[tuple[int, bytes, bytes]]], out_path: str):
-    """Writes the candidates `(cost, classes, word)` of each key."""
-    blocks, data, prev = [], bytearray(), b""
-    for i, key in enumerate(sorted(entries)):
-        if i % 16 == 0:
-            blocks.append(len(data))
-            prev = b""
-        data += key_after(prev, key)
-        candidates = entries[key]
-        for at, (cost, classes, word) in enumerate(candidates):
-            assert len(word) < 0x80
-            data.append(len(word) | (0x80 if at + 1 == len(candidates) else 0))
-            data.append(cost)
-            data += classes + word
-        prev = key
-    words = sum(map(len, entries.values()))
-    start = 8 + 4 * len(blocks)
-    with open(out_path, "wb") as f:
-        f.write(struct.pack(f"<II{len(blocks)}I", len(blocks), words, *(start + at for at in blocks)))
-        f.write(data)
-    print(f"[ime] wrote {out_path}: {(start + len(data)) / 1024:.1f} KiB ({len(entries)} keys, {words} words)")
+def is_plain(text: str) -> bool:
+    """Whether these are Chinese characters, Kana and their marks."""
+    return all(0x3000 <= ord(ch) < 0xA000 for ch in text)
 
 
 def traditional_forms(paths: dict[str, str], font_cps: set[int]):
@@ -304,7 +271,7 @@ def traditional_forms(paths: dict[str, str], font_cps: set[int]):
         return "".join(taiwan.get(ch, ch) for ch in text)
 
     def is_usable(text: str) -> bool:
-        return encode(text) is not None and all(ord(ch) in font_cps for ch in text)
+        return is_plain(text) and all(ord(ch) in font_cps for ch in text)
 
     known: dict[str, list[str]] = {}
     for simplified in {**read("STCharacters.txt"), **{key: [key] for key in taiwan}}.items():
@@ -335,7 +302,9 @@ def traditional_forms(paths: dict[str, str], font_cps: set[int]):
 
 
 JA_CLASSES = 160
-JA_WORDS = 45000
+JA_WORDS = 250000
+# Of these, the next letters find those that are longer.
+JA_COMPLETED = 45000
 # Costs are in the units of Mozc, 500 times the logarithm of how rare something is.
 JA_COST_STEP = 40
 JA_JOIN_STEP = 64
@@ -370,7 +339,20 @@ def join_classes(costs, share, other_share):
     return classes
 
 
-def compile_ja(paths: dict[str, str], font_cps: set[int], out_dir: str):
+def ja_key(reading: str) -> str:
+    return "".join("\x60" if ch == "ー" else chr(ord(ch) - 0x3040) for ch in reading)
+
+
+def ja_entry(key: str, words: list[tuple[int, str]]) -> tuple[bytes, bytes]:
+    """The key with as many of the words and their weights as fit into a page."""
+    candidates = [candidate(word, weight, []) for weight, word in words if len(word.encode()) < 0x40]
+    while sum(map(len, candidates)) + 2 + len(key) > PAGE:
+        candidates.pop()
+    candidates[-1] = bytes([candidates[-1][0] | 0x80]) + candidates[-1][1:]
+    return key.encode("ascii"), b"".join(candidates)
+
+
+def compile_ja(paths: dict[str, str], font_cps: set[int], out_dir: str, most_words: int = 0):
     import numpy as np
 
     # macOS reports divisions by zero in products of matrices that have none.
@@ -394,10 +376,9 @@ def compile_ja(paths: dict[str, str], font_cps: set[int], out_dir: str):
             # Only odd spellings of these are in Katakana.
             if word == katakana and word != "ー" and kinds[left] in ("助詞", "助動詞", "動詞", "形容詞", "接続詞", "連体詞"):
                 continue
-            text = b"" if word == katakana else encode(word)
-            if text is None or len(text) >= 0x80 or not all(ord(ch) in font_cps for ch in word):
+            if not is_plain(word) or len(word) > 20 or not all(ord(ch) in font_cps for ch in word):
                 continue
-            key = (reading, text, left, right)
+            key = (reading, word, left, right)
             words[key] = min(cost, words.get(key, cost))
 
     # Part of what a join costs depends on one side only, and goes to the cost of the word there.
@@ -417,21 +398,27 @@ def compile_ja(paths: dict[str, str], font_cps: set[int], out_dir: str):
     sizes = np.maximum(sum_right.sum(1)[:, None] * sum_left.sum(1)[None], 1e-300)
     joins = sum_right @ joins @ sum_left.T / sizes
     quantized = np.clip(np.round(joins / JA_JOIN_STEP) + JA_JOIN_ZERO, 0, 255).astype(np.uint8)
-    with open(os.path.join(out_dir, "ime_ja_joins.bin"), "wb") as f:
-        f.write(quantized.tobytes())
-        f.write(bytes([rights[noun], lefts[noun]]))
+    more = quantized.tobytes() + bytes([rights[noun], lefts[noun]])
 
-    ranked: dict[tuple[str, bytes, int, int], float] = {}
-    for (reading, text, left, right), cost in words.items():
-        key = (reading, text, int(rights[right]), int(lefts[left]))
+    ranked: dict[tuple[str, str, int, int], float] = {}
+    for (reading, word, left, right), cost in words.items():
+        key = (reading, word, int(rights[right]), int(lefts[left]))
         total = cost + after[right] + before[left]
         ranked[key] = min(total, ranked.get(key, total))
-    most_frequent = sorted(ranked.items(), key=lambda kv: (kv[1], kv[0]))[:JA_WORDS]
-    entries: dict[bytes, list[tuple[int, bytes, bytes]]] = defaultdict(list)
-    for (reading, text, right, left), cost in most_frequent:
-        quantized_cost = max(0, min(255, round(cost / JA_COST_STEP)))
-        entries[encode(reading)].append((quantized_cost, bytes([right, left]), text))
-    build_table(entries, os.path.join(out_dir, "ime_ja.bin"))
+    most_frequent = sorted(ranked.items(), key=lambda kv: (kv[1], kv[0]))[: most_words or JA_WORDS]
+    entries: dict[str, list[tuple[int, str]]] = defaultdict(list)
+    longer: dict[str, dict[str, int]] = defaultdict(dict)
+    for nth, ((reading, word, right, left), cost) in enumerate(most_frequent):
+        key = ja_key(reading)
+        entries[key].append((right | left << 8, chr(max(0, min(255, round(cost / JA_COST_STEP)))) + word))
+        for end in range(2, len(key) if nth < JA_COMPLETED else 0):
+            if len(longer[key[:end]]) < 4:
+                longer[key[:end]].setdefault(word, right)
+    trees = [
+        [ja_entry(key, entries[key]) for key in sorted(entries)],
+        [ja_entry(key, [(right, word) for word, right in longer[key].items()]) for key in sorted(longer)],
+    ]
+    build_dictionary("JAPANESE.DIC", trees, out_dir, compress=not most_words, more=more)
 
 
 def compile_pinyin(paths: dict[str, str], traditional, out_dir: str, most_words: int = 0):
@@ -507,7 +494,7 @@ def main():
     ap = argparse.ArgumentParser(description="Makes the dictionaries of the input methods")
     ap.add_argument("names", nargs="*", metavar="NAME", help=f"Of {', '.join(KINDS)}. All of them without any")
     ap.add_argument("--out-dir", default=os.path.join(poc, "dicts"))
-    ap.add_argument("--firmware", action="store_true", help="Makes those in the firmware and for its tests instead")
+    ap.add_argument("--firmware", action="store_true", help="Makes those for the tests of the firmware instead")
     args = ap.parse_args()
     names = args.names or list(KINDS)
     if unknown := set(names) - set(KINDS):
@@ -534,8 +521,8 @@ def main():
             for way in traditional(word) if len(word) == 1 else []:
                 weights[way] = max(weight, weights.get(way, 0))
         compile_codes("CANGJIE.DIC", rows, weights, out_dir, 1000 if args.firmware else 0)
-    if args.firmware and not args.names:
-        compile_ja(files("mozc", MOZC_BASE, MOZC_FILES), font_cps, assets)
+    if "JAPANESE.DIC" in names:
+        compile_ja(files("mozc", MOZC_BASE, MOZC_FILES), both_fonts, out_dir, 14000 if args.firmware else 0)
 
 
 if __name__ == "__main__":

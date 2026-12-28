@@ -9,18 +9,17 @@ use crate::psram::{DICTIONARY_PSRAM_AREA, PsramStore};
 use crate::update::{SECTOR, Target, UpdateError};
 use crate::work::WORK;
 
-use super::table::{Key, next_key};
-
 /// A dictionary, which several input methods may share.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DictFile {
     Pinyin,
     Wubi,
     Cangjie,
+    Japanese,
 }
 
 impl DictFile {
-    pub const ALL: [Self; 3] = [Self::Pinyin, Self::Wubi, Self::Cangjie];
+    pub const ALL: [Self; 4] = [Self::Pinyin, Self::Wubi, Self::Cangjie, Self::Japanese];
 
     /// Of the file.
     #[must_use]
@@ -29,6 +28,7 @@ impl DictFile {
             Self::Pinyin => "PINYIN.DIC",
             Self::Wubi => "WUBI.DIC",
             Self::Cangjie => "CANGJIE.DIC",
+            Self::Japanese => "JAPANESE.DIC",
         }
     }
 
@@ -38,6 +38,7 @@ impl DictFile {
             Self::Pinyin => 1,
             Self::Wubi => 2,
             Self::Cangjie => 3,
+            Self::Japanese => 4,
         }
     }
 }
@@ -45,8 +46,11 @@ impl DictFile {
 /// The trees of [`DictFile::Pinyin`]: by the full Pinyin, and by its initials.
 pub const FULL: usize = 0;
 pub const INITIALS: usize = 1;
-/// The only one of the others.
+/// The only one of [`DictFile::Wubi`] and [`DictFile::Cangjie`].
 pub const CODES: usize = 0;
+/// The trees of [`DictFile::Japanese`]: by the reading, and by how a longer one starts.
+pub const READINGS: usize = 0;
+pub const LONGER: usize = 1;
 const MAX_TREES: usize = 4;
 
 /// The magic and the version.
@@ -197,6 +201,25 @@ impl<B: DictSource, P: PsramStore, const SLOTS: usize> DictSource for PsramCache
         }
         true
     }
+}
+
+/// More than any key has.
+const MAX_KEY: usize = 40;
+type Key = Vec<u8, MAX_KEY>;
+
+/// Reads the key there, after the one that comes before it. Returns where it ends, or `None` if there is
+/// no key.
+fn next_key(data: &[u8], mut at: usize, key: &mut Key) -> Option<usize> {
+    let lengths = *data.get(at).filter(|lengths| **lengths != 0)?;
+    at += 1;
+    let (shared, mut rest) = (usize::from(lengths >> 4), usize::from(lengths & 15));
+    if rest == 15 {
+        rest += usize::from(*data.get(at)?);
+        at += 1;
+    }
+    key.truncate(shared);
+    key.extend_from_slice(data.get(at..at + rest)?).ok()?;
+    Some(at + rest)
 }
 
 /// Keys with their words, in order, in pages of the file. The leaves have them, and the branches above
@@ -356,6 +379,11 @@ pub struct Dict<S> {
 }
 
 impl<S: DictSource> Dict<S> {
+    #[cfg(feature = "selftest")]
+    pub const fn source(&self) -> &S {
+        &self.source
+    }
+
     pub const fn new(source: S) -> Self {
         Self { source, open: None }
     }
@@ -389,7 +417,8 @@ impl<S: DictSource> Dict<S> {
         self.open.as_ref()?.1.get(which).copied()
     }
 
-    /// Calls `found` with up to `max_out` words of the key and their weights.
+    /// Calls `found` with up to `max_out` words of the key and their weights. Returns whether there may be
+    /// longer keys that start like that.
     pub fn lookup(
         &mut self,
         tree: usize,
@@ -397,11 +426,11 @@ impl<S: DictSource> Dict<S> {
         script: Script,
         max_out: usize,
         found: &mut dyn FnMut(&str, u16),
-    ) {
-        let _ = self.try_lookup(tree, key.as_bytes(), script, max_out, found);
+    ) -> bool {
+        self.try_lookup(tree, key.as_bytes(), script, max_out, found).unwrap_or(false)
     }
 
-    /// `None` if the key is not there, or cannot be read.
+    /// `None` if it cannot be read.
     fn try_lookup(
         &mut self,
         tree: usize,
@@ -409,15 +438,27 @@ impl<S: DictSource> Dict<S> {
         script: Script,
         max_out: usize,
         found: &mut dyn FnMut(&str, u16),
-    ) -> Option<()> {
+    ) -> Option<bool> {
         let tree = self.tree(tree)?;
         let mut place = Place::seek(&mut self.source, tree, key)?;
-        place.next()?;
-        while place.key.as_slice() < key {
-            place.words(script, 0, found)?;
-            place.next()?;
+        while place.next().is_some() {
+            if place.key.as_slice() > key {
+                return Some(place.key.starts_with(key));
+            }
+            let max_out = if place.key == key { max_out } else { 0 };
+            place.words(script, max_out, found)?;
         }
-        if place.key == key { place.words(script, max_out, found) } else { None }
+        // The next one is on another page.
+        Some(true)
+    }
+
+    /// Reads what the file has after its trees. Returns whether it is there.
+    pub fn read_after_trees(&mut self, offset: usize, out: &mut [u8]) -> bool {
+        // The root is the last page of a tree.
+        let last = self.open.as_ref().and_then(|(_, trees)| trees.last());
+        let start = last.and_then(|tree| tree.root.checked_add(1)?.checked_mul(PAGE));
+        let at = start.and_then(|start| start.checked_add(offset));
+        at.is_some_and(|at| self.source.read_at(at, out))
     }
 
     /// Calls `found` with words whose key starts with `prefix` (strictly longer), in the order of the
@@ -561,7 +602,6 @@ pub mod tests {
     use alloc::string::String;
     use alloc::vec::Vec;
 
-    use super::super::table::asset;
     use super::*;
     use crate::selftest::{Board, BoardPsram};
     use pico_term_vt::{Test, test_list};
@@ -581,11 +621,23 @@ pub mod tests {
     ];
 
     /// A small dictionary.
+    /// See `ASSETS` in the firmware's memory.x.
+    macro_rules! asset {
+        ($name:literal) => {{
+            #[expect(unsafe_code, reason = "the linker has to put it there")]
+            #[unsafe(link_section = ".assets")]
+            static ASSET: [u8; include_bytes!(concat!("../../assets/", $name)).len()] =
+                *include_bytes!(concat!("../../assets/", $name));
+            &ASSET
+        }};
+    }
+
     pub static PINYIN: &[u8] = asset!("selftest/PINYIN.DIC");
     pub static FILES: &[(DictFile, &[u8])] = &[
         (DictFile::Pinyin, PINYIN),
         (DictFile::Wubi, asset!("selftest/WUBI.DIC")),
         (DictFile::Cangjie, asset!("selftest/CANGJIE.DIC")),
+        (DictFile::Japanese, asset!("selftest/JAPANESE.DIC")),
     ];
 
     fn plain_dict() -> Dict<SliceDictSource> {
@@ -595,7 +647,7 @@ pub mod tests {
     }
 
     /// Counts reads from the backing store (the SD card).
-    struct CountingSource(SliceDictSource, usize);
+    pub struct CountingSource(pub SliceDictSource, pub usize);
 
     impl DictSource for CountingSource {
         fn open(&mut self, file: DictFile) -> bool {
@@ -611,7 +663,7 @@ pub mod tests {
     }
 
     /// What `look` finds.
-    fn all(look: impl FnOnce(&mut dyn FnMut(&str, u16))) -> Vec<(String, u16)> {
+    fn all<R>(look: impl FnOnce(&mut dyn FnMut(&str, u16)) -> R) -> Vec<(String, u16)> {
         let mut out = Vec::new();
         look(&mut |word, weight| out.push((String::from(word), weight)));
         out

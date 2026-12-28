@@ -9,8 +9,9 @@ use crate::app::PlatformHal;
 use crate::config::{ServerKind, ThemeMode};
 use crate::font::FontSize;
 use crate::herdr::FirstPaint;
-use crate::protocol::{MachineNode, New, PaneEntry, SessionNode, TerminalSetThemeArgs};
+use crate::protocol::TerminalSetThemeArgs;
 use crate::scrollback::PsramScrollback;
+use crate::tree::{MachineNode, New, PaneEntry, SessionNode};
 use crate::{herdr, rex, spaces};
 
 /// Asks a server that just connected to report events.

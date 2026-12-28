@@ -20,15 +20,16 @@ use serde_json::Value;
 
 use pico_term_core::app::DataPoll;
 use pico_term_core::config::{RexServerProfile, ServerKind};
+use pico_term_core::events::{RexNotification, SizeChange, StatusChange};
 use pico_term_core::i18n::Text;
 use pico_term_core::protocol::{
     CONTROL_PATH, CONTROL_SUBPROTOCOL, ControlIncoming, DATA_PATH, DATA_SUBPROTOCOL,
-    RexNotification, ServerConnState, SizeChange, StatusChange, decode_control_incoming,
-    decode_data_welcome, encode_control_hello, encode_control_request, encode_data_hello,
-    parse_rex_notification, parse_rex_size, parse_rex_status,
+    decode_control_incoming, decode_data_welcome, encode_control_hello, encode_control_request,
+    encode_data_hello, parse_rex_notification, parse_rex_size, parse_rex_status,
 };
 use pico_term_core::rex_output::Inflater;
 use pico_term_core::text;
+use pico_term_core::tree::ServerConnState;
 use pico_term_core::ws::WsMessage;
 use pico_term_vt::num::to_u32;
 

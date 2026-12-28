@@ -11,10 +11,10 @@ use crate::app::PlatformHal;
 use crate::app::terminal::{FRAME_MAX_US, FRAME_SILENCE_US, LIVE_DRAW_PAUSE_MAX_US};
 use crate::app::{AppMode, NOTICE_US};
 use crate::backend;
+use crate::events::RexNotification;
 use crate::font::FontSize;
 use crate::key::Key;
 use crate::open_pane::{OpenPane, PREVIEW_ECHO_US, PREVIEW_PAUSE_US};
-use crate::protocol::RexNotification;
 use crate::scrollback::Scrollback;
 use crate::selftest::Board;
 

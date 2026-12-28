@@ -15,6 +15,7 @@ pub const TESTS: &[&[Test]] = &[
     crate::herdr::tests::TESTS,
     crate::i18n::tests::TESTS,
     crate::ime::tests::TESTS,
+    crate::ime::dict::tests::TESTS,
     crate::ime::hant::tests::TESTS,
     crate::ime::kana::tests::TESTS,
     crate::ime::table::tests::TESTS,
@@ -28,6 +29,7 @@ pub const TESTS: &[&[Test]] = &[
     crate::rex_output::tests::TESTS,
     crate::splash::tests::TESTS,
     crate::tailscale::tests::TESTS,
+    crate::tree::tests::TESTS,
     crate::ui::tests::TESTS,
     crate::http::tests::TESTS,
     crate::update::tests::TESTS,
@@ -37,7 +39,7 @@ pub const TESTS: &[&[Test]] = &[
 /// Tests that need more of the board than its processor.
 pub const BOARD_TESTS: &[&[BoardTest]] = &[
     crate::psram::tests::BOARD_TESTS,
-    crate::ime::tests::BOARD_TESTS,
+    crate::ime::dict::tests::BOARD_TESTS,
     crate::snapshot_stream::tests::BOARD_TESTS,
     crate::app::tests::history::BOARD_TESTS,
     crate::app::tests::terminal::BOARD_TESTS,

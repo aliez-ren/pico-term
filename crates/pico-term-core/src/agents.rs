@@ -5,10 +5,11 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::backend::machine_of;
+use crate::events::ProgramStatus;
 use crate::i18n::Text;
 use crate::key::Key;
-use crate::protocol::{PaneEntry, ProgramStatus, TreePickerState};
 use crate::text;
+use crate::tree::{PaneEntry, TreePickerState};
 use crate::ui::{Logo, Row, Tone, row_after};
 
 /// The color of a pane's title: what the program in it is doing.

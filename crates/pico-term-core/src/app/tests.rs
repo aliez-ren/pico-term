@@ -15,13 +15,12 @@ use crate::font::FontSize;
 use crate::ime::Ime;
 use crate::key::Key;
 use crate::open_pane::OpenPane;
-use crate::protocol::PaneEntry;
+use crate::tree::PaneEntry;
 
 use fakes::{BlobHal, HERDR, REX};
 
 // The tests use this font if they do not say otherwise.
 const ROWS: usize = FontSize::Px8.rows() as usize;
-
 const PAGE_STEP: usize = FontSize::Px8.page_step();
 
 fn block_on<F: Future>(fut: F) -> F::Output {

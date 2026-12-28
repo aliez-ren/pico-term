@@ -9,14 +9,13 @@ use pico_term_vt::{Test, test_list};
 use crate::agents::pane_tone;
 use crate::app::{AppMode, HalServerInfo, NOTICE_US};
 use crate::config::RexServerProfile;
+use crate::events::{ProgramStatus, RexNotification, StatusChange};
 use crate::font::FontSize;
 use crate::ime::InputMethod;
 use crate::key::Key;
-use crate::protocol::{
-    PaneEntry, PickerRowKind, ProgramStatus, RexNotification, ServerConnState, StatusChange,
-};
 use crate::selftest::Board;
 use crate::text;
+use crate::tree::{PaneEntry, PickerRowKind, ServerConnState};
 use crate::ui::{Row, Tone};
 
 use super::fakes::{REX, blob, herdr_line, test_hal};

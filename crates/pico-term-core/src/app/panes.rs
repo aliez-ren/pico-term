@@ -7,7 +7,7 @@ use crate::config::RexServerProfile;
 use crate::ime::DictSource;
 use crate::open_pane::OpenPane;
 use crate::pages::ServerForm;
-use crate::protocol::{New, PaneEntry, PickerRow, PickerRowKind};
+use crate::tree::{New, PaneEntry, PickerRow, PickerRowKind};
 use crate::ui::Tone;
 use crate::{backend, text};
 

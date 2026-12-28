@@ -16,14 +16,15 @@ use pico_term_vt::{Rgb, Terminal, VtError, memory_stats};
 use crate::app::{AppConfig, PlatformHal};
 use crate::backend;
 use crate::config::ThemeMode;
+use crate::events::SizeChange;
 use crate::font::FontSize;
 use crate::herdr::FirstPaint;
-use crate::protocol::{PaneEntry, SizeChange};
 use crate::psram::{PARKED_PSRAM_AREA, SNAPSHOT_PSRAM_AREA};
 use crate::renderer::{StripRenderer, scroll_thumb};
 use crate::scrollback::{LineView, Scroll, Scrollback, position_label};
 use crate::snapshot_stream::{SnapshotAssembler, SnapshotError, SnapshotEvent};
 use crate::text;
+use crate::tree::PaneEntry;
 
 /// How often [`Preview`] is read again.
 pub(crate) const PREVIEW_PAUSE_US: u64 = 1_000_000;

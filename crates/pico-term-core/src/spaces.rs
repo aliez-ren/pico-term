@@ -11,8 +11,8 @@ use alloc::{format, vec};
 
 use serde::Deserialize;
 
-use crate::protocol::{BlockNode, LayerNode, SessionNode, WindowNode};
 use crate::text;
+use crate::tree::{BlockNode, LayerNode, SessionNode, WindowNode};
 
 /// Name of the document.
 pub(crate) const DOCUMENT: &str = "herdr-app";

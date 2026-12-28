@@ -7,6 +7,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
+
 use pico_term_vt::num::{to_u8, to_u16};
 
 use super::UserDb;

@@ -2,6 +2,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+
 use pico_term_vt::num::{to_u8, to_u16};
 
 /// Keys with their words, the best one first.

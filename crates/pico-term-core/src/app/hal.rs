@@ -6,13 +6,14 @@ use alloc::vec::Vec;
 use serde_json::Value;
 
 use crate::config::{PicoConfig, WifiAp};
+use crate::events::{RexNotification, SizeChange, StatusChange};
 use crate::i18n::Text;
 use crate::key::Key;
-use crate::protocol::{RexNotification, ServerConnState, SizeChange, StatusChange};
 use crate::psram::PsramStore;
 use crate::renderer::DisplaySink;
 use crate::tailscale::{TailscaleRequest, TailscaleView};
 use crate::text;
+use crate::tree::ServerConnState;
 use crate::ui::Battery;
 
 /// Result of a non-blocking (or short-timeout) poll on `/api/data`.

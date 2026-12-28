@@ -9,13 +9,14 @@ use embassy_time::{Duration, Instant, Timer, with_timeout};
 use embedded_io_async::{Read, Write};
 
 use pico_term_core::app::DataPoll;
+use pico_term_core::events::RexNotification;
 use pico_term_core::herdr::{
     CLOSE, CREDIT, DATA, FrameDecoder, HELLO, Incoming, MAX_MESSAGE, Refresh, ResponseHead,
     encode_frame, encode_request, hello_accepted, parse_event,
 };
 use pico_term_core::i18n::Text;
-use pico_term_core::protocol::{RexNotification, ServerConnState};
 use pico_term_core::text;
+use pico_term_core::tree::ServerConnState;
 use pico_term_vt::num::to_u32;
 
 use crate::server_pool::{

@@ -13,24 +13,23 @@ use crate::config::ThemeMode;
 use crate::font::FontSize;
 use crate::protocol::{
     BlockClosePayload, BootstrapPayload, ClientPerformPayload, DATA_SUBPROTOCOL,
-    DataConnectPayload, DataConnectResponse, EmptyPayload, New, PaneEntry, SHELL_LAYOUT,
-    SessionAttachPayload, SessionDestroyPayload, SessionDisownBlockPayload, SessionNewSplitPayload,
-    SessionNewWindowPayload, SessionNode, SessionOwnBlockPayload, SwitchAppearanceArgs,
-    TERMINAL_DATA_REF, TerminalArea, TerminalBlobReadArgs, TerminalBlobReadPayload,
-    TerminalBlobReadResponse, TerminalBlockMeta, TerminalFormatArgs, TerminalFormatPayload,
-    TerminalFormatResponse, TerminalModesPayload, TerminalProcessPayload,
-    TerminalProgramStatusPayload, TerminalResizeArgs, TerminalResizePayload, TerminalSetThemeArgs,
-    TerminalSetThemePayload, TerminalTitlePayload, TerminalWriteArgs, TerminalWritePayload,
-    collect_ordered_panes, format_pane_display_title, is_alternate_screen,
+    DataConnectPayload, DataConnectResponse, EmptyPayload, SHELL_LAYOUT, SessionAttachPayload,
+    SessionDestroyPayload, SessionDisownBlockPayload, SessionNewSplitPayload,
+    SessionNewWindowPayload, SessionOwnBlockPayload, SwitchAppearanceArgs, TERMINAL_DATA_REF,
+    TerminalArea, TerminalBlobReadArgs, TerminalBlobReadPayload, TerminalBlobReadResponse,
+    TerminalBlockMeta, TerminalFormatArgs, TerminalFormatPayload, TerminalFormatResponse,
+    TerminalModesPayload, TerminalProcessPayload, TerminalProgramStatusPayload, TerminalResizeArgs,
+    TerminalResizePayload, TerminalSetThemeArgs, TerminalSetThemePayload, TerminalTitlePayload,
+    TerminalWriteArgs, TerminalWritePayload, format_pane_display_title, is_alternate_screen,
     parse_other_app_client_ids, parse_program_status_resp, parse_session_list, parse_session_view,
     parse_terminal_process_resp, parse_terminal_title_resp, session_create_shell_payload,
-    status_of,
 };
 use crate::psram::PsramStore;
 use crate::scrollback::{
     PsramScrollback, SCROLLBACK_CONTEXT_LINES, SCROLLBACK_INDEX_BYTES, SCROLLBACK_MAX_RESPONSE,
     SCROLLBACK_PSRAM_BASE, SCROLLBACK_PSRAM_CAP, SCROLLBACK_SEGMENT_BYTES,
 };
+use crate::tree::{New, PaneEntry, SessionNode, collect_ordered_panes, status_of};
 
 async fn rpc<H: PlatformHal, P: serde::Serialize>(
     hal: &mut H,

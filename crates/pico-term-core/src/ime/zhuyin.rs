@@ -3,7 +3,7 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use super::is_valid_syllable;
+use super::pinyin::is_valid_syllable;
 
 /// The first tone. It has no key but `Space`, and is not written otherwise.
 pub const FIRST_TONE: char = 'ˉ';
@@ -221,7 +221,7 @@ pub fn syllables(typed: &str) -> Vec<Syllable> {
 pub mod tests {
     use super::*;
     use crate::font::{FontSize, glyph};
-    use crate::ime::VALID_SYLLABLES;
+    use crate::ime::pinyin::VALID_SYLLABLES;
     use pico_term_vt::{Test, test_list};
 
     pub const TESTS: &[Test] =

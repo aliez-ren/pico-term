@@ -12,12 +12,13 @@ use crate::agent::Agent;
 use crate::app::{AppMode, HalServerInfo};
 use crate::backend;
 use crate::config::{RexServerProfile, ServerKind, ThemeMode};
+use crate::events::{RexNotification, SizeChange};
 use crate::font::FontSize;
 use crate::ime::InputMethod;
 use crate::key::Key;
-use crate::protocol::{New, PaneEntry, RexNotification, ServerConnState, SizeChange};
 use crate::scrollback::Scrollback;
 use crate::selftest::Board;
+use crate::tree::{New, PaneEntry, ServerConnState};
 use crate::ui::Tone;
 
 use super::fakes::{BlobHal, HERDR, REX, blob, herdr_line, test_hal};
@@ -227,7 +228,7 @@ fn herdr_core_sessions_are_made_and_closed_as_in_the_herdr_app(board: &Board) {
 
     // Without sessions, the machine itself is next, not the one below.
     for session in ["/sp1", "/", "/sp:t91", "/sp:t93"] {
-        let is_it = |row: &crate::protocol::PickerRow| row.session_id.as_deref() == Some(session);
+        let is_it = |row: &crate::tree::PickerRow| row.session_id.as_deref() == Some(session);
         app.tree.selected = app.tree.rows.iter().position(is_it).unwrap();
         app.tree.remove_session(HERDR, session);
     }

@@ -8,12 +8,11 @@ use alloc::vec::Vec;
 
 use crate::agents::{AgentList, pane_tone};
 use crate::config::ServerKind;
+use crate::events::RexNotification;
 use crate::ime::{DictSource, ImeAction};
 use crate::key::Key;
 use crate::pages::{HelpPage, SettingsPage, WifiPage, server_look};
-use crate::protocol::{
-    New, PaneEntry, PickerRow, PickerRowKind, RexNotification, ServerConnState, TreePickerState,
-};
+use crate::tree::{New, PaneEntry, PickerRow, PickerRowKind, ServerConnState, TreePickerState};
 use crate::ui::{Battery, Hint, Logo, Row, Tone, View, view_rows};
 use crate::{backend, text};
 

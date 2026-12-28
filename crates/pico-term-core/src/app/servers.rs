@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use crate::ime::DictSource;
 use crate::pages::HostKeyPage;
-use crate::protocol::{PickerRowKind, ServerConnState, ServerNode};
+use crate::tree::{PickerRowKind, ServerConnState, ServerNode};
 use crate::ui::Tone;
 use crate::{backend, text};
 

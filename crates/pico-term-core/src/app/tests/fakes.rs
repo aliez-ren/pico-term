@@ -10,8 +10,8 @@ use serde_json::Value;
 
 use crate::app::{DataPoll, HalServerInfo, PlatformHal};
 use crate::config::PicoConfig;
+use crate::events::{RexNotification, SizeChange, StatusChange};
 use crate::key::Key;
-use crate::protocol::{RexNotification, SizeChange, StatusChange};
 use crate::psram::{PICOCALC_PSRAM_BYTES, PsramStore};
 use crate::renderer::DisplaySink;
 use crate::scrollback::{SCROLLBACK_MAX_LINES, SCROLLBACK_PSRAM_CAP};

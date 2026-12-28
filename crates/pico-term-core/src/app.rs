@@ -21,15 +21,16 @@ use alloc::vec::Vec;
 
 use crate::agents::AgentList;
 use crate::config::{PicoConfig, RexServerProfile, ThemeMode};
+use crate::events::RexNotification;
 use crate::font::FontSize;
 use crate::i18n::Language;
 use crate::ime::{DictSource, Ime};
 use crate::open_pane::OpenPane;
 use crate::pages::{LanguagePage, ServerForm, WifiPage};
 use crate::prediction::Prediction;
-use crate::protocol::{RexNotification, TreePickerState};
 use crate::renderer::{DisplaySink, StripRenderer};
 use crate::tailscale::TailscalePage;
+use crate::tree::TreePickerState;
 use crate::ui::{Battery, Hint, Tone, wifi_icon};
 use crate::{backend, i18n, text};
 
@@ -67,7 +68,6 @@ impl AppConfig {
 
 /// How long the app says what it did, and what is new in another pane.
 const TOAST_US: u64 = 4_000_000;
-
 const NOTICE_US: u64 = 8_000_000;
 
 #[expect(clippy::large_enum_variant, reason = "there is only one, in the app")]

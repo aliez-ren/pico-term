@@ -17,15 +17,15 @@ use crate::agent::program_name;
 use crate::app::PlatformHal;
 use crate::backend;
 use crate::config::ThemeMode;
+use crate::events::{ProgramStatus, RexNotification, SizeChange, StatusChange, status_summary};
 use crate::font::FontSize;
-use crate::protocol::{
-    BlockNode, MachineNode, New, PaneEntry, ProgramStatus, RexNotification, ServerConnState,
-    SessionNode, SizeChange, StatusChange, TerminalBlockMeta, TerminalSetThemeArgs,
-    collect_ordered_panes, format_pane_display_title, status_summary,
-};
+use crate::protocol::{TerminalBlockMeta, TerminalSetThemeArgs, format_pane_display_title};
 use crate::psram::{HISTORY_PSRAM_AREA, PsramStore};
 use crate::spaces::{self, Document, Labels};
 use crate::text;
+use crate::tree::{
+    BlockNode, MachineNode, New, PaneEntry, ServerConnState, SessionNode, collect_ordered_panes,
+};
 
 /// The first line to send. Frames follow the line that answers it.
 pub const HELLO: &str = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"hello\",\"params\":{\"framed\":true,\"generation\":1}}\n";

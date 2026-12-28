@@ -11,8 +11,8 @@ use crate::i18n;
 use crate::i18n::Language;
 use crate::ime::InputMethod;
 use crate::key::Key;
-use crate::protocol::ServerConnState;
 use crate::selftest::Board;
+use crate::tree::ServerConnState;
 
 use super::fakes::{BlobHal, blob, test_hal};
 use super::{TestApp, block_on, press, settle, test_app};

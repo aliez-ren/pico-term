@@ -7,8 +7,8 @@ use alloc::string::String;
 use crate::ime::{DictSource, ImeAction, InputMethod};
 use crate::key::Key;
 use crate::open_pane::Older;
-use crate::protocol::PaneEntry;
 use crate::scrollback::Scroll;
+use crate::tree::PaneEntry;
 use crate::ui::{Bar, Battery, Logo, Tone};
 use crate::{backend, text};
 

@@ -11,8 +11,8 @@ use crate::config::{PicoConfig, RexServerProfile, ServerKind, WifiAp, WifiNetwor
 use crate::i18n::{self, Language, Text};
 use crate::ime::InputMethod;
 use crate::key::Key;
-use crate::protocol::ServerConnState;
 use crate::text;
+use crate::tree::ServerConnState;
 use crate::ui::{Hint, Logo, Row, TextInput, Tone, View, row_after, signal_level};
 
 /// A page's list of things to select.

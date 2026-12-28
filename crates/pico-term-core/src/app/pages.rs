@@ -9,9 +9,9 @@ use crate::pages::{
     FormAction, HelpPage, HostKeyAction, HostKeyPage, LanguageAction, LanguagePage, ServerForm,
     ServersAction, ServersPage, SettingsAction, SettingsPage, WifiAction, WifiPage,
 };
-use crate::protocol::New;
 use crate::tailscale::{TailscaleAction, TailscalePage};
 use crate::text;
+use crate::tree::New;
 use crate::ui::{Tone, view_rows};
 
 use super::{AppMode, PicoTermApp, PlatformHal};

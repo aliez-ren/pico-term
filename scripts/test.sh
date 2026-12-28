@@ -29,7 +29,9 @@ parts="$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
 
 # Runs one part, and writes what it prints to $out/<part>.log.
 run_part() {
-  local part="$1" log="$out/$1.log" script="$out/$1.script" sim_pid=""
+  local part="$1" log="$out/$1.log" script="$out/$1.script"
+  # Not local, as the trap needs it after the end of the function.
+  sim_pid=""
   trap '[[ -z "$sim_pid" ]] || kill "$sim_pid" 2>/dev/null || true' EXIT
   # The most that Core 1 uses of its stack, from 0x20082000 down. With --protection the emulator faults
   # if that is too much, as the board does.
@@ -42,7 +44,7 @@ run_part() {
   wait_for '^Which part'
   printf 'uart0 send %s\\n\n' "$part/$parts" >&3
   # The firmware cannot quit picocalc-sim, which gives up by itself after 300 seconds.
-  wait_for '^(All [0-9]+ tests passed|Tests stopped)'
+  wait_for '^(All [0-9]+ tests passed|Tests stopped)|locked up'
   if kill -0 "$sim_pid" 2>/dev/null; then
     printf '%s\n' "debug stops" quit >&3
     for _ in $(seq 50); do kill -0 "$sim_pid" 2>/dev/null || break; sleep 0.1; done

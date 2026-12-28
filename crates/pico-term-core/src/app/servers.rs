@@ -53,6 +53,7 @@ impl<D: DictSource> PicoTermApp<D> {
         }
         let specs = infos.into_iter().map(|i| (i.server_id, i.label, i.config_idx, i.state));
         self.tree.sync_servers(specs.collect(), None);
+        self.read_hidden();
         if let Some(failed) = failed {
             self.say(hal, failed, Tone::Warn);
         }
@@ -115,17 +116,32 @@ impl<D: DictSource> PicoTermApp<D> {
         self.next_refresh_us = 0;
     }
 
+    /// Has servers read again whose panes were too many, once there is room for more.
+    fn read_hidden(&mut self) {
+        if self.tree.room_for("") == 0 {
+            return;
+        }
+        let hiding = self.tree.servers.iter().filter(|srv| srv.hidden > 0);
+        for server_id in hiding.map(|srv| srv.server_id.clone()).collect::<Vec<_>>() {
+            self.mark_stale(&server_id);
+        }
+    }
+
     async fn read_server<H: PlatformHal>(&mut self, hal: &mut H, server_id: &str) -> bool {
         self.stale_servers.retain(|id| id != server_id);
         // What came before the server connected again may be out of date.
         let is_known = self.bootstrapped_servers.iter().any(|id| id == server_id);
         let server = self.tree.servers.iter().find(|s| is_known && s.server_id == server_id);
         let known = server.map_or(&[][..], |s| &s.sessions);
-        let Ok((sessions, machines)) = backend::fetch_sessions(hal, server_id, known).await else {
+        let max = self.tree.room_for(server_id);
+        let Ok((sessions, machines, hidden)) =
+            backend::fetch_sessions(hal, server_id, known, max).await
+        else {
             return false;
         };
-        self.tree.set_server_machines(server_id, machines);
+        self.tree.set_server_machines(server_id, machines, hidden);
         self.tree.set_server_sessions(server_id, sessions, None);
+        self.read_hidden();
         self.need_full_redraw = true;
         true
     }

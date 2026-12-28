@@ -42,7 +42,7 @@ fn pause(active: Duration) -> Duration {
 /// Room kept in the PSRAM queue for the next chunk, which is at most one WebSocket read.
 const LIVE_QUEUE_MIN_FREE: usize = 8 * 1024;
 
-/// Multi-server RP2350 Embassy HAL routing `PicoTermApp` across up to 5 live worker slots. The Wi-Fi
+/// Multi-server RP2350 Embassy HAL routing `PicoTermApp` across up to 4 live worker slots. The Wi-Fi
 /// page without a network has it, too, but nothing to connect: a HAL of its own would have the
 /// compiler make all of the app twice.
 pub(crate) struct MultiServerHal<'a> {

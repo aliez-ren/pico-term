@@ -175,6 +175,7 @@ texts! {
     SELECT_TO_CLOSE: "Select a pane or a session to close", "请选择要关闭的窗格或会话", "請選擇要關閉的窗格或工作階段", "閉じるペインかセッションを選んでください";
     SELECT_TO_TAG: "Select a pane to give it this key", "请选择要打标签的窗格", "請選擇要加上標籤的窗格", "このキーを割り当てるペインを選んでください";
     STILL_CONNECTING: "Still connecting…", "仍在连接…", "仍在連線…", "まだ接続中です…";
+    SERVERS_FULL: "There is no room for another server: delete one first", "服务器已达上限：请先删除一台", "伺服器已達上限：請先刪除一台", "これ以上サーバーを追加できません：先に削除してください";
     LOST_WITHOUT_CARD: "Without an SD card, this is lost when turned off", "没有 SD 卡，关机后此设置会丢失", "沒有 SD 卡，關機後此設定會遺失", "SD カードがないため、電源を切ると失われます";
 
     // Panes.
@@ -323,6 +324,7 @@ formats! {
     // The `s` is that of the English plural.
     sessions(count: usize, s: &str): "{count} session{s}", "{count} 个会话", "{count} 個工作階段", "{count} セッション";
     tabs(count: usize, s: &str): "{count} tab{s}", "{count} 个标签页", "{count} 個分頁", "{count} タブ";
+    not_shown(count: usize): "{count} more not shown", "还有 {count} 个未显示", "還有 {count} 個未顯示", "ほか {count} 件は非表示";
     panes(count: usize, s: &str): "{count} pane{s}", "{count} 个窗格", "{count} 個窗格", "{count} ペイン";
     via(server: &str): "via {server}", "经由 {server}", "經由 {server}", "{server} 経由";
 

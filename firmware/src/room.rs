@@ -10,6 +10,8 @@ use pico_term_core::room::{Held, Placed, Room, Space};
 use tailfeather_reactor::runtime;
 use tailfeather_reactor::tcp::{Lender, Lent, MTU};
 
+use crate::server_pool::MAX_CONCURRENT_SERVERS;
+
 /// Two relays with 38 KiB each, or a sync, or an [`Inflater`].
 pub const SIZE: usize = 78 * 1024;
 static ROOM: Room<SIZE, 2> = Room::new();
@@ -21,7 +23,7 @@ const SEND: usize = 1024;
 /// For an update, as much as fits into the memory of all of them.
 const RECEIVE_ALONE: usize = 32 * 1024;
 /// One connection per server, and one more for the terminal of a `ws://` server.
-const CONNECTIONS: usize = 6;
+const CONNECTIONS: usize = MAX_CONCURRENT_SERVERS + 1;
 static BUFFERS: Room<{ (RECEIVE + SEND) * CONNECTIONS }, CONNECTIONS> = Room::new();
 
 /// The buffers of a TCP connection.

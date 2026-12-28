@@ -541,6 +541,11 @@ impl ServersPage {
         match key {
             Key::Esc | Key::F(1) => ServersAction::Back,
             Key::Enter if at < count => ServersAction::Open(at),
+            // The last row says why there is no other one.
+            Key::Enter | Key::Char('n' | 'N') if self.cfg.is_full() => {
+                self.selection.at = count;
+                ServersAction::Redraw
+            }
             Key::Enter | Key::Char('n' | 'N') => ServersAction::New,
             Key::Char('e' | 'E') if at < count => ServersAction::Edit(at),
             Key::Char('d' | 'D' | 'x' | 'X') | Key::Delete if at < count => {
@@ -576,6 +581,8 @@ impl ServersPage {
         if self.deleting {
             let name = self.cfg.servers.get(at).map_or("", RexServerProfile::display_name);
             info = (Cow::Owned(text::ask_delete(name)), Tone::Warn);
+        } else if at == count && self.cfg.is_full() {
+            info = (Cow::Borrowed(text::SERVERS_FULL.get()), Tone::Warn);
         }
         View {
             title: text::SERVERS.into(),
@@ -596,6 +603,8 @@ impl ServersPage {
                     ("N", text::NEW_SERVER),
                     ("Esc", text::BACK),
                 ]
+            } else if self.cfg.is_full() {
+                &[("Esc", text::BACK)]
             } else {
                 &[("↲", text::NEW_SERVER), ("Esc", text::BACK)]
             },
@@ -659,6 +668,11 @@ impl ServerForm {
             error: None,
             discarding: false,
         }
+    }
+
+    /// Says that there are too many servers for a new one.
+    pub const fn refuse(&mut self) {
+        self.error = Some(text::SERVERS_FULL);
     }
 
     /// For a device of the Tailscale network, whose user is all that is missing.
@@ -1099,6 +1113,13 @@ pub mod tests {
         assert_eq!(page.handle_key(Key::Char('d')), ServersAction::None);
         assert_eq!(page.handle_key(Key::Enter), ServersAction::New);
         assert_eq!(page.view(|_| None).rows.len(), 2);
+
+        // With as many as there can be, it says so.
+        page.cfg.servers.resize(crate::config::MAX_SERVERS, RexServerProfile::default());
+        page.selection.at = 0;
+        assert_eq!(page.handle_key(Key::Char('n')), ServersAction::Redraw);
+        assert_eq!(page.view(|_| None).info, text::SERVERS_FULL.get());
+        assert_eq!(page.handle_key(Key::Enter), ServersAction::Redraw);
     }
 
     fn settings_stay_in_range() {

@@ -76,18 +76,24 @@ pub(crate) async fn fetch_sessions<H: PlatformHal>(
     hal: &mut H,
     server_id: &str,
     known: &[SessionNode],
-) -> Result<Vec<SessionNode>, ()> {
+    mut max: usize,
+) -> Result<(Vec<SessionNode>, usize), ()> {
     let ids = parse_session_list(rpc(hal, server_id, "session.list", Object::new()).await?.json());
-    let mut nodes = Vec::new();
+    let (mut nodes, mut hidden) = (Vec::new(), 0);
     for session_id in &ids {
         if let Ok(view) = rpc(hal, server_id, "session.attach", session(session_id)).await
             && let Some(mut node) = parse_session_view(view.json())
         {
+            let cut = node.cut(&mut max);
+            hidden += cut;
+            if cut > 0 && node.windows.is_empty() {
+                continue;
+            }
             enrich_session_titles(hal, server_id, &mut node, known).await;
             nodes.push(node);
         }
     }
-    Ok(nodes)
+    Ok((nodes, hidden))
 }
 
 /// Queries `com.superlogical.terminal.title` and `com.superlogical.terminal.process`

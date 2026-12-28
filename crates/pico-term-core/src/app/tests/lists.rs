@@ -15,7 +15,7 @@ use crate::ime::InputMethod;
 use crate::key::Key;
 use crate::selftest::Board;
 use crate::text;
-use crate::tree::{PaneEntry, PickerRowKind, ServerConnState};
+use crate::tree::{MAX_PANES, PaneEntry, PickerRowKind, ServerConnState};
 use crate::ui::{Row, Tone};
 
 use super::fakes::{REX, blob, herdr_line, test_hal};
@@ -31,7 +31,49 @@ pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
     panes_show_what_programs_do,
     agents_are_listed_by_what_they_do,
     homepage_switches_the_font,
+    only_so_many_panes_are_listed,
 ];
+
+fn only_so_many_panes_are_listed(board: &Board) {
+    let mut app = test_app();
+    let mut hal = test_hal(blob(board, [""]));
+    let other = format!("{REX}2");
+    hal.saved.servers.push(RexServerProfile::default());
+    hal.rex.tabs = (0..40).map(|tab| format!("t{tab}")).collect();
+    hal.servers = [REX, &other]
+        .map(|id| HalServerInfo {
+            server_id: String::from(id),
+            label: String::from("Mac"),
+            config_idx: Some(0),
+            state: ServerConnState::Connected,
+        })
+        .to_vec();
+    app.init(&mut hal);
+    settle(&mut app, &mut hal);
+    let listed = |app: &TestApp| {
+        app.tree.servers.iter().map(|srv| (srv.sessions.len(), srv.hidden)).collect::<Vec<_>>()
+    };
+    let badges = |app: &TestApp| {
+        let rows = app.tree.rows.iter().filter(|row| row.depth == 0);
+        rows.map(|row| row.badge.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(app.tree.ordered_panes.len(), MAX_PANES);
+    assert_eq!(listed(&app).iter().map(|srv| srv.1).sum::<usize>(), 80 - MAX_PANES);
+    assert!(badges(&app).contains(&text::not_shown(80 - MAX_PANES)));
+
+    // A pane that is made now is one more.
+    let mut pane = app.tree.ordered_panes[0].clone();
+    pane.block_id = String::from("new");
+    app.tree.insert_pane(&pane);
+    assert_eq!(app.tree.ordered_panes.len(), MAX_PANES);
+    assert_eq!(listed(&app).iter().map(|srv| srv.1).sum::<usize>(), 81 - MAX_PANES);
+
+    // When a server is gone, the other one has all of its own.
+    hal.servers[0].state = ServerConnState::Disconnected;
+    settle(&mut app, &mut hal);
+    assert_eq!((app.tree.ordered_panes.len(), listed(&app)[1].1), (40, 0));
+    assert_eq!(badges(&app)[1], "");
+}
 
 fn function_keys_tag_and_switch_panes(board: &Board) {
     let mut app = test_app();

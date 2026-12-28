@@ -12,6 +12,9 @@ use crate::ime::InputMethod;
 use crate::json::{Array, Json, Object, Quoted, array_at, number_at, str_at, string_at};
 use crate::text;
 
+/// The most servers that are saved.
+pub const MAX_SERVERS: usize = 8;
+
 /// Which of the `choices` it is that the string at `key` names.
 fn choice_at<T: Copy, const N: usize>(
     value: Json<'_>,
@@ -436,19 +439,19 @@ impl PicoConfig {
             .filter(|p| p.is_valid())
     }
 
-    /// Inserts or updates a server profile and marks it active.
+    /// Inserts or updates a server profile and marks it active. `None` if there are [`MAX_SERVERS`].
     pub fn upsert_server(
         &mut self,
         edit_idx: Option<usize>,
         mut profile: RexServerProfile,
-    ) -> usize {
+    ) -> Option<usize> {
         profile.alias = profile.alias.trim().to_string();
         profile.host = profile.host.trim().to_string();
         profile.user = profile.user.trim().to_string();
 
         if let Some(idx) = edit_idx.filter(|&idx| idx < self.servers.len()) {
             self.replace_server(idx, profile);
-            return idx;
+            return Some(idx);
         }
         if let Some(existing) = self.servers.iter().position(|s| {
             s.host == profile.host && s.user == profile.user && s.kind == profile.kind
@@ -457,12 +460,22 @@ impl PicoConfig {
                 profile.host_key.clone_from(&self.servers[existing].host_key);
             }
             self.replace_server(existing, profile);
-            return existing;
+            return Some(existing);
+        }
+        if self.is_full() {
+            return None;
         }
         self.servers.push(profile);
         let idx = self.servers.len() - 1;
         self.active_server = idx;
-        idx
+        Some(idx)
+    }
+
+    /// Whether no other server can be added. A configuration from before may have more of them, which
+    /// stay.
+    #[must_use]
+    pub const fn is_full(&self) -> bool {
+        self.servers.len() >= MAX_SERVERS
     }
 
     /// Notes that this is the key of the server. Returns which one that is, if it is still there.
@@ -554,7 +567,7 @@ pub mod tests {
         for id in [&rex_id, &profile.server_id()] {
             assert_eq!(ServerKind::of_server_id(id) == ServerKind::Rex, *id == rex_id);
         }
-        assert_eq!(cfg.upsert_server(None, profile), 0);
+        assert_eq!(cfg.upsert_server(None, profile), Some(0));
         assert_eq!(cfg.active_profile().unwrap().tree_label(), "MacBook · user@192.168.1.50 [hc]");
 
         cfg.toggle_input(InputMethod::Japanese);
@@ -614,7 +627,16 @@ pub mod tests {
         assert_eq!(cfg.trust_key("gone", String::from("SHA256:b")), None);
         assert_eq!(PicoConfig::from_json_bytes(&cfg.to_json_bytes()), cfg);
         // Adding it once more is no way around the question.
-        assert_eq!(cfg.upsert_server(None, server("10.0.0.6")), 1);
+        assert_eq!(cfg.upsert_server(None, server("10.0.0.6")), Some(1));
+
+        // Only so many can be added, but those that are there can still be changed.
+        for host in 7..=12 {
+            assert!(cfg.upsert_server(None, server(&format!("10.0.0.{host}"))).is_some());
+        }
+        assert_eq!((cfg.servers.len(), cfg.is_full()), (MAX_SERVERS, true));
+        assert_eq!(cfg.upsert_server(None, server("10.0.0.13")), None);
+        assert_eq!(cfg.upsert_server(None, server("10.0.0.6")), Some(1));
+        assert_eq!(cfg.upsert_server(Some(2), server("10.0.0.13")), Some(2));
         assert_eq!([0, 1].map(|at| cfg.servers[at].host_key.as_str()), ["", "SHA256:a"]);
     }
 

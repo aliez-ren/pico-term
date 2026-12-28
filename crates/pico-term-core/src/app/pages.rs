@@ -236,7 +236,11 @@ impl<D: DictSource> PicoTermApp<D> {
                 FormAction::Save(profile) => {
                     let index = page.index;
                     let mut cfg = hal.load_config();
-                    let idx = cfg.upsert_server(index, profile);
+                    let Some(idx) = cfg.upsert_server(index, profile) else {
+                        page.refuse();
+                        self.need_full_redraw = true;
+                        return true;
+                    };
                     let saved = hal.save_config(&cfg);
                     self.tree.set_tags(cfg.tags.clone());
                     self.connect_and_show(hal, &cfg, idx).await;

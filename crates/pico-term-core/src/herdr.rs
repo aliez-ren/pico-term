@@ -332,16 +332,18 @@ fn read_machine(machine: Json<'_>) -> Option<MachineNode> {
 }
 
 /// Lists the spaces of the Herdr app on each machine, and the terminals there that are in none.
-/// Also returns the machines but the server itself.
+/// Also returns the machines but the server itself, and how many panes there are besides the `max` listed.
 pub(crate) async fn fetch_sessions<H: PlatformHal>(
     hal: &mut H,
     server_id: &str,
-) -> Result<(Vec<SessionNode>, Vec<MachineNode>), ()> {
+    mut max: usize,
+) -> Result<(Vec<SessionNode>, Vec<MachineNode>, usize), ()> {
     let list = list_terminals(hal, server_id).await?;
     let mut machines: Vec<_> = array_at(list.json(), "machines").filter_map(read_machine).collect();
     machines.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-    let mut terminals: Vec<_> =
-        array_at(list.json(), "terminals").filter_map(read_terminal).collect();
+    let mut all = array_at(list.json(), "terminals").filter_map(read_terminal);
+    let mut terminals: Vec<_> = all.by_ref().take(max).collect();
+    let mut hidden = all.count();
     // It can be long, as can the documents.
     drop(list);
     let mut sessions = Vec::new();
@@ -362,7 +364,12 @@ pub(crate) async fn fetch_sessions<H: PlatformHal>(
         sessions.extend(spaces);
         sessions.extend(others);
     }
-    Ok((sessions, machines))
+    // The app has panes of its own, too.
+    sessions.retain_mut(|session| {
+        hidden += session.cut(&mut max);
+        !session.windows.is_empty()
+    });
+    Ok((sessions, machines, hidden))
 }
 
 /// Our colors and cell size as JSON, which answer the queries of programs.
@@ -488,7 +495,7 @@ pub(crate) async fn close_session<H: PlatformHal>(
     session_id: &str,
 ) -> Result<(), ()> {
     // There may be more in it than when it was listed.
-    let (mut sessions, _) = fetch_sessions(hal, server_id).await?;
+    let (mut sessions, ..) = fetch_sessions(hal, server_id, usize::MAX).await?;
     sessions.retain(|session| is_space(session_id) && session.session_id == session_id);
     let panes = collect_ordered_panes(server_id, &sessions);
     for pane in &panes {

@@ -20,11 +20,11 @@ Without a login on the SD card:
   forgotten       the server deletes this device
 
 Without Tailscale:
-  wifi            five servers, with a long history and much output
+  wifi            four servers, with a long history and much output
   changed-key     a server that has another key than before
 
 With a login and saved servers, over a direct path or, with -relay, never over one:
-  five[-relay]       five servers, with a long history and much output
+  four[-relay]       four servers, with a long history and much output
   ws[-relay]         a ws:// server
   restart[-relay]    the device restarts
   elsewhere[-relay]  the device's home relay is not ours
@@ -58,7 +58,7 @@ unset RELAY
 [[ "$SCENARIO" == "$KIND" ]] || export RELAY=1
 case "$KIND" in
   login | forgotten) fakes=12 ;;
-  late | damaged | wifi | changed-key | five | ws | restart | idle) ;;
+  late | damaged | wifi | changed-key | four | ws | restart | idle) ;;
   # Without direct paths the firmware does not measure, and takes the first region.
   elsewhere) [[ -n "${RELAY:-}" ]] || force=998 ;;
   *) echo "Unknown scenario '$SCENARIO'" >&2; usage >&2; exit 1 ;;
@@ -181,7 +181,7 @@ printf '#!/bin/sh\nexport REX_SERVER=unix://%s/rex.sock\nexec "%s" __internal di
 chmod 700 "$TMP/dial"
 echo "restrict,command=\"$TMP/dial\" $(cat "$TMP/user.pub")" >"$TMP/authorized"
 {
-  for n in 0 1 2 3 4; do echo "Port $((ssh + n))"; done
+  for n in 0 1 2 3; do echo "Port $((ssh + n))"; done
   printf '%s\n' "ListenAddress 127.0.0.1" "HostKey $TMP/host" "AuthorizedKeysFile $TMP/authorized" "StrictModes no" \
     "PasswordAuthentication no" "KbdInteractiveAuthentication no" "PidFile none"
 } >"$TMP/sshd.conf"

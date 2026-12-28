@@ -5,7 +5,7 @@
 //! automatically on first boot) and persisted to `/PICOTERM/CONFIG.JSN` on the SPI0
 //! SD card (with optional OpenSSH Ed25519 key at `/PICOTERM/SSH.KEY`).
 //!
-//! Keeps up to 5 Rex servers simultaneously connected via independent Embassy SSH/WS
+//! Keeps up to 4 Rex servers simultaneously connected via independent Embassy SSH/WS
 //! worker tasks so their trees expand together and `F3..F10` switches panes across
 //! servers without re-handshaking SSH.
 

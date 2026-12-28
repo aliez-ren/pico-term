@@ -14,6 +14,9 @@ use crate::i18n::Text;
 use crate::text;
 use crate::ui::row_after;
 
+/// The most panes that are listed, those of all servers together.
+pub const MAX_PANES: usize = 64;
+
 /// Flattened pane item shown in the PicoCalc session/pane picker UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaneEntry {
@@ -65,6 +68,29 @@ pub struct SessionNode {
 impl SessionNode {
     pub fn pane_count(&self) -> usize {
         self.windows.iter().map(WindowNode::pane_count).sum()
+    }
+
+    /// Everything in it, whether it is a terminal or not.
+    fn block_count(&self) -> usize {
+        let layers = self.windows.iter().flat_map(|win| &win.layers);
+        layers.map(|layer| layer.blocks.len()).sum()
+    }
+
+    /// Keeps the first blocks, up to `left`, which gets less by those. Returns how many are gone.
+    pub(crate) fn cut(&mut self, left: &mut usize) -> usize {
+        let before = self.block_count();
+        for win in &mut self.windows {
+            for layer in &mut win.layers {
+                layer.blocks.truncate(*left);
+                *left -= layer.blocks.len();
+            }
+            win.layers.retain(|layer| !layer.blocks.is_empty());
+        }
+        let gone = before - self.block_count();
+        if gone > 0 {
+            self.windows.retain(|win| !win.layers.is_empty());
+        }
+        gone
     }
 }
 
@@ -133,6 +159,8 @@ pub struct ServerNode {
     pub machines: Vec<MachineNode>,
     /// Whether these were read. Without that, nobody knows whether it is empty.
     pub loaded: bool,
+    /// Its panes that are not listed, as there are too many.
+    pub hidden: usize,
 }
 
 /// Another machine that a server passes on the sessions of.
@@ -426,6 +454,9 @@ fn push_server(
     // An alias comes before the address, which is only there without one.
     let label = srv.label.split(" · ").next().unwrap_or_default();
     let badge = match state {
+        ServerConnState::Connected if srv.hidden > 0 && machine.is_none() => {
+            text::not_shown(srv.hidden)
+        }
         ServerConnState::Connected if sessions.is_empty() => text::NO_SESSIONS.into(),
         ServerConnState::Connected if collapsed => {
             // What is in no session is not one.
@@ -604,10 +635,10 @@ impl TreePickerState {
     ) {
         let old = core::mem::take(&mut self.servers);
         for (server_id, label, config_idx, state) in specs {
-            let (sessions, machines, loaded) = if state == ServerConnState::Connected {
-                old.iter()
-                    .find(|s| s.server_id == server_id)
-                    .map_or_default(|s| (s.sessions.clone(), s.machines.clone(), s.loaded))
+            let (sessions, machines, loaded, hidden) = if state == ServerConnState::Connected {
+                old.iter().find(|s| s.server_id == server_id).map_or_default(|s| {
+                    (s.sessions.clone(), s.machines.clone(), s.loaded, s.hidden)
+                })
             } else {
                 Default::default()
             };
@@ -619,6 +650,7 @@ impl TreePickerState {
                 sessions,
                 machines,
                 loaded,
+                hidden,
             });
         }
         self.rebuild_rows(prefer_id);
@@ -645,11 +677,26 @@ impl TreePickerState {
         }
     }
 
-    /// Sets the other machines of a server. The rows show it after [`Self::set_server_sessions`].
-    pub fn set_server_machines(&mut self, server_id: &str, machines: Vec<MachineNode>) {
+    /// Sets the other machines of a server, and how many panes there are besides those listed. The rows
+    /// show it after [`Self::set_server_sessions`].
+    pub fn set_server_machines(
+        &mut self,
+        server_id: &str,
+        machines: Vec<MachineNode>,
+        hidden: usize,
+    ) {
         if let Some(srv) = self.server_mut(server_id) {
             srv.machines = machines;
+            srv.hidden = hidden;
         }
+    }
+
+    /// How many panes this server may have, next to those of the others.
+    #[must_use]
+    pub fn room_for(&self, server_id: &str) -> usize {
+        let others = self.servers.iter().filter(|srv| srv.server_id != server_id);
+        let used: usize = others.flat_map(|srv| &srv.sessions).map(SessionNode::block_count).sum();
+        MAX_PANES.saturating_sub(used)
     }
 
     /// The selected pane, or the first one in the selected session.
@@ -804,9 +851,16 @@ impl TreePickerState {
 
     /// Adds a pane that was just made, before the server sends a new list.
     pub fn insert_pane(&mut self, pane: &PaneEntry) {
+        // With no server, that is what all of them leave.
+        let is_full = self.room_for("") == 0;
         let Some(srv) = self.server_mut(&pane.server_id) else {
             return;
         };
+        if is_full {
+            srv.hidden += 1;
+            self.rebuild_rows(None);
+            return;
+        }
         let known = srv.sessions.iter().position(|s| s.session_id == pane.session_id);
         let session = known.unwrap_or_else(|| {
             // The last one of its machine.
@@ -1018,6 +1072,7 @@ pub mod tests {
                 sessions: alloc::vec![node.clone()],
                 machines: Vec::new(),
                 loaded: true,
+                hidden: 0,
             },
             ServerNode {
                 server_id: String::from("srv:1"),
@@ -1027,6 +1082,7 @@ pub mod tests {
                 sessions: alloc::vec![node.clone()],
                 machines: Vec::new(),
                 loaded: true,
+                hidden: 0,
             },
             ServerNode {
                 server_id: String::from("srv:2"),
@@ -1036,6 +1092,7 @@ pub mod tests {
                 sessions: Vec::new(),
                 machines: Vec::new(),
                 loaded: true,
+                hidden: 0,
             },
         ];
         let rows = build_picker_rows(&servers, &[]);

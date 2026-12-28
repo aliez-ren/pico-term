@@ -1,11 +1,11 @@
 # The scenarios of run.sh, which sources this.
 
-five_servers() { # ADDRESS
+all_servers() { # ADDRESS
   local list="" n
-  for n in 0 1 2 3 4; do list="$list${list:+,}$(server "$n" "$1:$((ssh + n))")"; done
+  for n in 0 1 2 3; do list="$list${list:+,}$(server "$n" "$1:$((ssh + n))")"; done
   echo "$list"
 }
-# COLORS: on both screens. With 9999 next to Tailscale and five servers, live output lacks the memory
+# COLORS: on both screens. With 9999 next to Tailscale and four servers, live output lacks the memory
 # for some of the colors.
 use_shell() { # COLORS
   memory "with the servers"
@@ -97,7 +97,7 @@ case "$KIND" in
     [[ $(hs nodes list 2>/dev/null | grep -c picocalc) == 1 ]] && ok "approved after 190 s" || bad "it gave up"
     ;;
   damaged)
-    log_in "$(five_servers "$peer_ip")"
+    log_in "$(all_servers "$peer_ip")"
     cp sd.img whole.img
     offset="$(python3 -I -c 'import struct; print(struct.unpack("<I", open("sd.img", "rb").read(512)[454:458])[0] * 512)')"
     head -c 700 /dev/zero >broken
@@ -123,7 +123,7 @@ case "$KIND" in
     done
     ;;
   forgotten)
-    log_in "$(five_servers "$peer_ip")"
+    log_in "$(all_servers "$peer_ip")"
     hs nodes list -o json | python3 -I -c 'import json, sys; [print(n["id"]) for n in json.load(sys.stdin) if n["name"] == "picocalc"]' |
       while read -r id; do hs nodes delete -i "$id" --force >>delete.log 2>&1; done
     start sd.img
@@ -146,9 +146,9 @@ case "$KIND" in
     stop
     ;;
   restart)
-    log_in "$(five_servers "$peer_ip")"
+    log_in "$(all_servers "$peer_ip")"
     start sd.img
-    connected "all servers" 5 90
+    connected "all servers" 4 90
     sleep 3; key enter; sleep 3
     typing "typing" 10
     kill "$peer_pid"; wait "$peer_pid" 2>/dev/null || true
@@ -163,20 +163,20 @@ case "$KIND" in
     stop
     ;;
   elsewhere)
-    log_in "$(five_servers "$peer_ip")"
+    log_in "$(all_servers "$peer_ip")"
     start sd.img
-    connected "all servers" 5 90
+    connected "all servers" 4 90
     use_shell 32
     stop
     ;;
   idle)
-    log_in "$(five_servers "$peer_ip")"
+    log_in "$(all_servers "$peer_ip")"
     start sd.img
-    connected "all servers" 5 90
+    connected "all servers" 4 90
     sleep 3; key enter; sleep 3
     typing "typing" 10
     sleep 290
-    [[ $(logins) == 5 ]] && ok "still the same connections" || bad "connected again meanwhile"
+    [[ $(logins) == 4 ]] && ok "still the same connections" || bad "connected again meanwhile"
     typing "typing after 290 s" 10
     memory "idle"
     stop
@@ -198,18 +198,18 @@ case "$KIND" in
     stop
     ;;
   wifi)
-    card "$(five_servers 10.0.2.2)" false
+    card "$(all_servers 10.0.2.2)" false
     start sd.img
-    connected "all servers" 5 60
+    connected "all servers" 4 60
     sleep 3; shot tree
     use_shell 9999
     stop
     ;;
-  five)
-    log_in "$(five_servers "$peer_ip")"
+  four)
+    log_in "$(all_servers "$peer_ip")"
     start sd.img
     connected "first server" 1 60
-    connected "all servers" 5 90
+    connected "all servers" 4 90
     sleep 3; shot tree
     use_shell 32
     stop

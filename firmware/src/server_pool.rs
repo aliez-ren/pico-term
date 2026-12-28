@@ -1,4 +1,4 @@
-//! Multi-server RP2350 Embassy connection pool (`MAX_CONCURRENT_SERVERS = 5`).
+//! Multi-server RP2350 Embassy connection pool ([`MAX_CONCURRENT_SERVERS`]).
 //!
 //! Each worker task independently maintains one encrypted SSH (`sunset`) or plain TCP
 //! WebSocket tunnel + `/api/control` heartbeat & event stream, while sharing a single
@@ -42,7 +42,7 @@ use crate::ssh::{
 use crate::ws_client::{NetError, Stream, WsClient, parse_ipv4_endpoint_with_default_port};
 
 /// Maximum simultaneous Rex server connections kept alive in RP2350 SRAM.
-pub const MAX_CONCURRENT_SERVERS: usize = 5;
+pub const MAX_CONCURRENT_SERVERS: usize = 4;
 
 /// Heap buffers for reads from the control and data WebSockets.
 const CTRL_READ_BUF: usize = 1024;

@@ -24,17 +24,20 @@ pub(crate) async fn bootstrap<H: PlatformHal>(hal: &mut H, server_id: &str) -> R
 }
 
 /// Lists the server's sessions, down to their panes, and the other machines that some of them
-/// are on. `known` is what was read before, whose status events have kept up to date.
+/// are on. `known` is what was read before, whose status events have kept up to date. Lists at most
+/// `max` panes, and returns how many more there are.
 pub(crate) async fn fetch_sessions<H: PlatformHal>(
     hal: &mut H,
     server_id: &str,
     known: &[SessionNode],
-) -> Result<(Vec<SessionNode>, Vec<MachineNode>), ()> {
+    max: usize,
+) -> Result<(Vec<SessionNode>, Vec<MachineNode>, usize), ()> {
     match ServerKind::of_server_id(server_id) {
         ServerKind::Rex => {
-            rex::fetch_sessions(hal, server_id, known).await.map(|all| (all, Vec::new()))
+            let (sessions, hidden) = rex::fetch_sessions(hal, server_id, known, max).await?;
+            Ok((sessions, Vec::new(), hidden))
         }
-        ServerKind::HerdrCore => herdr::fetch_sessions(hal, server_id).await,
+        ServerKind::HerdrCore => herdr::fetch_sessions(hal, server_id, max).await,
     }
 }
 

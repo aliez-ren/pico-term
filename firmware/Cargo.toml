@@ -6,7 +6,7 @@ license = "GPL-3.0-only"
 description = "RP2350 (Pico 2 W / PicoCalc) Embassy firmware for pico-term"
 
 [features]
-selftest = ["pico-term-core/selftest"]
+selftest = ["pico-term-core/selftest", "dep:embedded-alloc"]
 
 [[bin]]
 name = "selftest"
@@ -17,7 +17,7 @@ cortex-m = "0.7"
 # Has a stack overflow of Core 0 fault at once, whatever is below the memory. `embassy-rp` does so for Core 1.
 cortex-m-rt = { version = "0.7", features = ["set-msplim"] }
 critical-section = "1.2"
-embedded-alloc = "0.6"
+embedded-alloc = { version = "0.6", optional = true }
 static_cell = "2.1"
 heapless = "0.9"
 fixed = "1.29"

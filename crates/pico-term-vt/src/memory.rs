@@ -11,7 +11,9 @@ use core::ffi::c_void;
 use core::ops::{Deref, DerefMut};
 use core::ptr::{self, NonNull};
 use core::slice;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+#[cfg(feature = "selftest")]
+use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use embedded_alloc::LlffHeap;
 
@@ -52,17 +54,31 @@ static HAS_OBJECTS: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "selftest")]
 pub static OBJECTS_PEAK: AtomicUsize = AtomicUsize::new(0);
 
-static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
-static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// Counts for the tests.
+#[cfg(feature = "selftest")]
+pub mod usage {
+    use super::{AtomicUsize, Relaxed};
 
-/// Bytes that the terminals use now, and the most since [`reset_peak`].
-pub fn usage() -> (usize, usize) {
-    (LIVE_BYTES.load(Relaxed), PEAK_BYTES.load(Relaxed))
-}
+    static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
+    static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
 
-/// Has [`usage`] forget what was before.
-pub fn reset_peak() {
-    PEAK_BYTES.store(LIVE_BYTES.load(Relaxed), Relaxed);
+    /// Bytes that the terminals use now, and the most since [`reset_peak`].
+    pub fn get() -> (usize, usize) {
+        (LIVE_BYTES.load(Relaxed), PEAK_BYTES.load(Relaxed))
+    }
+
+    /// Has [`get`] forget what was before.
+    pub fn reset_peak() {
+        PEAK_BYTES.store(LIVE_BYTES.load(Relaxed), Relaxed);
+    }
+
+    pub(super) fn add(bytes: usize) {
+        PEAK_BYTES.fetch_max(LIVE_BYTES.fetch_add(bytes, Relaxed) + bytes, Relaxed);
+    }
+
+    pub(super) fn remove(bytes: usize) {
+        LIVE_BYTES.fetch_sub(bytes, Relaxed);
+    }
 }
 
 /// Tests have several terminals at once, which the board never has. What does not fit is on the heap.
@@ -133,9 +149,9 @@ fn alloc(layout: Layout) -> *mut u8 {
         OBJECTS_PEAK.fetch_max(OBJECTS.used(), Relaxed);
         if memory.is_null() { overflow::alloc(layout) } else { memory }
     };
+    #[cfg(feature = "selftest")]
     if !memory.is_null() {
-        let live = LIVE_BYTES.fetch_add(layout.size(), Relaxed) + layout.size();
-        PEAK_BYTES.fetch_max(live, Relaxed);
+        usage::add(layout.size());
     }
     memory
 }
@@ -152,7 +168,8 @@ unsafe fn free(memory: *mut u8, layout: Layout) {
     } else {
         overflow::free(memory, layout);
     }
-    LIVE_BYTES.fetch_sub(layout.size(), Relaxed);
+    #[cfg(feature = "selftest")]
+    usage::remove(layout.size());
 }
 
 const PAGE_LAYOUT: Layout = match Layout::from_size_align(PAGE_LEN, 16) {

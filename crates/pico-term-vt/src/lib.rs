@@ -699,9 +699,9 @@ pub mod tests {
             for i in 0..40 {
                 write(&mut term, &mut both, &(colored(i) + "\r\n"));
             }
-            let start = memory::usage().0;
+            let start = memory::usage::get().0;
             term.vt_write_with(&mut ram, 0..size, b"\x1b[31m\x1b[?1049hvim");
-            let end = memory::usage().0;
+            let end = memory::usage::get().0;
             both.vt_write(b"\x1b[31m\x1b[?1049hvim");
             let mut write = |term: &mut Terminal, both: &mut Terminal, text: &str| {
                 term.vt_write_with(&mut ram, 0..size, text.as_bytes());
@@ -799,24 +799,24 @@ pub mod tests {
     }
 
     fn terminal_write_and_render() {
-        memory::reset_peak();
+        memory::usage::reset_peak();
         let mut term = Terminal::new(53, 25).expect("create terminal");
         term.vt_write(b"Hello \x1b[1;32mPicoCalc\x1b[0m!");
         assert!(term.take_changed());
         assert!(!term.take_changed());
         assert_eq!(term.screen().dims(), (53, 25));
         assert!(row_text(&term, 0).starts_with("Hello PicoCalc!"));
-        let (live, peak) = memory::usage();
+        let (live, peak) = memory::usage::get();
         assert!(live > 0 && peak >= live);
         drop(term);
-        assert_eq!(memory::usage().0, 0, "Terminal drop must free all bytes");
+        assert_eq!(memory::usage::get().0, 0, "Terminal drop must free all bytes");
 
         // Verify repeated open/close cycles never accumulate leaked libghostty-vt memory.
         for _ in 0..5 {
             let mut t = Terminal::new(80, 39).expect("create terminal");
             t.vt_write(b"Cycle test \x1b[38;2;120;200;255mcolor\x1b[0m\r\n");
             drop(t);
-            assert_eq!(memory::usage().0, 0, "cycle leaked libghostty-vt memory");
+            assert_eq!(memory::usage::get().0, 0, "cycle leaked libghostty-vt memory");
         }
     }
 

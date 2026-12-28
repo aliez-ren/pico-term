@@ -764,65 +764,37 @@ pub fn parse_session_view(value: &Value) -> Option<SessionNode> {
     let view = value.get("view").unwrap_or(value);
     let session_id = str_at(view, "session_id")?.to_string();
     let label = str_at(view, "label").filter(|s| !s.is_empty()).unwrap_or(&session_id).to_string();
-    let active_window_id = str_at(view, "active_window_id").map(ToString::to_string);
+    let windows = array_at(view, "windows").into_iter().flatten().filter_map(parse_window);
+    Some(SessionNode { session_id, label, windows: windows.collect() })
+}
 
-    let mut windows = Vec::new();
-    if let Some(win_arr) = array_at(view, "windows") {
-        for win in win_arr {
-            let Some(window_id) = str_at(win, "window_id") else {
-                continue;
-            };
-            let window_label =
-                str_at(win, "label").filter(|s| !s.is_empty()).unwrap_or(window_id).to_string();
-            let focused_block_id = str_at(win, "focused_block_id").map(ToString::to_string);
-
-            let mut layers = Vec::new();
-            if let Some(layer_arr) = array_at(win, "layers") {
-                for (li, layer) in layer_arr.iter().enumerate() {
-                    let layer_id = str_at(layer, "layer_id")
-                        .map_or_else(|| format!("{window_id}:layer:{li}"), ToString::to_string);
-                    let kind = str_at(layer, "kind").unwrap_or("tiled").to_string();
-                    let layout = layer.get("layout").and_then(parse_layout_tree);
-
-                    let mut blocks = Vec::new();
-                    if let Some(block_arr) = array_at(layer, "blocks") {
-                        for block in block_arr {
-                            let Some(block_id) = str_at(block, "block_id") else {
-                                continue;
-                            };
-                            let creator_name =
-                                str_at(block, "creator_name").unwrap_or_default().to_string();
-                            let flavor = str_at(block, "flavor").unwrap_or_default().to_string();
-                            let title = block_title(block).unwrap_or(&window_label).to_string();
-                            blocks.push(BlockNode {
-                                block_id: block_id.to_string(),
-                                title,
-                                folder_len: 0,
-                                is_terminal: creator_name == TERMINAL_CREATOR,
-                                creator_name,
-                                flavor,
-                                agent: None,
-                                status: None,
-                                focused: focused_block_id.as_deref() == Some(block_id),
-                            });
-                        }
-                    }
-
-                    layers.push(LayerNode { layer_id, kind, layout, blocks });
-                }
-            }
-
-            windows.push(WindowNode {
-                active: active_window_id.as_deref() == Some(window_id),
-                window_id: window_id.to_string(),
-                label: window_name(window_id, &window_label),
-                focused_block_id,
-                layers,
-            });
-        }
-    }
-
-    Some(SessionNode { session_id, label, active_window_id, windows })
+fn parse_window(win: &Value) -> Option<WindowNode> {
+    let window_id = str_at(win, "window_id")?;
+    let window_label = str_at(win, "label").filter(|s| !s.is_empty()).unwrap_or(window_id);
+    let focused_block_id = str_at(win, "focused_block_id");
+    let parse_block = |block: &Value| {
+        let block_id = str_at(block, "block_id")?;
+        let creator_name = str_at(block, "creator_name").unwrap_or_default();
+        Some(BlockNode {
+            block_id: block_id.to_string(),
+            title: block_title(block).unwrap_or(window_label).to_string(),
+            folder_len: 0,
+            creator_name: creator_name.to_string(),
+            agent: None,
+            status: None,
+            focused: focused_block_id == Some(block_id),
+            is_terminal: creator_name == TERMINAL_CREATOR,
+        })
+    };
+    let layers = array_at(win, "layers").into_iter().flatten().map(|layer| LayerNode {
+        layout: layer.get("layout").and_then(parse_layout_tree),
+        blocks: array_at(layer, "blocks").into_iter().flatten().filter_map(parse_block).collect(),
+    });
+    Some(WindowNode {
+        window_id: window_id.to_string(),
+        label: window_name(window_id, window_label),
+        layers: layers.collect(),
+    })
 }
 
 /// Parses `session.list` response (`{"sessions": [...]}`) into session summaries.

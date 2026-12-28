@@ -182,7 +182,6 @@ impl<D: DictSource> PicoTermApp<D> {
                 window_id: String::new(),
                 window_label: String::new(),
                 block_id: notice.block_id.clone(),
-                creator_name: String::new(),
                 title: notice.summary.clone(),
                 folder_len: 0,
                 agent: None,

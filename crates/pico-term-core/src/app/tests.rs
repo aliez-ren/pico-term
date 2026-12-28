@@ -41,7 +41,6 @@ fn test_pane() -> PaneEntry {
         window_id: String::new(),
         window_label: String::new(),
         block_id: String::new(),
-        creator_name: String::new(),
         title: String::new(),
         folder_len: 0,
         agent: None,

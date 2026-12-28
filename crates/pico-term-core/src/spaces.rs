@@ -132,27 +132,11 @@ pub(crate) fn window_id(address: &str) -> String {
 }
 
 fn new_session(machine: &str, space: &str, label: String) -> SessionNode {
-    SessionNode {
-        session_id: session_id(machine, space),
-        label,
-        active_window_id: None,
-        windows: Vec::new(),
-    }
+    SessionNode { session_id: session_id(machine, space), label, windows: Vec::new() }
 }
 
 fn new_window(window_id: String, label: String, blocks: Vec<BlockNode>) -> WindowNode {
-    WindowNode {
-        window_id,
-        label,
-        active: false,
-        focused_block_id: None,
-        layers: vec![LayerNode {
-            layer_id: String::new(),
-            kind: String::from("tiled"),
-            layout: None,
-            blocks,
-        }],
-    }
+    WindowNode { window_id, label, layers: vec![LayerNode { layout: None, blocks }] }
 }
 
 /// Moves the terminals of the panes below `node` to `blocks`, in the order of the panes.
@@ -185,7 +169,6 @@ fn take_panes(
             title: title.unwrap_or_else(|| name.clone()),
             folder_len: 0,
             creator_name: name,
-            flavor: String::new(),
             agent: None,
             status: None,
             focused: false,

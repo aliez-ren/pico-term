@@ -395,7 +395,6 @@ impl Info {
                 title,
                 folder_len,
                 creator_name: String::new(),
-                flavor: String::new(),
                 agent: meta.agent,
                 status: Some(ProgramStatus::of(
                     self.status.as_ref().map_or("", |status| &status.state),
@@ -548,7 +547,6 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
         window_id: tab.map_or_else(|| spaces::window_id(&address), Clone::clone),
         window_label: String::new(),
         block_id: address,
-        creator_name: String::new(),
         title: String::from("shell"),
         folder_len: 0,
         agent: None,

@@ -309,7 +309,6 @@ unsafe extern "C" {
         option: GhosttyTerminalOption,
         value: *const c_void,
     ) -> GhosttyResult;
-    pub fn ghostty_terminal_reset(terminal: GhosttyTerminal);
     pub fn ghostty_terminal_resize(
         terminal: GhosttyTerminal,
         cols: u16,

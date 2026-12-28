@@ -181,11 +181,6 @@ impl StripRenderer {
         self.theme = theme;
     }
 
-    #[must_use]
-    pub const fn theme(&self) -> ThemeMode {
-        self.theme
-    }
-
     /// The whole screen has to be drawn again after this.
     pub fn set_font(&mut self, font: FontSize) {
         self.font = font;

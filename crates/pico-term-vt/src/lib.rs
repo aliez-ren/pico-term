@@ -69,12 +69,6 @@ impl Rgb {
         let b = (self.b as u16) >> 3;
         r | g | b
     }
-
-    #[inline]
-    #[must_use]
-    pub const fn to_argb8888(self) -> u32 {
-        0xFF00_0000 | ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)
-    }
 }
 
 impl From<Rgb> for ffi::GhosttyColorRgb {

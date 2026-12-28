@@ -21,7 +21,7 @@ use crate::protocol::{
     TerminalFormatResponse, TerminalModesPayload, TerminalProcessPayload,
     TerminalProgramStatusPayload, TerminalResizeArgs, TerminalResizePayload, TerminalSetThemeArgs,
     TerminalSetThemePayload, TerminalTitlePayload, TerminalWriteArgs, TerminalWritePayload,
-    extract_panes_from_view, format_pane_display_title, is_alternate_screen,
+    collect_ordered_panes, format_pane_display_title, is_alternate_screen,
     parse_other_app_client_ids, parse_program_status_resp, parse_session_list, parse_session_view,
     parse_terminal_process_resp, parse_terminal_title_resp, session_create_shell_payload,
     status_of,
@@ -170,9 +170,8 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
         _ => None,
     };
     let view = rpc(hal, server_id, "session.attach", &SessionAttachPayload { session_id }).await?;
-    let mut panes = Vec::new();
-    extract_panes_from_view(server_id, &view, &mut panes);
-    panes
+    let session = parse_session_view(&view).ok_or(())?;
+    collect_ordered_panes(server_id, &[session])
         .into_iter()
         .find(|pane| {
             window_id.is_none_or(|id| pane.window_id == id)

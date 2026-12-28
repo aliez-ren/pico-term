@@ -382,7 +382,7 @@ pub mod tests {
         let mut len = 0;
         for frame in frames {
             for bytes in frame.as_ref().chunks(step) {
-                decoder.push_bytes(bytes);
+                decoder.try_push_bytes(bytes)?;
                 while let Some(event) = decoder.next_stream_event()? {
                     let WsMessage::Binary(chunk) = event else {
                         panic!("{event:?}");

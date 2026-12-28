@@ -1,5 +1,6 @@
 //! Runs the tests of `pico-term-core` and `pico-term-vt` on the board, with the firmware's heap and
-//! PSRAM driver, and prints the results to UART0. `scripts/test.sh` runs it in picocalc-sim.
+//! PSRAM driver, and prints the results to UART0. `scripts/test.sh` runs it in picocalc-sim, several
+//! times at once: each one asks on UART0 which part of the tests it should run.
 
 #![no_std]
 #![no_main]
@@ -26,7 +27,7 @@ use embassy_rp::multicore::{CoreId, current_core};
 use embassy_rp::pac;
 use embassy_rp::peripherals::PIO1;
 use embassy_rp::pio::{InterruptHandler, Pio};
-use embassy_rp::uart::UartTx;
+use embassy_rp::uart::Uart;
 use embassy_time::Instant;
 use pico_term_core::font::FontSize;
 use pico_term_core::prediction::Prediction;
@@ -56,12 +57,29 @@ impl Write for Console {
     }
 }
 
+/// Waits for a number on UART0, and what ends it.
+fn read_number() -> usize {
+    let mut number = 0;
+    loop {
+        while pac::UART0.uartfr().read().rxfe() {}
+        let byte = pac::UART0.uartdr().read().data();
+        if !byte.is_ascii_digit() {
+            return number;
+        }
+        number = number * 10 + usize::from(byte - b'0');
+    }
+}
+
 #[entry]
 fn main() -> ! {
     heap::init();
     let p = embassy_rp::init(embassy_rp::config::Config::default());
-    let _uart = UartTx::new_blocking(p.UART0, p.PIN_0, embassy_rp::uart::Config::default());
+    let config = embassy_rp::uart::Config::default();
+    let _uart = Uart::new_blocking(p.UART0, p.PIN_0, p.PIN_1, config);
     let mut console = Console;
+    let _ = writeln!(console, "Which part of the tests, of how many?\r");
+    let (part, parts) = (read_number(), read_number());
+    assert!(part < parts, "there is no part {part} of {parts}");
 
     let pio1 = Pio::new(p.PIO1, Irqs);
     let psram = psram::PioPsram::init(pio1, p.PIN_21, p.PIN_2, p.PIN_3, p.PIN_20);
@@ -71,8 +89,13 @@ fn main() -> ! {
         reset_heap_peak: heap::reset_peak,
     };
 
-    let mut passed = 0;
+    let (mut passed, mut all) = (0, 0);
     let mut run = |name: &str, test: &dyn Fn()| {
+        all += 1;
+        // Those that take long are next to each other.
+        if all % parts != part {
+            return;
+        }
         let _ = write!(console, "{name} ... ");
         let before = heap::usage().0;
         heap::reset_peak();
@@ -94,7 +117,7 @@ fn main() -> ! {
     run("core_1_does_the_work", &core_1_does_the_work);
     run("core_1_takes_turns", &core_1_takes_turns);
     run("core_1_draws_like_core_0", &core_1_draws_like_core_0);
-    let _ = writeln!(console, "All {passed} tests passed\r");
+    let _ = writeln!(console, "All {passed} tests passed, of {all} in all parts\r");
     loop {
         cortex_m::asm::wfi();
     }

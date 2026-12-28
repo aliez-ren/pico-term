@@ -99,10 +99,6 @@ impl<B: DictSource, P: PsramStore> PsramCachedDict<B, P> {
         }
     }
 
-    pub fn into_parts(self) -> (B, P) {
-        (self.backing, self.psram)
-    }
-
     pub fn psram_mut(&mut self) -> &mut P {
         &mut self.psram
     }
@@ -171,7 +167,6 @@ struct PrdbHeader {
     abbr_dir_off: u32,
     key_strings_off: u32,
     blob_off: u32,
-    total_words: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -215,17 +210,8 @@ impl<S: DictSource> PrdbDict<S> {
             abbr_dir_off: u32_at(28),
             key_strings_off: u32_at(32),
             blob_off: u32_at(36),
-            total_words: u32_at(40),
         };
         Some(Self { source, hdr })
-    }
-
-    pub fn total_words(&self) -> u32 {
-        self.hdr.total_words
-    }
-
-    pub fn source_mut(&mut self) -> &mut S {
-        &mut self.source
     }
 
     fn read_dir_range(&mut self, dir_off: u32, b_start: usize, b_end: usize) -> Option<(u32, u32)> {

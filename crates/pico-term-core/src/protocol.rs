@@ -41,8 +41,6 @@ struct ControlHello<'a> {
     api_revision: u32,
     api_min_revision: u32,
     client: ControlClientInfo<'a>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reconnect_token: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -65,29 +63,6 @@ struct ControlRequest<'a, P> {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct ControlWelcome {
-    pub protocol: String,
-    pub limits: ControlLimits,
-    #[serde(default)]
-    pub api_revision: u32,
-    #[serde(default)]
-    pub client: Option<WelcomeClient>,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize)]
-pub struct ControlLimits {
-    pub max_message_bytes: usize,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct WelcomeClient {
-    pub id: String,
-    pub reconnect_token: String,
-    #[serde(default)]
-    pub resumed: bool,
-}
-
-#[derive(Debug, Clone, Deserialize)]
 pub struct WireError {
     pub code: String,
     #[serde(default)]
@@ -99,7 +74,7 @@ pub struct WireError {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlIncoming {
-    Welcome(ControlWelcome),
+    Welcome,
     Response {
         id: String,
         #[serde(default)]
@@ -120,11 +95,7 @@ pub enum ControlIncoming {
 /// Encodes the initial `rex.control.v1` HELLO frame.
 #[expect(clippy::missing_panics_doc, reason = "strings and numbers always serialize")]
 #[must_use]
-pub fn encode_control_hello(
-    platform: &str,
-    label: Option<&str>,
-    reconnect_token: Option<&str>,
-) -> String {
+pub fn encode_control_hello(platform: &str, label: Option<&str>) -> String {
     let msg = ControlHello {
         kind: "hello",
         // 37 is the first that can format only a part of a terminal.
@@ -137,7 +108,6 @@ pub fn encode_control_hello(
             version: env!("CARGO_PKG_VERSION"),
             label,
         },
-        reconnect_token,
     };
     serde_json::to_string(&msg).expect("hello serialization cannot fail")
 }
@@ -1963,74 +1933,6 @@ pub fn parse_session_list(value: &Value) -> Vec<SessionSummary> {
         .collect()
 }
 
-/// Parses `session.bootstrap` response into session summaries and initial terminal panes.
-#[must_use]
-pub fn parse_bootstrap_response(value: &Value) -> (Vec<SessionSummary>, Vec<PaneEntry>) {
-    let sessions = value.get("attach_all").map_or_default(parse_session_list);
-    let mut panes = Vec::new();
-    if let Some(view) = value.get("selected_session").and_then(|v| v.get("view")) {
-        extract_panes_from_view("", view, &mut panes);
-    }
-    if let Some(attached) = array_at(value, "attached_sessions") {
-        for item in attached {
-            if let Some(view) = item.get("view") {
-                extract_panes_from_view("", view, &mut panes);
-            }
-        }
-    }
-
-    (sessions, panes)
-}
-
-/// Extracts all terminal blocks from a `session.view` or `session.attach` (`{"view": ...}`) JSON object.
-pub fn extract_panes_from_view(server_id: &str, value: &Value, out: &mut Vec<PaneEntry>) {
-    let view = value.get("view").unwrap_or(value);
-    let session_id = str_at(view, "session_id").unwrap_or_default();
-    let session_label = str_at(view, "label").unwrap_or(session_id);
-    let Some(windows) = array_at(view, "windows") else {
-        return;
-    };
-
-    for win in windows {
-        let window_id = str_at(win, "window_id").unwrap_or_default();
-        let window_label = str_at(win, "label").unwrap_or(window_id);
-        let focused_block_id = str_at(win, "focused_block_id");
-
-        let Some(layers) = array_at(win, "layers") else {
-            continue;
-        };
-        for layer in layers {
-            let Some(blocks) = array_at(layer, "blocks") else {
-                continue;
-            };
-            for block in blocks {
-                let creator_name = str_at(block, "creator_name").unwrap_or_default();
-                if creator_name != TERMINAL_CREATOR {
-                    continue;
-                }
-                let Some(block_id) = str_at(block, "block_id") else {
-                    continue;
-                };
-                let title = block_title(block).unwrap_or(window_label);
-                out.push(PaneEntry {
-                    server_id: server_id.to_string(),
-                    session_id: session_id.to_string(),
-                    session_label: session_label.to_string(),
-                    window_id: window_id.to_string(),
-                    window_label: window_name(window_id, window_label),
-                    block_id: block_id.to_string(),
-                    creator_name: creator_name.to_string(),
-                    title: title.to_string(),
-                    folder_len: 0,
-                    agent: None,
-                    status: None,
-                    focused: focused_block_id == Some(block_id),
-                });
-            }
-        }
-    }
-}
-
 /// Binary WELCOME decoded from `/api/data` (`rex.data.terminal.v1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DataWelcome {
@@ -2053,16 +1955,6 @@ pub fn encode_data_hello(ticket_b64url: &str) -> Result<[u8; 17], ProtocolError>
     out[0] = 0x01;
     out[1..17].copy_from_slice(&decoded);
     Ok(out)
-}
-
-/// Encodes the 25-byte `/api/data` RESUME frame (`[0x02, token[16], offset: u64le]`).
-#[must_use]
-pub fn encode_data_resume(token: &[u8; 16], offset: u64) -> [u8; 25] {
-    let mut out = [0u8; 25];
-    out[0] = 0x02;
-    out[1..17].copy_from_slice(token);
-    out[17..25].copy_from_slice(&offset.to_le_bytes());
-    out
 }
 
 /// Decodes the 32-byte `/api/data` WELCOME (or REJECT `0x82`) frame.
@@ -2124,7 +2016,7 @@ pub mod tests {
     }
 
     fn control_hello_is_compact() {
-        let h = encode_control_hello("other", Some("picocalc"), None);
+        let h = encode_control_hello("other", Some("picocalc"));
         assert!(h.len() < 512);
         assert!(h.contains("\"type\":\"hello\""));
     }

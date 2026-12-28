@@ -557,25 +557,9 @@ impl<D: DictSource> PicoTermApp<D> {
         }
     }
 
-    pub fn into_ime(self) -> Ime<D> {
-        self.ime
-    }
-
-    pub fn ime(&self) -> &Ime<D> {
-        &self.ime
-    }
-
-    pub fn is_ime_enabled(&self) -> bool {
-        self.ime.is_enabled()
-    }
-
     pub fn set_theme(&mut self, theme: ThemeMode) {
         self.theme = theme;
         self.renderer.set_theme(theme);
-    }
-
-    pub const fn theme(&self) -> ThemeMode {
-        self.theme
     }
 
     /// Only while no pane is open, as panes have the size of the screen in one font.

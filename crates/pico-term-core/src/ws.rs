@@ -191,12 +191,8 @@ impl WsDecoder {
         self.rex_output.as_ref()
     }
 
-    pub fn push_bytes(&mut self, data: &[u8]) {
-        self.buf.extend_from_slice(data);
-    }
-
-    /// Fallible variant of [`push_bytes`] that returns `Err(WsError::FrameTooLarge)`
-    /// on allocator OOM instead of panicking on memory-constrained microcontrollers.
+    /// Adds what was received. Returns `Err(WsError::FrameTooLarge)` if there is no memory for it,
+    /// instead of a panic.
     ///
     /// # Errors
     /// If there is not enough memory.
@@ -442,17 +438,17 @@ pub mod tests {
     fn frame_roundtrip_and_fragmentation() {
         let frame = encode_text("hello rex!", [0x12, 0x34, 0x56, 0x78]);
         let mut dec = WsDecoder::new(64 * 1024);
-        dec.push_bytes(&frame[..3]);
+        dec.try_push_bytes(&frame[..3]).unwrap();
         assert_eq!(dec.next_message().unwrap(), None);
-        dec.push_bytes(&frame[3..]);
+        dec.try_push_bytes(&frame[3..]).unwrap();
         assert_eq!(dec.next_message().unwrap(), Some(WsMessage::Text(String::from("hello rex!"))));
 
         // Unmasked fragmented binary message from server
         let f1 = [0x02u8, 0x03, b'a', b'b', b'c'];
         let f2 = [0x80u8, 0x02, b'd', b'e'];
-        dec.push_bytes(&f1);
+        dec.try_push_bytes(&f1).unwrap();
         assert_eq!(dec.next_message().unwrap(), None);
-        dec.push_bytes(&f2);
+        dec.try_push_bytes(&f2).unwrap();
         assert_eq!(dec.next_message().unwrap(), Some(WsMessage::Binary(b"abcde".to_vec())));
     }
 
@@ -460,12 +456,12 @@ pub mod tests {
         // 200-byte unmasked binary frame header (len7=126, len=200)
         let mut dec = WsDecoder::new(64); // max_frame_bytes < 200: streaming ignores cap!
         let hdr = [0x82u8, 126, 0, 200];
-        dec.push_bytes(&hdr);
+        dec.try_push_bytes(&hdr).unwrap();
         assert_eq!(dec.next_stream_event().unwrap(), None);
 
         let mut collected = Vec::new();
         for i in 0..20u8 {
-            dec.push_bytes(&[i; 10]);
+            dec.try_push_bytes(&[i; 10]).unwrap();
             if let Some(WsMessage::Binary(chunk)) = dec.next_stream_event().unwrap() {
                 assert_eq!(chunk.len(), 10);
                 collected.extend_from_slice(&chunk);
@@ -473,7 +469,7 @@ pub mod tests {
         }
         assert_eq!(collected.len(), 200);
         // Followed immediately by a Close frame
-        dec.push_bytes(&[0x88u8, 2, 0x03, 0xE8]);
+        dec.try_push_bytes(&[0x88u8, 2, 0x03, 0xE8]).unwrap();
         assert_eq!(dec.next_stream_event().unwrap(), Some(WsMessage::Close(1000)));
     }
 }

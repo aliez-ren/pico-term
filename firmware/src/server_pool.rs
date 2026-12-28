@@ -629,13 +629,13 @@ async fn serve_connected_slot(
         DataFlushed,
     }
 
-    let hello = encode_control_hello("other", Some("picocalc"), None);
+    let hello = encode_control_hello("other", Some("picocalc"));
     if ctrl_ws.send_text(&hello).await.is_err() {
         return Err(SshFailReason::RexHelloFailed);
     }
     let welcome_ok = matches!(
         ctrl_ws.recv().await,
-        Ok(WsMessage::Text(t)) if matches!(decode_control_incoming(&t), Ok(ControlIncoming::Welcome(_)))
+        Ok(WsMessage::Text(t)) if matches!(decode_control_incoming(&t), Ok(ControlIncoming::Welcome))
     );
     if !welcome_ok {
         return Err(SshFailReason::RexHelloFailed);

@@ -20,22 +20,17 @@ use core::convert::Infallible;
 use core::net::Ipv4Addr;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-use critical_section::Mutex;
 use embassy_futures::select::{Either, select};
 use embassy_net::Stack;
 use embassy_net::dns::DnsQueryType;
 use embassy_net::udp::{PacketMetadata, UdpSocket};
-use embassy_rp::Peri;
 use embassy_rp::clocks::RoscRng;
-use embassy_rp::peripherals::TRNG;
-use embassy_rp::trng::Trng;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use static_cell::StaticCell;
 use tailfeather::node::PersistState;
 use tailfeather::state::{SLOT_SIZE, SlotStorage, TwoSlot};
-use tailfeather::tunnel::crypto::hash;
 use tailfeather_reactor::embassy::EmbassyNetwork;
 use tailfeather_reactor::exec::{Clock, Reactor};
 use tailfeather_reactor::runtime::{self, Config, ControlBuffers, LinkBuffers, Phase, State};
@@ -51,6 +46,7 @@ use pico_term_core::text;
 
 use crate::core1;
 use crate::net::{KEEP_ALIVE, TIMEOUT, try_boxed};
+use crate::random::Rng;
 use crate::sdcard::SdCardStorage;
 
 /// Devices that can be reached: those of the saved servers, and some more while there is room.
@@ -252,10 +248,7 @@ pub async fn tailscale_task(
     this: &'static Tailscale,
     stack: Stack<'static>,
     card: Option<Rc<RefCell<SdCardStorage>>>,
-    trng: Peri<'static, TRNG>,
 ) -> ! {
-    // Also for updates, which need no Tailscale.
-    seed(trng).await;
     loop {
         if !this.on.get() {
             this.change(|view| *view = TailscaleView::default());
@@ -495,61 +488,6 @@ impl Clock for SystemClock {
         Timer::at(Instant::from_millis(deadline_ms)).await;
     }
 }
-
-/// BLAKE2s in counter mode, seeded from the TRNG and the ring oscillator. Either is enough alone.
-pub struct Rng;
-
-static SEED: Mutex<Cell<[u8; 32]>> = Mutex::new(Cell::new([0; 32]));
-
-async fn seed(trng: Peri<'static, TRNG>) {
-    let mut entropy = [0; 64];
-    // picocalc-sim has no TRNG.
-    let _ = with_timeout(
-        Duration::from_millis(500),
-        Trng::new(trng, crate::Irqs, embassy_rp::trng::Config::default()).fill_bytes(&mut entropy),
-    )
-    .await;
-    let mut noise = [0; 1024];
-    RoscRng.fill_bytes(&mut noise);
-    // Different on every chip, in case both sources fail.
-    let chip = embassy_rp::otp::get_private_random_number().unwrap_or_default().to_le_bytes();
-    let time = Instant::now().as_ticks().to_le_bytes();
-    critical_section::with(|cs| SEED.borrow(cs).set(hash(&[&entropy, &noise, &chip, &time])));
-}
-
-impl rand_core::RngCore for Rng {
-    fn next_u32(&mut self) -> u32 {
-        let mut bytes = [0; 4];
-        self.fill_bytes(&mut bytes);
-        u32::from_le_bytes(bytes)
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut bytes = [0; 8];
-        self.fill_bytes(&mut bytes);
-        u64::from_le_bytes(bytes)
-    }
-
-    fn fill_bytes(&mut self, out: &mut [u8]) {
-        for chunk in out.chunks_mut(32) {
-            let mut noise = [0; 8];
-            RoscRng.fill_bytes(&mut noise);
-            let block = critical_section::with(|cs| {
-                let seed = SEED.borrow(cs).get();
-                SEED.borrow(cs).set(hash(&[b"next", &seed, &noise]));
-                hash(&[b"output", &seed, &noise])
-            });
-            chunk.copy_from_slice(&block[..chunk.len()]);
-        }
-    }
-
-    fn try_fill_bytes(&mut self, out: &mut [u8]) -> Result<(), rand_core::Error> {
-        self.fill_bytes(out);
-        Ok(())
-    }
-}
-
-impl rand_core::CryptoRng for Rng {}
 
 /// Unix time at boot, or 0 while unknown.
 static BOOT_TIME: AtomicU32 = AtomicU32::new(0);

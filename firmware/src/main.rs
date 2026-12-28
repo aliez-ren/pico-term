@@ -24,6 +24,7 @@ mod herdr_client;
 mod keyboard;
 mod net;
 mod psram;
+mod random;
 mod sdcard;
 mod server_pool;
 mod ssh;
@@ -44,6 +45,7 @@ use core::pin::{Pin, pin};
 use cyw43::aligned_bytes;
 use cyw43_pio::{PioSpi, RM2_CLOCK_DIVIDER};
 use embassy_executor::Spawner;
+use embassy_futures::join::join;
 use embassy_futures::select::{Either, select};
 use embassy_net::{Config as NetConfig, Stack, StackResources};
 use embassy_rp::block::ImageDef;
@@ -1173,7 +1175,9 @@ async fn main(spawner: Spawner) {
         // very first cold-boot `control.join()` succeeds on attempt 1/2 instead of failing.
         Timer::after(Duration::from_millis(500)).await;
     };
-    while_waving(pin!(set_up), &mut wave).await;
+    // Before anything needs a key. On the heap, as `main` is in the static memory.
+    let seed = Box::pin(random::seed(p.TRNG));
+    while_waving(pin!(join(seed, set_up)), &mut wave).await;
 
     let seed = Instant::now().as_ticks() ^ 0x51A7_9023_u64;
     let (stack, net_runner) = embassy_net::new(
@@ -1188,7 +1192,7 @@ async fn main(spawner: Spawner) {
     let pool: &'static ServerPool = init_server_pool();
     let tailscale = init_tailscale();
     tailscale.configure(&cfg);
-    spawner.spawn(tailscale_task(tailscale, stack, sd_storage.clone(), p.TRNG).unwrap());
+    spawner.spawn(tailscale_task(tailscale, stack, sd_storage.clone()).unwrap());
     let dialer = Dialer { stack, tailscale };
     for slot_idx in 0..MAX_CONCURRENT_SERVERS {
         spawner.spawn(server_worker_task(pool, slot_idx, dialer).unwrap());

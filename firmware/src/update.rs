@@ -40,7 +40,8 @@ use tailfeather::control::tls::{
 use crate::display::PicoCalcDisplay;
 use crate::net::{DialError, Dialer, alloc_zeroed_box, try_boxed};
 use crate::psram::{READ_CHUNK, ram_psram_read};
-use crate::tailscale::{self, Rng, WallClock};
+use crate::random::Rng;
+use crate::tailscale::{self, WallClock};
 use crate::{core1, keyboard};
 
 /// `scripts/build-uf2.sh` says which commit this is.

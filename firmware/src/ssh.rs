@@ -10,7 +10,6 @@ use alloc::string::String;
 use core::cell::{Cell, RefCell};
 
 use embassy_futures::select::{Either3, select3};
-use embassy_rp::clocks::RoscRng;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Timer, with_timeout};
@@ -77,29 +76,6 @@ fn format_sunset_err(stage: &'static str, err: &sunset::Error) -> String {
         sunset::Error::Custom { msg } => format!("SSH[{stage}]: {msg}"),
         other => format!("SSH[{stage}]: {other}"),
     }
-}
-
-/// Custom `getrandom` backend backed by RP2350's hardware ring oscillator RNG.
-///
-/// # Safety
-/// `dest` has to have room for `len` bytes, or be null.
-#[expect(unsafe_code, reason = "`getrandom` finds it by its name")]
-#[unsafe(no_mangle)]
-unsafe extern "Rust" fn __getrandom_v03_custom(
-    dest: *mut u8,
-    len: usize,
-) -> Result<(), getrandom::Error> {
-    if dest.is_null() {
-        return Err(getrandom::Error::new_custom(1));
-    }
-    // SAFETY: `getrandom` has this much room there. It may not have set it to anything yet.
-    let slice = unsafe {
-        dest.write_bytes(0, len);
-        core::slice::from_raw_parts_mut(dest, len)
-    };
-    let mut rng = RoscRng;
-    rng.fill_bytes(slice);
-    Ok(())
 }
 
 /// Default remote command that locates `rex` even in non-interactive macOS/Linux

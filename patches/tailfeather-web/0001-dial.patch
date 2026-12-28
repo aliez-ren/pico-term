@@ -1,0 +1,367 @@
+diff --git a/web/client/Cargo.toml b/web/client/Cargo.toml
+index 7c75c5e..d3ffe6a 100644
+--- a/web/client/Cargo.toml
++++ b/web/client/Cargo.toml
+@@ -17,6 +17,10 @@ publish      = false
+ [lib]
+ crate-type = ["cdylib", "rlib"]
+ 
++[features]
++default = ["ssh"]
++ssh = ["dep:russh", "dep:tokio", "dep:getrandom_02"]
++
+ [dependencies]
+ tailfeather = { path = "../../crates/tailfeather", features = ["peer-names", "alloc"] }
+ heapless = "0.9"
+@@ -36,8 +40,8 @@ smoltcp = { version = "0.13", default-features = false, features = [
+   "proto-ipv4",
+   "socket-tcp",
+ ] }
+-russh = { version = "0.63.3", default-features = false, features = ["ring"] }
+-tokio = { version = "1", default-features = false, features = ["io-util", "sync"] }
++russh = { version = "0.63.3", default-features = false, features = ["ring"], optional = true }
++tokio = { version = "1", default-features = false, features = ["io-util", "sync"], optional = true }
+ 
+ wasm-bindgen = "0.2"
+ wasm-bindgen-futures = "0.4"
+@@ -59,7 +63,7 @@ web-sys = { version = "0.3", features = [
+ # ring (under russh) still draws randomness through getrandom 0.2, whose
+ # browser backend is a feature rather than a cfg.
+ [target.'cfg(target_arch = "wasm32")'.dependencies]
+-getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
++getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"], optional = true }
+ 
+ [profile.release]
+ codegen-units = 1
+diff --git a/web/client/src/lib.rs b/web/client/src/lib.rs
+index 0e661cf..35b1606 100644
+--- a/web/client/src/lib.rs
++++ b/web/client/src/lib.rs
+@@ -25,19 +25,25 @@ mod loopback_tests;
+ 
+ mod control;
+ mod derp;
++#[cfg(feature = "ssh")]
+ mod forwarding;
+ mod js;
+ mod netstack;
+ mod runtime;
++#[cfg(feature = "ssh")]
+ mod ssh;
++mod tcp;
+ mod ws;
+ 
+ use std::net::Ipv4Addr;
+ 
+ use wasm_bindgen::prelude::*;
+ 
++#[cfg(feature = "ssh")]
+ pub use forwarding::SshForwardPipe;
++#[cfg(feature = "ssh")]
+ pub use ssh::SshSession;
++pub use tcp::TcpConnection;
+ 
+ use crate::js::{get_bool, get_function, get_number, get_string};
+ 
+@@ -92,7 +98,21 @@ impl TailnetClient {
+         Ok(TailnetClient { runtime })
+     }
+ 
++    /// Open a TCP connection to a peer, or to an address that one routes. The callbacks are
++    /// `open()`, `data(bytes)`, whose promise holds back what comes next, and `closed(reason)`.
++    pub fn dial(&self, ip: &str, port: u16, callbacks: JsValue) -> Result<TcpConnection, JsError> {
++        let callbacks = tcp::Callbacks {
++            open: get_function(&callbacks, "open"),
++            data: get_function(&callbacks, "data")
++                .ok_or_else(|| JsError::new("callbacks.data is required"))?,
++            closed: get_function(&callbacks, "closed"),
++        };
++        tcp::dial(&self.runtime, parse_ip(ip)?, port, callbacks)
++            .map_err(|error| JsError::new(&error))
++    }
++
+     /// Open an SSH terminal to a peer.
++    #[cfg(feature = "ssh")]
+     pub fn ssh(&self, options: JsValue, callbacks: JsValue) -> Result<SshSession, JsError> {
+         let route = ssh::Route::Tailnet {
+             runtime: self.runtime.clone(),
+@@ -130,6 +150,7 @@ impl TailnetClient {
+     }
+ }
+ 
++#[cfg(feature = "ssh")]
+ fn start_ssh(
+     route: ssh::Route,
+     options: &JsValue,
+@@ -166,6 +187,7 @@ fn start_ssh(
+ /// the end-to-end tests use it to exercise russh in the browser against a
+ /// local SSH server. Options and callbacks are those of
+ /// [`TailnetClient::ssh`], with `url` in place of `ip`/`port`.
++#[cfg(feature = "ssh")]
+ #[wasm_bindgen(js_name = sshOverWebSocket)]
+ pub fn ssh_over_websocket(options: JsValue, callbacks: JsValue) -> Result<SshSession, JsError> {
+     let url = get_string(&options, "url")
+diff --git a/web/client/src/runtime.rs b/web/client/src/runtime.rs
+index 63d7b90..b989582 100644
+--- a/web/client/src/runtime.rs
++++ b/web/client/src/runtime.rs
+@@ -40,8 +40,11 @@ use crate::ws::{WsError, WsStream};
+ /// peer tables grow on the heap (tailfeather's `alloc` feature) with no fixed
+ /// cap; if an allocation fails, the table keeps a stable, ranked subset.
+ pub const PEERS: usize = tailfeather::UNBOUNDED;
+-pub const CONTROL_HOST: &str = "controlplane.tailscale.com";
+-const CONTROL_URL: &str = "https://controlplane.tailscale.com";
++/// Another one at build time is for tests.
++pub const CONTROL_HOST: &str = match option_env!("CONTROL_HOST") {
++    Some(host) => host,
++    None => "controlplane.tailscale.com",
++};
+ /// Where the node's durable identity lives.
+ pub const STATE_KEY: &str = "tailfeather.state";
+ /// Durable lower bound for WireGuard handshake timestamps, in TAI64 seconds.
+@@ -176,7 +179,7 @@ pub fn with<R>(runtime: &Runtime, f: impl FnOnce(&mut State) -> R) -> R {
+ 
+ impl Runtime {
+     pub fn start(options: Options, callbacks: Callbacks) -> Result<Shared, String> {
+-        let authority_hash = Authority::parse(CONTROL_URL, false)
++        let authority_hash = Authority::parse(&format!("https://{CONTROL_HOST}"), false)
+             .map_err(|_| "invalid control URL".to_string())?
+             .digest();
+         let (node, restored) = load_node(authority_hash);
+@@ -1137,6 +1140,11 @@ impl State {
+         }
+     }
+ 
++    pub fn has_route(&self, address: Ipv4Addr) -> bool {
++        logic::route_ipv4(self.node.netmap().peers.iter(), address).is_some()
++    }
++
++    #[cfg(feature = "ssh")]
+     pub fn describe_path(&self, address: Ipv4Addr) -> String {
+         let netmap = self.node.netmap();
+         match netmap
+diff --git a/web/client/src/tcp.rs b/web/client/src/tcp.rs
+new file mode 100644
+index 0000000..9b406e6
+--- /dev/null
++++ b/web/client/src/tcp.rs
+@@ -0,0 +1,219 @@
++//! Plain TCP connections to peers, for a page that brings its own protocol.
++
++use std::net::Ipv4Addr;
++use std::task::Poll;
++
++use futures::StreamExt;
++use futures::channel::mpsc;
++use futures::future::{AbortHandle, Abortable};
++use smoltcp::socket::tcp::State as TcpState;
++use wasm_bindgen::prelude::*;
++
++use crate::js::{random_u64, timeout};
++use crate::netstack::TcpHandle;
++use crate::runtime::{Shared, with};
++
++/// The first packets to a peer wait for its relay and the WireGuard handshake.
++const CONNECT_MS: u32 = 30_000;
++/// How long the peer may take to end its half after we ended ours.
++const CLOSE_MS: u32 = 5_000;
++const CHUNK: usize = 32 * 1024;
++
++pub(crate) struct Callbacks {
++    /// `open()`: the peer accepted the connection.
++    pub open: Option<js_sys::Function>,
++    /// `data(bytes)`: more is read only once the promise it returns, if any, is resolved.
++    pub data: js_sys::Function,
++    /// `closed(reason)`: called once, with an empty text if the peer ended the connection.
++    pub closed: Option<js_sys::Function>,
++}
++
++#[wasm_bindgen]
++pub struct TcpConnection {
++    input: std::cell::RefCell<Option<mpsc::UnboundedSender<Vec<u8>>>>,
++}
++
++#[wasm_bindgen]
++impl TcpConnection {
++    /// Queue bytes, also before the connection is open. Those sent after `close()` are dropped.
++    pub fn send(&self, bytes: &[u8]) {
++        if let Some(input) = &*self.input.borrow() {
++            let _ = input.unbounded_send(bytes.to_vec());
++        }
++    }
++
++    /// Send what is queued, then end the connection.
++    pub fn close(&self) {
++        self.input.borrow_mut().take();
++    }
++}
++
++/// Removes the socket however its task ends.
++struct Socket {
++    runtime: Shared,
++    handle: TcpHandle,
++}
++
++impl Drop for Socket {
++    fn drop(&mut self) {
++        if let Ok(mut state) = self.runtime.state.try_borrow_mut() {
++            state.net.remove(self.handle);
++        }
++        self.runtime.wake.notify();
++    }
++}
++
++impl Socket {
++    async fn established(&self) -> Result<(), String> {
++        std::future::poll_fn(|cx| {
++            let mut state = self.runtime.state.borrow_mut();
++            let Some(socket) = state.net.tcp(self.handle) else {
++                return Poll::Ready(Err("the node restarted".to_string()));
++            };
++            match socket.state() {
++                TcpState::Established | TcpState::CloseWait => Poll::Ready(Ok(())),
++                TcpState::SynSent | TcpState::SynReceived => {
++                    socket.register_send_waker(cx.waker());
++                    Poll::Pending
++                }
++                _ => Poll::Ready(Err("refused".to_string())),
++            }
++        })
++        .await
++    }
++
++    /// False once the connection takes no more.
++    async fn send(&self, mut bytes: &[u8]) -> bool {
++        while !bytes.is_empty() {
++            let sent = std::future::poll_fn(|cx| {
++                let mut state = self.runtime.state.borrow_mut();
++                let Some(socket) = state.net.tcp(self.handle).filter(|socket| socket.may_send())
++                else {
++                    return Poll::Ready(0);
++                };
++                match socket.send_slice(bytes) {
++                    Ok(0) => {
++                        socket.register_send_waker(cx.waker());
++                        Poll::Pending
++                    }
++                    sent => Poll::Ready(sent.unwrap_or(0)),
++                }
++            })
++            .await;
++            self.runtime.wake.notify();
++            if sent == 0 {
++                return false;
++            }
++            bytes = &bytes[sent..];
++        }
++        true
++    }
++
++    fn close(&self) {
++        if let Some(socket) = self.runtime.state.borrow_mut().net.tcp(self.handle) {
++            socket.close();
++        }
++        self.runtime.wake.notify();
++    }
++
++    /// Nothing once the peer has ended its half.
++    async fn receive(&self, buffer: &mut [u8]) -> usize {
++        let received = std::future::poll_fn(|cx| {
++            let mut state = self.runtime.state.borrow_mut();
++            let Some(socket) = state.net.tcp(self.handle) else {
++                return Poll::Ready(0);
++            };
++            if socket.can_recv() {
++                return Poll::Ready(socket.recv_slice(buffer).unwrap_or(0));
++            }
++            if !socket.may_recv() {
++                return Poll::Ready(0);
++            }
++            socket.register_recv_waker(cx.waker());
++            Poll::Pending
++        })
++        .await;
++        // Reading frees receive window; let the driver advertise it.
++        self.runtime.wake.notify();
++        received
++    }
++}
++
++async fn run(
++    socket: Socket,
++    mut input: mpsc::UnboundedReceiver<Vec<u8>>,
++    callbacks: &Callbacks,
++) -> Result<(), String> {
++    timeout(CONNECT_MS, socket.established())
++        .await
++        .map_err(|()| "timed out".to_string())??;
++    if let Some(open) = &callbacks.open {
++        let _ = open.call0(&JsValue::NULL);
++    }
++    let inbound = async {
++        let mut buffer = vec![0; CHUNK];
++        loop {
++            let len = socket.receive(&mut buffer).await;
++            if len == 0 {
++                return;
++            }
++            let bytes = js_sys::Uint8Array::from(&buffer[..len]);
++            let Ok(taken) = callbacks.data.call1(&JsValue::NULL, &bytes) else {
++                return;
++            };
++            if wasm_bindgen_futures::JsFuture::from(js_sys::Promise::resolve(&taken))
++                .await
++                .is_err()
++            {
++                return;
++            }
++        }
++    };
++    let outbound = async {
++        while let Some(bytes) = input.next().await {
++            if !socket.send(&bytes).await {
++                return;
++            }
++        }
++        socket.close();
++        // The peer may still answer, but not for ever.
++        crate::js::sleep(CLOSE_MS).await;
++    };
++    // The peer's end is the end of both halves: nothing here has a use for the other.
++    futures::future::select(std::pin::pin!(inbound), std::pin::pin!(outbound)).await;
++    Ok(())
++}
++
++pub(crate) fn dial(
++    runtime: &Shared,
++    ip: Ipv4Addr,
++    port: u16,
++    callbacks: Callbacks,
++) -> Result<TcpConnection, String> {
++    let (sender, receiver) = mpsc::unbounded();
++    let (abort, registration) = AbortHandle::new_pair();
++    let (handle, id) = with(runtime, |state| {
++        if !state.has_route(ip) {
++            return Err(format!("no device has the address {ip}"));
++        }
++        let local_port = 49_152 + (random_u64() % 16_384) as u16;
++        let handle = state.net.connect(ip, port, local_port)?;
++        // The task waits on wakers in the stack's sockets, which go when the stack does.
++        Ok((handle, state.register_ssh_task(abort)))
++    })?;
++    let socket = Socket { runtime: runtime.clone(), handle };
++    let runtime = runtime.clone();
++    wasm_bindgen_futures::spawn_local(async move {
++        let result = Abortable::new(run(socket, receiver, &callbacks), registration).await;
++        with(&runtime, |state| state.ssh_task_done(id));
++        let reason = match result {
++            Ok(Ok(())) => String::new(),
++            Ok(Err(error)) => error,
++            Err(_) => "the node stopped".to_string(),
++        };
++        if let Some(closed) = &callbacks.closed {
++            let _ = closed.call1(&JsValue::NULL, &JsValue::from_str(&reason));
++        }
++    });
++    Ok(TcpConnection { input: std::cell::RefCell::new(Some(sender)) })
++}

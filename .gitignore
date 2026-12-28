@@ -1,6 +1,7 @@
 target/
 /.direnv
 /poc/
+/dist/
 *.uf2
 .DS_Store
 /firmware/vendor/tailfeather

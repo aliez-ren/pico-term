@@ -108,7 +108,22 @@ Controls (`?` in the list of panes shows most of them on the device; the first l
   - **Zhuyin**: on the usual keyboard (大千), where digits and marks are symbols, too. `Space` is the first tone, and after a whole syllable it chooses, as `Enter` does. `1–5` choose only after an arrow key. The tones may be left out, and do not narrow down the candidates, as the dictionary has none. `<` and `>` are `，` and `。`.
   - **Japanese**: `Space` goes to the candidates and on to the next one, and `Enter` takes the one that is selected, or the Hiragana before that. Typing on takes it, too. If a candidate is only the start of the sentence, the rest comes next.
 
-### 2a. Full Rime `rime-ice` Dictionary on 32 GB SD Card (Optional)
+### 2a. Run the Firmware on a Web Page
+
+```sh
+nix develop -c ./scripts/build-web.sh      # makes dist/
+python3 -m http.server -b 127.0.0.1 -d dist 8000
+```
+
+`dist/` is static files, for any web server with HTTPS and any folder on it. The page runs the emulator in a Web Worker, and is a device of its own in your Tailscale network: sign in, choose a computer, and use its Rex or herdr-core. Nothing is installed but Tailscale and SSH on that computer, and Tailscale's rules have to let the page reach its port 22.
+
+- **Network**: a browser has neither TCP nor UDP, so the page speaks to Tailscale's servers and relays over WebSockets ([tailfeather](https://github.com/no-std-rs/tailfeather)'s client for browsers, with `patches/tailfeather-web/`). All of it goes over a relay, encrypted from the page to the computer. `web/tailnet.js` hands it the TCP connections of the firmware, whose own Tailscale stays off.
+- **What it keeps**: nothing, unless you choose *Stay signed in*. Then the Tailscale login, the servers with their passwords and the SSH key are in the browser's `localStorage`, unencrypted. *Sign out and forget everything* deletes them, but the device `pico-term-web` stays in Tailscale's list until you remove it there. Other pages of the same origin can read `localStorage`, so do not put the page next to some that you do not trust.
+- **What does not work there**: *Update*, *Tailscale* in the settings, and servers outside of your Tailscale network.
+
+`./scripts/test-web/run.sh` runs the page in Chromium against Headscale, with a Rex server and a herdr-core of its own, on this computer.
+
+### 2b. Full Rime `rime-ice` Dictionary on 32 GB SD Card (Optional)
 
 The input methods work without an SD card, with ~32k characters and words for Chinese. To unlock the complete 888,253-word `rime-ice` dictionary + persistent user frequency learning on PicoCalc:
 
@@ -194,7 +209,7 @@ Runs the firmware in the emulator against [Headscale](https://github.com/juanfon
 
 ### 7. Changing the Patches
 
-`nix build .#picocalc-sim`, `.#libghostty-vt` and `.#tailfeather` build the pinned sources with every patch in `patches/<name>/`, in order. To work on the sources, unpack them in a shell of their own:
+`nix build .#picocalc-sim`, `.#libghostty-vt`, `.#tailfeather` and, with `patches/tailfeather-web/`, `.#web` build the pinned sources with every patch in `patches/<name>/`, in order. To work on the sources, unpack them in a shell of their own:
 
 ```sh
 mkdir -p poc/edit && cd poc/edit
@@ -223,4 +238,4 @@ The workflow builds in a devShell of its own, `ci`, with only what the firmware 
 
 ## License
 
-GPL-3.0-only (`LICENSE`), as the built-in Pinyin dictionary is made from [rime-ice](https://github.com/iDvel/rime-ice), which is GPL-3.0. The licenses of Mozc and OpenCC, which the other dictionaries are made from, are in `crates/pico-term-core/assets/ime-licenses/`. The files in `firmware/vendor/`, the fonts in `crates/pico-term-core/assets/` and the CYW43439 firmware have licenses of their own.
+GPL-3.0-only (`LICENSE`), as the built-in Pinyin dictionary is made from [rime-ice](https://github.com/iDvel/rime-ice), which is GPL-3.0. The licenses of Mozc and OpenCC, which the other dictionaries are made from, are in `crates/pico-term-core/assets/ime-licenses/`. The files in `firmware/vendor/`, the fonts in `crates/pico-term-core/assets/` and the CYW43439 firmware have licenses of their own; `web/licenses.txt` lists what the web page is made of.

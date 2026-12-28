@@ -107,20 +107,33 @@
             postPatch = "install -m644 ${./Cargo.lock} Cargo.lock";
             postInstall = ''cp -r include "$out/"'';
           };
+
+          tailfeather-src = pkgs.fetchFromGitHub {
+            owner = "no-std-rs";
+            repo = "tailfeather";
+            rev = "ccdf77f09f7baf734de2fcf5b70eb47b08bc1e37";
+            hash = "sha256-3GaGq4NqKgU0Wbu0GAAdpfI+ARb+n04nDag90wYBt7Q=";
+          };
+
+          # Rust for web pages; the devShell's builds for the RP2350.
+          wasmRust = pkgs.rust-bin.stable.latest.minimal.override { targets = [ "wasm32-unknown-unknown" ]; };
         in
         {
           inherit libghostty-vt;
+
+          # The web page without the firmware, which scripts/build-web.sh adds.
+          web = pkgs.callPackage ./web/package.nix {
+            inherit tailfeather-src;
+            inherit (self.packages.${stdenv.hostPlatform.system}) libghostty-vt picocalc-sim;
+            tailfeatherPatches = patchesIn ./patches/tailfeather-web;
+            rustPlatform = pkgs.makeRustPlatform { cargo = wasmRust; rustc = wasmRust; };
+          };
 
           # Tailscale for microcontrollers, with patches/tailfeather/*.patch. Only the sources:
           # scripts/link-tailfeather.sh links to them.
           tailfeather = pkgs.applyPatches {
             name = "tailfeather";
-            src = pkgs.fetchFromGitHub {
-              owner = "no-std-rs";
-              repo = "tailfeather";
-              rev = "ccdf77f09f7baf734de2fcf5b70eb47b08bc1e37";
-              hash = "sha256-3GaGq4NqKgU0Wbu0GAAdpfI+ARb+n04nDag90wYBt7Q=";
-            };
+            src = tailfeather-src;
             patches = patchesIn ./patches/tailfeather;
             # In place of the one that it depends on, see firmware/Cargo.toml.
             postPatch = "cp -r ${embedded-tls} embedded-tls";

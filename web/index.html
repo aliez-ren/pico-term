@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src data:; connect-src 'self' https: wss:; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>pico-term</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<form id="join">
+  <h1>Your Rex and herdr-core, on a PicoCalc</h1>
+  <p>This page runs the real firmware in an emulator. It joins your Tailscale network as a device of its own and connects to your computer over SSH. No server of ours is in between.</p>
+  <button id="join-button">Sign in with Tailscale</button>
+  <label class="check"><input type="checkbox" id="remember"> Stay signed in, and keep servers and passwords in this browser, unencrypted</label>
+  <p id="login" hidden>Sign in on the page that opened, or <a id="login-link" target="_blank" rel="noopener noreferrer">open it here</a>. This page goes on by itself.</p>
+</form>
+<form id="server" autocomplete="off" hidden>
+  <h2>Connect to a computer</h2>
+  <label>Device <select id="device-ip" name="ip" required></select></label>
+  <p id="no-devices" hidden>There is no other device in your Tailscale network yet. <a href="https://tailscale.com/download" target="_blank" rel="noopener noreferrer">Install Tailscale</a> on the computer that runs Rex or herdr-core.</p>
+  <label>User <input name="user" required autocapitalize="none" spellcheck="false"></label>
+  <label>Password <input name="pass" type="password" autocomplete="off" placeholder="Empty with a key or Tailscale SSH"></label>
+  <label>Runs <select name="kind"><option value="rex">Rex</option><option value="herdr-core">herdr-core</option></select></label>
+  <details>
+    <summary>Use an SSH key</summary>
+    <textarea name="key" rows="4" spellcheck="false" aria-label="SSH key" placeholder="An OpenSSH Ed25519 private key without a passphrase. It is used for all servers."></textarea>
+  </details>
+  <button id="connect">Connect</button>
+</form>
+<div id="device"><canvas id="shell"></canvas><canvas id="lcd" width="320" height="320"></canvas></div>
+<p id="status"></p>
+<p id="network"></p>
+<p><button id="add" type="button" class="link" hidden>Add a computer</button> <button id="forget" type="button" class="link" hidden>Sign out and forget everything</button></p>
+<p><kbd>F1</kbd> lists the panes, <kbd>?</kbd> there shows all keys · <a href="https://github.com/aliez-ren/pico-term">Source code</a> · <a href="licenses.txt">Licenses</a></p>
+<script type="module" src="main.js"></script>
+</body>
+</html>

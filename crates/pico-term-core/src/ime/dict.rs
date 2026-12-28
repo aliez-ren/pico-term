@@ -7,12 +7,15 @@ use crate::fixed::whole;
 use crate::psram::{DICTIONARY_PSRAM_AREA, PsramStore};
 use crate::work::WORK;
 
-const PRDB_MAGIC: &[u8; 4] = b"PRDB";
-const PRDB_HEADER_LEN: usize = 48;
-const KEY_RECORD_LEN: usize = 12;
-const DIR_BUCKETS: usize = 26 * 27;
+use super::table::{Key, next_key};
 
-/// Random-access read-only byte source for a `PRDB` v1 dictionary.
+/// The magic and the version.
+const START: [u8; 6] = *b"PRDB\x02\0";
+const HEADER_LEN: usize = 32;
+/// Of a tree in the file. One needs just one page of the cache then.
+const PAGE: usize = CACHE_PAGE_SIZE;
+
+/// Random-access read-only byte source for a `PRDB` dictionary.
 pub trait DictSource {
     fn len(&self) -> usize;
     fn is_empty(&self) -> bool {
@@ -42,8 +45,8 @@ impl DictSource for SliceDictSource {
     }
 }
 
-/// Two-way set-associative 1 KiB page cache over a `PsramStore` ([`DICTIONARY_PSRAM_AREA`]
-/// of the PIO PSRAM) accelerating random lookups into a large SD-card `RIME.BIN`.
+/// Two-way set-associative cache of 1 KiB pages in a `PsramStore` ([`DICTIONARY_PSRAM_AREA`] of the PIO
+/// PSRAM) for the large `RIME.BIN` of the SD card.
 pub struct PsramCachedDict<B, P, const SLOTS: usize = CACHE_SLOTS> {
     backing: B,
     psram: P,
@@ -57,7 +60,7 @@ pub struct PsramCachedDict<B, P, const SLOTS: usize = CACHE_SLOTS> {
 
 const NEWER_WAY: u8 = 1 << 7;
 const NO_PAGE: u8 = NEWER_WAY - 1;
-/// A search jumps between pages and needs little of each. Larger ones take longer to read, and fewer fit.
+/// Larger ones take longer to read, and fewer fit. `scripts/build-ime-dicts.py` knows it, too.
 pub(super) const CACHE_PAGE_SIZE: usize = 1024;
 const CACHE_SLOTS: usize =
     (DICTIONARY_PSRAM_AREA.end - DICTIONARY_PSRAM_AREA.start) / CACHE_PAGE_SIZE;
@@ -128,224 +131,142 @@ impl<B: DictSource, P: PsramStore, const SLOTS: usize> DictSource for PsramCache
     }
 }
 
-/// Parsed `PRDB` v1 header + 2-letter prefix jump tables.
-struct PrdbHeader {
-    full_count: u32,
-    full_index_off: u32,
-    full_dir_off: u32,
-    abbr_count: u32,
-    abbr_index_off: u32,
-    abbr_dir_off: u32,
-    key_strings_off: u32,
-    blob_off: u32,
-}
-
+/// Keys with their words, in order, in pages of the file. The leaves have them, and the branches above
+/// tell which leaf has a key.
 #[derive(Clone, Copy)]
-struct KeyRecord {
-    key_str_off: u32,
-    blob_off: u32,
-    key_len: u8,
-    cand_count: u8,
-    blob_len: u16,
+struct Tree {
+    root: usize,
+    /// Of branches.
+    levels: usize,
+    /// The page after the last leaf.
+    end: usize,
 }
 
-/// Read-only `PRDB` v1 dictionary handle over any `DictSource`.
+/// A place in the leaves of a tree.
+struct Place<'a, S> {
+    source: &'a mut S,
+    end: usize,
+    page: usize,
+    bytes: [u8; PAGE],
+    at: usize,
+    key: Key,
+}
+
+impl<'a, S: DictSource> Place<'a, S> {
+    /// The start of the only leaf that may have the key. All leaves after it have later ones.
+    fn seek(source: &'a mut S, tree: Tree, key: &[u8]) -> Option<Self> {
+        let Tree { root, levels, end } = tree;
+        let mut place = Self { source, end, page: root, bytes: [0; PAGE], at: 0, key: Key::new() };
+        place.load(root)?;
+        for _ in 0..levels {
+            let (first, mut at) = (u32_at(&place.bytes, 0), 4);
+            let mut child = first;
+            while let Some(next) = next_key(&place.bytes, at, &mut place.key)
+                && place.key.as_slice() <= key
+            {
+                (child, at) = (child + 1, next);
+            }
+            place.load(child)?;
+        }
+        Some(place)
+    }
+
+    fn load(&mut self, page: usize) -> Option<()> {
+        (self.page, self.at) = (page, 0);
+        self.key.clear();
+        self.source.read_at(page.checked_mul(PAGE)?, &mut self.bytes).then_some(())
+    }
+
+    /// Reads the next key of this leaf, if there is one, once the words of the one before are read.
+    fn next(&mut self) -> Option<()> {
+        self.at = next_key(&self.bytes, self.at, &mut self.key)?;
+        Some(())
+    }
+
+    /// The same, and goes on in the next leaf.
+    fn next_anywhere(&mut self) -> Option<()> {
+        if self.next().is_none() {
+            if self.page + 1 >= self.end {
+                return None;
+            }
+            self.load(self.page + 1)?;
+            self.next()?;
+        }
+        Some(())
+    }
+
+    /// Reads the words of the key, and calls `found` with up to `max_out` of them and their weights.
+    fn words(&mut self, max_out: usize, found: &mut dyn FnMut(&str, u16)) -> Option<()> {
+        for nth in 0.. {
+            let &[len, low, high] = self.bytes.get(self.at..)?.first_chunk()?;
+            let start = self.at + 3;
+            self.at = start + usize::from(len & 0x7F);
+            let word = self.bytes.get(start..self.at)?;
+            if nth < max_out
+                && let Ok(word) = core::str::from_utf8(word)
+            {
+                found(word, u16::from_le_bytes([low, high]));
+            }
+            if len & 0x80 != 0 {
+                break;
+            }
+        }
+        Some(())
+    }
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> usize {
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize
+}
+
+/// Read-only `PRDB` dictionary over any `DictSource`. `scripts/build-ime-dicts.py` makes it and describes
+/// its format.
 pub struct PrdbDict<S: DictSource> {
     source: S,
-    hdr: PrdbHeader,
+    /// By the full Pinyin.
+    full: Tree,
+    /// By its initials.
+    abbr: Tree,
 }
 
 impl<S: DictSource> PrdbDict<S> {
+    /// `None` if it is something else, or from before the format changed.
     pub fn open(mut source: S) -> Option<Self> {
-        if source.len() < PRDB_HEADER_LEN {
+        let mut raw = [0; HEADER_LEN];
+        if source.len() < PAGE || !source.read_at(0, &mut raw) || !raw.starts_with(&START) {
             return None;
         }
-        let mut raw = [0u8; PRDB_HEADER_LEN];
-        if !source.read_at(0, &mut raw) {
-            return None;
-        }
-        if &raw[0..4] != PRDB_MAGIC {
-            return None;
-        }
-        let version = u16::from_le_bytes([raw[4], raw[5]]);
-        if version != 1 {
-            return None;
-        }
-        let u32_at = |o: usize| u32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
-        let hdr = PrdbHeader {
-            full_count: u32_at(8),
-            full_index_off: u32_at(12),
-            full_dir_off: u32_at(16),
-            abbr_count: u32_at(20),
-            abbr_index_off: u32_at(24),
-            abbr_dir_off: u32_at(28),
-            key_strings_off: u32_at(32),
-            blob_off: u32_at(36),
+        let tree = |at| Tree {
+            root: u32_at(&raw, at),
+            levels: u32_at(&raw, at + 4),
+            end: u32_at(&raw, at + 8),
         };
-        Some(Self { source, hdr })
-    }
-
-    fn read_dir_range(&mut self, dir_off: u32, b_start: usize, b_end: usize) -> Option<(u32, u32)> {
-        if b_start > DIR_BUCKETS || b_end > DIR_BUCKETS || b_start >= b_end {
-            return None;
-        }
-        let mut s_buf = [0u8; 4];
-        let mut e_buf = [0u8; 4];
-        if !self.source.read_at(dir_off as usize + b_start * 4, &mut s_buf)
-            || !self.source.read_at(dir_off as usize + b_end * 4, &mut e_buf)
-        {
-            return None;
-        }
-        Some((u32::from_le_bytes(s_buf), u32::from_le_bytes(e_buf)))
-    }
-
-    fn read_record(&mut self, index_off: u32, idx: u32) -> Option<KeyRecord> {
-        let mut raw = [0u8; KEY_RECORD_LEN];
-        let off = (index_off as usize) + (idx as usize) * KEY_RECORD_LEN;
-        if !self.source.read_at(off, &mut raw) {
-            return None;
-        }
-        Some(KeyRecord {
-            key_str_off: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
-            blob_off: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
-            key_len: raw[8],
-            cand_count: raw[9],
-            blob_len: u16::from_le_bytes([raw[10], raw[11]]),
-        })
-    }
-
-    fn read_key_bytes(&mut self, rec: KeyRecord, buf: &mut [u8; 32]) -> Option<usize> {
-        let len = (rec.key_len as usize).min(32);
-        let off = (self.hdr.key_strings_off as usize) + (rec.key_str_off as usize);
-        if !self.source.read_at(off, &mut buf[..len]) {
-            return None;
-        }
-        Some(len)
-    }
-
-    fn bucket_for_prefix(prefix: &[u8]) -> Option<(usize, usize)> {
-        if prefix.is_empty() {
-            return None;
-        }
-        let b0 = prefix[0];
-        if !b0.is_ascii_lowercase() {
-            return None;
-        }
-        let c0 = (b0 - b'a') as usize;
-        if prefix.len() == 1 {
-            Some((c0 * 27, (c0 + 1) * 27))
-        } else {
-            let b1 = prefix[1];
-            if !b1.is_ascii_lowercase() {
-                return None;
-            }
-            let c1 = (b1 - b'a') as usize + 1;
-            let b = c0 * 27 + c1;
-            Some((b, b + 1))
-        }
-    }
-
-    fn bucket_for_exact(key: &[u8]) -> Option<(usize, usize)> {
-        if key.is_empty() {
-            return None;
-        }
-        let b0 = key[0];
-        if !b0.is_ascii_lowercase() {
-            return None;
-        }
-        let c0 = (b0 - b'a') as usize;
-        let c1 = if key.len() >= 2 {
-            let b1 = key[1];
-            if !b1.is_ascii_lowercase() {
-                return None;
-            }
-            (b1 - b'a') as usize + 1
-        } else {
-            0
-        };
-        let b = c0 * 27 + c1;
-        Some((b, b + 1))
-    }
-
-    fn lookup_exact_table(
-        &mut self,
-        index_off: u32,
-        dir_off: u32,
-        count: u32,
-        key: &[u8],
-    ) -> Option<KeyRecord> {
-        if count == 0 || key.is_empty() || key.len() > 32 {
-            return None;
-        }
-        let (b_start, b_end) = Self::bucket_for_exact(key)?;
-        let (mut lo, mut hi) = self.read_dir_range(dir_off, b_start, b_end)?;
-        hi = hi.min(count);
-        if key.len() <= 2 {
-            // The bucket holds the keys that start with `key`, so `key` itself comes first.
-            hi = hi.min(lo + 1);
-        }
-        let mut kbuf = [0u8; 32];
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let rec = self.read_record(index_off, mid)?;
-            let klen = self.read_key_bytes(rec, &mut kbuf)?;
-            match kbuf[..klen].cmp(key) {
-                core::cmp::Ordering::Equal => return Some(rec),
-                core::cmp::Ordering::Less => lo = mid + 1,
-                core::cmp::Ordering::Greater => hi = mid,
-            }
-        }
-        None
-    }
-
-    /// Calls `found` with up to `max_out` words of the key and their weights.
-    fn decode_candidates(
-        &mut self,
-        rec: KeyRecord,
-        max_out: usize,
-        found: &mut dyn FnMut(&str, u16),
-    ) {
-        let start = (self.hdr.blob_off as usize) + (rec.blob_off as usize);
-        let end = start + usize::from(rec.blob_len);
-        let mut pos = start;
-        for _ in 0..usize::from(rec.cand_count).min(max_out) {
-            let mut head = [0; 3];
-            if pos + head.len() > end || !self.source.read_at(pos, &mut head) {
-                return;
-            }
-            pos += head.len();
-            let mut word = [0; u8::MAX as usize];
-            let word = &mut word[..usize::from(head[0])];
-            if pos + word.len() > end || !self.source.read_at(pos, word) {
-                return;
-            }
-            pos += word.len();
-            if let Ok(word) = core::str::from_utf8(word) {
-                found(word, u16::from_le_bytes([head[1], head[2]]));
-            }
-        }
+        Some(Self { source, full: tree(8), abbr: tree(20) })
     }
 
     pub fn lookup_full(&mut self, key: &str, max_out: usize, found: &mut dyn FnMut(&str, u16)) {
-        if let Some(rec) = self.lookup_exact_table(
-            self.hdr.full_index_off,
-            self.hdr.full_dir_off,
-            self.hdr.full_count,
-            key.as_bytes(),
-        ) {
-            self.decode_candidates(rec, max_out, found);
-        }
+        let _ = self.lookup(self.full, key.as_bytes(), max_out, found);
     }
 
     pub fn lookup_abbr(&mut self, key: &str, max_out: usize, found: &mut dyn FnMut(&str, u16)) {
-        if let Some(rec) = self.lookup_exact_table(
-            self.hdr.abbr_index_off,
-            self.hdr.abbr_dir_off,
-            self.hdr.abbr_count,
-            key.as_bytes(),
-        ) {
-            self.decode_candidates(rec, max_out, found);
+        let _ = self.lookup(self.abbr, key.as_bytes(), max_out, found);
+    }
+
+    /// `None` if the key is not there, or cannot be read.
+    fn lookup(
+        &mut self,
+        tree: Tree,
+        key: &[u8],
+        max_out: usize,
+        found: &mut dyn FnMut(&str, u16),
+    ) -> Option<()> {
+        let mut place = Place::seek(&mut self.source, tree, key)?;
+        place.next()?;
+        while place.key.as_slice() < key {
+            place.words(0, found)?;
+            place.next()?;
         }
+        if place.key == key { place.words(max_out, found) } else { None }
     }
 
     /// Calls `found` with words whose full pinyin key starts with `prefix` (strictly longer), in the order
@@ -360,51 +281,29 @@ impl<S: DictSource> PrdbDict<S> {
         let _ = self.try_lookup_prefix(prefix.as_bytes(), max_keys, max_per_key, found);
     }
 
-    /// `None` if there is nothing to look for, or it cannot be read.
+    /// `None` if there are fewer keys, or they cannot be read.
     fn try_lookup_prefix(
         &mut self,
-        pbytes: &[u8],
+        prefix: &[u8],
         max_keys: usize,
         max_per_key: usize,
         found: &mut dyn FnMut(&str, u16),
     ) -> Option<()> {
-        if pbytes.is_empty() || pbytes.len() >= 32 || self.hdr.full_count == 0 {
+        if prefix.is_empty() {
             return None;
         }
-        let (b_start, b_end) = Self::bucket_for_prefix(pbytes)?;
-        let (mut lo, mut hi) = self.read_dir_range(self.hdr.full_dir_off, b_start, b_end)?;
-        hi = hi.min(self.hdr.full_count);
-        let range_end = hi;
-
-        // Lower bound for `pbytes`: the start of the bucket if that is all it selects.
-        if pbytes.len() <= 2 {
-            hi = lo;
-        }
-        let mut kbuf = [0u8; 32];
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let rec = self.read_record(self.hdr.full_index_off, mid)?;
-            let klen = self.read_key_bytes(rec, &mut kbuf)?;
-            if &kbuf[..klen] < pbytes {
-                lo = mid + 1;
+        let mut place = Place::seek(&mut self.source, self.full, prefix)?;
+        let mut keys = 0;
+        while keys < max_keys {
+            place.next_anywhere()?;
+            if place.key.as_slice() <= prefix {
+                place.words(0, found)?;
+            } else if place.key.starts_with(prefix) {
+                place.words(max_per_key, found)?;
+                keys += 1;
             } else {
-                hi = mid;
+                return None;
             }
-        }
-
-        let mut visited = 0usize;
-        let mut idx = lo;
-        while idx < range_end && visited < max_keys {
-            let rec = self.read_record(self.hdr.full_index_off, idx)?;
-            let klen = self.read_key_bytes(rec, &mut kbuf)?;
-            if !kbuf[..klen].starts_with(pbytes) {
-                break;
-            }
-            if klen > pbytes.len() {
-                self.decode_candidates(rec, max_per_key, found);
-                visited += 1;
-            }
-            idx += 1;
         }
         Some(())
     }
@@ -440,7 +339,11 @@ pub mod tests {
     use crate::selftest::{Board, BoardPsram};
     use pico_term_vt::{Test, test_list};
 
-    pub const TESTS: &[Test] = &test_list![exact_lookup_finds_every_key];
+    pub const TESTS: &[Test] = &test_list![
+        exact_lookup_finds_every_key,
+        prefixes_find_all_longer_keys_in_order,
+        a_damaged_dictionary_does_no_harm
+    ];
 
     pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
         psram_cached_dict_matches_slice_dict,
@@ -479,7 +382,7 @@ pub mod tests {
     }
 
     fn psram_cached_dict_matches_slice_dict(board: &Board) {
-        // The dictionary has ~220 pages: small caches keep evicting them.
+        // The dictionary has 121 pages: small caches keep evicting them.
         matches_slice_dict(&mut cached_dict::<4>(board));
         matches_slice_dict(&mut cached_dict::<6>(board));
         matches_slice_dict(&mut cached_dict::<16>(board));
@@ -522,32 +425,93 @@ pub mod tests {
         assert_eq!(loads, [true, true, false, false, false, true, false, false, true, false, true]);
     }
 
+    /// Calls `each` with the keys of a tree and their words, leaf by leaf.
+    fn walk(tree: Tree, mut each: impl FnMut(&Key, Vec<(String, u16)>)) {
+        let mut source = SliceDictSource(PRDB);
+        let mut place = Place::seek(&mut source, tree, b"").unwrap();
+        while place.next_anywhere().is_some() {
+            let key = place.key.clone();
+            each(&key, all(|found| place.words(usize::MAX, found).unwrap()));
+        }
+        assert_eq!(place.page + 1, tree.end);
+    }
+
     fn exact_lookup_finds_every_key() {
         let mut dict = PrdbDict::open(SliceDictSource(PRDB)).unwrap();
-        for (index_off, dir_off, count) in [
-            (dict.hdr.full_index_off, dict.hdr.full_dir_off, dict.hdr.full_count),
-            (dict.hdr.abbr_index_off, dict.hdr.abbr_dir_off, dict.hdr.abbr_count),
-        ] {
-            for i in 0..count {
-                let rec = dict.read_record(index_off, i).unwrap();
-                let mut key = [0u8; 32];
-                let len = dict.read_key_bytes(rec, &mut key).unwrap();
-                let found = dict.lookup_exact_table(index_off, dir_off, count, &key[..len]);
-                assert_eq!(found.map(|r| r.blob_off), Some(rec.blob_off), "{i}");
+        for (tree, count) in [(dict.full, 4711), (dict.abbr, 1771)] {
+            let (mut before, mut keys) = (Key::new(), 0);
+            walk(tree, |key, words| {
+                assert!(*key > before && !words.is_empty());
+                let found = all(|found| _ = dict.lookup(tree, key, usize::MAX, found));
+                assert_eq!(found, words, "{key:?}");
+                before.clone_from(key);
+                keys += 1;
+                let mut missing = key.clone();
+                missing.push(b'\0').unwrap();
+                assert_eq!(dict.lookup(tree, &missing, 1, &mut |_, _| ()), None);
+            });
+            assert_eq!(keys, count);
+        }
+        for key in ["", "a", "zzz"] {
+            assert_eq!(dict.lookup(dict.full, key.as_bytes(), 1, &mut |_, _| ()), None);
+        }
+    }
+
+    fn prefixes_find_all_longer_keys_in_order() {
+        let mut dict = PrdbDict::open(SliceDictSource(PRDB)).unwrap();
+        for prefix in ["n", "ni", "nih", "zh", "zho", "zhonggu", "zhuozhuo", "x"] {
+            let mut words = Vec::new();
+            walk(dict.full, |key, mut found| {
+                if key.len() > prefix.len() && key.starts_with(prefix.as_bytes()) {
+                    words.push(found.swap_remove(0));
+                }
+            });
+            for most in [8, usize::MAX] {
+                let mut left = words.iter().take(most);
+                dict.lookup_prefix(prefix, most, 1, &mut |word, weight| {
+                    assert_eq!(left.next(), Some(&(String::from(word), weight)), "{prefix}");
+                });
+                assert_eq!(left.next(), None, "{prefix}");
             }
         }
-        // Prefixes of one or two letters skip the search, longer ones do not.
-        for prefix in ["n", "ni", "nih", "zh", "zho"] {
-            let hits = all(|found| dict.lookup_prefix(prefix, usize::MAX, 1, found));
-            let mut keys = 0;
-            for i in 0..dict.hdr.full_count {
-                let rec = dict.read_record(dict.hdr.full_index_off, i).unwrap();
-                let mut key = [0u8; 32];
-                let len = dict.read_key_bytes(rec, &mut key).unwrap();
-                keys +=
-                    usize::from(len > prefix.len() && key[..len].starts_with(prefix.as_bytes()));
+    }
+
+    /// The first page of one from before the format changed.
+    static OLD: [u8; PAGE] = {
+        let mut old = [0; PAGE];
+        old.split_at_mut(6).0.copy_from_slice(b"PRDB\x01\0");
+        old
+    };
+
+    /// Cards lose bytes. The input method may miss words then, but goes on.
+    fn a_damaged_dictionary_does_no_harm() {
+        struct Damaged(u32);
+
+        impl DictSource for Damaged {
+            fn len(&self) -> usize {
+                PRDB.len()
             }
-            assert_eq!(hits.len(), keys, "{prefix}");
+            fn read_at(&mut self, offset: usize, out: &mut [u8]) -> bool {
+                let is_read = SliceDictSource(PRDB).read_at(offset, out);
+                for byte in out {
+                    self.0 = self.0.wrapping_mul(0x0019_660D).wrapping_add(0x3C6E_F35F);
+                    if self.0 >> 24 == 0 {
+                        *byte = self.0.to_be_bytes()[1];
+                    }
+                }
+                is_read
+            }
         }
+
+        let PrdbDict { full, abbr, .. } = PrdbDict::open(SliceDictSource(PRDB)).unwrap();
+        for seed in 0..200 {
+            let mut dict = PrdbDict { source: Damaged(seed), full, abbr };
+            for word in ["n", "nihao", "zhongg", "shurufa"] {
+                dict.lookup_full(word, 48, &mut |_, _| ());
+                dict.lookup_abbr(word, 12, &mut |_, _| ());
+                dict.lookup_prefix(word, 8, 3, &mut |_, _| ());
+            }
+        }
+        assert!(PrdbDict::open(SliceDictSource(&OLD)).is_none());
     }
 }

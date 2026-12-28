@@ -159,11 +159,14 @@ fn init_ime_and_app(
 
     let userdb = sd.map_or_else(|| UserDb::new(USERDB_ENTRIES), |sd| sd.borrow_mut().load_userdb());
 
-    // A cache in the PSRAM, of 2560 pages with 1 KiB each. It reads the SD card about 1.5 times per key.
-    // With half the memory it would be 2.4 times.
+    // A cache in the PSRAM, of 2560 pages with 1 KiB each. It reads the SD card about once in 25 keys, and
+    // once in five for words that did not come before. With half the memory it would be up to twice as often.
     let dict = sd.and_then(|sd| {
         let source = SdRimeSource::new(sd)?;
-        PrdbDict::open(PsramCachedDict::new(source, psram, DICTIONARY_PSRAM_AREA.start))
+        let dict =
+            PrdbDict::open(PsramCachedDict::new(source, psram, DICTIONARY_PSRAM_AREA.start))?;
+        sd.borrow_mut().is_rime_known = true;
+        Some(dict)
     });
 
     let app = APP.init_with(|| PicoTermApp::new(Ime::new(dict, userdb)));

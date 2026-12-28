@@ -34,31 +34,26 @@ Table (little-endian), whose keys are sorted by their bytes:
   point - 0x3040, and what else is below U+A000 two, 0x8000 | (code point - 0x3000), the higher first.
   A Japanese word of no bytes is its reading in Katakana.
 
-PRDB v1 binary layout (little-endian):
-  Header (48 bytes):
-    magic:           [u8; 4] = b"PRDB"
-    version:         u16     = 1
-    flags:           u16     = 0
-    full_count:      u32
-    full_index_off:  u32
-    full_dir_off:    u32     (703 * u32: 26 * 27 + 1 two-letter prefix buckets)
-    abbr_count:      u32
-    abbr_index_off:  u32
-    abbr_dir_off:    u32     (703 * u32)
-    key_strings_off: u32
-    blob_off:        u32
-    total_words:     u32
-    reserved:        u32
-  KeyRecord (12 bytes):
-    key_str_off: u32 (relative to key_strings_off)
-    blob_off:    u32 (relative to blob_off)
-    key_len:     u8  (1..=32)
-    cand_count:  u8  (1..=255)
-    blob_len:    u16
-  Candidate entry (repeated cand_count times, sorted by weight desc):
-    word_len: u8
-    weight:   u16 (log-quantized 1..=65535)
-    word:     [u8; word_len]
+PRDB v2 (little-endian) is for the SD card, of which the input method caches pages of 1 KiB. So it is two
+trees of such pages, by the full Pinyin and by its initials, whose keys are sorted by their bytes:
+  first page:
+    magic:   [u8; 4] = b"PRDB"
+    version: u16     = 2
+    zero:    u16
+    for each tree, as numbers of pages from the start of the file:
+      root:   u32
+      levels: u32, of branches above the leaves
+      end:    u32, the page after the last leaf
+    words:   u32
+  leaf: keys, one after the other, each as in a table, but with other candidates:
+      length: u8, the bytes of the word, and 0x80 for the last candidate
+      weight: u16, higher for frequent words
+      word in UTF-8
+  branch:
+    child: u32, the page of the first child. The others follow it.
+    for each child but the first, a key as in a table, without candidates: not after any key of the child,
+    and after all keys of the one before
+  The rest of a page is zero, which no key starts with. The leaves of a tree follow each other.
 """
 
 from __future__ import annotations
@@ -83,7 +78,7 @@ MOZC_BASE = (
 )
 MOZC_FILES = [f"dictionary{i:02}.txt" for i in range(10)] + ["id.def", "connection_single_column.txt"]
 
-DIR_BUCKETS = 26 * 27  # c0 in 0..26, c1 in 0..27 (0 = 1-char key, 1..26 = 'a'..'z')
+PAGE = 1024  # Of a PRDB dictionary
 
 
 def load_font_codepoints(font_bin_path: str) -> set[int]:
@@ -158,10 +153,44 @@ def quantize_weight(w: int) -> int:
     return max(1, min(65535, q))
 
 
-def key_bucket(key: bytes) -> int:
-    c0 = key[0] - ord("a")
-    c1 = (key[1] - ord("a") + 1) if len(key) >= 2 else 0
-    return c0 * 27 + c1
+def key_after(prev: bytes, key: bytes) -> bytes:
+    """A key as it is written after another one."""
+    shared = min(len(os.path.commonprefix([prev, key])), 15)
+    rest = key[shared:]
+    more = bytes([len(rest) - 15]) if len(rest) >= 15 else b""
+    return bytes([shared << 4 | min(len(rest), 15)]) + more + rest
+
+
+def build_tree(entries: list[tuple[bytes, bytes]], first_page: int) -> tuple[list[bytes], tuple[int, int, int]]:
+    """The pages for the sorted keys with their candidates, and the numbers of the tree for the header."""
+    pages, page, prev = [], bytearray(), b""
+    starts = []  # For each page of a level but its first one, the key that leads to it
+    for key, candidates in entries:
+        if len(page) + len(key_after(prev, key)) + len(candidates) > PAGE:
+            pages.append(bytes(page))
+            # The shortest key that is after the one before.
+            starts.append(key[: len(os.path.commonprefix([prev, key])) + 1])
+            page, prev = bytearray(), b""
+        page += key_after(prev, key) + candidates
+        prev = key
+    pages.append(bytes(page))
+
+    end, levels, level = first_page + len(pages), 0, first_page
+    while starts:
+        page, prev, above = bytearray(struct.pack("<I", level)), b"", []
+        level = first_page + len(pages)
+        for child, start in enumerate(starts, first_page + len(pages) - len(starts)):
+            if len(page) + len(key_after(prev, start)) > PAGE:
+                pages.append(bytes(page))
+                above.append(start)
+                page, prev = bytearray(struct.pack("<I", child)), b""
+            else:
+                page += key_after(prev, start)
+                prev = start
+        pages.append(bytes(page))
+        starts = above
+        levels += 1
+    return pages, (first_page + len(pages) - 1, levels, end)
 
 
 def build_prdb(
@@ -169,106 +198,44 @@ def build_prdb(
     abbr_map: dict[str, list[tuple[str, int]]],
     out_path: str,
 ):
-    def prepare_table(src_map: dict[str, list[tuple[str, int]]], max_cands: int):
-        keys = sorted(src_map.keys())
-        entries = []
-        for k in keys:
-            kb = k.encode("ascii")
-            if not (1 <= len(kb) <= 32):
+    def entries(src_map: dict[str, list[tuple[str, int]]], max_cands: int):
+        """The keys with their candidates, and the number of those."""
+        out, words = [], 0
+        for key in sorted(src_map):
+            if not 1 <= len(key) <= 32:
                 continue
-            # Deduplicate words keeping max weight
-            best = {}
-            for w, wt in src_map[k]:
-                if w not in best or wt > best[w]:
-                    best[w] = wt
-            cands = sorted(best.items(), key=lambda kv: (-kv[1], len(kv[0]), kv[0]))[:max_cands]
-            # Encode candidate block
-            blob = bytearray()
-            kept = 0
-            for word, wt in cands:
-                wb = word.encode("utf-8")
-                if len(wb) == 0 or len(wb) > 63:
-                    continue
-                if len(blob) + 3 + len(wb) > 65535:
-                    break
-                blob.append(len(wb))
-                blob.extend(struct.pack("<H", quantize_weight(wt)))
-                blob.extend(wb)
-                kept += 1
-            if kept > 0:
-                entries.append((kb, kept, bytes(blob)))
-        return entries
+            best: dict[str, int] = {}
+            for word, wt in src_map[key]:
+                best[word] = max(wt, best.get(word, 0))
+            ranked = sorted(best.items(), key=lambda kv: (-kv[1], len(kv[0]), kv[0]))
+            candidates = [
+                bytes([len(word.encode())]) + struct.pack("<H", quantize_weight(wt)) + word.encode()
+                for word, wt in ranked[:max_cands]
+                if 0 < len(word.encode()) <= 63
+            ]
+            # They have to fit into a page with their key.
+            while sum(map(len, candidates)) + 2 + len(key) > PAGE:
+                candidates.pop()
+            if candidates:
+                candidates[-1] = bytes([candidates[-1][0] | 0x80]) + candidates[-1][1:]
+                out.append((key.encode("ascii"), b"".join(candidates)))
+                words += len(candidates)
+        return out, words
 
-    full_entries = prepare_table(full_map, max_cands=64)
-    abbr_entries = prepare_table(abbr_map, max_cands=12)
-
-    key_strings = bytearray()
-    blob_data = bytearray()
-
-    def build_index_and_dir(entries):
-        idx = bytearray()
-        directory = [0] * (DIR_BUCKETS + 1)
-        cur_b = 0
-        for i, (kb, kept, blob) in enumerate(entries):
-            b = key_bucket(kb)
-            while cur_b <= b:
-                directory[cur_b] = i
-                cur_b += 1
-            k_off = len(key_strings)
-            key_strings.extend(kb)
-            b_off = len(blob_data)
-            blob_data.extend(blob)
-            idx.extend(struct.pack("<IIBBH", k_off, b_off, len(kb), kept, len(blob)))
-        while cur_b <= DIR_BUCKETS:
-            directory[cur_b] = len(entries)
-            cur_b += 1
-        dir_bytes = struct.pack(f"<{len(directory)}I", *directory)
-        return bytes(idx), dir_bytes
-
-    full_idx, full_dir = build_index_and_dir(full_entries)
-    abbr_idx, abbr_dir = build_index_and_dir(abbr_entries)
-
-    header_size = 48
-    full_index_off = header_size
-    full_dir_off = full_index_off + len(full_idx)
-    abbr_index_off = full_dir_off + len(full_dir)
-    abbr_dir_off = abbr_index_off + len(abbr_idx)
-    key_strings_off = abbr_dir_off + len(abbr_dir)
-    blob_off = key_strings_off + len(key_strings)
-
-    total_words = sum(kept for _, kept, _ in full_entries)
-    header = struct.pack(
-        "<4sHHIIIIIIIIII",
-        b"PRDB",
-        1,
-        0,
-        len(full_entries),
-        full_index_off,
-        full_dir_off,
-        len(abbr_entries),
-        abbr_index_off,
-        abbr_dir_off,
-        key_strings_off,
-        blob_off,
-        total_words,
-        0,
-    )
-    assert len(header) == header_size
+    full, words = entries(full_map, max_cands=64)
+    abbr, _ = entries(abbr_map, max_cands=12)
+    full_pages, full_tree = build_tree(full, 1)
+    abbr_pages, abbr_tree = build_tree(abbr, 1 + len(full_pages))
+    header = struct.pack("<4sHH7I", b"PRDB", 2, 0, *full_tree, *abbr_tree, words)
 
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     with open(out_path, "wb") as f:
-        f.write(header)
-        f.write(full_idx)
-        f.write(full_dir)
-        f.write(abbr_idx)
-        f.write(abbr_dir)
-        f.write(key_strings)
-        f.write(blob_data)
-
-    size = os.path.getsize(out_path)
+        for page in [header, *full_pages, *abbr_pages]:
+            assert len(page) <= PAGE
+            f.write(page.ljust(PAGE, b"\0"))
     print(
-        f"[ime] wrote {out_path}: {size / 1024:.1f} KiB "
-        f"(full_keys={len(full_entries)}, abbr_keys={len(abbr_entries)}, words={total_words})"
+        f"[ime] wrote {out_path}: {os.path.getsize(out_path) / 1024:.1f} KiB "
+        f"(full_keys={len(full)}, abbr_keys={len(abbr)}, words={words})"
     )
 
 
@@ -293,12 +260,7 @@ def build_table(entries: dict[bytes, list[tuple[int, bytes, bytes]]], out_path: 
         if i % 16 == 0:
             blocks.append(len(data))
             prev = b""
-        shared = min(len(os.path.commonprefix([prev, key])), 15)
-        rest = key[shared:]
-        data.append(shared << 4 | min(len(rest), 15))
-        if len(rest) >= 15:
-            data.append(len(rest) - 15)
-        data += rest
+        data += key_after(prev, key)
         candidates = entries[key]
         for at, (cost, classes, word) in enumerate(candidates):
             assert len(word) < 0x80

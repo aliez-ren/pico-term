@@ -41,6 +41,7 @@ macro_rules! formats {
 pub const WIFI: Text = Text::name("Wi-Fi");
 pub const TAILSCALE: Text = Text::name("Tailscale");
 pub const PSRAM: Text = Text::name("PSRAM");
+pub const RIME_BIN: Text = Text::name("RIME.BIN");
 
 texts! {
     // What can be made.
@@ -111,6 +112,7 @@ texts! {
     VERSION: "Version", "版本", "版本", "バージョン";
     ADDRESS: "Address", "地址", "位址", "アドレス";
     SD_CARD: "SD card", "SD 卡", "SD 卡", "SD カード";
+    RIME_BIN_UNKNOWN: "unknown format: make it again", "格式不对：请重新生成", "格式不對：請重新產生", "不明な形式：作り直してください";
     SD_CARD_NONE: "none: settings are lost", "无：设置不会保留", "無：設定不會保留", "なし：設定は保存されません";
 
     // Wi-Fi.

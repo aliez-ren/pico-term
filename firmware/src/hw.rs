@@ -150,11 +150,18 @@ impl HwCtx {
                 }
             },
         );
+        let has_unknown_rime = self.sd.is_some_and(|sd| {
+            let sd = sd.borrow();
+            sd.has_rime_dict() && !sd.is_rime_known
+        });
         let mut about = About::new();
         // There is room for one more.
         let _ = about.push((text::VERSION, cut(update::VERSION)));
         let _ = about.push((text::SD_CARD, sd_card));
         let _ = about.push((text::PSRAM, cut(format_args!("{psram_mib} MiB {psram_bus}"))));
+        if has_unknown_rime {
+            let _ = about.push((text::RIME_BIN, text::RIME_BIN_UNKNOWN.into()));
+        }
         about
     }
 

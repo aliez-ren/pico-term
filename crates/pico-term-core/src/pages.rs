@@ -69,7 +69,7 @@ pub enum SettingsAction {
 }
 
 /// Facts about the device.
-pub type About = Vec<(Text, Short), 4>;
+pub type About = Vec<(Text, Short), 5>;
 
 pub struct SettingsPage {
     /// Whether the configuration has changes that are not saved.

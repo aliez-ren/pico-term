@@ -139,6 +139,8 @@ python3 ./scripts/build-ime-dicts.py --only full
 #   /PICOTERM/RIME.BIN
 ```
 
+The format changed after 0.5.0. A file from before is not used, which the settings say below *About*: make it again.
+
 User phrase frequency is automatically saved to `/PICOTERM/USERDB.BIN` on the SD card.
 
 ### 3. Build RP2350 `.uf2` Firmware for PicoCalc (Pico 2 W)

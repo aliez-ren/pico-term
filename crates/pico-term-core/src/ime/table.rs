@@ -71,7 +71,7 @@ impl Table {
         let mut keys = self.seek(prefix);
         core::iter::from_fn(move || {
             let here = keys.as_mut().filter(|keys| keys.key().starts_with(prefix))?;
-            let found = (here.key().iter().copied().collect(), here.words());
+            let found = (here.key.clone(), here.words());
             if !here.next() {
                 keys = None;
             }
@@ -101,41 +101,44 @@ impl Table {
     }
 }
 
+/// Reads the key there, after the one that comes before it. Returns where it ends, or `None` if there is
+/// no key.
+pub(super) fn next_key(data: &[u8], mut at: usize, key: &mut Key) -> Option<usize> {
+    let lengths = *data.get(at).filter(|lengths| **lengths != 0)?;
+    at += 1;
+    let (shared, mut rest) = (usize::from(lengths >> 4), usize::from(lengths & 15));
+    if rest == 15 {
+        rest += usize::from(*data.get(at)?);
+        at += 1;
+    }
+    key.truncate(shared);
+    key.extend_from_slice(data.get(at..at + rest)?).ok()?;
+    Some(at + rest)
+}
+
 /// A place in a table.
 struct Keys {
     table: Table,
-    key: [u8; MAX_KEY],
-    len: usize,
+    key: Key,
     /// Its words.
     at: usize,
 }
 
 impl Keys {
     fn at_block(table: Table, block: usize) -> Option<Self> {
-        let mut keys = Self { table, key: [0; MAX_KEY], len: 0, at: 0 };
+        let mut keys = Self { table, key: Key::new(), at: 0 };
         keys.read(table.block(block)).then_some(keys)
     }
 
     fn key(&self) -> &[u8] {
-        &self.key[..self.len]
+        &self.key
     }
 
-    /// Reads the key there, after the one that comes before it. Returns whether there is one.
-    fn read(&mut self, mut at: usize) -> bool {
-        let data = self.table.data;
-        let Some(&lengths) = data.get(at) else {
-            return false;
-        };
-        at += 1;
-        let (shared, mut rest) = (usize::from(lengths >> 4), usize::from(lengths & 15));
-        if rest == 15 {
-            rest += usize::from(data[at]);
-            at += 1;
-        }
-        self.len = shared + rest;
-        self.key[shared..self.len].copy_from_slice(&data[at..at + rest]);
-        self.at = at + rest;
-        true
+    /// Reads the key there. Returns whether there is one.
+    fn read(&mut self, at: usize) -> bool {
+        let end = next_key(self.table.data, at, &mut self.key);
+        self.at = end.unwrap_or(at);
+        end.is_some()
     }
 
     fn words(&self) -> Words {

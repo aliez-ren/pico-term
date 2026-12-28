@@ -46,7 +46,7 @@ if [[ ! -f "$CARD" ]]; then
     cp "$ROOT_DIR/poc/rime-ice/rime.bin" "$files/PICOTERM/RIME.BIN"
   fi
   # 4 GB (sparse) for the 32 KB clusters of a real card. With 1 KB clusters, each read of the
-  # 34 MB dictionary follows thousands of FAT entries, and each Pinyin letter takes up to half a second.
+  # 20 MB dictionary follows thousands of FAT entries, and each Pinyin letter takes up to half a second.
   "$MKCARD" "$CARD.new" -s 4096 "$files"
   mv "$CARD.new" "$CARD"
   rm -rf "$files"

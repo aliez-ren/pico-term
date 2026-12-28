@@ -10,7 +10,7 @@
 //! Stores (strict FAT32 8.3 short filenames required by `embedded-sdmmc`):
 //! - `/PICOTERM/CONFIG.JSN` (Wi-Fi & Rex server profiles JSON)
 //! - `/PICOTERM/SSH.KEY`    (optional OpenSSH Ed25519 private key)
-//! - `/PICOTERM/RIME.BIN`   (optional full Rime `rime-ice` PRDB v1 dictionary, cached in the PSRAM)
+//! - `/PICOTERM/RIME.BIN`   (optional full Rime `rime-ice` PRDB dictionary, cached in the PSRAM)
 //! - `/PICOTERM/USERDB.BIN` (persistent user frequency & learned phrases, PRUD v1)
 
 use core::cell::RefCell;
@@ -61,6 +61,8 @@ pub struct SdCardStorage {
     app_dir: RawDirectory,
     rime_file: Option<RawFile>,
     rime_len: usize,
+    /// Whether the input method can use that file.
+    pub is_rime_known: bool,
     capacity: u64,
 }
 
@@ -86,7 +88,7 @@ impl SdCardStorage {
         let sdcard = SdCard::new(spi_dev, Delay);
         // Probe card size (performs CMD0/CMD8/ACMD41/CMD9 initialization).
         let capacity = sdcard.num_bytes().ok()?;
-        // Bump SPI0 clock to 12 MHz for fast 4 KiB page fills into PSRAM.
+        // Bump SPI0 clock to 12 MHz to fill pages in the PSRAM fast.
         sdcard.spi(|dev| {
             dev.bus_mut().set_frequency(12_000_000);
         });
@@ -113,7 +115,16 @@ impl SdCardStorage {
             .ok();
         let rime_len = rime_file.and_then(|f| mgr.file_length(f).ok()).unwrap_or(0) as usize;
 
-        Some(Self { mgr, _vol: vol, root_dir, app_dir, rime_file, rime_len, capacity })
+        Some(Self {
+            mgr,
+            _vol: vol,
+            root_dir,
+            app_dir,
+            rime_file,
+            rime_len,
+            is_rime_known: false,
+            capacity,
+        })
     }
 
     /// The size of the whole card in bytes.

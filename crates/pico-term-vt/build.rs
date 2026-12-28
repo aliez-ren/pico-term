@@ -13,6 +13,7 @@ fn main() {
     let package = env::var(var)
         .unwrap_or_else(|_| panic!("{var} is not set. Run this inside `nix develop`."));
 
+    println!("cargo:rerun-if-changed={package}/lib/libghostty-vt.a");
     println!("cargo:rustc-link-search=native={package}/lib");
     println!("cargo:rustc-link-lib=static=ghostty-vt");
 }

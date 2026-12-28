@@ -343,7 +343,6 @@ formats! {
     untagged(key: u8): "F{key} is free again", "已取消 F{key} 标签", "已取消 F{key} 標籤", "F{key} の割り当てを解除しました";
     battery_low(percent: u8): "The battery is low: {percent}%", "电量不足：{percent}%", "電量不足：{percent}%", "電池残量が少なくなっています：{percent}%";
     history_loading(percent: usize): "Loading {percent}%", "正在加载 {percent}%", "正在載入 {percent}%", "読み込み中 {percent}%";
-    out_of_memory(live: usize, peak: usize): "Out of memory ({live}K/{peak}K)", "内存不足（{live}K/{peak}K）", "記憶體不足（{live}K/{peak}K）", "メモリが足りません（{live}K/{peak}K）";
     cannot_show(error: &str): "Its screen cannot be shown: {error}", "无法显示屏幕内容：{error}", "無法顯示螢幕內容：{error}", "画面を表示できません：{error}";
 
     text_size(size: &str, cols: u16, rows: u16): "Text size: {size} ({cols}×{rows})", "文字大小：{size}（{cols}×{rows}）", "文字大小：{size}（{cols}×{rows}）", "文字サイズ：{size}（{cols}×{rows}）";

@@ -10,6 +10,8 @@ description = "no_std Rust bindings to libghostty-vt for pico-term"
 selftest = []
 
 [dependencies]
+critical-section = "1.2"
+embedded-alloc = "0.6"
 
 [lints]
 workspace = true

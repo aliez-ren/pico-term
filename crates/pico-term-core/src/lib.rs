@@ -15,9 +15,9 @@ pub mod herdr;
 pub mod http;
 pub mod i18n;
 pub mod ime;
+pub mod json;
 pub mod key;
 mod open_pane;
-pub mod page_trim;
 pub mod pages;
 pub mod prediction;
 pub mod protocol;
@@ -28,6 +28,7 @@ pub mod rex_output;
 mod scrollback;
 #[cfg(feature = "selftest")]
 pub mod selftest;
+pub mod snapshot_fit;
 pub mod snapshot_stream;
 mod spaces;
 pub mod splash;

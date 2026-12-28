@@ -1,0 +1,1342 @@
+Give a terminal memory of a fixed size, which is always enough.
+
+A screen has pages of a single size, and no more than four of them, whatever the program sends. pico-term-vt has
+static memory for these pages and a fifth one, through which those of a snapshot go. On freestanding targets other
+than Wasm:
+
+- page: `embeddedCapacity` is the capacity of every page. They never grow, are never split, and have no hyperlinks.
+- style: a style takes 14 bytes in a page instead of 24, without the color of the underline. If a page has no room for
+  another one, the most similar one takes its place.
+- page: a cell keeps up to 16 codepoints besides the first. If a page has no room for more, other cells lose theirs.
+- ref_counted_set, bitmap_allocator: use all of the room, and take no more than what is asked for.
+- PageList: `Builder.appendRows` fills all pages but the last one from those of a snapshot. Nodes and pins are there
+  from the start.
+- snapshot: decode one screen at a time, each page into the same one. The table for the IDs of styles is no larger
+  than those of a page.
+- Terminal: no title and no folder, which have any length. DECCOLM does not change the size.
+- osc, dcs, c/terminal: sequences do not get memory for what is longer than the parser's own buffer, a color sequence
+  has at most 254 requests, and there are no answers to programs, as nobody would send them.
+- C: ghostty_page_len, for pico-term-vt to check its memory.
+
+--- a/src/lib_vt.zig
++++ b/src/lib_vt.zig
+@@ -392,6 +392,7 @@ comptime {
+         @export(&c.grid_ref_cell, .{ .name = "ghostty_grid_ref_cell" });
+         @export(&c.grid_ref_row_cells, .{ .name = "ghostty_grid_ref_row_cells" });
+         @export(&c.page_attach, .{ .name = "ghostty_page_attach" });
++        @export(&c.page_len, .{ .name = "ghostty_page_len" });
+         @export(&c.grid_ref_row, .{ .name = "ghostty_grid_ref_row" });
+         @export(&c.grid_ref_graphemes, .{ .name = "ghostty_grid_ref_graphemes" });
+         @export(&c.grid_ref_hyperlink_uri, .{ .name = "ghostty_grid_ref_hyperlink_uri" });
+--- a/src/terminal/PageList.zig
++++ b/src/terminal/PageList.zig
+@@ -41,12 +41,18 @@ const page_preheat = if (native_freestanding) 0 else 4;
+ /// are ordinary heap memory so every idle preheated node costs real
+ /// memory. A new PageList needs exactly one node for its first page, so
+ /// we preheat that one and let the pool grow on demand.
+-const node_preheat = 1;
++///
++/// On microcontrollers, no more pages may be needed than there are already:
++/// those of a screen, and the one that `Builder.appendRows` reads.
++const node_preheat = if (native_freestanding) 5 else 1;
+ 
+ /// The number of pins we preheat the pin pool with: the viewport pin that
+ /// every PageList tracks and the cursor pin that every Screen tracks.
+ /// Selections, searches, and so on grow the pool on demand.
+-const pin_preheat = 2;
++///
++/// Microcontrollers have all that they need. Lines are inserted and deleted
++/// with one more, and cannot do without.
++const pin_preheat = if (native_freestanding) 8 else 2;
+ 
+ /// The list of pages in the screen. These are expected to be in order
+ /// where the first page is the topmost page (scrollback) and the last is
+@@ -322,7 +328,7 @@ const NodePool = datastruct.UntouchedPool(List.Node, .of(List.Node));
+ const std_capacity = pagepkg.std_capacity;
+ 
+ /// The byte size required for a standard page.
+-const std_size = Page.layout(std_capacity).total_size;
++pub const std_size = Page.layout(std_capacity).total_size;
+ 
+ /// True when the page pool is the wasm page pool, which recycles items
+ /// through a free list shared by the whole module instance instead of
+@@ -375,6 +381,9 @@ pub const MemoryPool = struct {
+         errdefer node_pool.deinit();
+         var page_pool = try PagePool.initCapacity(gen_alloc, page_alloc, preheat);
+         errdefer page_pool.deinit();
++        if (comptime native_freestanding) {
++            try page_pool.free.ensureTotalCapacityPrecise(gen_alloc, node_preheat);
++        }
+         var pin_pool = try PinPool.initCapacity(gen_alloc, pin_preheat);
+         errdefer pin_pool.deinit();
+         return .{
+@@ -576,6 +585,8 @@ pub const Viewport = union(enum) {
+ /// overflow). We are able to support capacities up to the maximum int
+ /// value of cols, so this will never overflow.
+ fn initialCapacity(cols: size.CellCountInt) Capacity {
++    if (comptime native_freestanding) return pagepkg.embeddedCapacity(cols);
++
+     // This is an important invariant that ensures that this function
+     // can never return an error. We verify here that our standard capacity
+     // when increased to maximum possible columns can always support at
+@@ -2410,10 +2421,11 @@ const ReflowCursor = struct {
+                 break :dst id;
+             }
+ 
+-            const style = src_page.styles.get(
++            const style = stylepkg.get(
++                &src_page.styles,
+                 src_page.memory,
+                 style_id,
+-            ).*;
++            );
+ 
+             // Any error here (set full or needs rehash) is handled
+             // by falling back to the slow path, which grows capacity.
+@@ -2804,10 +2816,11 @@ const ReflowCursor = struct {
+                 break :style;
+             }
+ 
+-            const style = src_page.styles.get(
++            const style = stylepkg.get(
++                &src_page.styles,
+                 src_page.memory,
+                 cell.style_id,
+-            ).*;
++            );
+ 
+             const id = self.page.styles.addWithId(
+                 self.page.memory,
+@@ -4211,6 +4224,9 @@ pub fn split(
+     self: *PageList,
+     p: Pin,
+ ) SplitError!void {
++    // See `increaseCapacity`.
++    if (comptime native_freestanding) return error.OutOfSpace;
++
+     if (build_options.slow_runtime_safety) assert(self.pinIsValid(p));
+ 
+     // Ran into a bug that I can only explain via aliasing. If a tracked
+@@ -4743,6 +4759,11 @@ pub fn grow(self: *PageList) Allocator.Error!?*List.Node {
+ /// This doesn't change the PageList. `grow` stores the returned `need`
+ /// in `grow_hints` once the new page exists.
+ fn growCapacity(self: *const PageList, last: *List.Node) GrowCapacity {
++    if (comptime native_freestanding) {
++        const cap = initialCapacity(self.cols);
++        return .{ .cap = cap, .need = cap, .used = .all };
++    }
++
+     const need = self.utilizationCapacity(last);
+ 
+     // A compressed page can't be inspected, so it counts as using
+@@ -5155,6 +5176,9 @@ pub fn increaseCapacity(
+     node: *List.Node,
+     adjustment: ?IncreaseCapacity,
+ ) IncreaseCapacityError!*List.Node {
++    // Nothing needs it, as styles and graphemes make do with what there is.
++    if (comptime native_freestanding) return error.OutOfSpace;
++
+     defer self.assertIntegrity();
+     const page: *Page = node.page();
+ 
+@@ -5405,6 +5429,7 @@ fn grownCapacity(
+ /// const allocation = try list.allocatePage(PageList.fillPooled(capacity));
+ /// ```
+ pub fn fillPooled(cap: Capacity) Capacity {
++    if (comptime native_freestanding) return initialCapacity(cap.cols);
+     if (Page.layout(cap).total_size > std_size) return cap;
+     const filled = cap.fitRows(std_size) orelse return cap;
+     assert(filled.rows >= cap.rows);
+@@ -8373,10 +8398,11 @@ pub const Pin = struct {
+     pub inline fn style(self: Pin, cell: *const pagepkg.Cell) stylepkg.Style {
+         if (cell.style_id == stylepkg.default_id) return .{};
+         const page = self.node.page();
+-        return page.styles.get(
++        return stylepkg.get(
++            &page.styles,
+             page.memory,
+             cell.style_id,
+-        ).*;
++        );
+     }
+ 
+     /// Check if this pin is dirty.
+@@ -8795,6 +8821,49 @@ pub const Builder = struct {
+         return node.pageAssumeResident();
+     }
+ 
++    /// A page that is not part of the PageList, for `appendRows`. The caller
++    /// has to give it to `destroyLoosePage`.
++    pub fn createLoosePage(self: *Builder) Allocator.Error!*List.Node {
++        return try createPageExt(
++            &self.pool,
++            .{ .cap = initialCapacity(self.options.cols) },
++            &self.page_serial,
++            null,
++        );
++    }
++
++    pub fn destroyLoosePage(self: *Builder, node: *List.Node) void {
++        destroyNodeExt(&self.pool, node, null, .reclaim);
++    }
++
++    /// Append the rows of a page and leave it empty.
++    ///
++    /// This fills all pages but the last one, as `grow` does. With pages that
++    /// are not full, a screen would need more of them.
++    pub fn appendRows(self: *Builder, from: *Page) Allocator.Error!void {
++        for (from.rows.ptr(from.memory)[0..from.size.rows]) |*src_row| {
++            const page, const row = try self.appendRow();
++            page.clonePartialRowFromLossy(from, row, src_row, 0, page.size.cols);
++        }
++        const layout = Page.layout(from.capacity);
++        const memory = from.memory;
++        @memset(memory, 0);
++        from.* = .initBuf(.init(memory), layout);
++    }
++
++    /// Append an empty row. The pointers are valid until the next one.
++    pub fn appendRow(self: *Builder) Allocator.Error!struct { *Page, *Row } {
++        const page = page: {
++            if (self.pages.last) |last| {
++                const page = last.pageAssumeResident();
++                if (page.size.rows < page.capacity.rows) break :page page;
++            }
++            break :page try self.allocatePage(initialCapacity(self.options.cols));
++        };
++        page.size.rows += 1;
++        return .{ page, page.getRow(page.size.rows - 1) };
++    }
++
+     pub const FinishError = Allocator.Error || error{
+         InvalidDimensions,
+         InvalidPageDimensions,
+--- a/src/terminal/Screen.zig
++++ b/src/terminal/Screen.zig
+@@ -2833,6 +2833,9 @@ pub fn startHyperlink(
+     uri: []const u8,
+     id_: ?[]const u8,
+ ) PageList.IncreaseCapacityError!void {
++    // The pages of a microcontroller have no room for them.
++    if (comptime pagepkg.native_freestanding) return;
++
+     // Create our pending entry.
+     const link: hyperlink.Hyperlink = .{
+         .uri = uri,
+--- a/src/terminal/Terminal.zig
++++ b/src/terminal/Terminal.zig
+@@ -4947,7 +4947,9 @@ pub fn deccolm(self: *Terminal, alloc: Allocator, mode: DeccolmMode) !void {
+     self.modes.set(.@"132_column", mode == .@"132_cols");
+ 
+     // Resize to the requested size
+-    try self.resize(alloc, .{
++    //
++    // The screen of a microcontroller has the only size there is.
++    if (comptime !native_freestanding) try self.resize(alloc, .{
+         .cols = switch (mode) {
+             .@"132_cols" => 132,
+             .@"80_cols" => 80,
+@@ -5679,6 +5681,9 @@ test "Terminal: alternate resize replacement failure falls back to primary" {
+ 
+ /// Set the pwd for the terminal.
+ pub fn setPwd(self: *Terminal, pwd: []const u8) !void {
++    // Nobody asks for it, and it has any length.
++    if (comptime native_freestanding) return;
++
+     if (pwd.len == 0) {
+         self.pwd.clearRetainingCapacity();
+         return;
+@@ -5727,6 +5732,9 @@ test "Terminal: setPwd accepts its current value" {
+ 
+ /// Set the title for the terminal, as set by escape sequences (e.g. OSC 0/2).
+ pub fn setTitle(self: *Terminal, t: []const u8) !void {
++    // See `setPwd`.
++    if (comptime native_freestanding) return;
++
+     if (t.len == 0) {
+         self.title.clearRetainingCapacity();
+         return;
+--- a/src/terminal/bitmap_allocator.zig
++++ b/src/terminal/bitmap_allocator.zig
+@@ -2,6 +2,7 @@ const std = @import("std");
+ const assert = @import("../quirks.zig").inlineAssert;
+ const Allocator = std.mem.Allocator;
+ const size = @import("size.zig");
++const native_freestanding = @import("page.zig").native_freestanding;
+ const getOffset = size.getOffset;
+ const Offset = size.Offset;
+ const OffsetBuf = size.OffsetBuf;
+@@ -70,8 +71,14 @@ pub fn BitmapAllocator(comptime chunk_size: comptime_int) type {
+         /// region is not zero.
+         pub fn initAssumeZeroed(buf: OffsetBuf, l: Layout) Self {
+             assert(base_align.check(@intFromPtr(buf.start())));
++            const bitmap = buf.member(u64, l.bitmap_start);
++            // Chunks that are not there are taken.
++            const last_chunks = l.chunk_count % bitmap_bit_size;
++            if (last_chunks != 0) {
++                bitmap.ptr(buf)[l.bitmap_count - 1] = ~@as(u64, 0) << @intCast(last_chunks);
++            }
+             return .{
+-                .bitmap = buf.member(u64, l.bitmap_start),
++                .bitmap = bitmap,
+                 .bitmap_count = l.bitmap_count,
+                 .chunks = buf.member(u8, l.chunks_start),
+             };
+@@ -230,6 +237,7 @@ pub fn BitmapAllocator(comptime chunk_size: comptime_int) type {
+ 
+         pub const Layout = struct {
+             total_size: usize,
++            chunk_count: usize,
+             bitmap_count: usize,
+             bitmap_start: usize,
+             chunks_start: usize,
+@@ -260,11 +268,19 @@ pub fn BitmapAllocator(comptime chunk_size: comptime_int) type {
+             // is unreachable waste, while anything less would let alloc
+             // hand out memory beyond the region, since init marks every
+             // bitmap bit as free.
+-            const chunks_end = chunks_start + (aligned_chunk_count * chunk_size);
++            //
++            // A microcontroller has no memory for more than what it asks
++            // for. There, init marks the bits of the others as taken.
++            const used_chunk_count = if (comptime native_freestanding)
++                chunk_count
++            else
++                aligned_chunk_count;
++            const chunks_end = chunks_start + (used_chunk_count * chunk_size);
+             const total_size = chunks_end;
+ 
+             return Layout{
+                 .total_size = total_size,
++                .chunk_count = used_chunk_count,
+                 .bitmap_count = bitmap_count,
+                 .bitmap_start = bitmap_start,
+                 .chunks_start = chunks_start,
+--- a/src/terminal/c/grid_ref.zig
++++ b/src/terminal/c/grid_ref.zig
+@@ -89,6 +89,11 @@ pub fn page_attach(
+     node.page().memory.ptr = @alignCast(memory);
+ }
+ 
++/// The size of the memory of every page of a microcontroller.
++pub fn page_len() callconv(lib.calling_conv) usize {
++    return PageList.std_size;
++}
++
+ pub fn grid_ref_row(
+     ref_: ?*const CGridRef,
+     out: ?*row_c.CRow,
+@@ -188,10 +193,11 @@ pub fn grid_ref_style(
+             o.* = .fromStyle(.{});
+         } else {
+             const terminal_page = p.node.page();
+-            o.* = .fromStyle(terminal_page.styles.get(
++            o.* = .fromStyle(stylepkg.get(
++                &terminal_page.styles,
+                 terminal_page.memory,
+                 cell.style_id,
+-            ).*);
++            ));
+         }
+     }
+     return .success;
+--- a/src/terminal/c/main.zig
++++ b/src/terminal/c/main.zig
+@@ -266,6 +266,7 @@ pub const unicode_grapheme_width = unicode.grapheme_width;
+ pub const grid_ref_cell = grid_ref.grid_ref_cell;
+ pub const grid_ref_row_cells = grid_ref.grid_ref_row_cells;
+ pub const page_attach = grid_ref.page_attach;
++pub const page_len = grid_ref.page_len;
+ pub const grid_ref_row = grid_ref.grid_ref_row;
+ pub const grid_ref_graphemes = grid_ref.grid_ref_graphemes;
+ pub const grid_ref_hyperlink_uri = grid_ref.grid_ref_hyperlink_uri;
+--- a/src/terminal/c/terminal.zig
++++ b/src/terminal/c/terminal.zig
+@@ -862,8 +862,12 @@ fn wrap(
+ 
+     // Trampolines are always installed so setting C callbacks later takes
+     // effect immediately.
++    //
++    // A microcontroller only has the bell. The answers to programs would take memory.
+     var handler: Stream.Handler = t.vtHandler();
+-    handler.effects = .{
++    if (comptime @import("../page.zig").native_freestanding) {
++        handler.effects.bell = &Effects.bellTrampoline;
++    } else handler.effects = .{
+         .write_pty = &Effects.writePtyTrampoline,
+         .bell = &Effects.bellTrampoline,
+         .color_scheme = &Effects.colorSchemeTrampoline,
+--- a/src/terminal/dcs.zig
++++ b/src/terminal/dcs.zig
+@@ -81,7 +81,9 @@ pub const Handler = struct {
+                 '+' => switch (dcs.final) {
+                     // XTGETTCAP
+                     // https://github.com/mitchellh/ghostty/issues/517
+-                    'q' => .{
++                    //
++                    // A microcontroller has nothing to answer.
++                    'q' => if (comptime @import("page.zig").native_freestanding) null else .{
+                         .state = .{
+                             .xtgettcap = try .initCapacity(
+                                 alloc,
+--- a/src/terminal/formatter.zig
++++ b/src/terminal/formatter.zig
+@@ -2203,10 +2203,11 @@ pub const PageFormatter = struct {
+             inline .codepoint, .codepoint_grapheme => if (!cell.hasStyling())
+                 .{}
+             else
+-                self.page.styles.get(
++                @import("style.zig").get(
++                    &self.page.styles,
+                     self.page.memory,
+                     cell.style_id,
+-                ).*,
++                ),
+ 
+             .bg_color_palette => .{
+                 .bg_color = .palette(cell.content.color_palette.data),
+--- a/src/terminal/osc.zig
++++ b/src/terminal/osc.zig
+@@ -23,6 +23,7 @@ pub const program_status = parsers.program_status;
+ pub const hierarchical_context = parsers.hierarchical_context;
+ 
+ const log = std.log.scoped(.osc);
++const native_freestanding = @import("page.zig").native_freestanding;
+ 
+ pub const Command = union(Key) {
+     /// This generally shouldn't ever be set except as an initial zero value.
+@@ -708,7 +709,8 @@ pub const Parser = struct {
+             ),
+ 
+             .allocating => {
+-                const alloc = self.alloc orelse {
++                // Not on a microcontroller, whatever the program sends.
++                const alloc = (if (comptime native_freestanding) null else self.alloc) orelse {
+                     // We don't have an allocator - fall back to a fixed buffer and hope
+                     // that it's big enough.
+                     self.captureTrailing(.fixed);
+@@ -764,7 +766,9 @@ pub const Parser = struct {
+         // Limits past the fixed buffer need an allocation. Without an
+         // allocator, or if allocating fails, the fixed buffer is used and
+         // longer sequences are reported as truncated.
+-        const alloc = if (max_bytes > MAX_BUF) self.alloc else null;
++        const alloc = if (comptime native_freestanding)
++            null
++        else if (max_bytes > MAX_BUF) self.alloc else null;
+         if (alloc) |a| {
+             Capture.allocating(&self.capture, a, max_bytes) catch
+                 Capture.fixed(&self.capture, &self.buffer);
+--- a/src/terminal/osc/parsers/color.zig
++++ b/src/terminal/osc/parsers/color.zig
+@@ -8,6 +8,7 @@ const RGB = @import("../../color.zig").RGB;
+ const Parser = @import("../../osc.zig").Parser;
+ const Command = @import("../../osc.zig").Command;
+ const SegmentedList = @import("../../../datastruct/segmented_list.zig").SegmentedList;
++const native_freestanding = @import("../../page.zig").native_freestanding;
+ 
+ const log = std.log.scoped(.osc_color);
+ 
+@@ -158,6 +159,18 @@ fn parseColor(
+     };
+ }
+ 
++/// The most requests of one sequence on a microcontroller. More than fit its buffer, unless they are
++/// queries, which it does not answer.
++const max_embedded_requests = 254;
++
++/// Null if there are too many, so that the ones before count.
++fn addRequest(list: *List, alloc: Allocator) Allocator.Error!?*Request {
++    if (comptime native_freestanding) {
++        if (list.count() >= max_embedded_requests) return null;
++    }
++    return try list.addOne(alloc);
++}
++
+ /// OSC 4/5
+ fn parseGetSetAnsiColor(
+     alloc: Allocator,
+@@ -204,13 +217,13 @@ fn parseGetSetAnsiColor(
+ 
+         // "?" always results in a query.
+         if (std.mem.eql(u8, spec_str, "?")) {
+-            const req = try result.addOne(alloc);
++            const req = try addRequest(&result, alloc) orelse return result;
+             req.* = .{ .query = target };
+             continue;
+         }
+ 
+         const rgb = RGB.parse(spec_str) catch return result;
+-        const req = try result.addOne(alloc);
++        const req = try addRequest(&result, alloc) orelse return result;
+         req.* = .{ .set = .{
+             .target = target,
+             .color = rgb,
+@@ -235,7 +248,7 @@ fn parseResetAnsiColor(
+         const color_str = it.next() orelse {
+             // If no parameters are given, we reset the full table.
+             if (result.count() == 0) {
+-                const req = try result.addOne(alloc);
++                const req = try addRequest(&result, alloc) orelse return result;
+                 req.* = switch (op) {
+                     .osc_104 => .reset_palette,
+                     .osc_105 => .reset_special,
+@@ -275,7 +288,7 @@ fn parseResetAnsiColor(
+             else => comptime unreachable,
+         };
+ 
+-        const req = try result.addOne(alloc);
++        const req = try addRequest(&result, alloc) orelse return result;
+         req.* = .{ .reset = target };
+     }
+ }
+@@ -295,11 +308,11 @@ fn parseGetSetDynamicColor(
+         const spec_str = it.next() orelse return result;
+ 
+         if (std.mem.eql(u8, spec_str, "?")) {
+-            const req = try result.addOne(alloc);
++            const req = try addRequest(&result, alloc) orelse return result;
+             req.* = .{ .query = .{ .dynamic = color } };
+         } else {
+             const rgb = RGB.parse(spec_str) catch return result;
+-            const req = try result.addOne(alloc);
++            const req = try addRequest(&result, alloc) orelse return result;
+             req.* = .{ .set = .{
+                 .target = .{ .dynamic = color },
+                 .color = rgb,
+@@ -320,7 +333,7 @@ fn parseResetDynamicColor(
+     var result: List = .{};
+     errdefer result.deinit(alloc);
+     if (it.next() != null) return result;
+-    const req = try result.addOne(alloc);
++    const req = try addRequest(&result, alloc) orelse return result;
+     req.* = .{ .reset = .{ .dynamic = color } };
+     return result;
+ }
+--- a/src/terminal/osc/parsers/kitty_color.zig
++++ b/src/terminal/osc/parsers/kitty_color.zig
+@@ -6,6 +6,7 @@ const Parser = @import("../../osc.zig").Parser;
+ const Command = @import("../../osc.zig").Command;
+ const kitty_color = @import("../../kitty/color.zig");
+ const RGB = @import("../../color.zig").RGB;
++const native_freestanding = @import("../../page.zig").native_freestanding;
+ 
+ const log = std.log.scoped(.osc_kitty_color);
+ 
+@@ -31,6 +32,9 @@ pub fn parse(parser: *Parser, terminator_ch: ?u8) ?*Command {
+     const data = cap.trailing();
+     var kv_it = std.mem.splitScalar(u8, data, ';');
+     while (kv_it.next()) |kv| {
++        if (comptime native_freestanding) {
++            if (list.items.len >= 128) break;
++        }
+         if (list.items.len >= @as(usize, kitty_color.Kind.max) * 2) {
+             log.warn("exceeded limit for number of keys in kitty color protocol, ignoring", .{});
+             parser.state = .invalid;
+--- a/src/terminal/page.zig
++++ b/src/terminal/page.zig
+@@ -93,7 +93,7 @@ const AllocWindows = struct {
+ /// for alignment.
+ const grapheme_chunk_len = 4;
+ const grapheme_chunk = grapheme_chunk_len * @sizeOf(u21);
+-pub const grapheme_max_len = 64;
++pub const grapheme_max_len = if (native_freestanding) 16 else 64;
+ const GraphemeAlloc = BitmapAllocator(grapheme_chunk);
+ const grapheme_count_default = GraphemeAlloc.bitmap_bit_size;
+ pub const grapheme_bytes_default = grapheme_count_default * grapheme_chunk;
+@@ -494,7 +494,7 @@ pub const Page = struct {
+                 if (cell.style_id != stylepkg.default_id) {
+                     // If a cell has a style, it must be present in the styles
+                     // set. Accessing it with `get` asserts that.
+-                    _ = self.styles.get(
++                    _ = self.styles.refCount(
+                         self.memory,
+                         cell.style_id,
+                     );
+@@ -650,7 +650,7 @@ pub const Page = struct {
+ 
+         // Verify there are no zombie styles, that is, styles in the
+         // set with ref counts > 0, which are not present in the page.
+-        {
++        if (comptime !native_freestanding) {
+             const styles_table = self.styles.table.ptr(self.memory)[0..self.styles.layout.table_cap];
+             const styles_items = self.styles.items.ptr(self.memory)[0..self.styles.layout.cap];
+ 
+@@ -804,7 +804,7 @@ pub const Page = struct {
+                 styles += id_set.count();
+             }
+         }
+-        const styles_cap = StyleSet.capacityForCount(styles);
++        const styles_cap = if (comptime native_freestanding) styles else StyleSet.capacityForCount(styles);
+ 
+         // Second pass: count hyperlinks and string bytes
+         // We count both unique hyperlinks (for hyperlink_set) and total
+@@ -1184,10 +1184,10 @@ pub const Page = struct {
+ 
+                     // Slow path: Get the style from the other
+                     // page and add it to this page's style set.
+-                    const other_style = other.styles.get(other.memory, src_cell.style_id);
++                    const other_style = stylepkg.get(&other.styles, other.memory, src_cell.style_id);
+                     dst_cell.style_id = self.styles.addWithId(
+                         self.memory,
+-                        other_style.*,
++                        other_style,
+                         src_cell.style_id,
+                     ) catch |e| {
+                         if (mode == .lossy) break :style;
+@@ -1779,7 +1779,16 @@ pub const Page = struct {
+ 
+         const cell_offset = getOffset(Cell, self.memory, cell);
+         var map = self.grapheme_map.map(self.memory);
+-        const stored_cps = cps[0..@min(cps.len, grapheme_max_len)];
++        var stored_cps = cps[0..@min(cps.len, grapheme_max_len)];
++
++        if (comptime native_freestanding) {
++            // They may be from a cell that `makeGraphemeRoom` takes them from.
++            var copy: [grapheme_max_len]u21 = undefined;
++            @memcpy(copy[0..stored_cps.len], stored_cps);
++            stored_cps = copy[0..stored_cps.len];
++            if (stored_cps.len == 0 or !self.makeGraphemeRoom(cell, stored_cps.len)) return;
++            return self.setGraphemesAssumeRoom(row, cell, stored_cps);
++        }
+ 
+         const slice = self.grapheme_alloc.alloc(u21, self.memory, stored_cps.len) catch |e| {
+             comptime assert(@TypeOf(e) == error{OutOfMemory});
+@@ -1805,6 +1814,54 @@ pub const Page = struct {
+         return;
+     }
+ 
++    fn setGraphemesAssumeRoom(self: *Page, row: *Row, cell: *Cell, cps: []const u21) void {
++        const slice = self.grapheme_alloc.alloc(u21, self.memory, cps.len) catch return;
++        @memcpy(slice, cps);
++        var map = self.grapheme_map.map(self.memory);
++        map.putAssumeCapacityNoClobber(getOffset(Cell, self.memory, cell), .{
++            .offset = getOffset(u21, self.memory, @ptrCast(slice.ptr)),
++            .len = slice.len,
++        });
++        cell.content_tag = .codepoint_grapheme;
++        row.grapheme = true;
++    }
++
++    /// The pages of a microcontroller cannot grow, and its screen only shows
++    /// the first codepoint of a cell. The others tell how wide the cell is
++    /// while its text arrives. So the newest text gets the room, and other
++    /// cells lose what makes more than their first codepoint.
++    ///
++    /// Returns whether there is room for `len` codepoints now.
++    fn makeGraphemeRoom(self: *Page, keep: *const Cell, len: usize) bool {
++        if (self.graphemeCapacity() == 0) return false;
++        while (true) {
++            if (self.grapheme_alloc.alloc(u21, self.memory, len)) |slice| {
++                self.grapheme_alloc.free(self.memory, slice);
++                return true;
++            } else |_| {}
++            if (!self.dropGrapheme(keep)) return false;
++        }
++    }
++
++    fn dropGrapheme(self: *Page, keep: *const Cell) bool {
++        @branchHint(.cold);
++        for (self.rows.ptr(self.memory)[0..self.size.rows]) |*row| {
++            if (!row.grapheme) continue;
++            var kept = false;
++            for (row.cells.ptr(self.memory)[0..self.size.cols]) |*cell| {
++                if (!cell.hasGrapheme()) continue;
++                if (cell == keep) {
++                    kept = true;
++                    continue;
++                }
++                self.clearGrapheme(cell);
++                return true;
++            }
++            if (!kept) row.grapheme = false;
++        }
++        return false;
++    }
++
+     /// Append a codepoint to the given cell as a grapheme. Once the cell has
+     /// grapheme_max_len suffix codepoints, additional codepoints are ignored.
+     pub fn appendGrapheme(self: *Page, row: *Row, cell: *Cell, cp: u21) Allocator.Error!void {
+@@ -1812,6 +1869,15 @@ pub const Page = struct {
+ 
+         if (build_options.slow_runtime_safety) assert(cell.codepoint() != 0);
+ 
++        if (comptime native_freestanding) {
++            const old_len = if (cell.content_tag == .codepoint_grapheme)
++                self.lookupGrapheme(cell).?.len
++            else
++                0;
++            if (old_len >= grapheme_max_len) return;
++            if (old_len % grapheme_chunk_len == 0 and !self.makeGraphemeRoom(cell, old_len + 1)) return;
++        }
++
+         const cell_offset = getOffset(Cell, self.memory, cell);
+         var map = self.grapheme_map.map(self.memory);
+ 
+@@ -2015,7 +2081,10 @@ pub const Page = struct {
+         return .{
+             .styles = .{
+                 .used = self.styles.count(),
+-                .capacity = self.styles.layout.cap,
++                .capacity = if (comptime native_freestanding)
++                    self.styles.inner.layout.cap
++                else
++                    self.styles.layout.cap,
+             },
+             .grapheme_bytes = .{
+                 .used = self.grapheme_alloc.usedBytes(self.memory),
+@@ -2140,7 +2209,10 @@ pub const Page = struct {
+ 
+         /// Compute the layout of the block for the given capacity.
+         pub fn init(cap: Capacity) MetaLayout {
+-            const styles_layout: StyleSet.Layout = .init(cap.styles);
++            const styles_layout: StyleSet.Layout = if (comptime native_freestanding)
++                StyleSet.layoutForCount(cap.styles)
++            else
++                .init(cap.styles);
+             const styles_start = 0;
+             const styles_end = styles_start + styles_layout.total_size;
+ 
+@@ -2196,22 +2268,57 @@ pub const Page = struct {
+     };
+ };
+ 
++/// The capacity of all pages of a microcontroller for screens with this many
++/// columns. They take the same memory whatever the columns are, and never
++/// more, so that a fixed number of pages is enough for a screen:
++///
++/// - 64 columns: 11 rows, and a style for every cell.
++/// - 80 columns: 13 rows, and a style for every other cell.
++///
++/// Three of them hold a screen of 31 rows or 39 rows. A fourth one takes the
++/// next rows until the first one has none that are on the screen.
++pub fn embeddedCapacity(cols: size.CellCountInt) Capacity {
++    // The columns of the screens that there are.
++    inline for (.{ 64, 80 }) |known| {
++        if (cols == known) return comptime cap: {
++            @setEvalBranchQuota(1_000_000);
++            break :cap embeddedCapacityFor(known);
++        };
++    }
++    return embeddedCapacityFor(cols);
++}
++
++fn embeddedCapacityFor(cols: size.CellCountInt) Capacity {
++    // Rows are what a screen cannot do without.
++    const rows: size.CellCountInt = if (cols <= 64)
++        11
++    else
++        @intCast(@max(1, 13 * 80 / @as(u32, cols)));
++    var cap: Capacity = .{
++        .cols = cols,
++        .rows = rows,
++        // One is for the cursor.
++        .styles = @min(rows * @as(usize, cols), 11 * 64) + 1,
++        .grapheme_bytes = 256,
++        .string_bytes = 0,
++        .hyperlink_bytes = 0,
++        .hyperlink_cells = 0,
++    };
++    if (cols > 64) {
++        const max = comptime Page.layout(embeddedCapacityFor(64)).total_size;
++        while (cap.styles > 1 and Page.layout(cap).total_size > max) cap.styles -= 1;
++    }
++    return cap;
++}
++
+ /// The standard capacity for a page that doesn't have special
+ /// requirements. This is enough to support a very large number of cells.
+ /// The standard capacity is chosen as the fast-path for allocation since
+ /// pages of standard capacity use a pooled allocator instead of single-use
+ /// mmaps.
+-pub const std_capacity: Capacity = if (builtin.target.os.tag == .freestanding and !builtin.target.cpu.arch.isWasm()) .{
+-    // Several of these make up a screen, so that a screen with scrollback does not need twice the
+-    // memory. A page gets room for hyperlinks when it has one.
+-    .cols = 80,
+-    .rows = 14,
+-    .styles = 32,
+-    .grapheme_bytes = 128,
+-    .string_bytes = 0,
+-    .hyperlink_bytes = 0,
+-    .hyperlink_cells = 0,
+-} else .{
++pub const std_capacity: Capacity = if (native_freestanding)
++    embeddedCapacity(64)
++else .{
+     .cols = 215,
+     .rows = 215,
+     .styles = 128,
+--- a/src/terminal/ref_counted_set.zig
++++ b/src/terminal/ref_counted_set.zig
+@@ -3,6 +3,7 @@ const assert = @import("../quirks.zig").inlineAssert;
+ const testing = std.testing;
+ 
+ const size = @import("size.zig");
++const native_freestanding = @import("page.zig").native_freestanding;
+ const Offset = size.Offset;
+ const OffsetBuf = size.OffsetBuf;
+ 
+@@ -335,8 +336,14 @@ pub fn RefCountedSet(
+                 // Every ID is taken. Reuse a dead one if at least 10% are
+                 // dead. Otherwise ask the caller to grow, since we would
+                 // run out again almost immediately. 90% is arbitrary.
++                //
++                // The pages of a microcontroller cannot grow.
+                 const reuse_threshold = 0.9;
+-                if (self.living < @as(Id, @intFromFloat(@as(f64, @floatFromInt(self.layout.cap)) * reuse_threshold))) {
++                const max_living: usize = if (comptime native_freestanding)
++                    self.layout.cap - 1
++                else
++                    @as(Id, @intFromFloat(@as(f64, @floatFromInt(self.layout.cap)) * reuse_threshold));
++                if (self.living < max_living) {
+                     // The trim at the top leaves the last ID live, so a
+                     // dead ID must exist below it.
+                     const dead_id = self.reclaimDeadId(base, ctx) orelse {
+--- a/src/terminal/render.zig
++++ b/src/terminal/render.zig
+@@ -2852,7 +2852,7 @@ const RowBuilder = struct {
+             // We use a pointer here so we can reuse the style without
+             // keeping a copy alive across the grapheme allocations below.
+             const style_val: *const Style = if (cell.hasStyling())
+-                styles.get(memory, cell.style_id)
++                &@import("style.zig").get(styles, memory, cell.style_id)
+             else
+                 &.{};
+ 
+--- a/src/terminal/snapshot/grid.zig
++++ b/src/terminal/snapshot/grid.zig
+@@ -1539,6 +1539,9 @@ fn storeCell(cell: *TerminalCell, bits: u64) void {
+     cell.* = native;
+ }
+ 
++/// The most cells of a page of a microcontroller.
++const max_embedded_ids = 13 * 80;
++
+ /// Maps encoded table IDs to IDs assigned by the destination page.
+ ///
+ /// Build this by inserting each decoded table entry into the page, then
+@@ -1548,35 +1551,43 @@ fn storeCell(cell: *TerminalCell, bits: u64) void {
+ /// direct-indexed table rather than a hash map.
+ fn Remap(comptime Id: type) type {
+     if (@import("builtin").target.os.tag == .freestanding and !@import("builtin").target.cpu.arch.isWasm()) {
++        // IDs above those that the page has cannot be, so the table ends there.
+         return struct {
+             const Self = @This();
+-            pub const capacity = std.math.maxInt(Id) + 1;
+-            map: std.AutoHashMapUnmanaged(Id, Id),
+-            alloc: ?Allocator,
++            pub const capacity = max_embedded_ids + 1;
++
++            /// Not in `native` yet.
++            pub const none: Id = std.math.maxInt(Id);
+ 
+-            pub const empty: Self = .{ .map = .empty, .alloc = null };
++            /// Indexed by encoded ID.
++            native: []Id,
+ 
+-            pub fn init(alloc: Allocator) Allocator.Error!Self {
+-                return .{ .map = .empty, .alloc = alloc };
++            pub const empty: Self = .{ .native = &.{} };
++
++            pub fn initForMaxId(alloc: Allocator, max_id: Id) Allocator.Error!Self {
++                const native = try alloc.alloc(Id, @as(usize, @min(max_id, max_embedded_ids)) + 1);
++                @memset(native, none);
++                return .{ .native = native };
+             }
+ 
+             pub fn deinit(self: *Self, alloc: Allocator) void {
+-                self.map.deinit(alloc);
++                if (self.native.len != 0) alloc.free(self.native);
+                 self.* = undefined;
+             }
+ 
+             pub fn put(self: *Self, encoded: Id, native: Id) void {
+-                if (self.alloc) |a| {
+-                    self.map.put(a, encoded, native) catch {};
+-                }
++                self.native[encoded] = native;
+             }
+ 
++            /// Whether a table entry with this ID is to be ignored.
+             pub fn contains(self: *const Self, encoded: Id) bool {
+-                return self.map.contains(encoded);
++                return encoded >= self.native.len or self.native[encoded] != none;
+             }
+ 
+             pub inline fn get(self: *const Self, encoded: Id) Id {
+-                return self.map.get(encoded) orelse 0;
++                if (encoded >= self.native.len) return 0;
++                const native = self.native[encoded];
++                return if (native == none) 0 else native;
+             }
+         };
+     }
+--- a/src/terminal/snapshot/page.zig
++++ b/src/terminal/snapshot/page.zig
+@@ -248,7 +248,7 @@ pub const Decoder = struct {
+     /// produce while keeping the allocation an untrusted length can force
+     /// far below the record framing's four-byte length limit.
+     const max_staged_payload = if (@import("builtin").target.os.tag == .freestanding and
+-        !@import("builtin").target.cpu.arch.isWasm()) 4 * 1024 else 8 * 1024 * 1024;
++        !@import("builtin").target.cpu.arch.isWasm()) 0 else 8 * 1024 * 1024;
+ 
+     /// Decode the remaining payload into caller-owned native page storage.
+     ///
+@@ -266,6 +266,11 @@ pub const Decoder = struct {
+         if (destination.capacity.rows < expected.rows) {
+             return error.InvalidDestinationCapacity;
+         }
++        if (comptime @import("../page.zig").native_freestanding) {
++            // Its tables make do with what there is.
++            if (destination.capacity.cols != expected.cols) return error.InvalidDestinationCapacity;
++            expected = destination.capacity;
++        }
+         expected.rows = destination.capacity.rows;
+         if (!std.meta.eql(destination.capacity, expected)) {
+             return error.InvalidDestinationCapacity;
+@@ -381,7 +386,11 @@ fn encodePayload(
+     var style_it = page.styles.iterator(page.memory);
+     while (style_it.next()) |entry| {
+         try io.writeInt(writer, TerminalStyleId, entry.id);
+-        try style.encode(entry.value_ptr.*, writer);
++        const value = if (comptime @import("../page.zig").native_freestanding)
++            entry.value
++        else
++            entry.value_ptr.*;
++        try style.encode(value, writer);
+     }
+ 
+     // Sparse hyperlinks
+@@ -412,6 +421,11 @@ fn decodePayload(
+     return page;
+ }
+ 
++fn initRemap(comptime T: type, alloc: Allocator, max_id: u16) Allocator.Error!T {
++    if (comptime @import("../page.zig").native_freestanding) return T.initForMaxId(alloc, max_id);
++    return T.init(alloc);
++}
++
+ /// Decode PAGE tables and grid after the header into initialized native page
+ /// storage with at least the advertised capacity and exactly the advertised
+ /// dimensions.
+@@ -429,13 +443,15 @@ fn decodePayloadBody(
+     // scrollback, skip the remap tables entirely: every encoded cell ID
+     // resolves to the default through the empty remap.
+     var style_remap: grid.StyleRemap = if (header.style_count > 0)
+-        grid.StyleRemap.init(alloc) catch return error.OutOfMemory
++        initRemap(grid.StyleRemap, alloc, @max(header.style_count, header.style_capacity)) catch
++            return error.OutOfMemory
+     else
+         .empty;
+     defer style_remap.deinit(alloc);
+ 
+     var hyperlink_remap: grid.HyperlinkRemap = if (header.hyperlink_count > 0)
+-        grid.HyperlinkRemap.init(alloc) catch return error.OutOfMemory
++        initRemap(grid.HyperlinkRemap, alloc, header.hyperlink_count) catch
++            return error.OutOfMemory
+     else
+         .empty;
+     defer hyperlink_remap.deinit(alloc);
+@@ -513,14 +529,12 @@ fn decodePayloadBody(
+     // which deduplicated to the same native ID each surrender their own
+     // reference; unused entries then become dead and disappear from
+     // canonical re-encoding.
+-    if (@hasField(@TypeOf(style_remap), "map")) {
+-        var style_it = style_remap.map.valueIterator();
+-        while (style_it.next()) |id_ptr| {
+-            if (id_ptr.* != 0) page.styles.release(page.memory, id_ptr.*);
++    if (@hasField(@TypeOf(style_remap), "native")) {
++        for (style_remap.native) |id| {
++            if (id != 0 and id != grid.StyleRemap.none) page.styles.release(page.memory, id);
+         }
+-        var hyperlink_it = hyperlink_remap.map.valueIterator();
+-        while (hyperlink_it.next()) |id_ptr| {
+-            if (id_ptr.* != 0) page.hyperlink_set.release(page.memory, id_ptr.*);
++        for (hyperlink_remap.native) |id| {
++            if (id != 0 and id != grid.HyperlinkRemap.none) page.hyperlink_set.release(page.memory, id);
+         }
+     } else {
+         var style_it = style_remap.seen.iterator(.{});
+@@ -694,7 +708,7 @@ pub const Header = struct {
+         const cap: TerminalPageCapacity = if (is_embedded) .{
+             .cols = self.columns,
+             .rows = kept_rows,
+-            .styles = @intCast(@min(self.style_capacity, terminal_style.Set.capacityForCount(self.style_count +| 8))),
++            .styles = self.style_count,
+             .hyperlink_bytes = 0,
+             .hyperlink_cells = 0,
+             .grapheme_bytes = @min(self.grapheme_capacity_bytes, 1024),
+--- a/src/terminal/snapshot/screen.zig
++++ b/src/terminal/snapshot/screen.zig
+@@ -400,12 +400,11 @@ pub fn decode(
+ 
+         // Allocate each PAGE and decode directly into builder-owned storage,
+         // avoiding an intermediate page representation.
+-        for (0..header.page_count) |i| {
++        if (comptime @import("../page.zig").native_freestanding) {
++            try decodeRows(&builder, source, alloc, header.page_count, options.rows);
++        } else for (0..header.page_count) |i| {
+             var decoder: page.Decoder = undefined;
+             try decoder.init(source, try record.nextHeader(source));
+-            if (comptime @import("builtin").target.os.tag == .freestanding and !@import("builtin").target.cpu.arch.isWasm()) {
+-                decoder.setMaxRows(options.rows);
+-            }
+ 
+             // A PAGE header advertises only the rows the page held when it
+             // was encoded. The last page is where new output goes, so give
+@@ -1156,6 +1155,29 @@ pub fn encodeCursorHyperlink(
+     try writer.writeByte(0);
+ }
+ 
++/// Decode the pages of a microcontroller: each into the same one, whose rows
++/// then go to the screen. A page that has more rows than ours is refused.
++fn decodeRows(
++    builder: *TerminalPageList.Builder,
++    source: *std.Io.Reader,
++    alloc: Allocator,
++    page_count: u16,
++    min_rows: u16,
++) !void {
++    const loose = try builder.createLoosePage();
++    defer builder.destroyLoosePage(loose);
++    var rows: usize = 0;
++    for (0..page_count) |_| {
++        var decoder: page.Decoder = undefined;
++        try decoder.init(source, try record.nextHeader(source));
++        const native_page = loose.pageAssumeResident();
++        try decoder.decode(native_page, alloc);
++        rows += native_page.size.rows;
++        try builder.appendRows(native_page);
++    }
++    while (rows < min_rows) : (rows += 1) _ = try builder.appendRow();
++}
++
+ /// Decode one allocator-owned optional cursor hyperlink.
+ ///
+ /// The caller owns a non-null returned value and must call `Hyperlink.deinit`.
+--- a/src/terminal/snapshot/snapshot.zig
++++ b/src/terminal/snapshot/snapshot.zig
+@@ -533,9 +533,8 @@ pub const Decoder = struct {
+             if (options.page_store) |store| {
+                 // Both need the contents.
+                 if (key == .primary) result.setScrollbackMaxBytes(0);
+-                if (key != result.screens.active_key) {
+-                    result.screens.get(key).?.park(store, key);
+-                }
++                // There is no room for the next one next to it.
++                result.screens.get(key).?.park(store, key);
+             }
+ 
+             // A KITTY_IMAGE_STORAGE record right after the screen holds its
+@@ -556,6 +555,10 @@ pub const Decoder = struct {
+             }
+         }
+ 
++        if (options.page_store) |store| {
++            try result.screens.active.unpark(store, result.screens.active_key);
++        }
++
+         // CONTINUATION is required after every active screen. Nonempty bytes
+         // are owned locally until the READY prefix validates.
+         const decoded_continuation = try continuation.decode(
+--- a/src/terminal/snapshot/terminal.zig
++++ b/src/terminal/snapshot/terminal.zig
+@@ -888,14 +888,12 @@ fn decodePayload(
+     // Read the two allocator-owned terminal strings last so all earlier
+     // fixed-size validation happens before allocating them.
+     const pwd_len: usize = @intCast(try io.readInt(reader, u32));
+-    const pwd = try alloc.alloc(u8, pwd_len);
++    const pwd = try decodeString(reader, alloc, pwd_len);
+     errdefer alloc.free(pwd);
+-    try reader.readSliceAll(pwd);
+ 
+     const title_len: usize = @intCast(try io.readInt(reader, u32));
+-    const title = try alloc.alloc(u8, title_len);
++    const title = try decodeString(reader, alloc, title_len);
+     errdefer alloc.free(title);
+-    try reader.readSliceAll(title);
+ 
+     return .{
+         .header = header,
+@@ -906,6 +904,22 @@ fn decodePayload(
+     };
+ }
+ 
++fn decodeString(
++    reader: *std.Io.Reader,
++    alloc: Allocator,
++    len: usize,
++) (std.Io.Reader.Error || Allocator.Error)![]u8 {
++    // See `Terminal.setPwd`.
++    if (comptime @import("../page.zig").native_freestanding) {
++        try reader.discardAll(len);
++        return &.{};
++    }
++    const result = try alloc.alloc(u8, len);
++    errdefer alloc.free(result);
++    try reader.readSliceAll(result);
++    return result;
++}
++
+ /// Errors possible while encoding one native TERMINAL record.
+ pub const EncodeError = HeaderInitError ||
+     PayloadEncodeError ||
+@@ -984,9 +998,12 @@ pub fn decode(
+     );
+ 
+     // Terminal.init establishes native pools, pins, defaults, and ownership.
++    //
++    // A microcontroller only has memory for the screens that come next.
++    const native_freestanding = @import("../page.zig").native_freestanding;
+     var result = Terminal.init(io_, alloc, .{
+         .cols = header.columns,
+-        .rows = header.rows,
++        .rows = if (comptime native_freestanding) 1 else header.rows,
+         .max_scrollback_bytes = max_scrollback_bytes,
+         .max_scrollback_lines = max_scrollback_lines,
+         .colors = .{
+@@ -1005,6 +1022,7 @@ pub fn decode(
+         else => |e| return e,
+     };
+     errdefer result.deinit(alloc);
++    result.rows = header.rows;
+ 
+     // The terminal owns the decoded palette now, so the payload must not
+     // release it.
+@@ -1015,7 +1033,7 @@ pub fn decode(
+     if (header.screen_count == 2) {
+         _ = try result.screens.getInit(io_, alloc, .alternate, .{
+             .cols = header.columns,
+-            .rows = header.rows,
++            .rows = if (comptime native_freestanding) 1 else header.rows,
+             .max_scrollback_bytes = 0,
+         });
+     }
+--- a/src/terminal/style.zig
++++ b/src/terminal/style.zig
+@@ -33,7 +33,7 @@ pub const Style = packed struct(u128) {
+     /// Explicit zero padding to fill the 128 bits.
+     _padding: u16 = 0,
+ 
+-    const Flags = packed struct(u16) {
++    pub const Flags = packed struct(u16) {
+         bold: bool = false,
+         italic: bool = false,
+         faint: bool = false,
+@@ -673,7 +673,15 @@ pub const Style = packed struct(u128) {
+     }
+ };
+ 
+-pub const Set = RefCountedSet(
++pub const Set = if (page.native_freestanding) SmallSet else FullSet;
++
++/// The style with this ID.
++pub inline fn get(set: *const Set, base: anytype, id: Id) Style {
++    if (comptime page.native_freestanding) return set.value(base, id);
++    return set.get(base, id).*;
++}
++
++const FullSet = RefCountedSet(
+     Style,
+     Id,
+     size.CellCountInt,
+@@ -690,6 +698,201 @@ pub const Set = RefCountedSet(
+     },
+ );
+ 
++/// The styles of a page of a microcontroller, whose size is fixed: adding a
++/// style always succeeds. If there is no room for it, the most similar one
++/// that is there takes its place.
++///
++/// A style takes 8 bytes. That leaves out the color of the underline.
++const SmallSet = struct {
++    inner: Inner,
++
++    const Self = @This();
++    const Inner = RefCountedSet(Packed, Id, size.CellCountInt, struct {
++        pub fn hash(_: *const @This(), v: Packed) u64 {
++            return std.hash.int(v.bits());
++        }
++
++        pub fn eql(_: *const @This(), a: Packed, b: Packed) bool {
++            return a.bits() == b.bits();
++        }
++    });
++
++    pub const base_align = Inner.base_align;
++    pub const Layout = Inner.Layout;
++    pub const Context = Inner.Context;
++    pub const AddError = Inner.AddError;
++
++    /// Four times 16 bits, as 64 bits would have to be aligned.
++    const Packed = struct {
++        parts: [4]u16,
++
++        const Fields = packed struct(u64) {
++            fg_tag: u2,
++            fg_data: u24,
++            bg_tag: u2,
++            bg_data: u24,
++            flags: u11,
++            _padding: u1 = 0,
++        };
++
++        fn init(style: Style) Packed {
++            const fields: Fields = .{
++                .fg_tag = @intCast(@backingInt(style.fg_color.tag)),
++                .fg_data = style.fg_color.data,
++                .bg_tag = @intCast(@backingInt(style.bg_color.tag)),
++                .bg_data = style.bg_color.data,
++                .flags = @truncate(@as(u16, @bitCast(style.flags))),
++            };
++            return .{ .parts = @bitCast(fields) };
++        }
++
++        fn unpack(self: Packed) Style {
++            const fields: Fields = @bitCast(self.parts);
++            return .{
++                .fg_color = .{ .tag = @fromBackingInt(fields.fg_tag), .data = fields.fg_data },
++                .bg_color = .{ .tag = @fromBackingInt(fields.bg_tag), .data = fields.bg_data },
++                .flags = @bitCast(@as(u16, fields.flags)),
++            };
++        }
++
++        fn bits(self: Packed) u64 {
++            return @bitCast(self.parts);
++        }
++    };
++
++    /// Room for `n` styles, and no more than that.
++    pub fn layoutForCount(n: usize) Layout {
++        var result: Layout = .init(Inner.capacityForCount(n));
++        // ID 0 is reserved.
++        result.cap = n + 1;
++        result.total_size = result.items_start + result.cap * @sizeOf(Inner.Item);
++        return result;
++    }
++
++    pub fn initAssumeZeroed(base: OffsetBuf, l: Layout, context: Context) Self {
++        return .{ .inner = .initAssumeZeroed(base, l, context) };
++    }
++
++    pub fn add(self: *Self, base: anytype, style: Style) AddError!Id {
++        const v: Packed = .init(style);
++        return self.inner.add(base, v) catch self.addSimilar(base, v);
++    }
++
++    pub fn addWithId(self: *Self, base: anytype, style: Style, id: Id) AddError!?Id {
++        const v: Packed = .init(style);
++        return self.inner.addWithId(base, v, id) catch self.addSimilar(base, v);
++    }
++
++    pub fn use(self: *const Self, base: anytype, id: Id) void {
++        self.inner.use(base, id);
++    }
++
++    pub fn useMultiple(self: *const Self, base: anytype, id: Id, n: size.CellCountInt) void {
++        self.inner.useMultiple(base, id, n);
++    }
++
++    pub fn release(self: *Self, base: anytype, id: Id) void {
++        self.inner.release(base, id);
++    }
++
++    pub fn releaseMultiple(self: *Self, base: anytype, id: Id, n: Id) void {
++        self.inner.releaseMultiple(base, id, n);
++    }
++
++    pub fn value(self: *const Self, base: anytype, id: Id) Style {
++        return self.inner.get(base, id).unpack();
++    }
++
++    pub fn refCount(self: *const Self, base: anytype, id: Id) size.CellCountInt {
++        return self.inner.refCount(base, id);
++    }
++
++    pub fn count(self: *const Self) usize {
++        return self.inner.count();
++    }
++
++    pub const Iterator = struct {
++        inner: Inner.Iterator,
++
++        pub fn next(self: *Iterator) ?struct { id: Id, value: Style } {
++            const entry = self.inner.next() orelse return null;
++            return .{ .id = entry.id, .value = entry.value_ptr.unpack() };
++        }
++    };
++
++    pub fn iterator(self: *const Self, base: anytype) Iterator {
++        return .{ .inner = self.inner.iterator(base) };
++    }
++
++    /// Takes a reference to the most similar style that is in use.
++    fn addSimilar(self: *Self, base: anytype, wanted: Packed) Id {
++        @branchHint(.cold);
++        const style = wanted.unpack();
++        var best: Id = default_id;
++        var best_distance: u32 = std.math.maxInt(u32);
++        var it = self.inner.iterator(base);
++        while (it.next()) |entry| {
++            const d = distance(style, entry.value_ptr.unpack());
++            if (d < best_distance) {
++                best = entry.id;
++                best_distance = d;
++            }
++        }
++        if (best == default_id) {
++            // Nothing is in use, but what was there is in the way: one that
++            // makes long probe sequences. Forget all of it.
++            const table = self.inner.table.ptr(base);
++            const items = self.inner.items.ptr(base);
++            @memset(table[0..self.inner.layout.table_cap], 0);
++            @memset(items[0..self.inner.layout.cap], .{});
++            self.inner = .{
++                .table = self.inner.table,
++                .items = self.inner.items,
++                .layout = self.inner.layout,
++                .context = self.inner.context,
++            };
++            return self.inner.add(base, wanted) catch unreachable;
++        }
++        self.inner.use(base, best);
++        return best;
++    }
++
++    /// How different two styles look.
++    fn distance(a: Style, b: Style) u32 {
++        const ab: u16 = @bitCast(a.flags);
++        const bb: u16 = @bitCast(b.flags);
++        // Attributes are less than colors, but these two change those.
++        const colors: u16 = @bitCast(Style.Flags{ .inverse = true, .invisible = true });
++        const different = ab ^ bb;
++        return colorDistance(a.fg_color, b.fg_color) +
++            colorDistance(a.bg_color, b.bg_color) +
++            @as(u32, @popCount(different & colors)) * (1 << 20) +
++            @as(u32, @popCount(different & ~colors)) * (1 << 8);
++    }
++
++    fn colorDistance(a: Style.Color, b: Style.Color) u32 {
++        if (a == b) return 0;
++        // The terminal knows the default color, and the page does not.
++        if (a.tag == .none or b.tag == .none) return 1 << 17;
++        const x = rgbOf(a);
++        const y = rgbOf(b);
++        var sum: u32 = 0;
++        inline for (.{ "r", "g", "b" }) |channel| {
++            const d = @as(i32, @field(x, channel)) - @as(i32, @field(y, channel));
++            sum += @intCast(d * d);
++        }
++        return sum;
++    }
++
++    fn rgbOf(v: Style.Color) color.RGB {
++        return switch (v.value()) {
++            .none => unreachable,
++            .palette => |i| color.default[i],
++            .rgb => |rgb| rgb,
++        };
++    }
++};
++
+ test "Style.Color constructors leave unused bits zero" {
+     const testing = std.testing;
+     try testing.expectEqual(0, @as(u32, @bitCast(Style.Color.none)));

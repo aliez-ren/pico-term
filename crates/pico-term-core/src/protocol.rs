@@ -8,14 +8,14 @@ use alloc::vec::Vec;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::Serialize;
 
 use crate::agent::{Agent, program_name};
 use crate::config::ThemeMode;
 use crate::events::{
     ProgramStatus, RexNotification, SizeChange, StatusChange, status_summary, truncate_summary,
 };
+use crate::json::{Json, Str};
 use crate::text;
 use crate::tree::{BlockNode, LayerNode, LayoutTree, SessionNode, WindowNode};
 
@@ -54,42 +54,16 @@ struct ControlClientInfo<'a> {
     label: Option<&'a str>,
 }
 
-#[derive(Serialize)]
-struct ControlRequest<'a, P> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    id: &'a str,
-    method: &'a str,
-    payload: &'a P,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct WireError {
-    pub code: String,
-    #[serde(default)]
-    pub message: String,
-    #[serde(default)]
-    pub status: u16,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ControlIncoming {
+/// A message on the control stream.
+#[derive(Debug)]
+pub enum ControlIncoming<'a> {
     Welcome,
     Response {
-        id: String,
-        #[serde(default)]
-        seq: u64,
-        #[serde(default)]
-        payload: Option<Value>,
-        #[serde(default)]
-        error: Option<WireError>,
+        id: u64,
+        /// The server refused the request.
+        failed: bool,
     },
-    Event {
-        seq: u64,
-        payload: Value,
-    },
-    #[serde(other)]
+    Event(Json<'a>),
     Unknown,
 }
 
@@ -113,39 +87,59 @@ pub fn encode_control_hello(platform: &str, label: Option<&str>) -> String {
     serde_json::to_string(&msg).expect("hello serialization cannot fail")
 }
 
-/// Encodes a `rex.control.v1` JSON RPC request frame.
-///
-/// # Errors
-/// If the payload cannot be JSON.
-pub fn encode_control_request<P: Serialize>(
-    id: u64,
-    method: &str,
-    payload: &P,
-) -> Result<(String, String), ProtocolError> {
-    let id_str = format!("{id}");
-    let req = ControlRequest { kind: "request", id: &id_str, method, payload };
-    let text = serde_json::to_string(&req).map_err(|_| ProtocolError::Json)?;
-    Ok((id_str, text))
+/// Encodes a `rex.control.v1` JSON RPC request frame. `payload` is JSON.
+#[must_use]
+pub fn encode_control_request(id: u64, method: &str, payload: &str) -> String {
+    format!(
+        "{{\"type\":\"request\",\"id\":\"{id}\",\"method\":\"{method}\",\"payload\":{payload}}}"
+    )
 }
 
-fn str_at<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+fn str_at<'a>(value: Json<'a>, key: &str) -> Option<Str<'a>> {
     value.get(key)?.as_str()
 }
 
-fn array_at<'a>(value: &'a Value, key: &str) -> Option<&'a Vec<Value>> {
-    value.get(key)?.as_array()
+/// The string at `key`, or an empty one.
+fn string_at(value: Json<'_>, key: &str) -> String {
+    str_at(value, key).map_or_default(|text| text.to_string())
+}
+
+fn array_at<'a>(value: Json<'a>, key: &str) -> impl Iterator<Item = Json<'a>> {
+    value.get(key).unwrap_or(Json::NULL).items()
+}
+
+fn u32_at(value: Json<'_>, key: &str) -> Option<u32> {
+    value.get(key)?.as_u64()?.try_into().ok()
 }
 
 /// The title of a block, or else its label.
-fn block_title(block: &Value) -> Option<&str> {
+fn block_title(block: Json<'_>) -> Option<Str<'_>> {
     let given = |key| str_at(block, key).filter(|s| !s.is_empty());
     given("title").or_else(|| given("label"))
 }
 
-/// # Errors
-/// If it is no message that we know.
-pub fn decode_control_incoming(text: &str) -> Result<ControlIncoming, ProtocolError> {
-    serde_json::from_str(text).map_err(|_| ProtocolError::Json)
+/// `None` if it is no message of the protocol.
+#[must_use]
+pub fn decode_control_incoming(message: &[u8]) -> Option<ControlIncoming<'_>> {
+    let message = Json::parse(message)?;
+    let kind = str_at(message, "type")?;
+    Some(if kind == "welcome" {
+        ControlIncoming::Welcome
+    } else if kind == "response" {
+        let id = string_at(message, "id").parse().ok()?;
+        let failed = message.get("error").is_some_and(|error| !error.is_null());
+        ControlIncoming::Response { id, failed }
+    } else if kind == "event" {
+        ControlIncoming::Event(message.get("payload")?)
+    } else {
+        ControlIncoming::Unknown
+    })
+}
+
+/// What a response has for the one who asked.
+#[must_use]
+pub fn response_payload(message: Json<'_>) -> Json<'_> {
+    message.get("payload").unwrap_or(Json::NULL)
 }
 
 #[derive(Serialize)]
@@ -238,12 +232,6 @@ pub struct DataConnectPayload<'a> {
     pub block_id: &'a str,
     pub data_ref_id: &'a str,
     pub subprotocol: &'a str,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct DataConnectResponse {
-    pub ticket: String,
-    pub expires_in_ms: u32,
 }
 
 #[derive(Serialize)]
@@ -360,34 +348,28 @@ pub struct ClientPerformPayload<'a, A: Serialize> {
 
 /// An event of a block, from a `rex.control.v1` `ControlIncoming::Event.payload`.
 struct BlockEvent<'a> {
-    session_id: &'a str,
-    block_id: &'a str,
-    name: &'a str,
-    payload: Option<&'a Value>,
+    session_id: String,
+    block_id: String,
+    name: Str<'a>,
+    payload: Json<'a>,
 }
 
 impl<'a> BlockEvent<'a> {
-    fn parse(event_payload: &'a Value) -> Option<Self> {
-        let ev_type = str_at(event_payload, "type")?;
-        let (session_id, block_ev) = if ev_type == "session_event" {
-            let sp = event_payload.get("payload")?;
-            let sid = str_at(sp, "session_id").unwrap_or("");
-            (sid, sp.get("event")?)
-        } else if ev_type == "block_event" {
-            ("", event_payload)
+    fn parse(event: Json<'a>) -> Option<Self> {
+        let kind = str_at(event, "type")?;
+        let (session_id, event) = if kind == "session_event" {
+            let payload = event.get("payload")?;
+            (string_at(payload, "session_id"), payload.get("event")?)
         } else {
-            return None;
+            (String::new(), event)
         };
-
-        if str_at(block_ev, "type") != Some("block_event") {
-            return None;
-        }
-        let bp = block_ev.get("payload")?;
+        str_at(event, "type").filter(|kind| *kind == "block_event")?;
+        let payload = event.get("payload")?;
         Some(Self {
             session_id,
-            block_id: str_at(bp, "block_id")?,
-            name: str_at(bp, "name")?,
-            payload: bp.get("payload"),
+            block_id: str_at(payload, "block_id")?.to_string(),
+            name: str_at(payload, "name")?,
+            payload: payload.get("payload").unwrap_or(Json::NULL),
         })
     }
 }
@@ -395,117 +377,80 @@ impl<'a> BlockEvent<'a> {
 /// The status in the answer of `com.superlogical.terminal.program_status`. Records with an ID are
 /// about parts of what the program does.
 #[must_use]
-pub fn parse_program_status_resp(val: &Value) -> ProgramStatus {
-    let records = val.get("records").and_then(Value::as_array).into_iter().flatten();
-    let mut roots = records.filter(|record| record.get("id").is_none());
-    let state = roots.next().and_then(|record| record.get("state")).and_then(Value::as_str);
-    ProgramStatus::of(state.unwrap_or(""))
+pub fn parse_program_status_resp(answer: Json<'_>) -> ProgramStatus {
+    let root = array_at(answer, "records").find(|record| record.get("id").is_none());
+    ProgramStatus::of(&root.map_or_default(|record| string_at(record, "state")))
 }
 
-/// Parses a `rex.control.v1` `ControlIncoming::Event.payload` for what a program says that it does.
+/// Reads a [`ControlIncoming::Event`] for what a program says that it does.
 #[must_use]
-pub fn parse_rex_status(server_id: &str, event_payload: &Value) -> Option<StatusChange> {
-    let event = BlockEvent::parse(event_payload)?;
-    let payload = event.payload?;
-    let status = match event.name {
-        "program_status_changed" => {
-            let record = payload.get("record").filter(|record| record.get("id").is_none())?;
-            ProgramStatus::of(record.get("state")?.as_str()?)
-        }
+pub fn parse_rex_status(server_id: &str, event: Json<'_>) -> Option<StatusChange> {
+    let BlockEvent { block_id, name, payload, .. } = BlockEvent::parse(event)?;
+    let status = if name == "program_status_changed" {
+        let record = payload.get("record").filter(|record| record.get("id").is_none())?;
+        ProgramStatus::of(&str_at(record, "state")?.to_string())
+    } else if name == "program_status_removed" {
         // The program took it back, or ended.
-        "program_status_removed" => {
-            let ids = payload.get("ids")?.as_array()?;
-            ids.iter().any(|id| id == "").then_some(ProgramStatus::Silent)?
-        }
-        _ => return None,
+        let is_root = |id: Json<'_>| id.as_str().is_some_and(Str::is_empty);
+        array_at(payload, "ids").any(is_root).then_some(ProgramStatus::Silent)?
+    } else {
+        return None;
     };
-    Some(StatusChange {
-        server_id: server_id.to_string(),
-        block_id: event.block_id.to_string(),
-        status,
-    })
+    Some(StatusChange { server_id: server_id.to_string(), block_id, status })
 }
 
-/// Parses a `rex.control.v1` `ControlIncoming::Event.payload` for the new size of a terminal.
+/// Reads a [`ControlIncoming::Event`] for the new size of a terminal.
 #[must_use]
-pub fn parse_rex_size(server_id: &str, event_payload: &Value) -> Option<SizeChange> {
-    let event = BlockEvent::parse(event_payload).filter(|event| event.name == "size_changed")?;
-    let number = |key| u16::try_from(event.payload?.get(key)?.as_u64()?).ok();
+pub fn parse_rex_size(server_id: &str, event: Json<'_>) -> Option<SizeChange> {
+    let event = BlockEvent::parse(event).filter(|event| event.name == "size_changed")?;
+    let number = |key| u16::try_from(event.payload.get(key)?.as_u64()?).ok();
     Some(SizeChange {
         server_id: server_id.to_string(),
-        block_id: event.block_id.to_string(),
         cols: number("columns")?,
         rows: number("rows")?,
+        block_id: event.block_id,
     })
 }
 
-/// Parses a `rex.control.v1` `ControlIncoming::Event.payload` for terminal completion /
-/// attention notifications (`desktop_notification` or `program_status_changed` with
-/// state `done`, `blocked`, or `error`).
+/// Reads a [`ControlIncoming::Event`] for terminal completion / attention notifications
+/// (`desktop_notification` or `program_status_changed` with state `done`, `blocked`, or `error`).
 #[must_use]
-pub fn parse_rex_notification(server_id: &str, event_payload: &Value) -> Option<RexNotification> {
-    let BlockEvent { session_id, block_id, name, payload: inner } =
-        BlockEvent::parse(event_payload)?;
-    let summary = match name {
-        "desktop_notification" => {
-            let title =
-                inner.and_then(|p| p.get("title")).and_then(|v| v.as_str()).unwrap_or("").trim();
-            let body =
-                inner.and_then(|p| p.get("body")).and_then(|v| v.as_str()).unwrap_or("").trim();
-            if !body.is_empty() {
-                truncate_summary(body, 40)
-            } else if !title.is_empty() {
-                truncate_summary(title, 40)
-            } else {
-                text::NOTICE_DONE.into()
-            }
+pub fn parse_rex_notification(server_id: &str, event: Json<'_>) -> Option<RexNotification> {
+    let BlockEvent { session_id, block_id, name, payload } = BlockEvent::parse(event)?;
+    let summary = if name == "desktop_notification" {
+        let (title, body) = (string_at(payload, "title"), string_at(payload, "body"));
+        match (body.trim(), title.trim()) {
+            ("", "") => text::NOTICE_DONE.into(),
+            ("", title) => truncate_summary(title, 40),
+            (body, _) => truncate_summary(body, 40),
         }
-        "program_status_changed" => {
-            let inner = inner?;
-            if str_at(inner, "reason") == Some("clear") {
-                return None;
-            }
-            let rec = inner.get("record")?;
-            let text = |key| rec.get(key).and_then(|v| v.as_str()).unwrap_or("");
-            status_summary(text("state"), text("kind"), text("title"), text("msg"))?
+    } else if name == "program_status_changed" {
+        if str_at(payload, "reason").is_some_and(|reason| reason == "clear") {
+            return None;
         }
-        _ => return None,
+        let record = payload.get("record")?;
+        let [state, kind, title, msg] =
+            ["state", "kind", "title", "msg"].map(|key| string_at(record, key));
+        status_summary(&state, &kind, &title, &msg)?
+    } else {
+        return None;
     };
-
-    Some(RexNotification {
-        server_id: server_id.to_string(),
-        session_id: session_id.to_string(),
-        block_id: block_id.to_string(),
-        summary,
-    })
+    Some(RexNotification { server_id: server_id.to_string(), session_id, block_id, summary })
 }
 
 /// Extracts connected non-`pico-term` Rex app client IDs from a `client.list` response
 /// so appearance changes (`client.appearance.switch_mode`) can be synced to desktop/mobile Rex apps.
 #[must_use]
-pub fn parse_other_app_client_ids(val: &Value) -> Vec<String> {
-    let mut out = Vec::new();
-    let Some(arr) = array_at(val, "clients") else {
-        return out;
-    };
-    for client in arr {
-        let state = str_at(client, "connection_state").unwrap_or("");
-        if state != "connected" {
-            continue;
-        }
-        let Some(info) = client.get("info") else {
-            continue;
-        };
-        let kind = str_at(info, "kind").unwrap_or("");
-        let name = str_at(info, "name").unwrap_or("");
-        if kind != "app" || name == "pico-term" {
-            continue;
-        }
-        if let Some(id) = str_at(client, "client_id") {
-            out.push(id.to_string());
-        }
-    }
-    out
+pub fn parse_other_app_client_ids(clients: Json<'_>) -> Vec<String> {
+    let is = |value: Json<'_>, key, text: &str| str_at(value, key).is_some_and(|it| it == text);
+    array_at(clients, "clients")
+        .filter(|client| is(*client, "connection_state", "connected"))
+        .filter(|client| {
+            let info = client.get("info").unwrap_or(Json::NULL);
+            is(info, "kind", "app") && !is(info, "name", "pico-term")
+        })
+        .filter_map(|client| Some(str_at(client, "client_id")?.to_string()))
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -559,29 +504,20 @@ impl TerminalBlockMeta {
     }
 }
 
-pub fn parse_terminal_title_resp(val: &Value, meta: &mut TerminalBlockMeta) {
-    if let Some(t) = str_at(val, "title") {
-        meta.osc_title = t.trim().to_string();
-    }
-    meta.title_owner_pid = val
-        .get("owner")
-        .and_then(|o| o.get("pid"))
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|pid| pid.try_into().ok());
+pub fn parse_terminal_title_resp(answer: Json<'_>, meta: &mut TerminalBlockMeta) {
+    meta.osc_title = string_at(answer, "title").trim().to_string();
+    meta.title_owner_pid = answer.get("owner").and_then(|owner| u32_at(owner, "pid"));
 }
 
-pub fn parse_terminal_process_resp(val: &Value, meta: &mut TerminalBlockMeta) {
-    let home = str_at(val, "home").unwrap_or("");
-    if let Some(fg) = val.get("foreground") {
-        // The script that an interpreter runs says the most.
-        meta.set_program(
-            ["script", "argv0", "name"].map(|key| fg.get(key).and_then(Value::as_str)),
-        );
-        meta.fg_pid = fg.get("pid").and_then(Value::as_u64).and_then(|pid| pid.try_into().ok());
-        if let Some(cwd) = str_at(fg, "cwd") {
-            meta.cwd = shorten_home(cwd, home);
-        }
-    }
+pub fn parse_terminal_process_resp(answer: Json<'_>, meta: &mut TerminalBlockMeta) {
+    let Some(foreground) = answer.get("foreground") else {
+        return;
+    };
+    // The script that an interpreter runs says the most.
+    let names = ["script", "argv0", "name"].map(|key| string_at(foreground, key));
+    meta.set_program(names.iter().map(|name| Some(name.as_str())));
+    meta.fg_pid = u32_at(foreground, "pid");
+    meta.cwd = shorten_home(&string_at(foreground, "cwd"), &string_at(answer, "home"));
 }
 
 fn shorten_home(path: &str, home: &str) -> String {
@@ -666,8 +602,8 @@ fn window_name(window_id: &str, label: &str) -> String {
 /// Returns true if `com.superlogical.terminal.modes` reports the alternate screen
 /// (e.g. `vim`, `less`, `htop`, full-screen TUI apps).
 #[must_use]
-pub fn is_alternate_screen(modes_resp: &Value) -> bool {
-    str_at(modes_resp, "screen").is_some_and(|s| s == "alternate")
+pub fn is_alternate_screen(modes: Json<'_>) -> bool {
+    str_at(modes, "screen").is_some_and(|s| s == "alternate")
 }
 
 #[derive(Serialize)]
@@ -706,17 +642,6 @@ pub struct TerminalPoint {
     pub y: u16,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct TerminalFormatResponse {
-    pub content: String,
-    #[serde(default)]
-    pub eof: Option<bool>,
-    #[serde(default)]
-    pub id: Option<u64>,
-    #[serde(default)]
-    pub total: Option<usize>,
-}
-
 #[derive(Serialize)]
 pub struct TerminalBlobReadPayload<'a> {
     pub session_id: &'a str,
@@ -731,84 +656,59 @@ pub struct TerminalBlobReadArgs {
     pub max_bytes: u32,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct TerminalBlobReadResponse {
-    pub data: String,
-    #[serde(default)]
-    pub eof: bool,
-    #[serde(default)]
-    pub total: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionSummary {
-    pub session_id: String,
-    pub label: String,
-}
-
-fn parse_layout_tree(value: &Value) -> Option<LayoutTree> {
+/// `depth` is how many splits may be in each other.
+fn parse_layout_tree(value: Json<'_>, depth: usize) -> Option<LayoutTree> {
     if let Some(block_id) = str_at(value, "block_id") {
         return Some(LayoutTree::Leaf { block_id: block_id.to_string() });
     }
-    if let Some(split) = value.get("split") {
-        let before = parse_layout_tree(split.get("before")?)?;
-        let after = parse_layout_tree(split.get("after")?)?;
-        return Some(LayoutTree::Split { before: Box::new(before), after: Box::new(after) });
-    }
-    None
+    let split = value.get("split")?;
+    let side = |key| Some(Box::new(parse_layout_tree(split.get(key)?, depth.checked_sub(1)?)?));
+    Some(LayoutTree::Split { before: side("before")?, after: side("after")? })
 }
 
-/// Parses a `session.view` or `session.attach` (`{"view": ...}`) JSON object into
-/// a full hierarchical `SessionNode` (Sessions -> Tabs/Windows -> Layers -> Splits -> Blocks/Panes).
-pub fn parse_session_view(value: &Value) -> Option<SessionNode> {
-    let view = value.get("view").unwrap_or(value);
+/// Reads what `session.attach` answers: a session with its windows, layers, splits and blocks.
+#[must_use]
+pub fn parse_session_view(answer: Json<'_>) -> Option<SessionNode> {
+    let view = answer.get("view").unwrap_or(answer);
     let session_id = str_at(view, "session_id")?.to_string();
-    let label = str_at(view, "label").filter(|s| !s.is_empty()).unwrap_or(&session_id).to_string();
-    let windows = array_at(view, "windows").into_iter().flatten().filter_map(parse_window);
-    Some(SessionNode { session_id, label, windows: windows.collect() })
+    let label = str_at(view, "label").filter(|label| !label.is_empty());
+    let label = label.map_or_else(|| session_id.clone(), |label| label.to_string());
+    let windows = array_at(view, "windows").filter_map(parse_window).collect();
+    Some(SessionNode { session_id, label, windows })
 }
 
-fn parse_window(win: &Value) -> Option<WindowNode> {
-    let window_id = str_at(win, "window_id")?;
-    let window_label = str_at(win, "label").filter(|s| !s.is_empty()).unwrap_or(window_id);
-    let focused_block_id = str_at(win, "focused_block_id");
-    let parse_block = |block: &Value| {
-        let block_id = str_at(block, "block_id")?;
-        let creator_name = str_at(block, "creator_name").unwrap_or_default();
+fn parse_window(win: Json<'_>) -> Option<WindowNode> {
+    let window_id = str_at(win, "window_id")?.to_string();
+    let label = str_at(win, "label").filter(|label| !label.is_empty());
+    let label = label.map_or_else(|| window_id.clone(), |label| label.to_string());
+    let focused = str_at(win, "focused_block_id").map(|id| id.to_string());
+    let parse_block = |block: Json<'_>| {
+        let block_id = str_at(block, "block_id")?.to_string();
+        let creator_name = string_at(block, "creator_name");
         Some(BlockNode {
-            block_id: block_id.to_string(),
-            title: block_title(block).unwrap_or(window_label).to_string(),
+            title: block_title(block).map_or_else(|| label.clone(), |title| title.to_string()),
             folder_len: 0,
-            creator_name: creator_name.to_string(),
             agent: None,
             status: None,
-            focused: focused_block_id == Some(block_id),
+            focused: focused.as_ref() == Some(&block_id),
             is_terminal: creator_name == TERMINAL_CREATOR,
+            block_id,
+            creator_name,
         })
     };
-    let layers = array_at(win, "layers").into_iter().flatten().map(|layer| LayerNode {
-        layout: layer.get("layout").and_then(parse_layout_tree),
-        blocks: array_at(layer, "blocks").into_iter().flatten().filter_map(parse_block).collect(),
+    let layers = array_at(win, "layers").map(|layer| LayerNode {
+        layout: layer.get("layout").and_then(|layout| parse_layout_tree(layout, 32)),
+        blocks: array_at(layer, "blocks").filter_map(parse_block).collect(),
     });
-    Some(WindowNode {
-        window_id: window_id.to_string(),
-        label: window_name(window_id, window_label),
-        layers: layers.collect(),
-    })
+    let layers = layers.collect();
+    Some(WindowNode { label: window_name(&window_id, &label), window_id, layers })
 }
 
-/// Parses `session.list` response (`{"sessions": [...]}`) into session summaries.
+/// Reads the IDs of the sessions that `session.list` answers.
 #[must_use]
-pub fn parse_session_list(value: &Value) -> Vec<SessionSummary> {
-    let sessions = array_at(value, "sessions").into_iter().flatten();
-    sessions
-        .filter_map(|s| {
-            Some(SessionSummary {
-                session_id: str_at(s, "session_id")?.to_string(),
-                label: str_at(s, "label")?.to_string(),
-            })
-        })
-        .collect()
+pub fn parse_session_list(answer: Json<'_>) -> Vec<String> {
+    let id = |session| Some(str_at(session, "session_id")?.to_string());
+    array_at(answer, "sessions").filter_map(id).collect()
 }
 
 /// Binary WELCOME decoded from `/api/data` (`rex.data.terminal.v1`).
@@ -863,6 +763,7 @@ pub fn decode_data_welcome(bytes: &[u8]) -> Result<DataWelcome, ProtocolError> {
 pub mod tests {
     use super::*;
     use pico_term_vt::{Test, test_list};
+    use serde_json::Value;
 
     pub const TESTS: &[Test] = &test_list![
         data_hello_and_welcome_roundtrip,
@@ -874,6 +775,12 @@ pub mod tests {
         program_status_is_that_of_the_root_record,
         size_changes_name_the_terminal,
     ];
+
+    /// What `read` makes of the value, as if it came from a server.
+    #[expect(clippy::missing_panics_doc, reason = "it is JSON")]
+    pub fn sent<R>(value: &Value, read: impl FnOnce(Json<'_>) -> R) -> R {
+        read(Json::parse(value.to_string().as_bytes()).unwrap())
+    }
 
     fn data_hello_and_welcome_roundtrip() {
         let ticket = URL_SAFE_NO_PAD.encode([0xABu8; 16]);
@@ -902,7 +809,7 @@ pub mod tests {
         let parse = |foreground: Value| {
             let mut meta = TerminalBlockMeta::default();
             let resp = serde_json::json!({ "home": "/home/me", "foreground": foreground });
-            parse_terminal_process_resp(&resp, &mut meta);
+            sent(&resp, |resp| parse_terminal_process_resp(resp, &mut meta));
             (meta.fg_name, meta.agent)
         };
         let wrapped = serde_json::json!({ "pid": 1, "name": ".claude-wrapped", "argv0": "claude" });
@@ -980,7 +887,10 @@ pub mod tests {
                 }
             ]
         });
-        assert_eq!(parse_other_app_client_ids(&list), alloc::vec![String::from("client:rex-mac")]);
+        assert_eq!(
+            sent(&list, parse_other_app_client_ids),
+            alloc::vec![String::from("client:rex-mac")]
+        );
     }
 
     fn parse_rex_notifications_for_desktop_and_program_status() {
@@ -999,7 +909,8 @@ pub mod tests {
                 }
             }
         });
-        let n = parse_rex_notification("srv:0", &desk).expect("desktop notification");
+        let n = sent(&desk, |event| parse_rex_notification("srv:0", event))
+            .expect("desktop notification");
         assert_eq!(n.server_id, "srv:0");
         assert_eq!(n.session_id, "session:1");
         assert_eq!(n.block_id, "block:abc");
@@ -1023,7 +934,8 @@ pub mod tests {
                 }
             }
         });
-        let n2 = parse_rex_notification("srv:0", &done).expect("blocked status");
+        let n2 =
+            sent(&done, |event| parse_rex_notification("srv:0", event)).expect("blocked status");
         assert_eq!(n2.summary, "Permission");
 
         let working = serde_json::json!({
@@ -1044,7 +956,7 @@ pub mod tests {
                 }
             }
         });
-        assert!(parse_rex_notification("srv:0", &working).is_none());
+        assert!(sent(&working, |event| parse_rex_notification("srv:0", event)).is_none());
     }
 
     fn block_event(name: &str, payload: &Value) -> Value {
@@ -1056,15 +968,21 @@ pub mod tests {
 
     fn size_changes_name_the_terminal() {
         let size = serde_json::json!({"columns": 132, "rows": 50, "owner": "client:1"});
-        let change = parse_rex_size("srv:0", &block_event("size_changed", &size)).unwrap();
+        let change =
+            sent(&block_event("size_changed", &size), |event| parse_rex_size("srv:0", event))
+                .unwrap();
         assert_eq!((change.server_id.as_str(), change.block_id.as_str()), ("srv:0", "block:def"));
         assert_eq!((change.cols, change.rows), (132, 50));
-        assert_eq!(parse_rex_size("srv:0", &block_event("title_changed", &size)), None);
+        assert_eq!(
+            sent(&block_event("title_changed", &size), |event| parse_rex_size("srv:0", event)),
+            None
+        );
     }
 
     fn program_status_is_that_of_the_root_record() {
         let parse = |name: &str, payload: Value| {
-            let change = parse_rex_status("srv:0", &block_event(name, &payload))?;
+            let change =
+                sent(&block_event(name, &payload), |event| parse_rex_status("srv:0", event))?;
             assert_eq!(
                 (change.server_id.as_str(), change.block_id.as_str()),
                 ("srv:0", "block:def")
@@ -1081,8 +999,9 @@ pub mod tests {
         assert_eq!(removed(serde_json::json!(["sub", ""])), Some(ProgramStatus::Silent));
         assert_eq!(parse("title_changed", Value::Null), None);
 
-        let answer =
-            |records: Value| parse_program_status_resp(&serde_json::json!({"records": records}));
+        let answer = |records: Value| {
+            sent(&serde_json::json!({"records": records}), parse_program_status_resp)
+        };
         let sub = serde_json::json!({"id": "sub", "state": "done"});
         assert_eq!(answer(serde_json::json!([sub, {"state": "blocked"}])), ProgramStatus::Blocked);
         assert_eq!(answer(serde_json::json!([sub])), ProgramStatus::Silent);

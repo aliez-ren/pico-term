@@ -39,33 +39,6 @@ use picker::Closing;
 
 pub use hal::{DataPoll, HalServerInfo, PlatformHal};
 
-/// Platform memory limits for `PicoTermApp` (defaults match PicoCalc hardware constraints).
-#[derive(Debug, Clone, Copy)]
-pub struct AppConfig {
-    /// Maximum snapshot buffer size accepted by `SnapshotAssembler`.
-    pub max_snapshot_bytes: usize,
-    /// Number of scrollback history pages decoded by `libghostty-vt` (`Some(0)` = viewport only).
-    pub max_history_pages: Option<usize>,
-}
-
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self { max_snapshot_bytes: 4 * 1024 * 1024, max_history_pages: Some(0) }
-    }
-}
-
-impl AppConfig {
-    #[must_use]
-    pub const fn rp2350() -> Self {
-        Self {
-            // Applies only to the up-to-READY active viewport prefix; history records
-            // after TAG_READY are streamed & skipped with 0 bytes of SRAM.
-            max_snapshot_bytes: 160 * 1024,
-            max_history_pages: Some(0),
-        }
-    }
-}
-
 /// How long the app says what it did, and what is new in another pane.
 const TOAST_US: u64 = 4_000_000;
 const NOTICE_US: u64 = 8_000_000;
@@ -120,7 +93,6 @@ pub struct PicoTermApp<D: DictSource> {
     shows_agents: bool,
     bootstrapped_servers: Vec<String>,
     mode: AppMode,
-    cfg: AppConfig,
     need_full_redraw: bool,
     prediction: Prediction,
     /// New output is not drawn before this time ([`PlatformHal::now_us`]).
@@ -139,7 +111,7 @@ pub struct PicoTermApp<D: DictSource> {
 
 impl<D: DictSource> PicoTermApp<D> {
     #[must_use]
-    pub fn new(ime: Ime<D>, cfg: AppConfig) -> Self {
+    pub fn new(ime: Ime<D>) -> Self {
         Self {
             renderer: StripRenderer::new(),
             theme: ThemeMode::Dark,
@@ -161,7 +133,6 @@ impl<D: DictSource> PicoTermApp<D> {
             shows_agents: false,
             bootstrapped_servers: Vec::new(),
             mode: AppMode::Picker,
-            cfg,
             need_full_redraw: true,
             prediction: Prediction::default(),
             next_live_draw_us: 0,

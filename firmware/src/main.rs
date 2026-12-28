@@ -56,7 +56,7 @@ use embassy_rp::peripherals::{DMA_CH0, DMA_CH2, I2C1, PIO0, PIO1, TRNG};
 use embassy_rp::pio::{InterruptHandler as PioInterruptHandler, Pio};
 use embassy_rp::{bind_interrupts, dma};
 use embassy_time::{Duration, Instant, Timer};
-use pico_term_core::app::{AppConfig, PicoTermApp};
+use pico_term_core::app::PicoTermApp;
 use pico_term_core::config::{PicoConfig, RexServerProfile};
 use pico_term_core::ime::{Ime, PrdbDict, PsramCachedDict, UserDb};
 use pico_term_core::text;
@@ -165,7 +165,7 @@ fn init_ime_and_app(
         PrdbDict::open(PsramCachedDict::new(source, psram.clone(), 4 * 1024 * 1024, 1024))
     });
 
-    let mut app = PicoTermApp::new(Ime::new(dict, userdb), AppConfig::rp2350());
+    let mut app = PicoTermApp::new(Ime::new(dict, userdb));
     app.apply_config(cfg);
     slot.write(app)
 }

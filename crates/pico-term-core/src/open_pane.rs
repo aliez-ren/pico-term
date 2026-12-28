@@ -10,10 +10,9 @@ use alloc::format;
 use alloc::string::String;
 use core::ops::Range;
 
-use pico_term_vt::num::to_u32;
-use pico_term_vt::{Rgb, Terminal, VtError, memory_stats};
+use pico_term_vt::{Rgb, Terminal, VtError};
 
-use crate::app::{AppConfig, PlatformHal};
+use crate::app::PlatformHal;
 use crate::backend;
 use crate::config::ThemeMode;
 use crate::events::SizeChange;
@@ -37,7 +36,6 @@ pub(crate) struct OpenPane {
     pane: PaneEntry,
     theme: ThemeMode,
     font: FontSize,
-    cfg: AppConfig,
     /// The live screen, once it is there.
     term: Option<Terminal>,
     source: Source,
@@ -59,6 +57,17 @@ struct Loading {
     /// How much came, for the user.
     bytes: usize,
     preview: Preview,
+}
+
+impl Loading {
+    fn new(font: FontSize) -> Self {
+        Self {
+            assembler: SnapshotAssembler::new((font.cols(), font.rows()), SNAPSHOT_PSRAM_AREA),
+            idle_polls: 0,
+            bytes: 0,
+            preview: Preview::default(),
+        }
+    }
 }
 
 /// While the pane's history is still arriving, its output has to wait, and the user would not see
@@ -103,12 +112,11 @@ pub(crate) enum Older {
 
 impl OpenPane {
     /// Nothing comes before [`Self::start`].
-    pub(crate) fn new(pane: PaneEntry, theme: ThemeMode, font: FontSize, cfg: AppConfig) -> Self {
+    pub(crate) fn new(pane: PaneEntry, theme: ThemeMode, font: FontSize) -> Self {
         Self {
             pane,
             theme,
             font,
-            cfg,
             term: None,
             source: Source::Snapshot(None),
             scrollback: None,
@@ -138,16 +146,7 @@ impl OpenPane {
             // That took the size, too.
             self.size = Size::Ours;
         } else {
-            self.source = Source::Snapshot(Some(Loading {
-                assembler: SnapshotAssembler::new(
-                    self.cfg.max_snapshot_bytes,
-                    self.cfg.max_history_pages,
-                    SNAPSHOT_PSRAM_AREA,
-                ),
-                idle_polls: 0,
-                bytes: 0,
-                preview: Preview::default(),
-            }));
+            self.source = Source::Snapshot(Some(Loading::new(self.font)));
             if self.size == Size::Returned {
                 self.size = Size::Ours;
             }
@@ -260,30 +259,29 @@ impl OpenPane {
         };
         loading.idle_polls = 0;
         match loading.assembler.push(hal.psram_mut(), bytes)? {
-            Some(SnapshotEvent::Ready { mut terminal, tail_vt, total_bytes, history_pending }) => {
-                fit_to_screen(hal, &mut terminal, self.font);
-                if !tail_vt.is_empty() {
-                    terminal.vt_write_with(hal.psram_mut(), PARKED_PSRAM_AREA, &tail_vt);
+            Some(SnapshotEvent::Ready { mut terminal, tail, history_pending }) => {
+                if !tail.is_empty() {
+                    terminal.vt_write_with(hal.psram_mut(), PARKED_PSRAM_AREA, tail);
                 }
                 // Not before, so that opening a pane does not ring old bells.
                 terminal.enable_bell();
                 self.term = Some(terminal);
-                loading.bytes = total_bytes;
+                loading.bytes = loading.assembler.total_bytes();
                 loading.preview.next_us = hal.now_us() + PREVIEW_PAUSE_US;
                 if !history_pending {
                     *source = None;
                 }
                 news.redraw = self.scrollback.is_none();
             }
-            Some(SnapshotEvent::Finished { tail_vt, .. }) => {
+            Some(SnapshotEvent::Finished { tail }) => {
                 if loading.preview.shown {
-                    restore_snapshot(hal, &loading.assembler, &mut self.term, self.font)?;
+                    restore_snapshot(hal, &loading.assembler, &mut self.term)?;
                     news.redraw = true;
                 }
                 if let Some(term) = &mut self.term
-                    && !tail_vt.is_empty()
+                    && !tail.is_empty()
                 {
-                    term.vt_write_with(hal.psram_mut(), PARKED_PSRAM_AREA, &tail_vt);
+                    term.vt_write_with(hal.psram_mut(), PARKED_PSRAM_AREA, tail);
                     news.bell = term.take_bell();
                 }
                 *source = None;
@@ -352,7 +350,7 @@ impl OpenPane {
         let Source::Snapshot(Some(Loading { assembler, preview, .. })) = &mut self.source else {
             return Ok(false);
         };
-        if self.term.is_none() || !assembler.can_decode_again() || hal.now_us() < preview.next_us {
+        if self.term.is_none() || hal.now_us() < preview.next_us {
             return Ok(false);
         }
         let term = &mut self.term;
@@ -365,7 +363,7 @@ impl OpenPane {
         if term.is_some() {
             return Ok(false);
         }
-        restore_snapshot(hal, assembler, term, self.font).map_err(problem)?;
+        restore_snapshot(hal, assembler, term).map_err(problem)?;
         preview.shown = false;
         Ok(true)
     }
@@ -521,21 +519,12 @@ fn restore_snapshot<H: PlatformHal>(
     hal: &mut H,
     asm: &SnapshotAssembler,
     term: &mut Option<Terminal>,
-    font: FontSize,
 ) -> Result<(), SnapshotError> {
     *term = None;
     let mut terminal = asm.decode_again(hal.psram_mut())?;
-    fit_to_screen(hal, &mut terminal, font);
     terminal.enable_bell();
     *term = Some(terminal);
     Ok(())
-}
-
-/// The renderer only draws our actual screen dims.
-fn fit_to_screen<H: PlatformHal>(hal: &mut H, term: &mut Terminal, font: FontSize) {
-    let size = (font.cols(), font.rows());
-    let cell = (to_u32(font.cell_w()), to_u32(font.line_h()));
-    let _ = term.resize(hal.psram_mut(), PARKED_PSRAM_AREA, size, cell);
 }
 
 /// Draws a part of the terminal's history. Returns which lines, and how many there are.
@@ -568,11 +557,9 @@ async fn draw_lines<H: PlatformHal>(
 
 /// Why the pane cannot be shown.
 fn problem(err: SnapshotError) -> String {
-    let (live, peak) = memory_stats();
     match err {
         SnapshotError::TooLarge => text::SCREEN_TOO_LARGE.into(),
-        SnapshotError::InvalidEnvelope => text::SCREEN_DAMAGED.into(),
-        SnapshotError::Vt(VtError::OutOfMemory) => text::out_of_memory(live / 1024, peak / 1024),
+        SnapshotError::Damaged => text::SCREEN_DAMAGED.into(),
         SnapshotError::Vt(other) => text::cannot_show(&format!("{other:?}")),
     }
 }
@@ -581,22 +568,16 @@ fn problem(err: SnapshotError) -> String {
 #[cfg(feature = "selftest")]
 impl OpenPane {
     /// A pane whose snapshot is still to come.
-    pub(crate) fn loading(pane: PaneEntry, font: FontSize, cfg: AppConfig) -> Self {
-        let assembler = SnapshotAssembler::new(
-            cfg.max_snapshot_bytes,
-            cfg.max_history_pages,
-            SNAPSHOT_PSRAM_AREA,
-        );
-        let loading = Loading { assembler, idle_polls: 0, bytes: 0, preview: Preview::default() };
+    pub(crate) fn loading(pane: PaneEntry, font: FontSize) -> Self {
         Self {
-            source: Source::Snapshot(Some(loading)),
-            ..Self::new(pane, ThemeMode::Dark, font, cfg)
+            source: Source::Snapshot(Some(Loading::new(font))),
+            ..Self::new(pane, ThemeMode::Dark, font)
         }
     }
 
     /// A pane that shows `term`, or the history.
     pub(crate) fn showing(term: Terminal, pane: PaneEntry, history: Option<Scrollback>) -> Self {
-        let new = Self::new(pane, ThemeMode::Dark, FontSize::Px8, AppConfig::default());
+        let new = Self::new(pane, ThemeMode::Dark, FontSize::Px8);
         Self { term: Some(term), scrollback: history, ..new }
     }
 

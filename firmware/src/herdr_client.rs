@@ -19,7 +19,7 @@ use pico_term_core::tree::ServerConnState;
 use pico_term_vt::num::to_u32;
 
 use crate::server_pool::{
-    LIVE_CREDIT_STEP, MAX_PENDING_DATA, Output, RpcReply, ServerPool, ServerSlot, WorkerCmd,
+    LIVE_CREDIT_STEP, MAX_PENDING_DATA, Output, ServerPool, ServerSlot, WorkerCmd,
 };
 use crate::ssh::SshFailReason;
 
@@ -182,9 +182,7 @@ impl<C: Read + Write> Connection<'_, C> {
 
     async fn command(&mut self, cmd: WorkerCmd) -> Res<()> {
         match cmd {
-            WorkerCmd::Rpc { method, payload } => {
-                self.start_call(Call::Rpc, &method, &alloc::format!("{payload}")).await
-            }
+            WorkerCmd::Rpc { method, params } => self.start_call(Call::Rpc, method, &params).await,
             WorkerCmd::OpenData { request } => {
                 self.close_live().await?;
                 self.start_call(Call::OpenData, "terminal.attach", &request).await
@@ -234,7 +232,7 @@ impl<C: Read + Write> Connection<'_, C> {
         };
         match call {
             Call::Rpc if head.is_ok() => {
-                self.slot.rpc_resp.signal(Ok(RpcReply::Json(message)));
+                self.slot.rpc_resp.signal(Ok(message));
                 return Ok(());
             }
             Call::Subscribe if head.channel().is_some() => {

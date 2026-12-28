@@ -970,7 +970,7 @@ impl TreePickerState {
 #[cfg(feature = "selftest")]
 pub mod tests {
     use super::*;
-    use crate::protocol::parse_session_view;
+    use crate::protocol::{parse_session_view, tests::sent};
     use pico_term_vt::{Test, test_list};
     use serde_json::Value;
 
@@ -1006,7 +1006,7 @@ pub mod tests {
                 }]
             }
         });
-        let node = parse_session_view(&raw).expect("parse session view");
+        let node = sent(&raw, parse_session_view).expect("parse session view");
         assert_eq!(node.pane_count(), 2);
 
         let servers = alloc::vec![

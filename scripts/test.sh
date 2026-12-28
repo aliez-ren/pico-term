@@ -74,7 +74,7 @@ for ((part = 0; part < parts; part++)); do
   else
     failed=1
   fi
-  used="$(grep -oE 'core 1 has been [0-9]+' "$log" | tail -1)" used="${used##* }"
+  used="$(grep -oE 'core 1 has been [0-9]+' "$log" | tail -1 || true)" used="${used##* }"
   # Without that, nobody knows.
   used="${used:-99999}"
   ((used <= core1)) || core1="$used"

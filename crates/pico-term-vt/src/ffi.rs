@@ -39,7 +39,6 @@ pub enum TerminalOption {}
 pub enum TerminalData {}
 pub enum CellData {}
 pub enum DecoderOption {}
-pub enum DecoderData {}
 
 // Opaque handles
 pub type GhosttyTerminal = *mut c_void;
@@ -289,9 +288,6 @@ pub type GhosttySnapshotDecoderOption = c_int;
 pub const GHOSTTY_SNAPSHOT_DECODER_OPT_KITTY_IMAGE_STORAGE_LIMIT: Field<DecoderOption, u64> =
     Field::new(4);
 
-pub type GhosttySnapshotDecoderData = c_int;
-pub const GHOSTTY_SNAPSHOT_DECODER_DATA_SOURCE_OFFSET: Field<DecoderData, usize> = Field::new(2);
-
 unsafe extern "C" {
     pub safe fn ghostty_unicode_codepoint_width(cp: u32) -> u8;
     pub fn ghostty_unicode_grapheme_width(cps: *const u32, len: usize, width: *mut u8) -> usize;
@@ -308,13 +304,6 @@ unsafe extern "C" {
         terminal: GhosttyTerminal,
         option: GhosttyTerminalOption,
         value: *const c_void,
-    ) -> GhosttyResult;
-    pub fn ghostty_terminal_resize(
-        terminal: GhosttyTerminal,
-        cols: u16,
-        rows: u16,
-        cell_width_px: u32,
-        cell_height_px: u32,
     ) -> GhosttyResult;
     /// From patches/libghostty-vt/0008-pages-outside-of-sram.patch.
     pub fn ghostty_terminal_set_page_store(
@@ -341,6 +330,8 @@ unsafe extern "C" {
     ) -> GhosttyResult;
     /// From patches/libghostty-vt/0008-pages-outside-of-sram.patch.
     pub fn ghostty_page_attach(node: *mut c_void, memory: *mut u8);
+    /// From patches/libghostty-vt/0011-memory-of-a-fixed-size.patch.
+    pub safe fn ghostty_page_len() -> usize;
     pub fn ghostty_grid_ref_style(
         grid_ref: *const GhosttyGridRef,
         out_style: *mut GhosttyStyle,
@@ -365,12 +356,6 @@ unsafe extern "C" {
         decoder: *mut GhosttySnapshotDecoder,
         reader: GhosttyReader,
     ) -> GhosttyResult;
-    pub fn ghostty_snapshot_decoder_new_buf(
-        allocator: *const GhosttyAllocator,
-        decoder: *mut GhosttySnapshotDecoder,
-        ptr: *const u8,
-        len: usize,
-    ) -> GhosttyResult;
     pub fn ghostty_snapshot_decoder_free(decoder: GhosttySnapshotDecoder);
     pub fn ghostty_snapshot_decoder_set(
         decoder: GhosttySnapshotDecoder,
@@ -385,11 +370,5 @@ unsafe extern "C" {
     pub fn ghostty_snapshot_decoder_ready(
         decoder: GhosttySnapshotDecoder,
         terminal: *mut GhosttyTerminal,
-    ) -> GhosttyResult;
-    pub fn ghostty_snapshot_decoder_next(decoder: GhosttySnapshotDecoder) -> GhosttyResult;
-    pub fn ghostty_snapshot_decoder_get(
-        decoder: GhosttySnapshotDecoder,
-        data: GhosttySnapshotDecoderData,
-        out: *mut c_void,
     ) -> GhosttyResult;
 }

@@ -3,8 +3,6 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use serde_json::Value;
-
 use crate::config::{PicoConfig, WifiAp};
 use crate::events::{RexNotification, SizeChange, StatusChange};
 use crate::i18n::Text;
@@ -106,28 +104,19 @@ pub trait PlatformHal {
         Vec::new()
     }
 
-    /// Calls a `rex.control.v1` JSON RPC method on `server_id` and awaits its response payload.
-    async fn control_rpc_raw(
+    /// Calls a method of the server, with JSON as the parameters. Returns the message that answers it,
+    /// unless the server refuses.
+    async fn rpc(
         &mut self,
         server_id: &str,
-        method: &str,
-        payload: &Value,
-    ) -> Result<Value, ()>;
+        method: &'static str,
+        params: String,
+    ) -> Result<Vec<u8>, ()>;
 
     /// Polls all connected servers for incoming `rex.control.v1` events or connection state
     /// transitions (e.g. background server finished connecting or disconnected).
     /// Returns the list of `server_id`s that need tree/session refresh.
     async fn poll_control_events(&mut self) -> Vec<String>;
-
-    /// Calls a JSON-RPC method of herdr-core and returns the message that answers it.
-    async fn json_rpc(
-        &mut self,
-        _server_id: &str,
-        _method: &str,
-        _params: &Value,
-    ) -> Result<Vec<u8>, ()> {
-        Err(())
-    }
 
     /// Opens the terminal stream on `server_id`. `request` is the single-use ticket for the
     /// `/api/data` stream of Rex, or the JSON parameters of herdr-core's `terminal.attach`.

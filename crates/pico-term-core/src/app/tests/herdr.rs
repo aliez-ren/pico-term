@@ -5,6 +5,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
+use pico_term_vt::memory::overflow;
 use pico_term_vt::{Terminal, Test, test_list};
 use serde_json::Value;
 
@@ -635,6 +636,7 @@ fn herdr_core_pane_stays_within_heap_budget(board: &Board) {
     let line = |y: usize| (0..10).map(|x| word(x * 11 + y * 7)).collect::<String>() + "\x1b[0m";
     let mut hal = test_hal(blob(board, [""]));
     let mut app = test_app();
+    overflow::take();
     let start = (board.heap_use)().0;
     (board.reset_heap_peak)();
     block_on(app.open_pane(&mut hal, herdr_pane())).unwrap();
@@ -652,7 +654,8 @@ fn herdr_core_pane_stays_within_heap_budget(board: &Board) {
     while !hal.output.is_empty() {
         assert!(block_on(app.step(&mut hal)));
     }
-    let peak = (board.heap_use)().1 - start;
+    let peak = hal.heap_peak() - start;
     assert!(row_text(&app, 0).starts_with("word123word123"));
+    assert_eq!(overflow::take(), 0);
     assert!(peak <= PANE_HEAP_BUDGET, "{PANE_HEAP_BUDGET} bytes of heap allowed: {peak}");
 }

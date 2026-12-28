@@ -4,15 +4,15 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
 
 ## Architecture
 
-- **`crates/pico-term-vt`** (`#![no_std]`): Safe Rust bindings to `libghostty-vt 1.1.0` (`thumb-freestanding-eabihf`), custom Rust allocator bridge with live/peak memory tracking, incremental `GHOSTSNP` viewport-only snapshot restore, and minimal bare-metal math/strlen shims.
+- **`crates/pico-term-vt`** (`#![no_std]`): Safe Rust bindings to `libghostty-vt 1.1.0` (`thumb-freestanding-eabihf`), 109 KiB of memory that is only for terminals and always enough (`memory.rs`: five pages of one size, four of which hold a screen), `GHOSTSNP` snapshot restore without the history, and minimal bare-metal math/strlen shims.
 - **`crates/pico-term-core`** (`#![no_std]` + `alloc`):
   - The app (`app.rs`, with a module for each thing that it shows in `app/`): the list of panes, the open pane, and the pages for settings. It knows the hardware and the servers only through the trait `PlatformHal` (`app/hal.rs`), which the firmware and the tests implement
-  - `rex.control.v1` JSON RPC & `rex.data.terminal.v1` binary handshake codecs (`protocol.rs`), the list of servers, sessions and panes (`tree.rs`), and what servers tell about them (`events.rs`)
-  - Streaming `GHOSTSNP\x01\x00` snapshot assembler
+  - `rex.control.v1` JSON RPC & `rex.data.terminal.v1` binary handshake codecs (`protocol.rs`), a JSON reader that needs no memory besides the message (`json.rs`), the list of servers, sessions and panes (`tree.rs`), and what servers tell about them (`events.rs`)
+  - `GHOSTSNP\x01\x00` snapshots (`snapshot_stream.rs`), which go to the PSRAM and are cut there to what our screen shows (`snapshot_fit.rs`)
   - Minimal RFC 6455 WebSocket client framing (`ws.rs`)
   - One interface (`backend.rs`) to two kinds of server: Rex (`rex.rs`) and herdr-core (`herdr.rs`)
   - 320×320 zero-framebuffer RGB565 strip renderer (`renderer.rs`) on a strict half-width / full-width grid, with the monospaced [Fusion Pixel Font](https://github.com/TakWolf/fusion-pixel-font) in two sizes (`F` in the list of panes switches):
-    - **8 px**: 28,348 characters, `4×8` cells, `8×8` CJK, **`80×39`** terminal
+    - **8 px**: 28,348 characters, `4×8` cells, `8×8` CJK, **`80×39`** terminal. 13 lines have room for about 500 combinations of colors and attributes. If a program shows more, those get the most similar ones
     - **10 px**, the default: 25,142 characters, `5×10` cells, `10×10` CJK, **`64×31`** terminal
     - Both are built into the firmware (576 KB, made by `scripts/build-fonts.py`). The font has box drawing, blocks, arrows and other symbols only two cells wide, but programs give them one in a terminal: there `font/drawn.rs` has its own for one cell. Box drawing is the middle of the font's glyph. Symbols that it does not have are drawn in full if a blank follows, and are a box otherwise. It also draws what the font lacks, such as Greek letters, Powerline and Nerd Font icons
   - Input methods (`ime.rs`, with one module for each in `ime/`), which reuse the single bottom status bar and remember what was chosen (`userdb.bin`). Their dictionaries take 953 KiB of the flash, made by `scripts/build-ime-dicts.py`:
@@ -174,7 +174,7 @@ Or take `pico-term.uf2` from the [releases](https://github.com/aliez-ren/pico-te
   - It works like Rex: the sessions are the spaces of the [Herdr app](https://github.com/herdrdev/herdr-app), with its tabs and panes. The other machines that the server is connected to (`hc machine add`) are servers in the list as well. `N` starts new tabs and panes in the folder of the selected one, and `X` closes a pane or a session. The app shows and drops them as if it had done that itself.
   - This only reads the app's own document, and labels the terminals that it starts with `herdr.space` and `herdr.tab`. Without the app, sessions are made of these labels alone.
   - `No session` has the terminals that the app does not show, such as those that agents started for themselves.
-  - `PageUp` has the last 150 lines at once. For older ones, and for `Home`, the pane is read again from the server, with up to 4096 lines, or as many as fit into 2.75 MiB: about 3600 with 80 columns, fewer if they have many colors.
+  - `PageUp` has the last 150 lines at once. For older ones, and for `Home`, the pane is read again from the server, with up to 4096 lines, or as many as fit into 2.75 MiB if they have very many colors.
 - **Tailscale (`S`, then *Tailscale*)**: Turn it on and scan the QR code with a phone to add the PicoCalc to your network. `Enter` on a device fills in a new server with its address; servers at `100.64.0.0/10` are reached through Tailscale, all others as before.
   - The PicoCalc only makes connections. It asks for the list of devices when it starts, when you refresh, and when a server does not answer; in between, Tailscale shows it as offline.
   - After a start, the first connection takes about 12 seconds longer than on the local network.

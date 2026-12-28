@@ -46,6 +46,8 @@ impl DisplaySink for TestDisplay {
 pub(super) struct Blob {
     pub(super) psram: BoardPsram,
     pub(super) len: usize,
+    heap_use: fn() -> (usize, usize),
+    reset_heap_peak: fn(),
 }
 
 impl Blob {
@@ -110,7 +112,12 @@ pub(super) fn blob<T: core::fmt::Display>(
     board: &Board,
     parts: impl IntoIterator<Item = T>,
 ) -> Blob {
-    let mut blob = Blob { psram: board.psram(PICOCALC_PSRAM_BYTES), len: 0 };
+    let mut blob = Blob {
+        psram: board.psram(PICOCALC_PSRAM_BYTES),
+        len: 0,
+        heap_use: board.heap_use,
+        reset_heap_peak: board.reset_heap_peak,
+    };
     let mut buf = String::new();
     for part in parts {
         write!(buf, "{part}").unwrap();
@@ -156,6 +163,8 @@ pub(super) struct BlobHal {
     pub(super) ended: bool,
     /// No request is answered.
     pub(super) unreachable: bool,
+    /// The most bytes of heap in use before the last answer, see [`Self::heap_peak`].
+    peak: usize,
 }
 
 /// Id of a Rex server.
@@ -294,6 +303,11 @@ impl FakeHerdr {
 }
 
 impl BlobHal {
+    /// The most bytes of heap in use since the peak was reset, but for what servers use to answer.
+    pub(super) fn heap_peak(&self) -> usize {
+        self.peak.max((self.blob.heap_use)().1)
+    }
+
     fn read(&self, offset: usize, max_bytes: usize) -> (String, bool) {
         let mut end = (offset + max_bytes).min(self.blob.len);
         while !self.blob.is_char_boundary(end) {
@@ -302,87 +316,9 @@ impl BlobHal {
         let data = self.blob.read(offset, end - offset);
         (String::from_utf8_lossy(&data).into_owned(), end == self.blob.len)
     }
-}
 
-#[expect(clippy::unused_async_trait_impl, reason = "the trait is async for those that do wait")]
-impl PlatformHal for BlobHal {
-    type Display = TestDisplay;
-    type Psram = BoardPsram;
-
-    fn display_mut(&mut self) -> &mut TestDisplay {
-        &mut self.display
-    }
-    fn psram_mut(&mut self) -> &mut BoardPsram {
-        &mut self.psram
-    }
-    fn servers(&self) -> Vec<HalServerInfo> {
-        self.servers.clone()
-    }
-    fn is_network_lost(&mut self) -> bool {
-        self.network_lost
-    }
-    fn poll_notifications(&mut self) -> Vec<RexNotification> {
-        core::mem::take(&mut self.news)
-    }
-    fn poll_statuses(&mut self) -> Vec<StatusChange> {
-        core::mem::take(&mut self.statuses)
-    }
-    fn notify_sound(&mut self) {
-        self.chimes += 1;
-    }
-    fn beep(&mut self) {
-        self.beeps += 1;
-    }
-    fn is_standby(&self) -> bool {
-        self.standby
-    }
-    fn now_us(&self) -> u64 {
-        self.display.clock_us
-    }
-    fn load_config(&mut self) -> PicoConfig {
-        self.saved.clone()
-    }
-    fn save_config(&mut self, cfg: &PicoConfig) -> bool {
-        self.saved = cfg.clone();
-        true
-    }
-    async fn poll_key(&mut self) -> Option<Key> {
-        self.keys.pop_front()
-    }
-    async fn idle(&mut self) {
-        self.idles += 1;
-    }
-    async fn json_rpc(
-        &mut self,
-        _server_id: &str,
-        method: &str,
-        params: &Value,
-    ) -> Result<Vec<u8>, ()> {
-        if self.unreachable {
-            return Err(());
-        }
-        let result = self.herdr.answer(method, params)?;
-        Ok(serde_json::json!({"id": 1, "result": result}).to_string().into_bytes())
-    }
-    fn poll_sizes(&mut self) -> Vec<SizeChange> {
-        core::mem::take(&mut self.sizes)
-    }
-    async fn write_data_stream(&mut self, input: &[u8]) -> Result<(), ()> {
-        if self.unreachable {
-            return Err(());
-        }
-        self.herdr.input.extend_from_slice(input);
-        Ok(())
-    }
-    async fn control_rpc_raw(
-        &mut self,
-        _server_id: &str,
-        method: &str,
-        payload: &Value,
-    ) -> Result<Value, ()> {
-        if self.unreachable {
-            return Err(());
-        }
+    /// What Rex has as the payload of its response.
+    fn answer(&mut self, method: &str, payload: &Value) -> Result<Value, ()> {
         let max_bytes = payload["args"]["max_bytes"].as_u64().map_or(0, to_usize);
         match method {
             "com.superlogical.terminal.modes" => {
@@ -470,6 +406,88 @@ impl PlatformHal for BlobHal {
             _ => Err(()),
         }
     }
+}
+
+#[expect(clippy::unused_async_trait_impl, reason = "the trait is async for those that do wait")]
+impl PlatformHal for BlobHal {
+    type Display = TestDisplay;
+    type Psram = BoardPsram;
+
+    fn display_mut(&mut self) -> &mut TestDisplay {
+        &mut self.display
+    }
+    fn psram_mut(&mut self) -> &mut BoardPsram {
+        &mut self.psram
+    }
+    fn servers(&self) -> Vec<HalServerInfo> {
+        self.servers.clone()
+    }
+    fn is_network_lost(&mut self) -> bool {
+        self.network_lost
+    }
+    fn poll_notifications(&mut self) -> Vec<RexNotification> {
+        core::mem::take(&mut self.news)
+    }
+    fn poll_statuses(&mut self) -> Vec<StatusChange> {
+        core::mem::take(&mut self.statuses)
+    }
+    fn notify_sound(&mut self) {
+        self.chimes += 1;
+    }
+    fn beep(&mut self) {
+        self.beeps += 1;
+    }
+    fn is_standby(&self) -> bool {
+        self.standby
+    }
+    fn now_us(&self) -> u64 {
+        self.display.clock_us
+    }
+    fn load_config(&mut self) -> PicoConfig {
+        self.saved.clone()
+    }
+    fn save_config(&mut self, cfg: &PicoConfig) -> bool {
+        self.saved = cfg.clone();
+        true
+    }
+    async fn poll_key(&mut self) -> Option<Key> {
+        self.keys.pop_front()
+    }
+    async fn idle(&mut self) {
+        self.idles += 1;
+    }
+    async fn rpc(
+        &mut self,
+        server_id: &str,
+        method: &'static str,
+        params: String,
+    ) -> Result<Vec<u8>, ()> {
+        if self.unreachable {
+            return Err(());
+        }
+        self.peak = self.heap_peak();
+        let params = serde_json::from_str(&params).unwrap();
+        let message = if server_id.starts_with("herdr-core|") {
+            serde_json::json!({"id": 1, "result": self.herdr.answer(method, &params)?})
+        } else {
+            serde_json::json!({"type": "response", "id": "1", "payload": self.answer(method, &params)?})
+        };
+        let mut bytes = message.to_string().into_bytes();
+        drop((message, params));
+        bytes.shrink_to_fit();
+        (self.blob.reset_heap_peak)();
+        Ok(bytes)
+    }
+    fn poll_sizes(&mut self) -> Vec<SizeChange> {
+        core::mem::take(&mut self.sizes)
+    }
+    async fn write_data_stream(&mut self, input: &[u8]) -> Result<(), ()> {
+        if self.unreachable {
+            return Err(());
+        }
+        self.herdr.input.extend_from_slice(input);
+        Ok(())
+    }
     async fn poll_control_events(&mut self) -> Vec<String> {
         Vec::new()
     }
@@ -545,5 +563,6 @@ pub(super) fn test_hal(blob: Blob) -> BlobHal {
         loses_output: false,
         ended: false,
         unreachable: false,
+        peak: 0,
     }
 }

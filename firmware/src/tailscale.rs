@@ -34,7 +34,7 @@ use tailfeather::state::{SLOT_SIZE, SlotStorage, TwoSlot};
 use tailfeather_reactor::embassy::EmbassyNetwork;
 use tailfeather_reactor::exec::{Clock, Reactor};
 use tailfeather_reactor::runtime::{self, Config, ControlBuffers, LinkBuffers, Phase, State};
-use tailfeather_reactor::tcp::{NetStack, Packet};
+use tailfeather_reactor::tcp::{MTU, NetStack, Packet};
 use tailfeather_reactor::tcp_async::{self, Tcp};
 
 use pico_term_core::config::PicoConfig;
@@ -55,7 +55,9 @@ const PEERS: usize = 8;
 const QUEUE: usize = 4;
 /// One per server, and one more for the terminal of a `ws://` server.
 const SOCKETS: usize = 8;
-const TCP_RX_BUF: usize = 8 * 1024;
+/// Four full packets, as five servers have one each: next to the connection to a relay, there is not
+/// the memory for more.
+const TCP_RX_BUF: usize = 4 * (MTU - 40);
 const TCP_TX_BUF: usize = 1024;
 const DATAGRAM: usize = tailfeather::tunnel::MAX_DATAGRAM_LEN;
 

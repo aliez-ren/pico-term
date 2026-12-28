@@ -328,9 +328,21 @@ impl WsDecoder {
                 return Ok(None);
             }
 
+            let rest = self.buf.len() - total_len;
+            let in_place = !masked && len > 1024 && rest < len;
             let mut payload = Vec::new();
-            payload.try_reserve_exact(len).map_err(|_| WsError::FrameTooLarge)?;
-            payload.extend_from_slice(&self.buf[start + mask_len..total_len]);
+            payload
+                .try_reserve_exact(if in_place { rest } else { len })
+                .map_err(|_| WsError::FrameTooLarge)?;
+            if in_place {
+                // There may not be the memory for a long one twice.
+                payload.extend_from_slice(&self.buf[total_len..]);
+                core::mem::swap(&mut self.buf, &mut payload);
+                payload.truncate(total_len);
+                payload.drain(..start);
+            } else {
+                payload.extend_from_slice(&self.buf[start + mask_len..total_len]);
+            }
             if masked {
                 let mask = [
                     self.buf[start],
@@ -342,7 +354,9 @@ impl WsDecoder {
                     *b ^= mask[i & 3];
                 }
             }
-            self.buf.drain(..total_len);
+            if !in_place {
+                self.buf.drain(..total_len);
+            }
             self.maybe_shrink_buf();
 
             // Control frames may be interleaved inside fragmented data messages.

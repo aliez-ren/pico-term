@@ -19,11 +19,10 @@ use pico_term_core::tailscale::{TailscaleRequest, TailscaleView};
 use pico_term_core::text;
 use pico_term_core::tree::ServerConnState;
 use pico_term_core::ui::Battery;
-use serde_json::Value;
 
 use crate::display::PicoCalcDisplay;
 use crate::hw::{HwCtx, SharedPsram};
-use crate::server_pool::{MAX_CONCURRENT_SERVERS, RpcReply, ServerPool, ServerSlot, WorkerCmd};
+use crate::server_pool::{MAX_CONCURRENT_SERVERS, ServerPool, ServerSlot, WorkerCmd};
 use crate::{audio, core1, keyboard};
 
 /// How long the processor may sleep at a time in standby. The app notices the on/off key and what
@@ -126,13 +125,8 @@ impl<'a> MultiServerHal<'a> {
         }
     }
 
-    async fn rpc(&mut self, server_id: &str, method: &str, params: &Value) -> Result<RpcReply, ()> {
-        let cmd = WorkerCmd::Rpc { method: method.to_string(), payload: params.clone() };
-        self.call(server_id, cmd).await
-    }
-
     /// Has the worker of `server_id` carry out `cmd`, which it answers on `rpc_resp`.
-    async fn call(&mut self, server_id: &str, cmd: WorkerCmd) -> Result<RpcReply, ()> {
+    async fn call(&mut self, server_id: &str, cmd: WorkerCmd) -> Result<Vec<u8>, ()> {
         self.hw.mark_active().await;
         let pool = self.pool;
         let idx = pool.find_slot_by_id(server_id).ok_or(())?;
@@ -312,28 +306,13 @@ impl PlatformHal for MultiServerHal<'_> {
         audio::trigger_notify();
     }
 
-    async fn control_rpc_raw(
+    async fn rpc(
         &mut self,
         server_id: &str,
-        method: &str,
-        payload: &Value,
-    ) -> Result<Value, ()> {
-        match self.rpc(server_id, method, payload).await? {
-            RpcReply::Value(value) => Ok(value),
-            RpcReply::Json(_) => Err(()),
-        }
-    }
-
-    async fn json_rpc(
-        &mut self,
-        server_id: &str,
-        method: &str,
-        params: &Value,
+        method: &'static str,
+        params: String,
     ) -> Result<Vec<u8>, ()> {
-        match self.rpc(server_id, method, params).await? {
-            RpcReply::Json(message) => Ok(message),
-            RpcReply::Value(_) => Err(()),
-        }
+        self.call(server_id, WorkerCmd::Rpc { method, params }).await
     }
 
     async fn poll_control_events(&mut self) -> Vec<String> {

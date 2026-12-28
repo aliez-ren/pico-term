@@ -6,13 +6,13 @@
 #![expect(unsafe_code, reason = "callbacks for a library with a C interface")]
 
 use alloc::collections::VecDeque;
-use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::ffi::{c_int, c_void};
 use core::marker::PhantomData;
 use core::ops::Range;
 use core::slice;
 
+use crate::memory::Page;
 use crate::num::{to_u16, to_u32};
 use crate::raw::Row;
 use crate::{VtError, ffi};
@@ -130,10 +130,12 @@ unsafe extern "C" fn clear<P: PsramStore>(userdata: *mut c_void, rows: usize) {
     }
 }
 
-/// How many pages [`History`] can find. More would not fit in the PSRAM that is for them.
-const MAX_PAGES: usize = 256;
+/// How many pages [`History`] can find: more than the 4096 lines that are asked for at most.
+const MAX_PAGES: usize = 400;
 /// The lengths before a page.
 const HEADER_LEN: usize = 8;
+/// The room for the node of a page.
+const NODE_BLOCKS: usize = 24;
 
 /// The newest rows that scrolled out of a [`crate::Terminal`], in a ring of its pages.
 pub(crate) struct History {
@@ -165,7 +167,8 @@ impl History {
     }
 
     fn push<P: PsramStore>(&mut self, psram: &mut P, node: &[u8], memory: &[u8], rows: u32) {
-        let len = (HEADER_LEN + node.len() + memory.len()).next_multiple_of(4);
+        let packed_len: usize = parts(memory).map(|(_, part)| PART_HEADER_LEN + part.len()).sum();
+        let len = (HEADER_LEN + node.len() + packed_len).next_multiple_of(4);
         if self.pages.len() == MAX_PAGES {
             self.pages.pop_front();
         }
@@ -180,15 +183,20 @@ impl History {
         while self.pages.front().is_some_and(|&(_, addr)| taken.contains(&(addr as usize))) {
             self.pages.pop_front();
         }
-        let mut header = [0; HEADER_LEN];
-        header[..4].copy_from_slice(&to_u32(node.len()).to_le_bytes());
-        header[4..].copy_from_slice(&to_u32(memory.len()).to_le_bytes());
         let mut at = taken.start;
+        let mut write = |bytes: &[u8]| {
+            let stored = psram.write(at, bytes);
+            at += bytes.len();
+            stored
+        };
         let stored = taken.end <= self.area.end
-            && [&header[..], node, memory].into_iter().all(|part| {
-                let stored = psram.write(at, part);
-                at += part.len();
-                stored
+            && write(&to_u32(node.len()).to_le_bytes())
+            && write(&to_u32(packed_len).to_le_bytes())
+            && write(node)
+            && parts(memory).all(|(start, part)| {
+                write(&to_u16(start / WORD).to_le_bytes())
+                    && write(&to_u16(part.len() / WORD).to_le_bytes())
+                    && write(part)
             });
         if stored {
             self.pages.push_back((self.next_row, to_u32(taken.start)));
@@ -212,30 +220,70 @@ impl History {
         let next = self.pages.partition_point(|&(first, _)| first <= row);
         let (first, addr) = self.pages[next - 1];
         let end = self.pages.get(next).map_or(self.next_row, |&(first, _)| first);
-        let addr = addr as usize;
-        let mut header = [0; HEADER_LEN];
-        if !psram.read(addr, &mut header) {
+        let mut at = addr as usize;
+        let mut read = |to: &mut [u8]| {
+            let is_read = psram.read(at, to);
+            at += to.len();
+            if is_read { Ok(()) } else { Err(VtError::InvalidValue) }
+        };
+
+        let mut lengths = [[0; 4]; 2];
+        read(lengths.as_flattened_mut())?;
+        let [node_len, mut packed_len] = lengths.map(|bytes| u32::from_le_bytes(bytes) as usize);
+
+        let mut node = [Block([0; 16]); NODE_BLOCKS];
+        for (i, block) in node.iter_mut().enumerate().take(node_len.div_ceil(size_of::<Block>())) {
+            let len = (node_len - i * size_of::<Block>()).min(size_of::<Block>());
+            read(&mut block.0[..len])?;
+        }
+        if node_len > size_of_val(&node) {
             return Err(VtError::InvalidValue);
         }
-        let len = |at: usize| {
-            u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
-                as usize
-        };
-        let addr = addr + HEADER_LEN;
-        let mut node = read_blocks(psram, addr, len(0))?;
-        let mut memory = read_blocks(psram, addr + len(0), len(4))?;
+        let mut memory = Page::new()?;
+        while packed_len > 0 {
+            let mut header = [[0; 2]; 2];
+            read(header.as_flattened_mut())?;
+            let [start, len] = header.map(|bytes| usize::from(u16::from_le_bytes(bytes)) * WORD);
+            let part = memory.as_mut_slice().get_mut(start..start + len);
+            read(part.ok_or(VtError::InvalidValue)?)?;
+            packed_len = packed_len.saturating_sub(PART_HEADER_LEN + len);
+        }
         // SAFETY: that is how `push` got them from `libghostty-vt`, and they are aligned as it wants.
-        unsafe { ffi::ghostty_page_attach(node.as_mut_ptr().cast(), memory.as_mut_ptr().cast()) };
+        unsafe { ffi::ghostty_page_attach(node.as_mut_ptr().cast(), memory.as_mut_ptr()) };
         Ok(HistoryPage { rows: first..end, node, _memory: memory })
     }
+}
+
+/// What a page consists of: a cell, for the most part.
+const WORD: usize = 8;
+/// Where a part is, and how long, in words.
+const PART_HEADER_LEN: usize = 4;
+
+/// The parts of a page that are not zero, and where they start. Most of a page is zero: the ends of its
+/// lines, and the room for more styles.
+fn parts(memory: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
+    let is_zero = |at: usize| memory[at..at + WORD] == [0; WORD];
+    let end = memory.len() / WORD * WORD;
+    let mut at = 0;
+    core::iter::from_fn(move || {
+        while at < end && is_zero(at) {
+            at += WORD;
+        }
+        let start = at;
+        // A single zero takes no more than another header.
+        while at < end && !(is_zero(at) && (at + WORD == end || is_zero(at + WORD))) {
+            at += WORD;
+        }
+        (start < at).then(|| (start, &memory[start..at]))
+    })
 }
 
 /// Some rows of the history, in SRAM.
 pub struct HistoryPage {
     rows: Range<u32>,
-    node: Vec<Block>,
+    node: [Block; NODE_BLOCKS],
     /// `node` points to it.
-    _memory: Vec<Block>,
+    _memory: Page,
 }
 
 impl HistoryPage {
@@ -256,30 +304,7 @@ impl HistoryPage {
     }
 }
 
-/// Memory with the alignment that `libghostty-vt` wants for pages.
+/// Memory with the alignment that `libghostty-vt` wants.
 #[derive(Clone, Copy)]
 #[repr(C, align(16))]
 struct Block([u8; 16]);
-
-/// Reads `len` bytes.
-fn read_blocks<P: PsramStore>(
-    psram: &mut P,
-    addr: usize,
-    len: usize,
-) -> Result<Vec<Block>, VtError> {
-    if len == 0 || addr.checked_add(len).is_none_or(|end| end > psram.capacity()) {
-        return Err(VtError::InvalidValue);
-    }
-    let count = len.div_ceil(size_of::<Block>());
-    let mut blocks = Vec::new();
-    blocks.try_reserve_exact(count).map_err(|_| VtError::OutOfMemory)?;
-    blocks.resize(count, Block([0; 16]));
-    for (i, block) in blocks.iter_mut().enumerate() {
-        let at = i * size_of::<Block>();
-        let part = (len - at).min(size_of::<Block>());
-        if !psram.read(addr + at, &mut block.0[..part]) {
-            return Err(VtError::InvalidValue);
-        }
-    }
-    Ok(blocks)
-}

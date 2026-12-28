@@ -10,7 +10,7 @@ pub mod terminal;
 use alloc::string::String;
 
 use crate::app::servers::REFRESH_PAUSE_US;
-use crate::app::{AppConfig, AppMode, PicoTermApp};
+use crate::app::{AppMode, PicoTermApp};
 use crate::font::FontSize;
 use crate::ime::Ime;
 use crate::key::Key;
@@ -69,7 +69,7 @@ fn row_text(app: &TestApp, y: u16) -> String {
 
 fn test_app() -> TestApp {
     let ime = Ime::new(None, crate::ime::UserDb::new(16));
-    PicoTermApp::new(ime, AppConfig::default())
+    PicoTermApp::new(ime)
 }
 
 /// Steps until nothing is left to read, as long as no key is pressed.

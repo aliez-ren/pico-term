@@ -427,6 +427,8 @@ fn qr_code_is_on_the_grid() {
         let after = cols - 1 - (0..cols).rfind(is_drawn).unwrap();
         assert!(before > 1 && before.abs_diff(after) <= 1, "{before}, {after}");
 
+        // There is no memory for both.
+        drop(screen);
         // The largest code fits, too, and starts at a cell.
         let (_, screen) = draw(&"x".repeat(271));
         let (left, top) = first_light(&screen);

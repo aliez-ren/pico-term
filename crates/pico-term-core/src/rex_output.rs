@@ -10,7 +10,8 @@ use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::inflate_flags::TINFL_FLAG_HAS_MORE_INPUT;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress};
 
-use crate::snapshot_stream::{ENVELOPE, RECORD_HEADER_LEN, TAG_FINISH, TAG_READY};
+use crate::snapshot_fit::{TAG_FINISH, TAG_READY};
+use crate::snapshot_stream::{ENVELOPE, RECORD_HEADER_LEN};
 
 /// The most that the app gets at a time, but for the header of a record.
 const MAX_CHUNK: usize = 2048;

@@ -44,8 +44,7 @@ impl<D: DictSource> PicoTermApp<D> {
         backend::claim_pane(hal, &pane, self.theme, self.renderer.font()).await;
         let id = Some((pane.server_id.clone(), pane.block_id.clone()));
         self.release_terminal_resources();
-        self.mode =
-            AppMode::Terminal(OpenPane::new(pane, self.theme, self.renderer.font(), self.cfg));
+        self.mode = AppMode::Terminal(OpenPane::new(pane, self.theme, self.renderer.font()));
         self.restart(hal).await?;
         if self.last_pane != id {
             self.previous_pane = core::mem::replace(&mut self.last_pane, id);

@@ -1,28 +1,29 @@
 //! What the app asks of a Rex server: `rex.control.v1` calls, and a `rex.data.terminal.v1` stream
 //! that starts with a snapshot of the pane.
 
+use alloc::string::ToString;
 use alloc::vec::Vec;
 
 use pico_term_vt::num::{to_u16, to_u32};
 use pico_term_vt::{Rgb, Terminal};
-use serde_json::Value;
 
 use crate::app::PlatformHal;
 use crate::backend;
 use crate::config::ThemeMode;
 use crate::font::FontSize;
+use crate::json::{Json, Text};
 use crate::protocol::{
     BlockClosePayload, BootstrapPayload, ClientPerformPayload, DATA_SUBPROTOCOL,
-    DataConnectPayload, DataConnectResponse, EmptyPayload, SHELL_LAYOUT, SessionAttachPayload,
-    SessionDestroyPayload, SessionDisownBlockPayload, SessionNewSplitPayload,
-    SessionNewWindowPayload, SessionOwnBlockPayload, SwitchAppearanceArgs, TERMINAL_DATA_REF,
-    TerminalArea, TerminalBlobReadArgs, TerminalBlobReadPayload, TerminalBlobReadResponse,
-    TerminalBlockMeta, TerminalFormatArgs, TerminalFormatPayload, TerminalFormatResponse,
-    TerminalModesPayload, TerminalProcessPayload, TerminalProgramStatusPayload, TerminalResizeArgs,
-    TerminalResizePayload, TerminalSetThemeArgs, TerminalSetThemePayload, TerminalTitlePayload,
-    TerminalWriteArgs, TerminalWritePayload, format_pane_display_title, is_alternate_screen,
-    parse_other_app_client_ids, parse_program_status_resp, parse_session_list, parse_session_view,
-    parse_terminal_process_resp, parse_terminal_title_resp, session_create_shell_payload,
+    DataConnectPayload, EmptyPayload, SHELL_LAYOUT, SessionAttachPayload, SessionDestroyPayload,
+    SessionDisownBlockPayload, SessionNewSplitPayload, SessionNewWindowPayload,
+    SessionOwnBlockPayload, SwitchAppearanceArgs, TERMINAL_DATA_REF, TerminalArea,
+    TerminalBlobReadArgs, TerminalBlobReadPayload, TerminalBlockMeta, TerminalFormatArgs,
+    TerminalFormatPayload, TerminalModesPayload, TerminalProcessPayload,
+    TerminalProgramStatusPayload, TerminalResizeArgs, TerminalResizePayload, TerminalSetThemeArgs,
+    TerminalSetThemePayload, TerminalTitlePayload, TerminalWriteArgs, TerminalWritePayload,
+    format_pane_display_title, is_alternate_screen, parse_other_app_client_ids,
+    parse_program_status_resp, parse_session_list, parse_session_view, parse_terminal_process_resp,
+    parse_terminal_title_resp, response_payload, session_create_shell_payload,
 };
 use crate::psram::PsramStore;
 use crate::scrollback::{
@@ -31,14 +32,28 @@ use crate::scrollback::{
 };
 use crate::tree::{New, PaneEntry, SessionNode, collect_ordered_panes, status_of};
 
+/// The message that answers a call.
+struct Answer(Vec<u8>);
+
+impl Answer {
+    fn json(&self) -> Json<'_> {
+        response_payload(Json::parse(&self.0).unwrap_or(Json::NULL))
+    }
+
+    /// The string at `key`, which can be long.
+    fn into_text(self, key: &str) -> Result<Text, ()> {
+        Text::take(self.0, |message| response_payload(message).get(key)?.as_str()).ok_or(())
+    }
+}
+
 async fn rpc<H: PlatformHal, P: serde::Serialize>(
     hal: &mut H,
     server_id: &str,
-    method: &str,
+    method: &'static str,
     payload: &P,
-) -> Result<Value, ()> {
-    let val = serde_json::to_value(payload).map_err(|_| ())?;
-    hal.control_rpc_raw(server_id, method, &val).await
+) -> Result<Answer, ()> {
+    let payload = serde_json::to_string(payload).map_err(|_| ())?;
+    hal.rpc(server_id, method, payload).await.map(Answer)
 }
 
 /// Asks a server that just connected to report events.
@@ -52,18 +67,13 @@ pub(crate) async fn fetch_sessions<H: PlatformHal>(
     server_id: &str,
     known: &[SessionNode],
 ) -> Result<Vec<SessionNode>, ()> {
-    let resp = rpc(hal, server_id, "session.list", &EmptyPayload {}).await?;
-    let summaries = parse_session_list(&resp);
+    let ids =
+        parse_session_list(rpc(hal, server_id, "session.list", &EmptyPayload {}).await?.json());
     let mut nodes = Vec::new();
-    for s in summaries {
-        if let Ok(view) = rpc(
-            hal,
-            server_id,
-            "session.attach",
-            &SessionAttachPayload { session_id: &s.session_id },
-        )
-        .await
-            && let Some(mut node) = parse_session_view(&view)
+    for session_id in &ids {
+        if let Ok(view) =
+            rpc(hal, server_id, "session.attach", &SessionAttachPayload { session_id }).await
+            && let Some(mut node) = parse_session_view(view.json())
         {
             enrich_session_titles(hal, server_id, &mut node, known).await;
             nodes.push(node);
@@ -101,7 +111,7 @@ async fn enrich_session_titles<H: PlatformHal>(
                 )
                 .await
                 {
-                    parse_terminal_title_resp(&val, &mut meta);
+                    parse_terminal_title_resp(val.json(), &mut meta);
                 }
                 if let Ok(val) = rpc(
                     hal,
@@ -115,7 +125,7 @@ async fn enrich_session_titles<H: PlatformHal>(
                 )
                 .await
                 {
-                    parse_terminal_process_resp(&val, &mut meta);
+                    parse_terminal_process_resp(val.json(), &mut meta);
                 }
                 (block.title, block.folder_len) = format_pane_display_title(&block.title, &meta);
                 block.agent = meta.agent;
@@ -128,7 +138,7 @@ async fn enrich_session_titles<H: PlatformHal>(
                     };
                     let method = "com.superlogical.terminal.program_status";
                     let answer = rpc(hal, server_id, method, &payload).await;
-                    block.status = answer.ok().map(|val| parse_program_status_resp(&val));
+                    block.status = answer.ok().map(|val| parse_program_status_resp(val.json()));
                 }
             }
         }
@@ -158,23 +168,28 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
         }
         _ => rpc(hal, server_id, "session.create", &session_create_shell_payload()).await?,
     };
-    let text = |key: &str| created.get(key).and_then(Value::as_str);
+    let text = |key: &str| Some(created.json().get(key)?.as_str()?.to_string());
+    let created_session = text("session_id");
     let session_id = match new {
         New::Pane { session_id, .. } | New::Tab { session_id, .. } => session_id,
-        _ => text("session_id").ok_or(())?,
+        _ => created_session.as_deref().ok_or(())?,
     };
     let window_id = text("window_id");
     let block_id = match new {
-        New::Pane { .. } => Some(created["block_ids"][0].as_str().ok_or(())?),
+        New::Pane { .. } => {
+            let first =
+                created.json().get("block_ids").and_then(|ids| ids.items().next()?.as_str());
+            Some(first.ok_or(())?.to_string())
+        }
         _ => None,
     };
     let view = rpc(hal, server_id, "session.attach", &SessionAttachPayload { session_id }).await?;
-    let session = parse_session_view(&view).ok_or(())?;
+    let session = parse_session_view(view.json()).ok_or(())?;
     collect_ordered_panes(server_id, &[session])
         .into_iter()
         .find(|pane| {
-            window_id.is_none_or(|id| pane.window_id == id)
-                && block_id.is_none_or(|id| pane.block_id == id)
+            window_id.as_ref().is_none_or(|id| pane.window_id == *id)
+                && block_id.as_ref().is_none_or(|id| pane.block_id == *id)
         })
         .ok_or(())
 }
@@ -260,8 +275,8 @@ pub(crate) async fn open_stream<H: PlatformHal>(hal: &mut H, pane: &PaneEntry) -
         },
     )
     .await?;
-    let parsed: DataConnectResponse = serde_json::from_value(ticket_resp).map_err(|_| ())?;
-    hal.open_data_stream(&pane.server_id, &parsed.ticket).await
+    let ticket = ticket_resp.into_text("ticket")?;
+    hal.open_data_stream(&pane.server_id, ticket.as_str()).await
 }
 
 /// Like `SCROLLBACK_MAX_RESPONSE`, but there is less memory left while a snapshot arrives. Most
@@ -269,6 +284,12 @@ pub(crate) async fn open_stream<H: PlatformHal>(hal: &mut H, pane: &PaneEntry) -
 const SCREEN_MAX_RESPONSE: usize = 6 * 1024;
 /// Not wanted in [`read_screen`]: it would take the memory of a second screen and look the same.
 const ALTERNATE_SCREEN: &str = "\x1b[?1049h";
+
+/// The ID and the length of the text that a terminal is formatted as, if it has more than the answer.
+fn blob_of(answer: Json<'_>) -> (Option<u64>, Option<usize>) {
+    let number = |key| answer.get(key)?.as_u64();
+    (number("id"), number("total").and_then(|total| total.try_into().ok()))
+}
 
 /// See [`backend::read_screen`].
 pub(crate) async fn read_screen<H: PlatformHal>(
@@ -289,15 +310,16 @@ pub(crate) async fn read_screen<H: PlatformHal>(
     let payload =
         TerminalFormatPayload { session_id: &pane.session_id, block_id: &pane.block_id, args };
     let resp = rpc(hal, &pane.server_id, "com.superlogical.terminal.format", &payload).await?;
-    let first: TerminalFormatResponse = serde_json::from_value(resp).map_err(|_| ())?;
-    let (id, total) = (first.id, first.total.unwrap_or(0));
+    let (id, total) = blob_of(resp.json());
+    let total = total.unwrap_or(0);
+    let mut answer = resp.into_text("content")?;
 
     // Not left behind half read, and there is no memory for a second one.
     *screen = None;
     let mut term = backend::new_terminal(theme, font).ok_or(())?;
-    let mut text = first.content;
     let (mut offset, mut line_feeds) = (0, 0);
     loop {
+        let text = answer.as_str();
         // Servers before API revision 37 send the history too.
         line_feeds += text.bytes().filter(|&byte| byte == b'\n').count();
         if line_feeds >= usize::from(font.rows()) {
@@ -318,11 +340,10 @@ pub(crate) async fn read_screen<H: PlatformHal>(
         };
         let resp =
             rpc(hal, &pane.server_id, "com.superlogical.terminal.blob_read", &payload).await?;
-        let more: TerminalBlobReadResponse = serde_json::from_value(resp).map_err(|_| ())?;
-        if more.data.is_empty() {
+        answer = resp.into_text("data")?;
+        if answer.as_str().is_empty() {
             return Err(());
         }
-        text = more.data;
     }
     *screen = Some(term);
     Ok(true)
@@ -357,7 +378,7 @@ pub(crate) async fn switch_app_themes<H: PlatformHal>(
         return 0;
     };
     let mut switched = 0;
-    for client_id in parse_other_app_client_ids(&clients) {
+    for client_id in parse_other_app_client_ids(clients.json()) {
         let payload = ClientPerformPayload {
             client_id: &client_id,
             action: "client.appearance.switch_mode",
@@ -406,7 +427,7 @@ pub(crate) async fn open_scrollback<H: PlatformHal>(
         },
     )
     .await
-        && is_alternate_screen(&modes)
+        && is_alternate_screen(modes.json())
     {
         return Ok(None);
     }
@@ -435,18 +456,19 @@ pub(crate) async fn open_scrollback<H: PlatformHal>(
         },
     )
     .await?;
-    let fmt: TerminalFormatResponse = serde_json::from_value(fmt_val).map_err(|_| ())?;
+    let (id, total) = blob_of(fmt_val.json());
 
     let mut sb;
-    if fmt.id.is_some() {
-        let total = fmt.total.ok_or(())?;
-        sb = PsramScrollback::new(SCROLLBACK_PSRAM_BASE, total, fmt.id, default_colors, font);
+    if id.is_some() {
+        let total = total.ok_or(())?;
+        sb = PsramScrollback::new(SCROLLBACK_PSRAM_BASE, total, id, default_colors, font);
         let first_view = usize::from(font.rows()) + font.page_step() + SCROLLBACK_CONTEXT_LINES;
         while !sb.complete && sb.line_count() < first_view {
             load_older_scrollback(hal, pane, &mut sb).await?;
         }
     } else {
-        let text = fmt.content.as_bytes();
+        let content = fmt_val.into_text("content")?;
+        let text = content.as_str().as_bytes();
         sb = PsramScrollback::new(SCROLLBACK_PSRAM_BASE, text.len(), None, default_colors, font);
         sb.store_text(hal.psram_mut(), 0, text);
         sb.index_loaded(hal.psram_mut(), 0, true);
@@ -488,11 +510,11 @@ pub(crate) async fn load_older_scrollback<H: PlatformHal>(
             },
         )
         .await?;
-        let resp: TerminalBlobReadResponse = serde_json::from_value(val).map_err(|_| ())?;
-        if resp.data.is_empty() {
+        let data = val.into_text("data")?;
+        let mut text = data.as_str();
+        if text.is_empty() {
             return Err(());
         }
-        let mut text = resp.data.as_str();
         if first_read && from > 0 {
             // Leave a character that starts before `from` to the next, older segment.
             let stray = stray_utf8_bytes(text);

@@ -1,431 +1,198 @@
-//! Streaming `GHOSTSNP\x01\x00` snapshot boundary detector for `rex.data.terminal.v1`.
+//! Takes the `GHOSTSNP` snapshot that comes before the output in `rex.data.terminal.v1`.
 //!
-//! When `max_history_pages == Some(0)` (viewport-only mode, used on
-//! RP2350), decodes `pico_term_vt::Terminal` as soon as the `READY` record (`tag == 5`)
-//! arrives, immediately frees the prefix buffer, and streams/skips all subsequent
-//! scrollback history records until `FINISH` (`tag == 6`) with zero heap allocation—
-//! allowing arbitrarily large server scrollback histories to open cleanly on 520 KiB SRAM.
-//! Large PAGE records before `READY` go through PSRAM (see [`crate::page_trim`]). The rest follows
-//! them there, so that the terminal can be decoded again ([`SnapshotAssembler::decode_again`]).
+//! All that comes before its `READY` record goes to PSRAM, and is made to fit our screen there (see
+//! [`crate::snapshot_fit`]). So the terminal is there as soon as that record is, and can be decoded
+//! again later ([`SnapshotAssembler::decode_again`]). The history between `READY` and `FINISH` is
+//! dropped as it comes.
 
-use alloc::vec::Vec;
+use core::ops::Range;
+
 use pico_term_vt::{Terminal, VtError};
 
-use crate::page_trim::PageSpill;
 use crate::psram::{PARKED_PSRAM_AREA, PsramStore};
+use crate::snapshot_fit::{FITTED_LEN, TAG_FINISH, TAG_READY, crc32c_update, fit, u16_at, u32_at};
 
-pub(crate) const ENVELOPE: &[u8; 10] = b"GHOSTSNP\x01\x00";
+pub(crate) const ENVELOPE: &[u8; RECORD_HEADER_LEN] = b"GHOSTSNP\x01\x00";
 pub(crate) const RECORD_HEADER_LEN: usize = 10;
-const TAG_TERMINAL: u16 = 1;
-pub(crate) const TAG_PAGE: u16 = 3;
-pub(crate) const TAG_READY: u16 = 5;
-pub(crate) const TAG_FINISH: u16 = 6;
-
-/// PAGE payloads up to this size are decoded from SRAM as they are.
-const SPILL_MIN_BYTES: usize = 16 * 1024;
-
-/// The most cells that a screen or the kept part of a page may have. With 8 bytes each, more are
-/// larger than the whole heap.
-const MAX_CELLS: usize = 64 * 1024;
-
-/// Refuses what the server says is larger than anything we could show, before `libghostty-vt`
-/// reckons with it.
-pub(crate) fn check_size(columns: u16, rows: u16) -> Result<(), SnapshotError> {
-    let is_too_large = usize::from(columns) * usize::from(rows) > MAX_CELLS;
-    if is_too_large { Err(SnapshotError::TooLarge) } else { Ok(()) }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapshotError {
-    InvalidEnvelope,
+    Damaged,
     TooLarge,
     Vt(VtError),
 }
 
-/// Incremental events produced by [`SnapshotAssembler::push`].
-pub enum SnapshotEvent {
-    /// Active viewport is decoded and ready to render immediately (`TAG_READY` arrived).
-    ///
-    /// When `history_pending` is `true`, trailing scrollback history records are still
-    /// being streamed and discarded in-place with zero heap allocation; keep feeding
-    /// `/api/data` chunks to [`SnapshotAssembler::push`] until [`SnapshotEvent::Finished`]
-    /// arrives before forwarding live VT bytes to `terminal.vt_write`.
-    Ready {
-        terminal: Terminal,
-        tail_vt: Vec<u8>,
-        /// Bytes processed from `GHOSTSNP\x01\x00` up to this point.
-        total_bytes: usize,
-        /// `true` if `TAG_FINISH` has not arrived yet (still skipping scrollback history).
-        history_pending: bool,
-    },
-    /// `TAG_FINISH` has now arrived; `tail_vt` holds any live VT bytes that followed
-    /// immediately after `TAG_FINISH`.
-    Finished { tail_vt: Vec<u8>, total_bytes: usize },
-}
-
-fn try_clone_slice(src: &[u8]) -> Result<Vec<u8>, SnapshotError> {
-    if src.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    out.try_reserve_exact(src.len()).map_err(|_| SnapshotError::TooLarge)?;
-    out.extend_from_slice(src);
-    Ok(out)
-}
-
-/// Moves bytes from `chunk` to `buf` until `buf` holds `target` bytes. Returns whether it does.
-fn fill(buf: &mut Vec<u8>, target: usize, chunk: &mut &[u8]) -> Result<bool, SnapshotError> {
-    let n = target.saturating_sub(buf.len()).min(chunk.len());
-    if buf.capacity() - buf.len() < n {
-        // Grow in 4 KiB steps, but never past the end of the record.
-        let step = n.max(4096).min(target - buf.len());
-        if buf.try_reserve_exact(step).is_err() {
-            buf.try_reserve_exact(n).map_err(|_| SnapshotError::Vt(VtError::OutOfMemory))?;
-        }
-    }
-    let (now, rest) = chunk.split_at(n);
-    buf.extend_from_slice(now);
-    *chunk = rest;
-    Ok(buf.len() >= target)
-}
-
-/// A trimmed PAGE record in PSRAM.
-struct StoredPage {
-    /// Where the snapshot has the record: before the byte at this offset in `buf`.
-    before: usize,
-    addr: usize,
-    len: usize,
-}
-
-/// The records of a snapshot that are not a [`StoredPage`].
-enum Rest {
-    Sram(Vec<u8>),
-    Psram { addr: usize, len: usize },
-}
-
-/// A snapshot up to `TAG_READY`.
-struct Viewport {
-    rest: Rest,
-    pages: Vec<StoredPage>,
-}
-
-/// Decodes the snapshot.
-fn decode_viewport<P: PsramStore>(psram: &mut P, viewport: &Viewport) -> Result<Terminal, VtError> {
-    let rest_len = match &viewport.rest {
-        Rest::Sram(buf) => buf.len(),
-        Rest::Psram { len, .. } => *len,
-    };
-    let mut pages = viewport.pages.iter().peekable();
-    let (mut at, mut page_at) = (0, 0);
-    Terminal::from_snapshot_reader(psram, PARKED_PSRAM_AREA, |psram, dst| {
-        if pages.next_if(|page| page_at == page.len).is_some() {
-            page_at = 0;
-        }
-        match pages.peek() {
-            Some(page) if at == page.before => {
-                let n = dst.len().min(page.len - page_at);
-                if !psram.read(page.addr + page_at, &mut dst[..n]) {
-                    return None;
-                }
-                page_at += n;
-                Some(n)
-            }
-            page => {
-                let end = page.map_or(rest_len, |page| page.before);
-                let n = dst.len().min(end - at);
-                match &viewport.rest {
-                    Rest::Sram(buf) => dst[..n].copy_from_slice(&buf[at..at + n]),
-                    Rest::Psram { addr, .. } => {
-                        if !psram.read(addr + at, &mut dst[..n]) {
-                            return None;
-                        }
-                    }
-                }
-                at += n;
-                Some(n)
-            }
-        }
-    })
+/// What [`SnapshotAssembler::push`] got to.
+pub enum SnapshotEvent<'a> {
+    /// The screen can be shown. The output goes on from there with `tail`, but not while the history is
+    /// still pending, until [`Self::Finished`].
+    Ready { terminal: Terminal, tail: &'a [u8], history_pending: bool },
+    /// The history is over, and the output goes on with `tail`.
+    Finished { tail: &'a [u8] },
 }
 
 enum Phase {
-    /// Accumulating records up to `TAG_READY` (if `max_history_pages == Some(0)`)
-    /// or `TAG_FINISH` (otherwise).
-    Buffering {
-        buf: Vec<u8>,
-        /// Offset in `buf` of the record being received.
-        scan: usize,
-        /// Set while that record goes to PSRAM instead of `buf`.
-        spill: Option<PageSpill>,
-        /// Records that are in PSRAM.
-        pages: Vec<StoredPage>,
-        /// Rows of the active area, from the TERMINAL record.
-        rows: u16,
-    },
-    /// Viewport already decoded and handed to the caller at `TAG_READY`; skipping
-    /// history records in-place with zero heap allocation until `TAG_FINISH` completes.
-    SkippingToFinish {
-        hdr: [u8; RECORD_HEADER_LEN],
-        hdr_len: usize,
-        skip_body: usize,
-        finish_seen: bool,
-        total_bytes: usize,
-        /// What was decoded, if it is in PSRAM.
-        viewport: Option<Viewport>,
-    },
+    /// What came is in the PSRAM, up to this address.
+    Screen { end: usize },
+    /// The snapshot that fits is in the PSRAM, up to this address.
+    History { fitted_end: usize },
+}
+
+enum Step {
+    Ready,
+    Finished,
 }
 
 pub struct SnapshotAssembler {
+    /// Of our screen.
+    size: (u16, u16),
+    /// For what comes.
+    area: Range<usize>,
+    /// For what fits.
+    fitted: Range<usize>,
     phase: Phase,
-    max_bytes: usize,
-    max_history_pages: Option<usize>,
-    /// PSRAM address range for large PAGE records in viewport-only mode.
-    spill_area: core::ops::Range<usize>,
+    /// The header of the record that is arriving, of which the first one is the envelope.
+    header: [u8; RECORD_HEADER_LEN],
+    header_len: usize,
+    /// What is still to come of its payload.
+    left: usize,
+    crc: u32,
+    total_bytes: usize,
 }
 
 impl SnapshotAssembler {
+    /// `area` is the part of the PSRAM to use.
     #[must_use]
-    pub fn new(
-        max_bytes: usize,
-        max_history_pages: Option<usize>,
-        spill_area: core::ops::Range<usize>,
-    ) -> Self {
+    pub fn new(size: (u16, u16), area: Range<usize>) -> Self {
+        let middle = area.end - FITTED_LEN;
         Self {
-            phase: Phase::Buffering {
-                buf: Vec::new(),
-                scan: 0,
-                spill: None,
-                pages: Vec::new(),
-                rows: 0,
-            },
-            max_bytes,
-            max_history_pages,
-            spill_area,
+            size,
+            phase: Phase::Screen { end: area.start },
+            fitted: middle..area.end,
+            area: area.start..middle,
+            header: [0; RECORD_HEADER_LEN],
+            header_len: 0,
+            left: 0,
+            crc: 0,
+            total_bytes: 0,
         }
     }
 
-    /// Total snapshot bytes seen so far (useful for progress indication while skipping history).
-    pub fn total_bytes(&self) -> usize {
-        match &self.phase {
-            Phase::Buffering { buf, spill, pages, .. } => {
-                buf.len()
-                    + pages.iter().map(|page| page.len).sum::<usize>()
-                    + spill.as_ref().map_or(0, PageSpill::written)
-            }
-            Phase::SkippingToFinish { total_bytes, .. } => *total_bytes,
-        }
-    }
-
-    /// Whether [`Self::decode_again`] has what it needs.
+    /// How much of the snapshot came so far.
     #[must_use]
-    pub fn can_decode_again(&self) -> bool {
-        matches!(self.phase, Phase::SkippingToFinish { viewport: Some(_), .. })
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
     }
 
     /// The terminal as it was in [`SnapshotEvent::Ready`], for a caller that did not keep it. Works
     /// after [`SnapshotEvent::Finished`] too.
     ///
     /// # Errors
-    /// If [`Self::can_decode_again`] is false, or there is not enough memory.
+    /// If it was not there yet, or the PSRAM fails.
     pub fn decode_again<P: PsramStore>(&self, psram: &mut P) -> Result<Terminal, SnapshotError> {
-        match &self.phase {
-            Phase::SkippingToFinish { viewport: Some(viewport), .. } => {
-                decode_viewport(psram, viewport).map_err(SnapshotError::Vt)
-            }
-            _ => Err(SnapshotError::InvalidEnvelope),
-        }
+        let Phase::History { fitted_end } = self.phase else {
+            return Err(SnapshotError::Damaged);
+        };
+        let mut at = self.fitted.start;
+        Terminal::from_snapshot_reader(psram, PARKED_PSRAM_AREA, |psram, to| {
+            let len = to.len().min(fitted_end - at);
+            let is_read = psram.read(at, &mut to[..len]);
+            at += len;
+            is_read.then_some(len)
+        })
+        .map_err(SnapshotError::Vt)
     }
 
-    /// Feeds the next binary chunk from `/api/data`.
-    ///
-    /// In viewport-only mode (`max_history_pages == Some(0)`), emits [`SnapshotEvent::Ready`]
-    /// as soon as `TAG_READY` arrives (so the terminal renders in ~200ms even for multi-MB
-    /// scrollback panes), followed by [`SnapshotEvent::Finished`] once `TAG_FINISH` passes.
+    /// Takes the next part of the output.
     ///
     /// # Errors
-    /// If the snapshot is damaged or too large, or there is not enough memory.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one record after another, with what they have in common"
-    )]
-    pub fn push<P: PsramStore>(
+    /// If the snapshot is damaged or too large, or the PSRAM fails.
+    pub fn push<'a, P: PsramStore>(
         &mut self,
         psram: &mut P,
-        mut chunk: &[u8],
-    ) -> Result<Option<SnapshotEvent>, SnapshotError> {
-        let viewport_only = self.max_history_pages == Some(0);
-        let Phase::Buffering { buf, scan, spill, pages, rows } = &mut self.phase else {
-            return self.skip_to_finish(chunk);
-        };
+        mut chunk: &'a [u8],
+    ) -> Result<Option<SnapshotEvent<'a>>, SnapshotError> {
+        Ok(match self.advance(psram, &mut chunk)? {
+            Some(Step::Ready) => {
+                let terminal = self.decode_again(psram)?;
+                let history_pending = self.advance(psram, &mut chunk)?.is_none();
+                Some(SnapshotEvent::Ready { terminal, tail: chunk, history_pending })
+            }
+            Some(Step::Finished) => Some(SnapshotEvent::Finished { tail: chunk }),
+            None => None,
+        })
+    }
 
+    /// Takes from `chunk` what belongs to the snapshot, up to the end of a [`Step`].
+    fn advance<P: PsramStore>(
+        &mut self,
+        psram: &mut P,
+        chunk: &mut &[u8],
+    ) -> Result<Option<Step>, SnapshotError> {
         loop {
-            let spill_start =
-                pages.last().map_or(self.spill_area.start, |page| page.addr + page.len);
-            if let Some(page) = spill {
-                let n = page.push(psram, chunk)?;
-                chunk = &chunk[n..];
-                if !page.is_complete() {
+            if self.header_len < RECORD_HEADER_LEN {
+                let part = self.take(chunk, RECORD_HEADER_LEN - self.header_len);
+                self.header[self.header_len..self.header_len + part.len()].copy_from_slice(part);
+                self.header_len += part.len();
+                if self.header_len < RECORD_HEADER_LEN {
                     return Ok(None);
                 }
-                if let Some(page) = spill.take() {
-                    pages
-                        .try_reserve_exact(1)
-                        .map_err(|_| SnapshotError::Vt(VtError::OutOfMemory))?;
-                    pages.push(StoredPage {
-                        before: *scan,
-                        addr: spill_start,
-                        len: page.finish(psram, *rows)?,
-                    });
+                let header = self.header;
+                self.store(psram, &header)?;
+                let is_first = self.total_bytes == RECORD_HEADER_LEN;
+                if is_first {
+                    if header != *ENVELOPE {
+                        return Err(SnapshotError::Damaged);
+                    }
+                    self.header_len = 0;
+                    continue;
                 }
-                continue;
+                self.left = u32_at(&header, 2) as usize;
+                self.crc = crc32c_update(!0, &header[..6]);
             }
 
-            if *scan == 0 {
-                if !fill(buf, ENVELOPE.len(), &mut chunk)? {
-                    return Ok(None);
-                }
-                if buf != ENVELOPE {
-                    return Err(SnapshotError::InvalidEnvelope);
-                }
-                *scan = ENVELOPE.len();
-            }
-
-            let body = *scan + RECORD_HEADER_LEN;
-            if !fill(buf, body, &mut chunk)? {
+            let part = self.take(chunk, self.left);
+            self.left -= part.len();
+            self.store(psram, part)?;
+            if self.left > 0 {
                 return Ok(None);
             }
-            let mut hdr = [0u8; RECORD_HEADER_LEN];
-            hdr.copy_from_slice(&buf[*scan..body]);
-            let tag = u16::from_le_bytes([hdr[0], hdr[1]]);
-            let len = u32::from_le_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]) as usize;
-
-            if viewport_only
-                && tag == TAG_PAGE
-                && len > SPILL_MIN_BYTES
-                && len <= self.spill_area.end.saturating_sub(spill_start + RECORD_HEADER_LEN)
-                && self.spill_area.end <= psram.capacity()
-                && *rows > 0
-            {
-                buf.truncate(*scan);
-                *spill = Some(PageSpill::new(&hdr, spill_start));
-                continue;
-            }
-
-            if len > self.max_bytes.saturating_sub(body) {
-                return Err(SnapshotError::TooLarge);
-            }
-            let end = body + len;
-            if !fill(buf, end, &mut chunk)? {
-                return Ok(None);
-            }
-            *scan = end;
-            // Both begin with their columns and rows.
-            if matches!(tag, TAG_TERMINAL | TAG_PAGE) && len >= 4 {
-                let columns = u16::from_le_bytes([buf[body], buf[body + 1]]);
-                let its_rows = u16::from_le_bytes([buf[body + 2], buf[body + 3]]);
-                if tag == TAG_TERMINAL {
-                    *rows = its_rows;
+            self.header_len = 0;
+            let tag = u16_at(&self.header, 0);
+            if let Phase::Screen { end } = self.phase {
+                if !self.crc != u32_at(&self.header, 6) || tag == TAG_FINISH {
+                    return Err(SnapshotError::Damaged);
                 }
-                // Only the rows of a page that are on the screen are kept.
-                check_size(columns, its_rows.min(*rows))?;
-            }
-
-            if viewport_only && tag == TAG_READY {
-                let total_bytes = end + pages.iter().map(|page| page.len).sum::<usize>();
-                let buf = core::mem::take(buf);
-                let fits = spill_start + buf.len() <= self.spill_area.end.min(psram.capacity());
-                let rest = if fits && psram.write(spill_start, &buf) {
-                    // Not in the way of the terminal.
-                    Rest::Psram { addr: spill_start, len: buf.len() }
-                } else {
-                    Rest::Sram(buf)
-                };
-                let viewport = Viewport { rest, pages: core::mem::take(pages) };
-                let terminal = decode_viewport(psram, &viewport).map_err(SnapshotError::Vt)?;
-                self.phase = Phase::SkippingToFinish {
-                    viewport: Some(viewport).filter(|it| matches!(it.rest, Rest::Psram { .. })),
-                    hdr: [0u8; RECORD_HEADER_LEN],
-                    hdr_len: 0,
-                    skip_body: 0,
-                    finish_seen: false,
-                    total_bytes,
-                };
-                let (tail_vt, history_pending) = match self.skip_to_finish(chunk)? {
-                    Some(SnapshotEvent::Finished { tail_vt, .. }) => (tail_vt, false),
-                    _ => (Vec::new(), true),
-                };
-                return Ok(Some(SnapshotEvent::Ready {
-                    terminal,
-                    tail_vt,
-                    total_bytes: self.total_bytes(),
-                    history_pending,
-                }));
-            }
-
-            if tag == TAG_FINISH {
-                let (terminal, _consumed) = Terminal::from_snapshot(buf, self.max_history_pages)
-                    .map_err(SnapshotError::Vt)?;
-                *buf = Vec::new();
-                *scan = 0;
-                return Ok(Some(SnapshotEvent::Ready {
-                    terminal,
-                    tail_vt: try_clone_slice(chunk)?,
-                    total_bytes: end,
-                    history_pending: false,
-                }));
+                if tag == TAG_READY {
+                    let from = self.area.start..end;
+                    let fitted_end = fit(psram, from, self.fitted.clone(), self.size)?;
+                    self.phase = Phase::History { fitted_end };
+                    return Ok(Some(Step::Ready));
+                }
+            } else if tag == TAG_FINISH {
+                return Ok(Some(Step::Finished));
             }
         }
     }
 
-    fn skip_to_finish(&mut self, mut slice: &[u8]) -> Result<Option<SnapshotEvent>, SnapshotError> {
-        let Phase::SkippingToFinish { hdr, hdr_len, skip_body, finish_seen, total_bytes, .. } =
-            &mut self.phase
-        else {
-            return Ok(None);
-        };
+    /// Takes up to `len` bytes from the start of `chunk`.
+    fn take<'a>(&mut self, chunk: &mut &'a [u8], len: usize) -> &'a [u8] {
+        let (part, rest) = chunk.split_at(len.min(chunk.len()));
+        *chunk = rest;
+        self.total_bytes += part.len();
+        part
+    }
 
-        loop {
-            if *skip_body > 0 {
-                let take = slice.len().min(*skip_body);
-                *skip_body -= take;
-                *total_bytes += take;
-                slice = &slice[take..];
-                if *skip_body > 0 {
-                    return Ok(None);
-                }
-                if *finish_seen {
-                    return Ok(Some(SnapshotEvent::Finished {
-                        tail_vt: try_clone_slice(slice)?,
-                        total_bytes: *total_bytes,
-                    }));
-                }
+    /// Keeps a part of a record, unless that is of the history.
+    fn store<P: PsramStore>(&mut self, psram: &mut P, part: &[u8]) -> Result<(), SnapshotError> {
+        if let Phase::Screen { end } = &mut self.phase {
+            if part.len() > self.area.end - *end || !psram.write(*end, part) {
+                return Err(SnapshotError::TooLarge);
             }
-
-            if slice.is_empty() {
-                return Ok(None);
-            }
-
-            let need = RECORD_HEADER_LEN - *hdr_len;
-            let take = slice.len().min(need);
-            hdr[*hdr_len..*hdr_len + take].copy_from_slice(&slice[..take]);
-            *hdr_len += take;
-            *total_bytes += take;
-            slice = &slice[take..];
-
-            if *hdr_len == RECORD_HEADER_LEN {
-                let tag = u16::from_le_bytes([hdr[0], hdr[1]]);
-                let len = u32::from_le_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]) as usize;
-                *hdr_len = 0;
-                *skip_body = len;
-                *finish_seen = tag == TAG_FINISH;
-                if *finish_seen && *skip_body == 0 {
-                    return Ok(Some(SnapshotEvent::Finished {
-                        tail_vt: try_clone_slice(slice)?,
-                        total_bytes: *total_bytes,
-                    }));
-                }
-            }
+            *end += part.len();
+            self.crc = crc32c_update(self.crc, part);
         }
+        Ok(())
     }
 }
 
@@ -433,11 +200,13 @@ impl SnapshotAssembler {
 #[cfg(feature = "selftest")]
 pub mod tests {
     use super::*;
-    use crate::psram::PICOCALC_PSRAM_BYTES;
+    use crate::psram::{PICOCALC_PSRAM_BYTES, SNAPSHOT_PSRAM_AREA};
     use crate::rex_output::Inflater;
     use crate::selftest::{Board, BoardPsram};
+    use crate::snapshot_fit::{TAG_PAGE, TAG_SCREEN, TAG_TERMINAL};
     use alloc::format;
     use alloc::string::String;
+    use alloc::vec::Vec;
     use core::fmt::Write;
     use pico_term_vt::{Test, test_list};
 
@@ -445,7 +214,9 @@ pub mod tests {
         oversized_active_page_restores_the_same_screen,
         damaged_oversized_page_is_rejected,
         impossible_sizes_are_refused,
-        skip_to_finish_handles_huge_history_with_zero_buffering,
+        huge_history_is_dropped,
+        screens_of_other_sizes_are_cut,
+        unfinished_sequences_go_on,
     ];
 
     /// `write_lines` to a terminal of a computer, whose pages hold more rows than the board's. Packed,
@@ -523,7 +294,6 @@ pub mod tests {
 
     fn write_lines(rows: usize, unique_styles: bool) -> Terminal {
         let mut term = Terminal::new(80, 39).unwrap();
-        // The heap has no room for 400 rows.
         term.set_scrollback_limit(0).unwrap();
         for i in 0..rows {
             let mut line = String::new();
@@ -542,10 +312,38 @@ pub mod tests {
         term
     }
 
+    /// What comes of a snapshot in chunks of this length, with some output behind it: the terminal, and
+    /// the output.
+    fn restore(
+        psram: &mut BoardPsram,
+        assembler: &mut SnapshotAssembler,
+        chunks: impl Iterator<Item = Vec<u8>>,
+    ) -> Result<(Terminal, Vec<u8>), SnapshotError> {
+        let mut term = None;
+        for chunk in chunks {
+            match assembler.push(psram, &chunk)? {
+                Some(SnapshotEvent::Ready { terminal, tail, history_pending }) => {
+                    if !history_pending {
+                        return Ok((terminal, tail.to_vec()));
+                    }
+                    term = Some(terminal);
+                }
+                Some(SnapshotEvent::Finished { tail }) => {
+                    return Ok((term.unwrap(), tail.to_vec()));
+                }
+                None => {}
+            }
+        }
+        panic!("the snapshot has no end");
+    }
+
+    /// For a screen of 80×39.
+    fn small_font() -> SnapshotAssembler {
+        SnapshotAssembler::new((80, 39), SNAPSHOT_PSRAM_AREA)
+    }
+
     fn oversized_active_page_restores_the_same_screen(board: &Board) {
-        for (rows, unique_styles, spills) in
-            [(20, true, false), (60, false, true), (400, true, true)]
-        {
+        for (rows, unique_styles) in [(20, true), (60, false), (400, true)] {
             let snapshot = match rows {
                 20 => {
                     Sample::new(board, &write_lines(20, true).encode_snapshot(64 * 1024).unwrap())
@@ -556,126 +354,168 @@ pub mod tests {
             let expected = write_lines(rows, unique_styles);
             for chunk_len in [137, 1000, 4096] {
                 let mut psram = board.psram(4 * 1024 * 1024);
-                let mut asm = SnapshotAssembler::new(160 * 1024, Some(0), 0..4 * 1024 * 1024);
-                let (mut term, mut tail, mut end) = (None, None, 0);
-                let mut chunks = snapshot.chunks(chunk_len).peekable();
-                while let Some(mut chunk) = chunks.next() {
-                    if chunks.peek().is_none() {
-                        chunk.extend_from_slice(b"live");
-                    }
-                    match asm.push(&mut psram, &chunk).unwrap() {
-                        Some(SnapshotEvent::Ready {
-                            terminal, tail_vt, history_pending, ..
-                        }) => {
-                            term = Some(terminal);
-                            if !history_pending {
-                                tail = Some(tail_vt);
-                            }
-                        }
-                        Some(SnapshotEvent::Finished { tail_vt, total_bytes }) => {
-                            tail = Some(tail_vt);
-                            end = total_bytes;
-                        }
-                        None => {}
-                    }
-                }
-                let term = term.unwrap();
+                let mut asm = small_font();
+                let chunks = snapshot.chunks(chunk_len).chain([b"live".to_vec()]);
+                let (term, tail) = restore(&mut psram, &mut asm, chunks).unwrap();
                 let case = format!("{rows} rows in chunks of {chunk_len}");
                 assert_same_screen(&term, &expected, &case);
-                assert!(asm.can_decode_again());
+                assert!(b"live".starts_with(&tail), "{tail:?}");
+                assert_eq!(asm.total_bytes(), snapshot.len);
                 drop(term);
                 let term = asm.decode_again(&mut psram).unwrap();
                 assert_same_screen(&term, &expected, &case);
-                // Restored pages have room for 64 graphemes, two for each line.
-                assert_eq!(accents(&term), [48].repeat(rows.min(32)), "{rows} rows");
-                assert!(b"live".starts_with(&tail.unwrap()));
-                assert!(end <= snapshot.len);
-                let mut start = [0u8; ENVELOPE.len()];
-                psram.read(0, &mut start);
-                assert_eq!(start != *ENVELOPE, spills, "{rows} rows, a page in PSRAM");
+                // A page has room for 16 of the two in each line.
+                let accents = accents(&term);
+                assert!(accents.len() >= rows.min(38) / 2, "{case}: {accents:?}");
+                assert!(accents.iter().all(|&x| x == 48), "{case}: {accents:?}");
             }
+        }
+    }
+
+    /// Another client may give the terminal its own size.
+    fn screens_of_other_sizes_are_cut(board: &Board) {
+        for (cols, rows, lines) in [(100, 50, 70), (100, 50, 20), (40, 12, 30), (80, 39, 100)] {
+            let mut server = Terminal::new(cols, rows).unwrap();
+            server.set_scrollback_limit(0).unwrap();
+            for i in 0..lines {
+                let color = 16 + i % 200;
+                let line = format!("\x1b[38;5;{color}mline {i}\x1b[0m\x1b[79G|中\r\n");
+                server.vt_write(line.as_bytes());
+            }
+            server.vt_write(b"\x1b7$ ");
+            let snapshot = server.encode_snapshot(128 * 1024).unwrap();
+            let mut psram = board.psram(4 * 1024 * 1024);
+            let chunks = snapshot.chunks(1000).map(<[u8]>::to_vec);
+            let (mut term, _) = restore(&mut psram, &mut small_font(), chunks).unwrap();
+
+            let case = format!("{cols}x{rows} with {lines} lines");
+            assert_eq!(term.screen().dims(), (80, 39), "{case}");
+            let theirs = server.screen().cursor();
+            let top = (theirs.y + 1).saturating_sub(39);
+            let cursor = term.screen().cursor();
+            assert_eq!((cursor.x, cursor.y), (2, theirs.y - top), "{case}");
+            for y in 0..39.min(rows) {
+                let (ours, theirs) = (term.screen(), server.screen());
+                let (mut a, mut b) = (ours.row(y).unwrap(), theirs.row(y + top).unwrap());
+                for x in 0..80.min(cols) {
+                    let (a, b) = (a.next_cell().unwrap(), b.next_cell().unwrap());
+                    // Half of a wide character is not worth showing.
+                    if x < 79 || cols == 80 {
+                        assert_eq!(a, b, "{case}: row {y}, column {x}");
+                    } else {
+                        assert_eq!((a.ch, a.width), (' ', 1), "{case}: row {y}");
+                    }
+                }
+            }
+            // The whole screen scrolls.
+            term.vt_write(&b"\r\nlive".repeat(39));
+            assert_eq!(term.screen().row(0).unwrap().next_cell().unwrap().ch, 'l', "{case}");
         }
     }
 
     fn damaged_oversized_page_is_rejected(board: &Board) {
         let mut psram = board.psram(4 * 1024 * 1024);
-        let mut asm = SnapshotAssembler::new(160 * 1024, Some(0), 0..4 * 1024 * 1024);
         let snapshot = Sample::unpack(board, PAGE_400_ROWS);
         let middle = snapshot.len / 2 / 4096;
-        let result = snapshot.chunks(4096).enumerate().find_map(|(i, mut chunk)| {
+        let chunks = snapshot.chunks(4096).enumerate().map(|(i, mut chunk)| {
             chunk[0] ^= u8::from(i == middle);
-            asm.push(&mut psram, &chunk).transpose()
+            chunk
         });
-        assert!(matches!(result, Some(Err(SnapshotError::InvalidEnvelope))));
+        let result = restore(&mut psram, &mut small_font(), chunks);
+        assert_eq!(result.err(), Some(SnapshotError::Damaged));
     }
 
-    /// The sizes are not what the checksums are for: whoever sends a snapshot makes those, too.
+    /// Changes the payload of the first record with this tag, and its checksum.
+    fn change_record(snapshot: &mut [u8], tag: u16, change: impl FnOnce(&mut [u8])) {
+        let mut at = ENVELOPE.len();
+        while u16_at(snapshot, at) != tag {
+            at += RECORD_HEADER_LEN + u32_at(snapshot, at + 2) as usize;
+        }
+        let (header, payload) = snapshot[at..].split_at_mut(RECORD_HEADER_LEN);
+        let payload = &mut payload[..u32_at(header, 2) as usize];
+        change(payload);
+        let crc = !crc32c_update(crc32c_update(!0, &header[..6]), payload);
+        header[6..].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    /// Whoever sends a snapshot makes its checksums, too.
     fn impossible_sizes_are_refused(board: &Board) {
         let small = write_lines(20, false).encode_snapshot(64 * 1024).unwrap();
-        let page_60_rows = Sample::unpack(board, PAGE_60_ROWS).chunks(usize::MAX).next().unwrap();
-        for (tag, snapshot) in
-            [(TAG_TERMINAL, &small[..]), (TAG_PAGE, &small[..]), (TAG_PAGE, &page_60_rows[..])]
-        {
-            let mut snapshot = snapshot.to_vec();
-            let mut at = ENVELOPE.len();
-            while u16::from_le_bytes([snapshot[at], snapshot[at + 1]]) != tag {
-                let len = snapshot[at + 2..at + 6].try_into().unwrap();
-                at += RECORD_HEADER_LEN + u32::from_le_bytes(len) as usize;
+        for tag in [TAG_TERMINAL, TAG_SCREEN, TAG_PAGE] {
+            for value in [0, 0xFF] {
+                let mut snapshot = small.clone();
+                change_record(&mut snapshot, tag, |payload| payload[..4].fill(value));
+                let mut psram = board.psram(4 * 1024 * 1024);
+                let chunks = snapshot.chunks(4096).map(<[u8]>::to_vec);
+                let result = restore(&mut psram, &mut small_font(), chunks);
+                // A page may have no rows.
+                let is_empty = value == 0 && tag == TAG_PAGE;
+                match result {
+                    Ok(_) if is_empty => {}
+                    Err(SnapshotError::Damaged) => {}
+                    other => panic!("record {tag} of {value}: {:?}", other.err()),
+                }
             }
-            let body = at + RECORD_HEADER_LEN;
-            snapshot[body..body + 4].fill(0xFF);
-            let mut psram = board.psram(4 * 1024 * 1024);
-            let mut asm = SnapshotAssembler::new(160 * 1024, Some(0), 0..4 * 1024 * 1024);
-            let result =
-                snapshot.chunks(4096).find_map(|chunk| asm.push(&mut psram, chunk).transpose());
-            let error = result.unwrap().err();
-            // A page that goes through the PSRAM has its checksum looked at first.
-            let expected = if snapshot.len() == small.len() {
-                SnapshotError::TooLarge
-            } else {
-                SnapshotError::InvalidEnvelope
-            };
-            assert_eq!(error, Some(expected), "record {tag}");
         }
-        assert_eq!(check_size(640, 100), Ok(()));
-        assert_eq!(check_size(u16::MAX, u16::MAX), Err(SnapshotError::TooLarge));
+        // No room for it.
+        let mut psram = board.psram(SNAPSHOT_PSRAM_AREA.start + 1000);
+        let chunks = small.chunks(4096).map(<[u8]>::to_vec);
+        let result = restore(&mut psram, &mut small_font(), chunks);
+        assert_eq!(result.err(), Some(SnapshotError::TooLarge));
     }
 
-    fn skip_to_finish_handles_huge_history_with_zero_buffering(board: &Board) {
-        let mut asm = SnapshotAssembler {
-            phase: Phase::SkippingToFinish {
-                hdr: [0u8; RECORD_HEADER_LEN],
-                hdr_len: 0,
-                skip_body: 0,
-                finish_seen: false,
-                total_bytes: 1000,
-                viewport: None,
-            },
-            max_bytes: 32 * 1024,
-            max_history_pages: Some(0),
-            spill_area: 0..0,
-        };
+    /// The server may be in the middle of a sequence, and of a long one.
+    fn unfinished_sequences_go_on(board: &Board) {
+        let snapshot = write_lines(20, false).encode_snapshot(64 * 1024).unwrap();
+        let mut at = ENVELOPE.len();
+        while u16_at(&snapshot, at) != TAG_READY {
+            at += RECORD_HEADER_LEN + u32_at(&snapshot, at + 2) as usize;
+        }
+        let long = [&b"\x1b]52;c;"[..], &[b'x'; 5000]].concat();
+        for (start, end) in [(&b"\x1b[38;2;1"[..], &b";2;3mlive"[..]), (&long, b"xx\x07live")] {
+            let mut record = [0; RECORD_HEADER_LEN];
+            record[0] = 7;
+            record[2..6].copy_from_slice(&u32::try_from(start.len()).unwrap().to_le_bytes());
+            let crc = !crc32c_update(crc32c_update(!0, &record[..6]), start);
+            record[6..].copy_from_slice(&crc.to_le_bytes());
+            // It takes the place of an empty one.
+            assert_eq!(u16_at(&snapshot, at - RECORD_HEADER_LEN), 7);
+            let before = &snapshot[..at - RECORD_HEADER_LEN];
+            let all = [before, &record, start, &snapshot[at..]].concat();
+            let mut psram = board.psram(4 * 1024 * 1024);
+            let chunks = all.chunks(1000).map(<[u8]>::to_vec);
+            let (mut term, _) = restore(&mut psram, &mut small_font(), chunks).unwrap();
+            term.vt_write(end);
+            let screen = term.screen();
+            let mut row = screen.row(20).unwrap();
+            let text: String =
+                core::iter::from_fn(|| row.next_cell()).map(|cell| cell.ch).collect();
+            assert!(text.starts_with("$ live "), "{text:?}");
+        }
+    }
 
-        // Feed a 256 KiB history record (tag=3) + FINISH (tag=6) + live tail_vt in 137-byte chunks
-        let record =
-            |tag: u16, len: u32| [&tag.to_le_bytes()[..], &len.to_le_bytes(), &[0; 4]].concat();
-        let start = record(3, 256 * 1024);
-        let end = [&record(TAG_FINISH, 0)[..], b"LIVE_VT_TAIL"].concat();
-        let mut stream = start.into_iter().chain(core::iter::repeat_n(0xAA, 256 * 1024)).chain(end);
-
-        let mut psram = board.psram(0);
-        let mut finished = None;
-        while finished.is_none() {
+    fn huge_history_is_dropped(board: &Board) {
+        let snapshot = write_lines(20, false).encode_snapshot(64 * 1024).unwrap();
+        let (start, finish) = snapshot.split_at(snapshot.len() - RECORD_HEADER_LEN);
+        assert_eq!(u16_at(finish, 0), TAG_FINISH);
+        let mut record = [0; RECORD_HEADER_LEN];
+        record[0] = 3;
+        record[2..6].copy_from_slice(&(256 * 1024_u32).to_le_bytes());
+        let mut stream = start
+            .iter()
+            .copied()
+            .chain(record)
+            .chain(core::iter::repeat_n(0xAA, 256 * 1024))
+            .chain(finish.iter().copied())
+            .chain(*b"LIVE_VT_TAIL");
+        let chunks = core::iter::from_fn(|| {
             let chunk: Vec<u8> = stream.by_ref().take(137).collect();
-            assert!(!chunk.is_empty(), "must finish after 256 KiB history");
-            finished = asm.push(&mut psram, &chunk).unwrap();
-        }
-        match finished.unwrap() {
-            SnapshotEvent::Finished { tail_vt, total_bytes } => {
-                assert_eq!(tail_vt, b"LIVE_VT_TAIL");
-                assert_eq!(total_bytes, 1000 + 10 + 256 * 1024 + 10);
-            }
-            SnapshotEvent::Ready { .. } => panic!("expected Finished event"),
-        }
+            (!chunk.is_empty()).then_some(chunk)
+        });
+        let mut psram = board.psram(4 * 1024 * 1024);
+        let mut asm = small_font();
+        let (_, tail) = restore(&mut psram, &mut asm, chunks).unwrap();
+        assert!(b"LIVE_VT_TAIL".starts_with(&tail), "{tail:?}");
+        assert_eq!(asm.total_bytes(), snapshot.len() + RECORD_HEADER_LEN + 256 * 1024);
     }
 }

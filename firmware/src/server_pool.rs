@@ -16,12 +16,12 @@ use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::channel::{Channel, TrySendError};
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
-use serde_json::Value;
 
 use pico_term_core::app::DataPoll;
 use pico_term_core::config::{RexServerProfile, ServerKind};
 use pico_term_core::events::{RexNotification, SizeChange, StatusChange};
 use pico_term_core::i18n::Text;
+use pico_term_core::json::Json;
 use pico_term_core::protocol::{
     CONTROL_PATH, CONTROL_SUBPROTOCOL, ControlIncoming, DATA_PATH, DATA_SUBPROTOCOL,
     decode_control_incoming, decode_data_welcome, encode_control_hello, encode_control_request,
@@ -72,8 +72,9 @@ pub enum WorkerCmd {
     },
     Disconnect,
     Rpc {
-        method: String,
-        payload: Value,
+        method: &'static str,
+        /// JSON.
+        params: String,
     },
     /// See `PlatformHal::open_data_stream`.
     OpenData {
@@ -82,13 +83,6 @@ pub enum WorkerCmd {
     CloseData,
     /// Input for the terminal stream (herdr-core only).
     Write(Vec<u8>),
-}
-
-#[derive(Debug)]
-pub enum RpcReply {
-    Value(Value),
-    /// The whole message from herdr-core.
-    Json(Vec<u8>),
 }
 
 #[derive(Clone)]
@@ -124,7 +118,7 @@ impl SlotStatus {
 
 pub struct ServerSlot {
     pub cmd_ch: Channel<NoopRawMutex, WorkerCmd, 4>,
-    pub rpc_resp: Signal<NoopRawMutex, Result<RpcReply, ()>>,
+    pub rpc_resp: Signal<NoopRawMutex, Result<Vec<u8>, ()>>,
     pub open_data_resp: Signal<NoopRawMutex, Result<(), ()>>,
     pub close_data_done: Signal<NoopRawMutex, ()>,
     pub data_ch: Channel<NoopRawMutex, DataPoll, 6>,
@@ -165,12 +159,12 @@ impl ServerSlot {
         ev
     }
 
-    pub fn record_control_event(&self, payload: &Value) {
+    pub fn record_control_event(&self, event: Json<'_>) {
         let mut st = self.status.borrow_mut();
         st.has_event = true;
-        let notif = parse_rex_notification(&st.server_id, payload);
-        let status = parse_rex_status(&st.server_id, payload);
-        let size = parse_rex_size(&st.server_id, payload);
+        let notif = parse_rex_notification(&st.server_id, event);
+        let status = parse_rex_status(&st.server_id, event);
+        let size = parse_rex_size(&st.server_id, event);
         drop(st);
         if let Some(status) = status {
             self.push_status(status);
@@ -354,8 +348,9 @@ impl ServerPool {
     }
 }
 
-/// Heap that has to stay free for a pane and what else may need some while it is open.
-const PANE_HEAP: usize = 216 * 1024;
+/// Heap that has to stay free for a pane and what else may need some while it is open, besides the
+/// memory of its terminal.
+const PANE_HEAP: usize = 120 * 1024;
 
 /// For a compressed terminal stream, or `None` if the memory is needed for more important things.
 fn new_inflater() -> Option<Inflater> {
@@ -363,24 +358,21 @@ fn new_inflater() -> Option<Inflater> {
     if free < Inflater::BYTES + PANE_HEAP { None } else { Inflater::new() }
 }
 
-/// Takes what has arrived on the control stream, up to the next response: its ID, and what it
-/// returned unless the server refused. Fails with the reason if the stream is of no more use.
+/// Takes what has arrived on the control stream, up to the next response: its ID, and the
+/// message unless the server refused. Fails with the reason if the stream is of no more use.
 async fn next_response(
     slot: &ServerSlot,
     ctrl_ws: &mut WsClient<'_>,
-) -> Result<Option<(String, Result<Value, RpcError>)>, Text> {
+) -> Result<Option<(u64, Result<Vec<u8>, RpcError>)>, Text> {
     loop {
         match ctrl_ws.try_pop_message().map_err(|_| text::CONTROL_DAMAGED)? {
             Some(WsMessage::Ping(p)) => ctrl_ws.send_pong(&p).await,
-            Some(WsMessage::Text(text)) => match decode_control_incoming(&text) {
-                Ok(ControlIncoming::Response { id, payload, error, .. }) => {
-                    let result = match error {
-                        Some(_) => Err(RpcError::Failed),
-                        None => Ok(payload.unwrap_or(Value::Null)),
-                    };
+            Some(WsMessage::Text(text)) => match decode_control_incoming(text.as_bytes()) {
+                Some(ControlIncoming::Response { id, failed }) => {
+                    let result = if failed { Err(RpcError::Failed) } else { Ok(text.into_bytes()) };
                     return Ok(Some((id, result)));
                 }
-                Ok(ControlIncoming::Event { payload, .. }) => slot.record_control_event(&payload),
+                Some(ControlIncoming::Event(event)) => slot.record_control_event(event),
                 _ => {}
             },
             Some(WsMessage::Close(_)) => return Err(text::CONTROL_CLOSED),
@@ -556,19 +548,18 @@ async fn exec_control_rpc(
     shares_transport: bool,
     id: u64,
     method: &str,
-    payload: &Value,
-) -> Result<Value, RpcError> {
+    params: &str,
+) -> Result<Vec<u8>, RpcError> {
     let slot = data.output.slot;
-    let (id_str, text) =
-        encode_control_request(id, method, payload).map_err(|_| RpcError::Failed)?;
+    let text = encode_control_request(id, method, params);
     ctrl_ws.send_text(&text).await.map_err(|_| RpcError::ControlLost)?;
 
     let deadline = Instant::now() + Duration::from_secs(12);
     loop {
-        while let Some((id, result)) =
+        while let Some((answered, result)) =
             next_response(slot, ctrl_ws).await.map_err(|_| RpcError::ControlLost)?
         {
-            if id == id_str {
+            if answered == id {
                 return result;
             }
         }
@@ -663,7 +654,7 @@ async fn serve_connected_slot(
     }
     let welcome_ok = matches!(
         ctrl_ws.recv().await,
-        Ok(WsMessage::Text(t)) if matches!(decode_control_incoming(&t), Ok(ControlIncoming::Welcome))
+        Ok(WsMessage::Text(t)) if matches!(decode_control_incoming(t.as_bytes()), Some(ControlIncoming::Welcome))
     );
     if !welcome_ok {
         return Err(SshFailReason::RexHelloFailed);
@@ -707,12 +698,12 @@ async fn serve_commands<'c>(
         match cmd {
             WorkerCmd::Disconnect => return Ok(None),
             WorkerCmd::Connect { .. } => return Ok(Some(cmd)),
-            WorkerCmd::Rpc { method, payload } => {
+            WorkerCmd::Rpc { method, params } => {
                 let shares = opener.shares_transport();
-                let res = exec_control_rpc(ctrl_ws, data, shares, next_id, &method, &payload).await;
+                let res = exec_control_rpc(ctrl_ws, data, shares, next_id, method, &params).await;
                 next_id += 1;
                 let lost = matches!(res, Err(RpcError::ControlLost));
-                slot.rpc_resp.signal(res.map(RpcReply::Value).map_err(|_| ()));
+                slot.rpc_resp.signal(res.map_err(|_| ()));
                 if lost {
                     return Err(SshFailReason::Detail(text::CONTROL_LOST.into()));
                 }

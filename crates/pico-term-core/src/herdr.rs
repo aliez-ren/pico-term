@@ -301,14 +301,14 @@ pub fn parse_event(server_id: &str, line: &[u8]) -> Event {
 async fn call<H: PlatformHal, T: for<'de> Deserialize<'de>>(
     hal: &mut H,
     server_id: &str,
-    method: &str,
+    method: &'static str,
     params: &Value,
 ) -> Result<T, ()> {
     #[derive(Deserialize)]
     struct Response<T> {
         result: T,
     }
-    let response = hal.json_rpc(server_id, method, params).await?;
+    let response = hal.rpc(server_id, method, params.to_string()).await?;
     let response: Response<T> = serde_json::from_slice(&response).map_err(|_| ())?;
     Ok(response.result)
 }

@@ -6,8 +6,8 @@
 
 extern crate alloc;
 
-pub mod allocator;
 pub mod ffi;
+pub mod memory;
 pub mod num;
 mod raw;
 mod store;
@@ -17,7 +17,6 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::ops::Range;
 
-pub use allocator::{memory_stats, reset_peak_memory};
 use num::to_u32;
 use raw::{Row, cell_get};
 use store::{Context, History};
@@ -117,7 +116,7 @@ pub struct CellInfo {
     pub invisible: bool,
 }
 
-/// Owned `GhosttyTerminal` backed by Rust's global allocator.
+/// A terminal, whose screen is in the memory of [`memory`].
 pub struct Terminal {
     raw: raw::Terminal,
     changed: bool,
@@ -136,25 +135,8 @@ impl Terminal {
         Self { raw, changed: true, history: None }
     }
 
-    /// Restores a terminal from a `GHOSTSNP` binary snapshot.
-    ///
-    /// `max_history_pages`:
-    /// - `Some(0)`: decode ONLY the active viewport via `ready()` (minimum SRAM usage for RP2350!)
-    ///   and keep no local scrollback for later output either.
-    /// - `Some(n)`: decode up to `n` scrollback history pages after `ready()`.
-    /// - `None`: decode all history pages through FINISH.
-    ///
-    /// # Errors
-    /// If the snapshot is damaged or cut, or there is not enough memory.
-    pub fn from_snapshot(
-        bytes: &[u8],
-        max_history_pages: Option<usize>,
-    ) -> Result<(Self, usize), VtError> {
-        Self::decode(raw::Decoder::from_bytes(bytes)?, max_history_pages)
-    }
-
-    /// Like [`Terminal::from_snapshot`] with `Some(0)`, for a snapshot that is not in SRAM. If the
-    /// alternate screen is visible, the other one goes to PSRAM (see [`Terminal::vt_write_with`]).
+    /// Restores a terminal from a `GHOSTSNP` binary snapshot, without its history. If the alternate
+    /// screen is visible, the other one goes to PSRAM (see [`Terminal::vt_write_with`]).
     ///
     /// `read` fills the start of a buffer and returns that length: 0 at the end of the snapshot,
     /// `None` if reading failed.
@@ -175,36 +157,10 @@ impl Terminal {
         let store = context.as_page_store();
         let mut source = |buffer: &mut [u8]| read(*psram.borrow_mut(), buffer);
         // With a store, this leaves no scrollback.
-        Self::decode_ready(&mut raw::Decoder::from_source(&mut source, &store)?)
-    }
-
-    /// Decodes what the snapshot has before its history.
-    fn decode_ready(decoder: &mut raw::Decoder<'_>) -> Result<Self, VtError> {
+        let mut decoder = raw::Decoder::from_source(&mut source, &store)?;
         // Disable Kitty image storage on embedded targets.
         decoder.set(ffi::GHOSTTY_SNAPSHOT_DECODER_OPT_KITTY_IMAGE_STORAGE_LIMIT, &0);
         Ok(Self::from_raw(decoder.ready()?))
-    }
-
-    fn decode(
-        mut decoder: raw::Decoder<'_>,
-        max_history_pages: Option<usize>,
-    ) -> Result<(Self, usize), VtError> {
-        let mut terminal = Self::decode_ready(&mut decoder)?;
-
-        // The snapshot also restores the server's scrollback limit (~64 MiB). Left in place,
-        // live output adds a ~32 KiB page every ~40 rows until the RP2350 heap is exhausted.
-        if max_history_pages == Some(0) {
-            terminal.set_scrollback_limit(0)?;
-        }
-
-        let mut pages_decoded = 0;
-        while max_history_pages.is_none_or(|limit| pages_decoded < limit)
-            && decoder.next(&mut terminal.raw)?
-        {
-            pages_decoded += 1;
-        }
-
-        Ok((terminal, decoder.get(ffi::GHOSTTY_SNAPSHOT_DECODER_DATA_SOURCE_OFFSET, 0)))
     }
 
     /// Limits how much scrollback the terminal keeps. Rex server allows ~64 MiB.
@@ -298,21 +254,6 @@ impl Terminal {
             self.changed = true;
             self.with_store(psram, parked, |raw| raw.write(data));
         }
-    }
-
-    /// `psram` and `parked` as in [`Self::vt_write_with`].
-    ///
-    /// # Errors
-    /// If there is not enough memory, or the size is 0.
-    pub fn resize<P: PsramStore>(
-        &mut self,
-        psram: &mut P,
-        parked: Range<usize>,
-        size: (u16, u16),
-        cell_px: (u32, u32),
-    ) -> Result<(), VtError> {
-        self.changed = true;
-        self.with_store(psram, parked, |raw| raw.resize(size, cell_px))
     }
 
     fn with_store<P: PsramStore, R>(
@@ -692,6 +633,7 @@ pub mod tests {
     use crate::num::to_u8;
 
     pub const TESTS: &[Test] = &crate::test_list![
+        pages_have_the_length_of_the_library,
         terminal_write_and_render,
         terminal_bell_triggers_on_bel_and_ignores_osc_terminator,
         viewport_only_snapshot_keeps_no_scrollback_for_live_output,
@@ -700,6 +642,7 @@ pub mod tests {
         cells_know_their_width,
         row_hash_changes_with_what_the_row_shows,
         repeats_and_many_styles_show,
+        more_styles_than_fit_look_alike,
         the_other_screen_goes_to_psram,
         history_goes_to_psram,
         history_is_cleared_with_the_terminal,
@@ -754,9 +697,15 @@ pub mod tests {
             for i in 0..40 {
                 write(&mut term, &mut both, &(colored(i) + "\r\n"));
             }
-            let start = memory_stats().0;
-            write(&mut term, &mut both, "\x1b[31m\x1b[?1049hvim");
-            let grown = memory_stats().0 - start;
+            let start = memory::usage().0;
+            term.vt_write_with(&mut ram, 0..size, b"\x1b[31m\x1b[?1049hvim");
+            let end = memory::usage().0;
+            both.vt_write(b"\x1b[31m\x1b[?1049hvim");
+            let mut write = |term: &mut Terminal, both: &mut Terminal, text: &str| {
+                term.vt_write_with(&mut ram, 0..size, text.as_bytes());
+                both.vt_write(text.as_bytes());
+                assert_same_rows(term, both, text);
+            };
             // `both` has a second screen now.
             write(&mut term, &mut both, &colored(7));
             for text in [
@@ -768,17 +717,7 @@ pub mod tests {
             ] {
                 write(&mut term, &mut both, text);
             }
-            assert_eq!(grown < 32 * 1024, frees, "{grown} bytes");
-            // Both have to be there for this.
-            for (cols, rows) in [(40, 30), (53, 25)] {
-                term.resize(&mut ram, 0..size, (cols, rows), (6, 12)).unwrap();
-                both.resize(&mut Ram(Vec::new()), 0..0, (cols, rows), (6, 12)).unwrap();
-            }
-            let mut write = |term: &mut Terminal, both: &mut Terminal, text: &str| {
-                term.vt_write_with(&mut ram, 0..size, text.as_bytes());
-                both.vt_write(text.as_bytes());
-                assert_same_rows(term, both, text);
-            };
+            assert_eq!(end < start + 32 * 1024, frees, "{end} bytes after {start}");
             write(&mut term, &mut both, "\x1b[?1047l$ ");
             write(&mut term, &mut both, "\x1b[?1049hvim");
             // The primary screen is in the PSRAM now.
@@ -795,8 +734,8 @@ pub mod tests {
     }
 
     fn history_goes_to_psram() {
-        let mut ram = Ram(alloc::vec![0; 100 * 1024]);
-        let (parked, area) = (0..0, 1000..100 * 1024);
+        let mut ram = Ram(alloc::vec![0; 40 * 1024]);
+        let (parked, area) = (0..0, 1000..40 * 1024);
         let mut term = Terminal::new(53, 25).unwrap();
         term.keep_history(area).unwrap();
         let mut most = 0;
@@ -853,25 +792,29 @@ pub mod tests {
         }
     }
 
+    fn pages_have_the_length_of_the_library() {
+        assert_eq!(memory::PAGE_LEN, ffi::ghostty_page_len());
+    }
+
     fn terminal_write_and_render() {
-        reset_peak_memory();
+        memory::reset_peak();
         let mut term = Terminal::new(53, 25).expect("create terminal");
         term.vt_write(b"Hello \x1b[1;32mPicoCalc\x1b[0m!");
         assert!(term.take_changed());
         assert!(!term.take_changed());
         assert_eq!(term.screen().dims(), (53, 25));
         assert!(row_text(&term, 0).starts_with("Hello PicoCalc!"));
-        let (live, peak) = memory_stats();
+        let (live, peak) = memory::usage();
         assert!(live > 0 && peak >= live);
         drop(term);
-        assert_eq!(memory_stats().0, 0, "Terminal drop must free all bytes");
+        assert_eq!(memory::usage().0, 0, "Terminal drop must free all bytes");
 
         // Verify repeated open/close cycles never accumulate leaked libghostty-vt memory.
         for _ in 0..5 {
             let mut t = Terminal::new(80, 39).expect("create terminal");
             t.vt_write(b"Cycle test \x1b[38;2;120;200;255mcolor\x1b[0m\r\n");
             drop(t);
-            assert_eq!(memory_stats().0, 0, "cycle leaked libghostty-vt memory");
+            assert_eq!(memory::usage().0, 0, "cycle leaked libghostty-vt memory");
         }
     }
 
@@ -907,7 +850,8 @@ pub mod tests {
         server.vt_write(b"server prompt\r\n");
 
         let snapshot = server.encode_snapshot(64 * 1024).expect("encode snapshot");
-        let (mut term, _) = Terminal::from_snapshot(&snapshot, Some(0)).expect("restore viewport");
+        let mut ram = Ram(Vec::new());
+        let mut term = restore(&mut ram, &snapshot).expect("restore viewport");
         for i in 0..5000 {
             term.vt_write(alloc::format!("live output {i}\r\n").as_bytes());
         }
@@ -918,20 +862,23 @@ pub mod tests {
         assert!(line.starts_with("live output 4999"), "got: {line:?}");
     }
 
+    fn restore(ram: &mut Ram, mut snapshot: &[u8]) -> Result<Terminal, VtError> {
+        let parked = 0..ram.0.len();
+        Terminal::from_snapshot_reader(ram, parked, |_, dst| {
+            let n = dst.len().min(snapshot.len()).min(100);
+            dst[..n].copy_from_slice(&snapshot[..n]);
+            snapshot = &snapshot[n..];
+            Some(n)
+        })
+    }
+
     /// The test runner checks that nothing stays allocated.
     fn cut_snapshots_are_rejected() {
         let mut server = Terminal::new(20, 4).expect("create terminal");
         server.vt_write(b"primary\x1b[?1049halternate");
         let snapshot = server.encode_snapshot(64 * 1024).expect("encode snapshot");
-        let restore = |mut rest: &[u8]| {
-            let mut ram = Ram(alloc::vec![0; 64 * 1024]);
-            Terminal::from_snapshot_reader(&mut ram, 0..64 * 1024, |_, dst| {
-                let n = dst.len().min(rest.len()).min(100);
-                dst[..n].copy_from_slice(&rest[..n]);
-                rest = &rest[n..];
-                Some(n)
-            })
-        };
+        let mut ram = Ram(alloc::vec![0; 128 * 1024]);
+        let mut restore = |snapshot: &[u8]| restore(&mut ram, snapshot);
         let term = restore(&snapshot).expect("restore viewport");
         assert!(row_text(&term, 0).contains("alternate"));
         // FINISH and the empty history come after what the viewport needs.
@@ -979,19 +926,19 @@ pub mod tests {
     }
 
     fn repeats_and_many_styles_show() {
-        const COLS: u16 = 53;
-        const ROWS: u16 = 40;
+        const COLS: u16 = 64;
+        const ROWS: u16 = 31;
         let mut term = Terminal::new(COLS, ROWS).expect("create terminal");
         // More than one of the pieces in patches/libghostty-vt/0007-less-stack.patch.
         term.vt_write(b"x\x1b[599b");
         let cursor = term.screen().cursor();
         assert_eq!((cursor.x, cursor.y), (600 % COLS, 600 / COLS));
-        for y in 0..12 {
+        for y in 0..10 {
             let screen = term.screen();
             let mut row = screen.row(y).expect("read row");
             let count =
                 core::iter::from_fn(|| row.next_cell()).filter(|cell| cell.ch == 'x').count();
-            assert_eq!(count, if y == 11 { 600 % 53 } else { 53 }, "row {y}");
+            assert_eq!(count, if y == 9 { 600 % 64 } else { 64 }, "row {y}");
         }
 
         // Each cell has a style of its own.
@@ -1010,6 +957,35 @@ pub mod tests {
                 assert_eq!((cell.ch, cell.fg), ('#', color(x, y)), "{x}, {y}");
             }
         }
+    }
+
+    /// The small font has more cells than there is room for styles. The others then look much the same.
+    fn more_styles_than_fit_look_alike() {
+        let mut term = Terminal::new(80, 39).expect("create terminal");
+        for round in 0..3u16 {
+            for y in 0..39u16 {
+                for x in 0..80u16 {
+                    let (row, col, x) = (y + 1, x + 1, x * 3 + round);
+                    let text = alloc::format!("\x1b[{row};{col}H\x1b[38;2;{x};{};0m#", y * 6);
+                    term.vt_write(text.as_bytes());
+                }
+            }
+        }
+        let screen = term.screen();
+        let mut exact = 0;
+        for y in 0..39u16 {
+            let mut row = screen.row(y).expect("read row");
+            for x in 0..80u16 {
+                let cell = row.next_cell().expect("read cell");
+                let wanted = Rgb { r: to_u8((x * 3 + 2).into()), g: to_u8((y * 6).into()), b: 0 };
+                let off = u16::from(cell.fg.r.abs_diff(wanted.r))
+                    + u16::from(cell.fg.g.abs_diff(wanted.g))
+                    + u16::from(cell.fg.b);
+                exact += u32::from(off == 0);
+                assert!(cell.ch == '#' && off < 100, "{x}, {y}: {:?} for {wanted:?}", cell.fg);
+            }
+        }
+        assert!(exact > 39 * 80 / 6, "{exact} cells have their own color");
     }
 
     fn cells_know_their_width() {

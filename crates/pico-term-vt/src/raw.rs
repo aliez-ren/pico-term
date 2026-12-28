@@ -10,9 +10,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ffi::{self, Field};
 use crate::store::PageStore;
-use crate::{VtError, allocator};
+use crate::{VtError, memory};
 
-/// Owns a `GhosttyTerminal`, whose memory is from Rust's global allocator.
+/// Owns a `GhosttyTerminal`.
 pub(crate) struct Terminal {
     handle: NonNull<c_void>,
     /// In a box, as the library has its address.
@@ -34,7 +34,7 @@ impl Terminal {
         let mut handle = ptr::null_mut();
         // SAFETY: the allocator is there forever, and the handle is written to a place for one.
         VtError::check(unsafe {
-            let allocator = &raw const allocator::RUST_ALLOCATOR;
+            let allocator = &raw const memory::ALLOCATOR;
             ffi::ghostty_terminal_new(allocator, &raw mut handle, cols, rows)
         })?;
         Self::from_handle(handle)
@@ -97,18 +97,6 @@ impl Terminal {
         unsafe {
             ffi::ghostty_terminal_vt_write(self.handle.as_ptr(), data.as_ptr(), data.len());
         }
-    }
-
-    pub(crate) fn resize(
-        &mut self,
-        (cols, rows): (u16, u16),
-        (cell_width, cell_height): (u32, u32),
-    ) -> Result<(), VtError> {
-        // SAFETY: the terminal is there, and nobody else uses it.
-        VtError::check(unsafe {
-            let handle = self.handle.as_ptr();
-            ffi::ghostty_terminal_resize(handle, cols, rows, cell_width, cell_height)
-        })
     }
 
     /// Does `work` with a store for pages.
@@ -221,8 +209,6 @@ pub(crate) fn grapheme_width(code_points: &[u32]) -> (usize, u8) {
 /// Decodes a snapshot, and borrows where that comes from.
 pub(crate) struct Decoder<'a> {
     handle: ffi::GhosttySnapshotDecoder,
-    /// What `ready` returned.
-    terminal: Option<NonNull<c_void>>,
     source: PhantomData<&'a mut ()>,
 }
 
@@ -248,17 +234,6 @@ unsafe extern "C" fn read_source<F: Source>(
 }
 
 impl<'a> Decoder<'a> {
-    pub(crate) fn from_bytes(bytes: &'a [u8]) -> Result<Self, VtError> {
-        let mut handle = ptr::null_mut();
-        // SAFETY: the allocator is there forever, and the bytes for as long as the decoder.
-        VtError::check(unsafe {
-            let allocator = &raw const allocator::RUST_ALLOCATOR;
-            let (bytes, len) = (bytes.as_ptr(), bytes.len());
-            ffi::ghostty_snapshot_decoder_new_buf(allocator, &raw mut handle, bytes, len)
-        })?;
-        Ok(Self { handle, terminal: None, source: PhantomData })
-    }
-
     /// Pages that are not visible go to `store`.
     pub(crate) fn from_source<F: Source>(
         source: &'a mut F,
@@ -269,10 +244,10 @@ impl<'a> Decoder<'a> {
         let mut handle = ptr::null_mut();
         // SAFETY: the allocator is there forever, and the others for as long as the decoder.
         VtError::check(unsafe {
-            let allocator = &raw const allocator::RUST_ALLOCATOR;
+            let allocator = &raw const memory::ALLOCATOR;
             ffi::ghostty_snapshot_decoder_new(allocator, &raw mut handle, reader)
         })?;
-        let decoder = Self { handle, terminal: None, source: PhantomData };
+        let decoder = Self { handle, source: PhantomData };
         // SAFETY: as above.
         unsafe { ffi::ghostty_snapshot_decoder_set_page_store(handle, store.as_ptr()) };
         Ok(decoder)
@@ -284,14 +259,6 @@ impl<'a> Decoder<'a> {
         unsafe { ffi::ghostty_snapshot_decoder_set(self.handle, option.number(), value.cast()) };
     }
 
-    /// Returns `value` if there is none.
-    pub(crate) fn get<T>(&self, data: Field<ffi::DecoderData, T>, mut value: T) -> T {
-        let out = (&raw mut value).cast();
-        // SAFETY: `Field` says that the data is a `T`.
-        unsafe { ffi::ghostty_snapshot_decoder_get(self.handle, data.number(), out) };
-        value
-    }
-
     /// Decodes all that comes before the history.
     pub(crate) fn ready(&mut self) -> Result<Terminal, VtError> {
         let mut handle = ptr::null_mut();
@@ -299,22 +266,7 @@ impl<'a> Decoder<'a> {
         VtError::check(unsafe {
             ffi::ghostty_snapshot_decoder_ready(self.handle, &raw mut handle)
         })?;
-        let terminal = Terminal::from_handle(handle)?;
-        self.terminal = Some(terminal.handle);
-        Ok(terminal)
-    }
-
-    /// Decodes another page of the history into the terminal of [`Self::ready`]. Returns whether there
-    /// was one.
-    pub(crate) fn next(&mut self, terminal: &mut Terminal) -> Result<bool, VtError> {
-        if self.terminal != Some(terminal.handle) {
-            return Err(VtError::NoValue);
-        }
-        // SAFETY: the library writes to this terminal, which is still there and which nobody else uses.
-        match unsafe { ffi::ghostty_snapshot_decoder_next(self.handle) } {
-            ffi::GHOSTTY_NO_VALUE => Ok(false),
-            result => VtError::check(result).map(|()| true),
-        }
+        Terminal::from_handle(handle)
     }
 }
 

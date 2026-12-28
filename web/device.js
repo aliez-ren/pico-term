@@ -34,8 +34,9 @@ shell.width = W;
 shell.height = H;
 $("device").style.aspectRatio = `${W} / ${H}`;
 $("device").style.setProperty("--ratio", W / H);
-Object.assign(lcd.style, { left: `${(lcdX / W) * 100}%`, top: `${(lcdY / H) * 100}%`,
-  width: `${((320 * SCALE) / W) * 100}%`, height: `${((320 * SCALE) / H) * 100}%` });
+for (const [name, part] of Object.entries({ x: lcdX / W, y: lcdY / H, w: (320 * SCALE) / W, h: (320 * SCALE) / H })) {
+  lcd.style.setProperty(`--${name}`, `${part * 100}%`);
+}
 const shellCtx = shell.getContext("2d"), lcdCtx = lcd.getContext("2d", { alpha: false });
 
 function drawShell() {
@@ -114,6 +115,21 @@ const mouse = (e, down) => { const [px, py] = at(e); emit((out) => x.picocalc_ch
 shell.addEventListener("pointerdown", (e) => { e.preventDefault(); shell.setPointerCapture(e.pointerId); mouse(e, true); });
 shell.addEventListener("pointermove", (e) => mouse(e, e.buttons !== 0));
 for (const t of ["pointerup", "pointercancel"]) shell.addEventListener(t, (e) => mouse(e, false));
+
+// A double click on the LCD lets it fill the page, and another one, anywhere, brings the rest back. Not
+// from dblclick, which not every browser sends for taps.
+const DOUBLE_MS = 400, DOUBLE_PX = 30;
+let tapped = null;
+addEventListener("pointerup", (e) => {
+  const page = document.documentElement;
+  if (!e.isPrimary || e.button !== 0 || e.target.closest?.("dialog")) return;
+  if (e.target !== lcd && !page.classList.contains("zoomed")) { tapped = null; return; }
+  const last = tapped;
+  tapped = { at: e.timeStamp, x: e.clientX, y: e.clientY };
+  if (!last || tapped.at - last.at > DOUBLE_MS || Math.hypot(tapped.x - last.x, tapped.y - last.y) > DOUBLE_PX) return;
+  tapped = null;
+  page.classList.toggle("zoomed");
+});
 
 const held = new Map();
 addEventListener("keydown", (e) => {

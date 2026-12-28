@@ -41,6 +41,8 @@ nix build --impure --no-link --print-out-paths --expr '
   let web = (builtins.getFlake "git+file://'"$ROOT_DIR"'").packages.${builtins.currentSystem}.web;
   in [ web (web.tailnet.override { CONTROL_HOST = "localhost:00000"; }) ]' >paths 2>build.log || { tail -40 build.log; exit 1; }
 { read -r web; read -r tailnet; } <paths
+# Nix gives them in any order.
+[[ -d "$web/tailnet" ]] || { other="$web"; web="$tailnet"; tailnet="$other"; }
 cp -rL --no-preserve=mode "$web" site
 cp -L --no-preserve=mode "$tailnet"/* site/tailnet/
 gzip -1c "$FIRMWARE" >site/firmware.uf2.gz

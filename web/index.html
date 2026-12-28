@@ -2,7 +2,8 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1b1e20">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src data:; connect-src 'self' https: wss:; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>pico-term</title>
@@ -11,7 +12,7 @@
 </head>
 <body>
 <div id="device"><canvas id="shell"></canvas><canvas id="lcd" width="320" height="320"></canvas></div>
-<p id="below"><span id="status">Loading</span> · <a href="https://github.com/aliez-ren/pico-term">Source code</a> · <a href="licenses.txt">Licenses</a><span id="forget" hidden> · <button id="forget-button" type="button" class="link">Sign out</button></span></p>
+<p id="below"><span id="status">Loading</span> · <a href="https://github.com/aliez-ren/pico-term" target="_blank" rel="noopener noreferrer">Source code</a> · <a href="licenses.txt" target="_blank" rel="noopener noreferrer">Licenses</a><span id="forget" hidden> · <button id="forget-button" type="button" class="link">Sign out</button></span></p>
 <dialog id="dialog" aria-labelledby="title">
   <h1 id="title">Connect Tailscale</h1>
   <p id="wanted"></p>

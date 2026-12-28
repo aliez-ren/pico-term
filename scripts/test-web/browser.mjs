@@ -152,6 +152,51 @@ async function choose(page) {
 // Without the lower bound for the time, which says nothing about anyone.
 const kept = `Object.keys(localStorage).filter((k) => k !== "tailfeather.wg-timestamp-floor").sort().join()`;
 
+// A phone with a notch, upright and on its side, and a window: nothing is under the notch, and the LCD
+// fills the page after a double click or tap.
+async function layout(page) {
+  // The login page is still in front, and nobody can touch what is behind it.
+  await page.call("Page.bringToFront");
+  const box = (id) => `(({ left, top, right, bottom }) => ({ left, top, right, bottom }))(document.getElementById("${id}").getBoundingClientRect())`;
+  const twice = async (id, touch) => {
+    const { left, top, right, bottom } = await page.eval(box(id));
+    const x = (left + right) / 2, y = (top + bottom) / 2;
+    for (const clickCount of [1, 2]) {
+      if (touch) {
+        await page.call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+        await page.call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      } else {
+        for (const type of ["mousePressed", "mouseReleased"]) await page.call("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount });
+      }
+    }
+    await sleep(200);
+  };
+  for (const [name, width, height, touch, insets] of [
+    ["upright", 390, 844, true, { top: 59, bottom: 34, left: 0, right: 0 }],
+    ["sideways", 844, 390, true, { top: 0, bottom: 21, left: 59, right: 59 }],
+    ["window", 1000, 1000, false, { top: 0, bottom: 0, left: 0, right: 0 }],
+  ]) {
+    await page.call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: touch ? 2 : 1, mobile: touch });
+    await page.call("Emulation.setTouchEmulationEnabled", { enabled: touch });
+    await page.call("Emulation.setSafeAreaInsetsOverride", { insets });
+    await sleep(300);
+    const inside = ({ left, top, right, bottom }) => left >= insets.left - 0.5 && top >= insets.top - 0.5 &&
+      right <= width - insets.right + 0.5 && bottom <= height - insets.bottom + 0.5;
+    const boxes = [await page.eval(box("device")), await page.eval(box("below"))];
+    await page.shot(`typed-${name}`);
+    if (!boxes.every(inside)) bad(`${name}: under the notch: ${JSON.stringify(boxes)}`);
+    if (await page.eval("document.documentElement.scrollHeight > innerHeight || document.documentElement.scrollWidth > innerWidth")) bad(`${name}: it scrolls`);
+    await twice("lcd", touch);
+    const lcd = await page.eval(box("lcd")), side = Math.min(width - insets.left - insets.right, height - insets.top - insets.bottom);
+    await page.shot(`typed-${name}-zoomed`);
+    const fills = Math.abs(lcd.right - lcd.left - side) < 1 && Math.abs(lcd.bottom - lcd.top - side) < 1;
+    if (fills && inside(lcd) && !await page.eval("!!document.fullscreenElement")) ok(`${name}: the LCD fills the page`);
+    else bad(`${name}: zoomed to ${JSON.stringify(lcd)}, not ${side}`);
+    await twice("lcd", touch);
+    if (JSON.stringify(await page.eval(box("device"))) !== JSON.stringify(boxes[0]) || !await page.eval(visible("shell"))) bad(`${name}: it does not come back`);
+  }
+}
+
 const scenarios = {
   // A server is typed on the PicoCalc, which connects as soon as the page is signed in.
   async typed() {
@@ -172,6 +217,7 @@ const scenarios = {
     if (await page.eval(visible("dialog"))) bad("the dialog is still there");
     await page.settled(20);
     await page.shot("typed-refused");
+    await layout(page);
   },
   // Tailscale is turned on on the PicoCalc, which then lists the devices.
   async rex() {

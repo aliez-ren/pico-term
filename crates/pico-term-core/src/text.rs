@@ -231,7 +231,8 @@ texts! {
     TS_NOT_IN_NETWORK: "this device is not in your network", "此设备不在您的网络中", "此裝置不在您的網路中", "このデバイスはネットワーク内にありません";
     TS_REFUSED: "connection refused", "连接被拒绝", "連線遭拒", "接続が拒否されました";
     TS_NO_ANSWER: "no answer from this device", "此设备没有响应", "此裝置沒有回應", "このデバイスから応答がありません";
-    TS_LOG_IN_FIRST: "log in first (S, Tailscale)", "请先登录（S，Tailscale）", "請先登入（S，Tailscale）", "先にログインしてください（S、Tailscale）";
+    TS_LOG_IN_FIRST: "log in first: press S, choose Tailscale", "请先登录：按 S，选择 Tailscale", "請先登入：按 S，選擇 Tailscale", "先にログイン：S を押して Tailscale を選択";
+    TS_NOT_LOGGED_IN: "Not logged in. Choose 'Try again' to log in", "尚未登录，选择“重试”即可登录", "尚未登入，選擇「重試」即可登入", "未ログイン。「再試行」でログインできます";
     TS_NOT_APPROVED: "not approved yet", "尚未获得批准", "尚未獲得核准", "まだ承認されていません";
     TS_NO_CONTROL: "cannot reach its server", "无法连接到它的服务器", "無法連線到它的伺服器", "Tailscale のサーバーに接続できません";
     TS_WAITING_FOR_WIFI: "Waiting for Wi-Fi…", "正在等待 Wi-Fi…", "正在等待 Wi-Fi…", "Wi-Fi を待っています…";

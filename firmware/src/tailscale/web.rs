@@ -45,7 +45,7 @@ pub async fn session(this: &Tailscale, stack: Stack<'static>) -> Result<(), Stri
     this.show(TailscaleState::Starting(text::TS_CONNECTING.into()));
     let (mut rx, mut tx) = (vec![0; 2048], vec![0; 64]);
     let mut page = TcpSocket::new(stack, &mut rx, &mut tx);
-    page.connect(PAGE).await.map_err(|_| text::TS_LOG_IN_FIRST.get())?;
+    page.connect(PAGE).await.map_err(|_| text::TS_NOT_LOGGED_IN.get())?;
     let mut line = Vec::new();
     loop {
         let mut buf = [0; 256];

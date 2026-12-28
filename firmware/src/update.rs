@@ -27,7 +27,7 @@ use pico_term_core::key::Key;
 use pico_term_core::psram::PsramStore;
 use pico_term_core::text;
 use pico_term_core::update::{
-    CRC_START, FLASH_BYTES, Firmware, INFO_LEN, Receiver, SECTOR, Sector, crc, crc_step,
+    CRC_START, FLASH_BYTES, Firmware, INFO_LEN, SECTOR, Sector, Unpacker, crc, crc_step,
     firmware_info,
 };
 use tailfeather::control::tls::{
@@ -52,7 +52,7 @@ const TCP_RX_BUF: usize = 32 * 1024;
 /// The newest release. Another address is for tests.
 const LATEST: &str = match option_env!("UPDATE_URL") {
     Some(url) => url,
-    None => "https://github.com/aliez-ren/pico-term/releases/latest/download/pico-term.uf2",
+    None => "https://github.com/aliez-ren/pico-term/releases/latest/download/pico-term.uf2.gz",
 };
 /// The tag of the release that this is, if .github/workflows/firmware.yml built it for one.
 const RELEASE: Option<&str> = option_env!("PICO_TERM_RELEASE");
@@ -168,7 +168,8 @@ async fn get<P: PsramStore>(
     tls.flush().await.map_err(lost)?;
 
     let mut head = HeadReader::default();
-    let mut receiver = None;
+    let mut unpacker = None;
+    let (mut done, mut total) = (0, 0);
     loop {
         let read = with_timeout(Duration::from_secs(20), tls.read_buffered()).await;
         let mut read = read.map_err(|_| text::SERVER_STOPPED_SENDING.get())?.map_err(lost)?;
@@ -176,24 +177,27 @@ async fn get<P: PsramStore>(
         if bytes.is_empty() {
             return Err(text::CONNECTION_WAS_LOST.into());
         }
-        if receiver.is_none() {
+        if unpacker.is_none() {
             let answer = head.push(bytes).map_err(|_| text::GITHUB_UNEXPECTED.get())?;
             let Some((head, rest)) = answer else { continue };
             match (head.status, head.location) {
-                (200, _) => receiver = Some(Receiver::default()),
+                (200, _) => {
+                    unpacker = Some(Unpacker::new().ok_or(text::NOT_ENOUGH_MEMORY.get())?);
+                    total = head.length.ok_or(text::GITHUB_UNEXPECTED.get())?;
+                }
                 (301 | 302 | 303 | 307 | 308, Some(to)) => return Ok(Answer::Moved(to)),
                 (404, _) => return Err(text::NO_RELEASE.into()),
                 (status, _) => return Err(text::github_answers(status)),
             }
             bytes = rest;
         }
-        if let Some(receiver) = &mut receiver {
-            receiver.push(psram, bytes).map_err(|error| String::from(error.message()))?;
-            let (done, total) = receiver.progress();
+        if let Some(unpacker) = &mut unpacker {
+            unpacker.push(psram, bytes).map_err(|error| String::from(error.message()))?;
+            done += bytes.len();
             progress(Step::Got(done, total));
         }
-        if let Some(receiver) = receiver.take_if(|receiver| receiver.is_complete()) {
-            let firmware = receiver.finish(psram).map_err(|error| String::from(error.message()))?;
+        if let Some(unpacker) = unpacker.take_if(|unpacker| unpacker.is_complete()) {
+            let firmware = unpacker.finish(psram).map_err(|error| String::from(error.message()))?;
             return Ok(Answer::Firmware(firmware));
         }
     }

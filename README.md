@@ -142,7 +142,7 @@ Or take `pico-term.uf2` from the [releases](https://github.com/aliez-ren/pico-te
   - `Name`: what the list shows
   - `Runs`: `Rex` or `herdr-core`. The lists show the dinosaur of Rex or the ram of Herdr in front of the server: green while it is connected, blue while it connects, yellow after an error, and gray otherwise
 - **Settings (`S`)**: theme, text size, language, light of the screen and the keys, sound, input methods, and the way to all other pages.
-- **Update (`S`, then *Update*)**: gets the newest [release](https://github.com/aliez-ren/pico-term/releases) from GitHub over HTTPS, and installs it. It needs no server. If the newest release is what runs, nothing is downloaded.
+- **Update (`S`, then *Update*)**: gets the newest [release](https://github.com/aliez-ren/pico-term/releases) from GitHub over HTTPS, and installs it. It needs no server. It takes `pico-term.uf2.gz`, which is a third of the size of `pico-term.uf2`. If the newest release is what runs, nothing is downloaded.
   - The certificates have to lead to Let's Encrypt's roots, which are built in. Should GitHub change to others, that version has to be flashed over USB.
   - It is read completely into the PSRAM and checked first. Then the screen says which version it is and asks; until you press `Enter` nothing is changed.
   - Only what differs is written, not the fonts and the dictionary as long as they are the same. Below 20 % of battery it has to be plugged in.

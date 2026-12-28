@@ -47,6 +47,8 @@ pub struct Head {
     pub status: u16,
     /// Where the file is instead.
     pub location: Option<String>,
+    /// The bytes of the file.
+    pub length: Option<usize>,
 }
 
 /// The server does not speak HTTP/1.1, or not as we can read it.
@@ -96,6 +98,8 @@ impl HeadReader {
         };
         if name.eq_ignore_ascii_case("location") {
             self.head.location = Some(String::from(value.trim()));
+        } else if name.eq_ignore_ascii_case("content-length") {
+            self.head.length = value.trim().parse().ok();
         } else if name.eq_ignore_ascii_case("transfer-encoding") && self.head.status == 200 {
             // The file would come in chunks. Nobody does that with one that has a size.
             return Err(BadAnswer);
@@ -132,7 +136,7 @@ pub mod tests {
 
     fn heads_are_read_in_any_pieces() {
         let long = "x".repeat(3 * MAX_LINE);
-        let text = format!("HTTP/1.1 302 Found\r\nA: {long}\r\nLOCATION:  https://a.b/c \r\nB: d\r\n\r\nUF2\n\n");
+        let text = format!("HTTP/1.1 302 Found\r\nA: {long}\r\nLOCATION:  https://a.b/c \r\nContent-Length: 5\r\nB: d\r\n\r\nUF2\n\n");
         for step in [1, 7, 1000, text.len()] {
             let (mut reader, mut found, mut rest) = (HeadReader::default(), None, Vec::new());
             for bytes in text.as_bytes().chunks(step) {
@@ -143,7 +147,8 @@ pub mod tests {
                     rest.extend_from_slice(after);
                 }
             }
-            assert_eq!(found, Some(Head { status: 302, location: Some(String::from("https://a.b/c")) }));
+            let location = Some(String::from("https://a.b/c"));
+            assert_eq!(found, Some(Head { status: 302, location, length: Some(5) }));
             assert_eq!(rest, b"UF2\n\n");
         }
     }

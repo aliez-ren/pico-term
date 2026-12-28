@@ -58,8 +58,20 @@ impl Inflater {
         Some(Self { state, window, at: 0, done: false })
     }
 
+    /// Whether that was all, and what comes next is not compressed.
+    #[must_use]
+    pub const fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// What [`Self::inflate`] made, until it is called again.
+    #[must_use]
+    pub fn output(&self, range: Range<usize>) -> &[u8] {
+        &self.window[range]
+    }
+
     /// Decompresses some of `input`. Returns how much of it, and where in `window` the output is.
-    fn inflate(&mut self, input: &[u8]) -> Result<(usize, Range<usize>), Damaged> {
+    pub fn inflate(&mut self, input: &[u8]) -> Result<(usize, Range<usize>), Damaged> {
         if self.done {
             return Ok((input.len(), 0..0));
         }

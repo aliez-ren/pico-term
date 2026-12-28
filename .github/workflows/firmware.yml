@@ -122,7 +122,9 @@ jobs:
         with:
           name: pico-term.uf2
           path: .
-      # A release gets its file before anyone sees it, so there is never one without.
-      - run: gh release create "$GITHUB_REF_NAME" pico-term.uf2 --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+      # A release gets its files before anyone sees it, so there is never one without.
+      # Devices take the compressed one, but 0.2.0 the other, which is also for USB.
+      - run: gzip -9nk pico-term.uf2
+      - run: gh release create "$GITHUB_REF_NAME" pico-term.uf2 pico-term.uf2.gz --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 
 use crate::i18n::Text;
 use crate::psram::PsramStore;
+use crate::rex_output::Inflater;
 use crate::text;
 
 /// What the flash is erased by.
@@ -65,9 +66,24 @@ pub const fn crc_step(crc: u32, byte: u8) -> u32 {
     crc
 }
 
+/// What [`crc_step`] makes of each byte. A download spends a quarter of its time on checksums without.
+static CRC_TABLE: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        table[byte] = crc_step(0, byte as u8);
+        byte += 1;
+    }
+    table
+};
+
 #[must_use]
 pub fn crc(bytes: &[u8]) -> u32 {
-    bytes.iter().fold(CRC_START, |crc, &byte| crc_step(crc, byte))
+    crc_more(CRC_START, bytes)
+}
+
+fn crc_more(crc: u32, bytes: &[u8]) -> u32 {
+    bytes.iter().fold(crc, |crc, &byte| (crc >> 8) ^ CRC_TABLE[usize::from(crc as u8 ^ byte)])
 }
 
 /// One sector of the flash and the checksum of what belongs there.
@@ -112,7 +128,7 @@ pub struct Firmware {
 }
 
 /// Puts the file into the PSRAM as it arrives.
-pub struct Receiver {
+struct Receiver {
     /// The block of the file that is not complete yet.
     block: Vec<u8>,
     blocks: u32,
@@ -137,19 +153,12 @@ impl Default for Receiver {
 }
 
 impl Receiver {
-    /// Bytes that arrived, and those of the whole file, which is 0 until it is known.
-    #[must_use]
-    pub fn progress(&self) -> (usize, usize) {
-        (self.blocks as usize * BLOCK + self.block.len(), self.total as usize * BLOCK)
-    }
-
     /// Whether there is nothing more to come.
-    #[must_use]
-    pub fn is_complete(&self) -> bool {
+    fn is_complete(&self) -> bool {
         self.total != 0 && self.blocks == self.total
     }
 
-    pub fn push<P: PsramStore>(&mut self, psram: &mut P, mut bytes: &[u8]) -> Result<(), UpdateError> {
+    fn push<P: PsramStore>(&mut self, psram: &mut P, mut bytes: &[u8]) -> Result<(), UpdateError> {
         while !bytes.is_empty() && !self.is_complete() {
             let (now, later) = bytes.split_at(bytes.len().min(BLOCK - self.block.len()));
             self.block.extend_from_slice(now);
@@ -213,7 +222,7 @@ impl Receiver {
         Ok(())
     }
 
-    pub fn finish<P: PsramStore>(mut self, psram: &mut P) -> Result<Firmware, UpdateError> {
+    fn finish<P: PsramStore>(mut self, psram: &mut P) -> Result<Firmware, UpdateError> {
         if !self.is_complete() {
             return Err(UpdateError::Incomplete);
         }
@@ -229,6 +238,82 @@ impl Receiver {
     }
 }
 
+/// What gzip writes before the compressed file without its name (`-n`). The rest is a time and such.
+const GZIP: [u8; 4] = [0x1F, 0x8B, 8, 0];
+const GZIP_HEADER: usize = 10;
+/// The checksum and the length of the file.
+const GZIP_TRAILER: usize = 8;
+
+/// Unpacks the file, which is compressed with gzip, and puts it into the PSRAM as it arrives.
+pub struct Unpacker {
+    header: Vec<u8>,
+    inflater: Inflater,
+    trailer: Vec<u8>,
+    crc: u32,
+    len: usize,
+    receiver: Receiver,
+}
+
+impl Unpacker {
+    /// Returns `None` if there is not enough memory.
+    #[must_use]
+    pub fn new() -> Option<Self> {
+        Some(Self {
+            header: Vec::with_capacity(GZIP_HEADER),
+            inflater: Inflater::new()?,
+            trailer: Vec::with_capacity(GZIP_TRAILER),
+            crc: CRC_START,
+            len: 0,
+            receiver: Receiver::default(),
+        })
+    }
+
+    /// Whether there is nothing more to come.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.trailer.len() == GZIP_TRAILER
+    }
+
+    pub fn push<P: PsramStore>(&mut self, psram: &mut P, mut bytes: &[u8]) -> Result<(), UpdateError> {
+        while !bytes.is_empty() && !self.is_complete() {
+            if self.header.len() < GZIP_HEADER {
+                bytes = fill(&mut self.header, GZIP_HEADER, bytes);
+                if self.header.len() == GZIP_HEADER && !self.header.starts_with(&GZIP) {
+                    return Err(UpdateError::Damaged);
+                }
+            } else if self.inflater.is_done() {
+                bytes = fill(&mut self.trailer, GZIP_TRAILER, bytes);
+            } else {
+                let (read, made) = self.inflater.inflate(bytes).map_err(|_| UpdateError::Damaged)?;
+                bytes = &bytes[read..];
+                let file = self.inflater.output(made);
+                self.crc = crc_more(self.crc, file);
+                self.len += file.len();
+                self.receiver.push(psram, file)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finish<P: PsramStore>(self, psram: &mut P) -> Result<Firmware, UpdateError> {
+        let &[c0, c1, c2, c3, l0, l1, l2, l3] = self.trailer.as_slice() else {
+            return Err(UpdateError::Incomplete);
+        };
+        let (crc, len) = (u32::from_le_bytes([c0, c1, c2, c3]), u32::from_le_bytes([l0, l1, l2, l3]));
+        if !self.crc != crc || self.len != len as usize {
+            return Err(UpdateError::Damaged);
+        }
+        self.receiver.finish(psram)
+    }
+}
+
+/// Moves bytes to `part` until it has `len`, and returns the others.
+fn fill<'a>(part: &mut Vec<u8>, len: usize, bytes: &'a [u8]) -> &'a [u8] {
+    let (now, later) = bytes.split_at(bytes.len().min(len - part.len()));
+    part.extend_from_slice(now);
+    later
+}
+
 /// Runs on the board. See `scripts/test.sh`.
 #[cfg(feature = "selftest")]
 pub mod tests {
@@ -239,10 +324,12 @@ pub mod tests {
     pub const TESTS: &[Test] = &test_list![checksum_is_the_usual_one];
 
     pub const BOARD_TESTS: &[Test<fn(&Board)>] =
-        &test_list![firmware_is_put_in_its_place, other_files_are_refused];
+        &test_list![firmware_is_put_in_its_place, other_files_are_refused, packed_files_are_unpacked];
 
     fn checksum_is_the_usual_one() {
         assert_eq!(!crc(b"123456789"), 0xCBF4_3926);
+        // The one that checks the flash.
+        assert_eq!(b"123456789".iter().fold(CRC_START, |crc, &byte| crc_step(crc, byte)), crc(b"123456789"));
     }
 
     /// A block with `PAGE` bytes for each of `addresses`. The first one says what the firmware is.
@@ -292,6 +379,34 @@ pub mod tests {
             assert_eq!(crc(&sector), firmware.sectors[1].crc);
             // What the file leaves out is like erased flash.
             assert_eq!((sector[0xEFF], sector[0xF00], sector[0xFFF]), (0xFF, 3, 3));
+        }
+    }
+
+    /// `uf2(&ADDRESSES, Some("1.2.3 (abc)"))`, by `gzip -9n`.
+    const PACKED: &[u8] = include_bytes!("../assets/selftest/firmware.uf2.gz");
+
+    fn packed_files_are_unpacked(board: &Board) {
+        let unpack = |file: &[u8], step: usize| {
+            let mut psram = board.psram(FLASH_BYTES);
+            let mut unpacker = Unpacker::new().unwrap();
+            for bytes in file.chunks(step) {
+                unpacker.push(&mut psram, bytes)?;
+            }
+            unpacker.finish(&mut psram)
+        };
+        let plain = receive(board, &uf2(&ADDRESSES, Some("1.2.3 (abc)")), 4096).unwrap();
+        for step in 1..=PACKED.len() {
+            let firmware = unpack(PACKED, step).unwrap();
+            assert_eq!((firmware.version, firmware.sectors), (plain.version.clone(), plain.sectors.clone()));
+        }
+        for len in [0, 5, 10, 60, PACKED.len() - 8, PACKED.len() - 1] {
+            assert_eq!(unpack(&PACKED[..len], 7).unwrap_err(), UpdateError::Incomplete);
+        }
+        // The header, the checksum and the length.
+        for at in [0, 3, PACKED.len() - 8, PACKED.len() - 4] {
+            let mut file = Vec::from(PACKED);
+            file[at] ^= 1;
+            assert_eq!(unpack(&file, 100).unwrap_err(), UpdateError::Damaged, "{at}");
         }
     }
 

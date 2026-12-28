@@ -110,7 +110,7 @@ Controls (`?` in the list of panes shows most of them on the device; the first l
 
 ### 2a. Run the Firmware on a Web Page
 
-<https://aliez-ren.github.io/pico-term/> has the firmware of `main`: `.github/workflows/firmware.yml` builds it with each push. To make the page here:
+<https://aliez-ren.github.io/pico-term/> has the firmware of `main`: `.github/workflows/page.yml` puts it there once `firmware.yml` has built it. To make the page here:
 
 ```sh
 nix develop -c ./scripts/build-web.sh      # makes dist/

@@ -1,28 +1,209 @@
 //! Reads JSON where it is, without memory for what is in it: what a server sends can be anything, and
-//! only little of it matters. To write some, there is [`Object`].
+//! only little of it matters. It may be in the PSRAM, see [`Reader`]. To write some, there is
+//! [`Object`].
 
 use alloc::string::{String, ToString};
-use alloc::vec::Vec;
-use core::fmt::{self, Display, Write};
+use core::cell::RefCell;
+use core::fmt::{self, Debug, Display, Write};
 use core::ops::Range;
 
+use crate::psram::PsramStore;
+
+/// Where a message is.
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Memory(&'a [u8]),
+    Stored(&'a dyn Bytes),
+}
+
+/// Something that is too long for the memory.
+trait Bytes {
+    fn byte(&self, at: usize) -> Option<u8>;
+
+    /// Where the object, array or string ends that starts at `at`.
+    fn end(&self, at: usize) -> Option<usize>;
+}
+
+/// Finds where an object, an array or a string ends, which may come in parts.
+#[derive(Default)]
+struct End {
+    depth: usize,
+    in_string: bool,
+    is_escaped: bool,
+}
+
+impl End {
+    /// Returns where in `bytes`, or `None` if it goes on after them.
+    fn find(&mut self, bytes: &[u8]) -> Option<usize> {
+        for (at, byte) in bytes.iter().enumerate() {
+            if self.is_escaped {
+                self.is_escaped = false;
+                continue;
+            }
+            match byte {
+                b'\\' => self.is_escaped = self.in_string,
+                b'"' => self.in_string = !self.in_string,
+                _ if self.in_string => continue,
+                b'{' | b'[' => self.depth += 1,
+                b'}' | b']' => self.depth -= 1,
+                _ => continue,
+            }
+            if self.depth == 0 && !self.in_string {
+                return Some(at + 1);
+            }
+        }
+        None
+    }
+}
+
+/// Reads a message in the PSRAM, a small part at a time.
+pub struct Reader<'a> {
+    /// Of the message, in the PSRAM.
+    range: Range<usize>,
+    window: RefCell<Window<'a>>,
+}
+
+struct Window<'a> {
+    psram: &'a mut dyn PsramStore,
+    /// Where `bytes` are in the message.
+    start: usize,
+    len: usize,
+    bytes: [u8; WINDOW],
+}
+
+/// Most of what is read again and again fits, such as all about one terminal. Otherwise it would come
+/// from the PSRAM each time.
+const WINDOW: usize = 512;
+
+impl Window<'_> {
+    /// The bytes from `at` on, up to the end of the window, which moves there if it has none. `range` is
+    /// that of the message.
+    fn bytes_at(&mut self, at: usize, range: &Range<usize>) -> Option<&[u8]> {
+        if at < self.start || at >= self.start + self.len {
+            let len = range.len().checked_sub(at)?.min(WINDOW);
+            (self.start, self.len) = (at, 0);
+            if !self.psram.read(range.start + at, &mut self.bytes[..len]) {
+                return None;
+            }
+            self.len = len;
+        }
+        Some(&self.bytes[at - self.start..self.len]).filter(|bytes| !bytes.is_empty())
+    }
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(psram: &'a mut dyn PsramStore, range: Range<usize>) -> Self {
+        let window = Window { psram, start: 0, len: 0, bytes: [0; WINDOW] };
+        Self { range, window: RefCell::new(window) }
+    }
+
+    /// What the message says, or `null` if it is not a single value.
+    #[must_use]
+    pub fn json(&self) -> Json<'_> {
+        let span = Span { source: Source::Stored(self), start: 0, end: self.range.len() };
+        Json::whole(span).unwrap_or(Json::NULL)
+    }
+
+    /// The string that `find` finds in the message.
+    pub fn into_text(self, find: impl FnOnce(Json<'_>) -> Option<Str<'_>>) -> Option<LongText<'a>> {
+        let Span { start, end, .. } = find(self.json())?.0;
+        let range = self.range.start + start..self.range.start + end;
+        Some(LongText { psram: self.window.into_inner().psram, range })
+    }
+}
+
+impl Bytes for Reader<'_> {
+    fn byte(&self, at: usize) -> Option<u8> {
+        self.window.borrow_mut().bytes_at(at, &self.range)?.first().copied()
+    }
+
+    fn end(&self, mut at: usize) -> Option<usize> {
+        let mut window = self.window.borrow_mut();
+        let mut end = End::default();
+        loop {
+            let bytes = window.bytes_at(at, &self.range)?;
+            match end.find(bytes) {
+                Some(len) => return Some(at + len),
+                None => at += bytes.len(),
+            }
+        }
+    }
+}
+
+/// A part of a message.
+#[derive(Clone, Copy)]
+struct Span<'a> {
+    source: Source<'a>,
+    start: usize,
+    end: usize,
+}
+
+impl<'a> Span<'a> {
+    /// The byte at this place of the message, if that is in here.
+    fn byte(self, at: usize) -> Option<u8> {
+        if at >= self.end {
+            return None;
+        }
+        match self.source {
+            Source::Memory(bytes) => bytes.get(at).copied(),
+            Source::Stored(bytes) => bytes.byte(at),
+        }
+    }
+
+    fn bytes(self) -> impl Iterator<Item = u8> + 'a {
+        (self.start..self.end).map_while(move |at| self.byte(at))
+    }
+
+    fn is(self, text: &str) -> bool {
+        self.end - self.start == text.len() && self.bytes().eq(text.bytes())
+    }
+
+    /// Where the value ends that starts at `at`, or `None` if there is no whole one.
+    fn value_end(self, at: usize) -> Option<usize> {
+        let end = match self.byte(at)? {
+            b'"' | b'{' | b'[' => match self.source {
+                Source::Memory(bytes) => at + End::default().find(bytes.get(at..self.end)?)?,
+                Source::Stored(bytes) => bytes.end(at)?,
+            },
+            _ => {
+                let ends = |byte: u8| b",:]}\"[{ \t\r\n".contains(&byte);
+                let mut end = at;
+                while self.byte(end).is_some_and(|byte| !ends(byte)) {
+                    end += 1;
+                }
+                end
+            }
+        };
+        (end > at && end <= self.end).then_some(end)
+    }
+}
+
 /// A value in a message. What is wrong in it is only found where it is read, and then missing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Json<'a>(&'a str);
+#[derive(Clone, Copy)]
+pub struct Json<'a>(Span<'a>);
 
 impl<'a> Json<'a> {
-    pub const NULL: Self = Json("null");
+    pub const NULL: Self = Json(Span { source: Source::Memory(b"null"), start: 0, end: 4 });
 
     /// `None` if it is not a single value.
     #[must_use]
     pub fn parse(message: &'a [u8]) -> Option<Self> {
-        let text = core::str::from_utf8(message).ok()?.trim_ascii();
-        (value_len(text.as_bytes())? == text.len()).then_some(Self(text))
+        Self::whole(Span { source: Source::Memory(message), start: 0, end: message.len() })
+    }
+
+    fn whole(mut span: Span<'a>) -> Option<Self> {
+        let is_space = |byte: u8| byte.is_ascii_whitespace();
+        while span.byte(span.start).is_some_and(is_space) {
+            span.start += 1;
+        }
+        let end = span.value_end(span.start)?;
+        let rest = Span { start: end, ..span };
+        rest.bytes().all(is_space).then_some(Self(Span { end, ..span }))
     }
 
     #[must_use]
     pub fn is_null(self) -> bool {
-        self == Self::NULL
+        self.0.is("null")
     }
 
     /// The member `key` of an object.
@@ -44,17 +225,34 @@ impl<'a> Json<'a> {
 
     #[must_use]
     pub fn is_true(self) -> bool {
-        self.0 == "true"
+        self.0.is("true")
     }
 
     #[must_use]
     pub fn as_str(self) -> Option<Str<'a>> {
-        Some(Str(self.0.strip_prefix('"')?.strip_suffix('"')?))
+        let Span { source, start, end } = self.0;
+        // One that starts with a quote ends with another.
+        (self.0.byte(start)? == b'"').then(|| Str(Span { source, start: start + 1, end: end - 1 }))
     }
 
     #[must_use]
     pub fn as_u64(self) -> Option<u64> {
-        self.0.parse().ok()
+        self.0.bytes().try_fold(0_u64, |number, byte| {
+            let digit = char::from(byte).to_digit(10)?;
+            number.checked_mul(10)?.checked_add(digit.into())
+        })
+    }
+}
+
+impl PartialEq for Json<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.bytes().eq(other.0.bytes())
+    }
+}
+
+impl Debug for Json<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.bytes().try_for_each(|byte| write!(f, "{}", byte.escape_ascii()))
     }
 }
 
@@ -80,14 +278,14 @@ pub(crate) fn number_at<N: TryFrom<u64>>(value: Json<'_>, key: &str) -> Option<N
 
 /// The values in an object or an array, one after another.
 struct Parts<'a> {
-    rest: &'a str,
+    rest: Span<'a>,
 }
 
 impl<'a> Parts<'a> {
     /// None if `json` does not start with `open`.
-    fn of(json: Json<'a>, open: u8) -> Self {
-        let inside = json.0.as_bytes().first() == Some(&open);
-        Self { rest: if inside { &json.0[1..] } else { "" } }
+    fn of(Json(span): Json<'a>, open: u8) -> Self {
+        let inside = span.byte(span.start) == Some(open);
+        Self { rest: Span { start: if inside { span.start + 1 } else { span.end }, ..span } }
     }
 }
 
@@ -95,85 +293,55 @@ impl<'a> Iterator for Parts<'a> {
     type Item = Json<'a>;
 
     fn next(&mut self) -> Option<Json<'a>> {
-        let between = |c: char| c.is_ascii_whitespace() || c == ',' || c == ':';
-        let rest = self.rest.trim_start_matches(between);
-        let (value, rest) = rest.split_at_checked(value_len(rest.as_bytes())?)?;
-        self.rest = rest;
-        Some(Json(value))
-    }
-}
-
-/// How long the value at the start is, or `None` if there is no whole one.
-fn value_len(text: &[u8]) -> Option<usize> {
-    let mut depth = 0_usize;
-    let mut at = 0;
-    loop {
-        match text.get(at)? {
-            b'"' => at += string_len(&text[at..])?,
-            b'{' | b'[' => {
-                depth += 1;
-                at += 1;
-            }
-            b'}' | b']' => {
-                depth = depth.checked_sub(1)?;
-                at += 1;
-            }
-            _ if depth > 0 => at += 1,
-            _ => {
-                let ends = |byte: &u8| b",:]}\"[{ \t\r\n".contains(byte);
-                let len = text.iter().position(ends).unwrap_or(text.len());
-                return (len > 0).then_some(len);
-            }
+        let mut start = self.rest.start;
+        let is_between = |c: u8| c.is_ascii_whitespace() || c == b',' || c == b':';
+        while self.rest.byte(start).is_some_and(is_between) {
+            start += 1;
         }
-        if depth == 0 {
-            return Some(at);
-        }
-    }
-}
-
-/// With its quotes.
-fn string_len(text: &[u8]) -> Option<usize> {
-    let mut at = 1;
-    loop {
-        match text.get(at)? {
-            b'"' => return Some(at + 1),
-            b'\\' => at += 2,
-            _ => at += 1,
-        }
+        let end = self.rest.value_end(start)?;
+        self.rest.start = end;
+        Some(Json(Span { start, end, ..self.rest }))
     }
 }
 
 /// A string as it is in the message: without the quotes, but with the escapes.
-#[derive(Debug, Clone, Copy)]
-pub struct Str<'a>(&'a str);
+#[derive(Clone, Copy)]
+pub struct Str<'a>(Span<'a>);
 
 impl Str<'_> {
     #[must_use]
     pub const fn is_empty(self) -> bool {
-        self.0.is_empty()
+        self.0.start == self.0.end
     }
 
     pub fn chars(self) -> impl Iterator<Item = char> {
         let mut rest = self.0;
         core::iter::from_fn(move || {
-            let first = rest.chars().next()?;
-            let (c, len) =
-                if first == '\\' { unescape(rest.as_bytes()) } else { (first, first.len_utf8()) };
-            rest = rest.get(len..).unwrap_or_default();
+            let start = rest.start;
+            let byte = |at: usize| rest.byte(start + at);
+            let (c, len) = match byte(0)? {
+                b'\\' => unescape(byte),
+                ascii @ ..0x80 => (ascii.into(), 1),
+                _ => utf8(byte),
+            };
+            rest.start += len;
             Some(c)
         })
-    }
-
-    /// Where it is in `message`, which it is from.
-    fn range_in(self, message: &[u8]) -> Range<usize> {
-        let start = self.0.as_ptr() as usize - message.as_ptr() as usize;
-        start..start + self.0.len()
     }
 }
 
 impl PartialEq<str> for Str<'_> {
+    /// Most differ in the first byte.
     fn eq(&self, other: &str) -> bool {
-        self.chars().eq(other.chars())
+        let mut at = self.0.start;
+        for want in other.bytes() {
+            match self.0.byte(at) {
+                Some(b'\\') => return self.chars().eq(other.chars()),
+                Some(byte) if byte == want => at += 1,
+                _ => return false,
+            }
+        }
+        at == self.0.end
     }
 }
 
@@ -189,14 +357,36 @@ impl Display for Str<'_> {
     }
 }
 
+/// The character at the start, and how long it is. `byte` returns the bytes from there.
+fn utf8(byte: impl Fn(usize) -> Option<u8>) -> (char, usize) {
+    let mut bytes = [0; 4];
+    for len in 1..=bytes.len() {
+        let Some(next) = byte(len - 1) else {
+            break;
+        };
+        bytes[len - 1] = next;
+        if let Some(c) = core::str::from_utf8(&bytes[..len]).ok().and_then(|c| c.chars().next()) {
+            return (c, len);
+        }
+    }
+    (char::REPLACEMENT_CHARACTER, 1)
+}
+
+/// The longest escape: two halves of a character.
+const MAX_ESCAPE: usize = 12;
+
 /// The character that the escape at the start stands for, and how long the escape is. In UTF-8 the
-/// character is never longer.
-fn unescape(text: &[u8]) -> (char, usize) {
+/// character is never longer, unless the escape is damaged. `byte` returns the bytes from there.
+fn unescape(byte: impl Fn(usize) -> Option<u8>) -> (char, usize) {
     let unit = |at: usize| {
-        let digits = core::str::from_utf8(text.get(at..at + 6)?.strip_prefix(b"\\u")?).ok()?;
-        u16::from_str_radix(digits, 16).ok()
+        let is_unit = byte(at)? == b'\\' && byte(at + 1)? == b'u';
+        let digit = |unit: u16, at| {
+            let digit = char::from(byte(at)?).to_digit(16)?;
+            Some(unit << 4 | u16::try_from(digit).ok()?)
+        };
+        (at + 2..at + 6).try_fold(0, digit).filter(|_| is_unit)
     };
-    let simple = match text.get(1) {
+    let simple = match byte(1) {
         Some(b'n') => '\n',
         Some(b'r') => '\r',
         Some(b't') => '\t',
@@ -210,8 +400,8 @@ fn unescape(text: &[u8]) -> (char, usize) {
                 _ => (char::REPLACEMENT_CHARACTER, 6),
             };
         }
-        Some(&byte) if byte.is_ascii() => byte.into(),
-        _ => return (char::REPLACEMENT_CHARACTER, 3),
+        Some(byte) if byte.is_ascii() => byte.into(),
+        _ => return (char::REPLACEMENT_CHARACTER, 1),
     };
     (simple, 2)
 }
@@ -292,40 +482,59 @@ impl Display for Quoted<'_> {
     }
 }
 
-/// A long string from a message, in the memory of that message.
-pub struct Text {
-    message: Vec<u8>,
+/// A long string of a message in the PSRAM.
+pub struct LongText<'a> {
+    psram: &'a mut dyn PsramStore,
+    /// What is left of it there.
     range: Range<usize>,
 }
 
-impl Text {
-    /// The string that `find` finds in the message.
-    pub fn take(
-        mut message: Vec<u8>,
-        find: impl FnOnce(Json<'_>) -> Option<Str<'_>>,
-    ) -> Option<Self> {
-        let Range { start, end } = find(Json::parse(&message)?)?.range_in(&message);
-        let (mut from, mut to) = (start, start);
-        while from < end {
-            if message[from] == b'\\' {
-                let (c, len) = unescape(&message[from..end]);
+impl LongText<'_> {
+    /// Reads the next part into `buf`, which has to be longer than an escape. Returns `None` at the
+    /// end.
+    pub fn next<'b>(&mut self, buf: &'b mut [u8]) -> Option<&'b [u8]> {
+        let len = buf.len().min(self.range.len());
+        if len == 0 || !self.psram.read(self.range.start, &mut buf[..len]) {
+            return None;
+        }
+        // An escape that may be cut off is for the next part.
+        let whole = if len < self.range.len() { len + 1 - MAX_ESCAPE } else { len };
+        let (mut from, mut to) = (0, 0);
+        while from < whole {
+            if buf[from] == b'\\' {
+                let (c, escape) = unescape(|at| buf[..len].get(from + at).copied());
+                // Only a damaged one is shorter than its character.
+                let c = if c.len_utf8() > escape.min(len - from) { '?' } else { c };
                 let mut utf8 = [0; 4];
                 let utf8 = c.encode_utf8(&mut utf8).as_bytes();
-                message[to..to + utf8.len()].copy_from_slice(utf8);
-                from += len;
+                from += escape;
+                buf[to..to + utf8.len()].copy_from_slice(utf8);
                 to += utf8.len();
             } else {
-                message[to] = message[from];
+                buf[to] = buf[from];
                 from += 1;
                 to += 1;
             }
         }
-        Some(Self { message, range: start..to })
+        self.range.start = (self.range.start + from).min(self.range.end);
+        Some(&buf[..to])
     }
 
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.message[self.range.clone()]).unwrap_or_default()
+    /// How long what is left is, without the escapes.
+    pub fn count(&mut self) -> usize {
+        let all = self.range.clone();
+        let mut buf = [0; 128];
+        let mut count = 0;
+        while let Some(part) = self.next(&mut buf) {
+            count += part.len();
+        }
+        self.range = all;
+        count
+    }
+
+    /// To put it somewhere else there.
+    pub fn psram(&mut self) -> &mut dyn PsramStore {
+        self.psram
     }
 }
 
@@ -333,6 +542,7 @@ impl Text {
 #[cfg(feature = "selftest")]
 pub mod tests {
     use alloc::format;
+    use alloc::vec::Vec;
 
     use super::*;
     use pico_term_vt::{Test, test_list};
@@ -345,11 +555,47 @@ pub mod tests {
         what_is_written_is_json,
     ];
 
+    struct Memory(Vec<u8>);
+
+    impl PsramStore for Memory {
+        fn capacity(&self) -> usize {
+            self.0.len()
+        }
+
+        fn read(&mut self, addr: usize, dst: &mut [u8]) -> bool {
+            self.0.get(addr..addr + dst.len()).map(|bytes| dst.copy_from_slice(bytes)).is_some()
+        }
+
+        fn write(&mut self, _addr: usize, _src: &[u8]) -> bool {
+            false
+        }
+    }
+
+    /// The string that `find` finds in a message in the PSRAM, read into a buffer of this size.
+    fn long_text(
+        message: &[u8],
+        buf: usize,
+        find: impl FnOnce(Json<'_>) -> Option<Str<'_>>,
+    ) -> Option<Vec<u8>> {
+        // With something else around it.
+        let mut memory = Memory([b"1 \"", message, b"\" 1"].concat());
+        let range = 3..3 + message.len();
+        let mut text = Reader::new(&mut memory, range).into_text(find)?;
+        let count = text.count();
+        let (mut buf, mut all) = (alloc::vec![0; buf], Vec::new());
+        while let Some(part) = text.next(&mut buf) {
+            all.extend_from_slice(part);
+        }
+        assert_eq!(all.len(), count);
+        Some(all)
+    }
+
     fn members_and_elements_are_found() {
         let text = br#" {"a" : [1, "x]", {"b\"": null}, []], "n":{ "a":18446744073709551615 },"t":true } "#;
         let json = Json::parse(text).unwrap();
-        let items: Vec<_> = json.get("a").unwrap().items().map(|item| item.0).collect();
-        assert_eq!(items, ["1", "\"x]\"", "{\"b\\\"\": null}", "[]"]);
+        let items: Vec<_> =
+            json.get("a").unwrap().items().map(|item| format!("{item:?}")).collect();
+        assert_eq!(items, ["1", r#"\"x]\""#, r#"{\"b\\\"\": null}"#, "[]"]);
         assert!(json.get("a").unwrap().items().nth(2).unwrap().get("b\"").unwrap().is_null());
         assert_eq!(json.get("n").unwrap().get("a").unwrap().as_u64(), Some(u64::MAX));
         assert_eq!(json.get("t").unwrap().as_u64(), None);
@@ -366,8 +612,10 @@ pub mod tests {
             let message = json!({"other": 1, "text": text}).to_string();
             let find = |json: Json<'_>| json.get("text")?.as_str().map(|text| text.to_string());
             assert_eq!(find(Json::parse(message.as_bytes()).unwrap()).unwrap(), text);
-            let taken = Text::take(message.into_bytes(), |json| json.get("text")?.as_str());
-            assert_eq!(taken.unwrap().as_str(), text);
+            for buf in [MAX_ESCAPE, 13, 100, 5000] {
+                let taken = long_text(message.as_bytes(), buf, |json| json.get("text")?.as_str());
+                assert!(taken.unwrap() == text.as_bytes(), "{buf}");
+            }
             let written: String = serde_json::from_str(&format!("{}", Quoted(Some(text)))).unwrap();
             assert_eq!(written, text);
         }
@@ -377,8 +625,8 @@ pub mod tests {
             (r#""\ud83d\u0041""#, "\u{fffd}A"),
         ] {
             assert_eq!(Json::parse(raw.as_bytes()).unwrap().as_str().unwrap().to_string(), text);
-            let taken = Text::take(raw.as_bytes().to_vec(), |json| json.as_str()).unwrap();
-            assert_eq!(taken.as_str(), text);
+            let taken = long_text(raw.as_bytes(), MAX_ESCAPE, |json| json.as_str()).unwrap();
+            assert_eq!(taken, text.as_bytes());
         }
     }
 
@@ -404,10 +652,12 @@ pub mod tests {
             let Some(json) = Json::parse(message) else {
                 return;
             };
-            let _ = json.get("a").map(|a| a.items().map(|item| item.0.len()).sum::<usize>());
+            let _ =
+                json.get("a").map(|a| a.items().map(|item| item.0.bytes().count()).sum::<usize>());
             let _ = json.get("s").and_then(Json::as_str).map(|text| text.to_string());
-            let _ = Text::take(message.to_vec(), |json| json.get("s")?.as_str())
-                .map(|text| text.as_str().len());
+            let mut memory = Memory(message.to_vec());
+            assert_eq!(Reader::new(&mut memory, 0..message.len()).json(), json);
+            let _ = long_text(message, MAX_ESCAPE, |json| json.get("s")?.as_str());
         }
         let message =
             r#"{"a":[1,{"b":[]},"é"],"s":"x\u00e9\ud83d\ude00\\é","n":-1.5e3}"#.as_bytes();

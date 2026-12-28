@@ -261,14 +261,14 @@ async fn main(spawner: Spawner) {
     );
     spawner.spawn(net_task(net_runner).unwrap());
 
-    // Spawn the 5 persistent multi-server worker tasks once.
+    // Spawn the persistent multi-server worker tasks once.
     let pool: &'static ServerPool = init_server_pool();
     let tailscale = init_tailscale();
     tailscale.configure(&cfg);
     spawner.spawn(tailscale_task(tailscale, stack, sd_storage.clone()).unwrap());
     let dialer = Dialer { stack, tailscale };
     for slot_idx in 0..MAX_CONCURRENT_SERVERS {
-        spawner.spawn(server_worker_task(pool, slot_idx, dialer).unwrap());
+        spawner.spawn(server_worker_task(pool, slot_idx, psram.clone(), dialer).unwrap());
     }
     spawner.spawn(keyboard::kbd_task(kbd).unwrap());
 

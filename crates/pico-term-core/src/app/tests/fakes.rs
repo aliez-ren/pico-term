@@ -5,14 +5,16 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt::Write;
+use core::ops::Range;
 
 use serde_json::Value;
 
 use crate::app::{DataPoll, HalServerInfo, PlatformHal};
 use crate::config::PicoConfig;
 use crate::events::{RexNotification, SizeChange, StatusChange};
+use crate::inbox::MAX_MESSAGE;
 use crate::key::Key;
-use crate::psram::{PICOCALC_PSRAM_BYTES, PsramStore};
+use crate::psram::{MESSAGES_PSRAM_AREA, PICOCALC_PSRAM_BYTES, PsramStore};
 use crate::renderer::DisplaySink;
 use crate::scrollback::{SCROLLBACK_MAX_LINES, SCROLLBACK_PSRAM_CAP};
 use crate::selftest::{Board, BoardPsram};
@@ -461,7 +463,7 @@ impl PlatformHal for BlobHal {
         server_id: &str,
         method: &'static str,
         params: String,
-    ) -> Result<Vec<u8>, ()> {
+    ) -> Result<Range<usize>, ()> {
         if self.unreachable {
             return Err(());
         }
@@ -472,11 +474,14 @@ impl PlatformHal for BlobHal {
         } else {
             serde_json::json!({"type": "response", "id": "1", "payload": self.answer(method, &params)?})
         };
-        let mut bytes = message.to_string().into_bytes();
+        let message = message.to_string();
+        let start = MESSAGES_PSRAM_AREA.start;
+        assert!(message.len() <= MAX_MESSAGE);
+        assert!(self.psram.write(start, message.as_bytes()));
+        let range = start..start + message.len();
         drop((message, params));
-        bytes.shrink_to_fit();
         (self.blob.reset_heap_peak)();
-        Ok(bytes)
+        Ok(range)
     }
     fn poll_sizes(&mut self) -> Vec<SizeChange> {
         core::mem::take(&mut self.sizes)

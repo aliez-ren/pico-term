@@ -11,7 +11,9 @@ pub const PICOCALC_PSRAM_BYTES: usize = 8 * 1024 * 1024;
 const KIB: usize = 1024;
 /// Layout of the PSRAM: live output that arrives while an RPC is pending, for the
 /// [`crate::app::PlatformHal`]'s queue.
-pub const LIVE_DATA_PSRAM_AREA: Range<usize> = 0..1024 * KIB;
+pub const LIVE_DATA_PSRAM_AREA: Range<usize> = 0..512 * KIB;
+/// Messages from the servers, see [`crate::inbox`].
+pub const MESSAGES_PSRAM_AREA: Range<usize> = 512 * KIB..1024 * KIB;
 /// The screen of the terminal that is not visible.
 pub const PARKED_PSRAM_AREA: Range<usize> = 1024 * KIB..1280 * KIB;
 /// The snapshot of a Rex pane's screen while the pane opens.

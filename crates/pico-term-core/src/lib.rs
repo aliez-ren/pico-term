@@ -15,6 +15,7 @@ pub mod herdr;
 pub mod http;
 pub mod i18n;
 pub mod ime;
+pub mod inbox;
 pub mod json;
 pub mod key;
 mod open_pane;

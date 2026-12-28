@@ -16,7 +16,7 @@ use crate::backend;
 use crate::config::ThemeMode;
 use crate::events::{ProgramStatus, RexNotification, SizeChange, StatusChange, status_summary};
 use crate::font::FontSize;
-use crate::json::{Array, Json, Object, Quoted, array_at, number_at, str_at, string_at};
+use crate::json::{Array, Json, Object, Quoted, Reader, array_at, number_at, str_at, string_at};
 use crate::protocol::{TerminalBlockMeta, TerminalSetThemeArgs, format_pane_display_title};
 use crate::psram::{HISTORY_PSRAM_AREA, PsramStore};
 use crate::spaces::{self, Labels};
@@ -33,16 +33,13 @@ pub const DATA: u8 = 0;
 pub const CREDIT: u8 = 1;
 pub const CLOSE: u8 = 2;
 
-/// Longest JSON message to receive.
-pub const MAX_MESSAGE: usize = 96 * 1024;
-
 const HEADER: usize = 9;
 
-/// Returns whether herdr-core accepted [`HELLO`], or `None` if `line` is something else, such as
+/// Returns whether herdr-core accepted [`HELLO`], or `None` if the line is something else, such as
 /// what a login script printed.
 #[must_use]
-pub fn hello_accepted(line: &[u8]) -> Option<bool> {
-    let hello = Json::parse(line).filter(|hello| hello.get("jsonrpc").is_some())?;
+pub fn hello_accepted(hello: Json<'_>) -> Option<bool> {
+    hello.get("jsonrpc")?;
     Some(hello.get("result").and_then(|result| result.get("framed")).is_some_and(Json::is_true))
 }
 
@@ -66,10 +63,11 @@ pub fn encode_request(id: u32, method: &str, params: &str) -> Vec<u8> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Incoming<'a> {
-    /// A whole message on channel 0.
-    Message(Vec<u8>),
-    /// A message on channel 0 that was too long to keep.
-    TooLong,
+    /// The next bytes of a message on channel 0, and whether they are its last.
+    Message {
+        bytes: &'a [u8],
+        ends: bool,
+    },
     /// The next bytes of a stream.
     Stream {
         channel: u32,
@@ -80,15 +78,13 @@ pub enum Incoming<'a> {
     },
 }
 
-/// Takes the connection apart as it arrives, without keeping stream bytes.
+/// Takes the connection apart as it arrives, without keeping any of the messages.
 #[derive(Default)]
 pub struct FrameDecoder {
     header: [u8; HEADER],
     header_len: usize,
     /// Bytes of the payload still to come.
     left: usize,
-    message: Vec<u8>,
-    skip: bool,
 }
 
 impl FrameDecoder {
@@ -108,9 +104,6 @@ impl FrameDecoder {
                     self.header[7],
                     self.header[8],
                 ]) as usize;
-                self.message = Vec::new();
-                self.skip = self.left > MAX_MESSAGE
-                    || self.is_message() && self.message.try_reserve_exact(self.left).is_err();
             }
             let channel = u32::from_le_bytes([
                 self.header[0],
@@ -124,17 +117,8 @@ impl FrameDecoder {
                 self.header_len = 0;
             }
             if self.is_message() {
-                if !self.skip {
-                    self.message.extend_from_slice(bytes);
-                }
-                if self.left > 0 {
-                    return None;
-                }
-                return Some(if self.skip {
-                    Incoming::TooLong
-                } else {
-                    Incoming::Message(core::mem::take(&mut self.message))
-                });
+                let ends = self.left == 0;
+                return (ends || !bytes.is_empty()).then_some(Incoming::Message { bytes, ends });
             }
             match self.header[4] {
                 DATA if !bytes.is_empty() => return Some(Incoming::Stream { channel, bytes }),
@@ -168,10 +152,7 @@ pub struct ResponseHead {
 
 impl ResponseHead {
     #[must_use]
-    pub fn parse(message: &[u8]) -> Self {
-        let Some(message) = Json::parse(message) else {
-            return Self::default();
-        };
+    pub fn parse(message: Json<'_>) -> Self {
         let part = |key| message.get(key).filter(|part| !part.is_null());
         let result = part("result");
         Self {
@@ -202,11 +183,8 @@ pub struct Event {
 
 /// Parses a line of the stream that `events.subscribe` opens.
 #[must_use]
-pub fn parse_event(server_id: &str, line: &[u8]) -> Event {
+pub fn parse_event(server_id: &str, line: Json<'_>) -> Event {
     let mut event = Event { refresh: Refresh::No, notification: None, status: None, size: None };
-    let Some(line) = Json::parse(line) else {
-        return event;
-    };
     let method = str_at(line, "method");
     if method.is_some_and(|method| method == "missed") {
         event.refresh = Refresh::Now;
@@ -250,26 +228,30 @@ pub fn parse_event(server_id: &str, line: &[u8]) -> Event {
 }
 
 /// The message that answers a call.
-struct Answer(Vec<u8>);
+struct Answer<'h>(Reader<'h>);
 
-impl Answer {
+impl Answer<'_> {
     fn json(&self) -> Json<'_> {
-        Json::parse(&self.0).and_then(|message| message.get("result")).unwrap_or(Json::NULL)
+        self.0.json().get("result").unwrap_or(Json::NULL)
     }
 }
 
 /// `params` is JSON.
-async fn call<H: PlatformHal>(
-    hal: &mut H,
+async fn call<'h, H: PlatformHal>(
+    hal: &'h mut H,
     server_id: &str,
     method: &'static str,
     params: String,
-) -> Result<Answer, ()> {
-    hal.rpc(server_id, method, params).await.map(Answer)
+) -> Result<Answer<'h>, ()> {
+    let answer = hal.rpc(server_id, method, params).await?;
+    Ok(Answer(Reader::new(hal.psram_mut(), answer)))
 }
 
 /// The terminals in the answer of `terminal.list`.
-async fn list_terminals<H: PlatformHal>(hal: &mut H, server_id: &str) -> Result<Answer, ()> {
+async fn list_terminals<'h, H: PlatformHal>(
+    hal: &'h mut H,
+    server_id: &str,
+) -> Result<Answer<'h>, ()> {
     let list = call(hal, server_id, "terminal.list", String::from("{}")).await?;
     if list.json().get("terminals").is_some() { Ok(list) } else { Err(()) }
 }
@@ -344,8 +326,6 @@ pub(crate) async fn fetch_sessions<H: PlatformHal>(
     let mut all = array_at(list.json(), "terminals").filter_map(read_terminal);
     let mut terminals: Vec<_> = all.by_ref().take(max).collect();
     let mut hidden = all.count();
-    // It can be long, as can the documents.
-    drop(list);
     let mut sessions = Vec::new();
     // Only machines that are connected have terminals in the list.
     for machine in core::iter::once("").chain(machines.iter().map(|machine| machine.name.as_str()))
@@ -438,12 +418,14 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
             .end()
     };
     let asked = hal.now_us();
-    let mut created = call(hal, server_id, "terminal.run", params(folder.as_deref())).await;
+    let address = |answer: Answer<'_>| Some(str_at(answer.json(), "address")?.to_string());
+    let created = call(hal, server_id, "terminal.run", params(folder.as_deref())).await;
+    let mut created = created.map(address);
     if created.is_err() && folder.take().is_some() && hal.now_us() < asked + NO_ANSWER_US {
         // The folder may be gone.
-        created = call(hal, server_id, "terminal.run", params(None)).await;
+        created = call(hal, server_id, "terminal.run", params(None)).await.map(address);
     }
-    let address = str_at(created?.json(), "address").ok_or(())?.to_string();
+    let address = created?.ok_or(())?;
 
     let mut session_id = spaces::session_id(machine, space);
     if space.is_empty() {
@@ -619,19 +601,23 @@ pub mod tests {
     pub const TESTS: &[Test] = &test_list![
         hello_is_told_from_other_lines,
         frames_may_arrive_in_any_pieces,
-        messages_too_long_to_keep_are_skipped,
         responses_say_which_stream_they_opened,
         events_tell_what_changed,
         the_first_paint_ends_wherever_the_output_is_cut,
     ];
 
+    /// As [`Reader::json`] does.
+    fn json(message: &[u8]) -> Json<'_> {
+        Json::parse(message).unwrap_or(Json::NULL)
+    }
+
     fn hello_is_told_from_other_lines() {
         let yes = br#"{"id":0,"jsonrpc":"2.0","result":{"framed":true,"generation":1}}"#;
         let no = br#"{"id":0,"jsonrpc":"2.0","error":{"code":-32000,"message":"no"}}"#;
-        assert_eq!(hello_accepted(yes), Some(true));
-        assert_eq!(hello_accepted(no), Some(false));
+        assert_eq!(hello_accepted(json(yes)), Some(true));
+        assert_eq!(hello_accepted(json(no)), Some(false));
         for other in ["Welcome {to} this box", "", "{}", "[1]"] {
-            assert_eq!(hello_accepted(other.as_bytes()), None, "{other}");
+            assert_eq!(hello_accepted(json(other.as_bytes())), None, "{other}");
         }
     }
 
@@ -639,11 +625,16 @@ pub mod tests {
     fn decode(input: &[u8], piece: usize) -> (Vec<Vec<u8>>, Vec<u8>) {
         let mut decoder = FrameDecoder::default();
         let (mut events, mut stream) = (Vec::new(), Vec::new());
+        let mut message = Vec::new();
         for mut piece in input.chunks(piece) {
             while let Some(incoming) = decoder.next(&mut piece) {
                 match incoming {
-                    Incoming::Message(message) => events.push(message),
-                    Incoming::TooLong => events.push(b"too long".to_vec()),
+                    Incoming::Message { bytes, ends } => {
+                        message.extend_from_slice(bytes);
+                        if ends {
+                            events.push(core::mem::take(&mut message));
+                        }
+                    }
                     Incoming::Stream { channel, bytes } => {
                         assert_eq!(channel, 7);
                         assert_ne!(bytes, b"");
@@ -686,27 +677,19 @@ pub mod tests {
         }
     }
 
-    fn messages_too_long_to_keep_are_skipped() {
-        let mut input = encode_frame(0, DATA, &[]);
-        input[5..].copy_from_slice(&(to_u32(MAX_MESSAGE) + 1).to_le_bytes());
-        input.resize(HEADER + MAX_MESSAGE + 1, b'x');
-        input.extend(encode_frame(7, DATA, b"next"));
-        let (events, stream) = decode(&input, 2048);
-        assert_eq!(events, [b"too long"]);
-        assert_eq!(stream, b"next");
-    }
-
     fn responses_say_which_stream_they_opened() {
-        let attached = ResponseHead::parse(br#"{"id":3,"result":{"channel":2,"terminal":{}}}"#);
+        let attached =
+            ResponseHead::parse(json(br#"{"id":3,"result":{"channel":2,"terminal":{}}}"#));
         assert!(attached.is_ok);
         assert_eq!((attached.id, attached.channel), (Some(3), Some(2)));
-        let listed = ResponseHead::parse(br#"{"id":4,"result":{"terminals":[]}}"#);
+        let listed = ResponseHead::parse(json(br#"{"id":4,"result":{"terminals":[]}}"#));
         assert!(listed.is_ok);
         assert_eq!(listed.channel, None);
-        let failed = ResponseHead::parse(br#"{"id":5,"error":{"code":-32000,"message":"no"}}"#);
+        let failed =
+            ResponseHead::parse(json(br#"{"id":5,"error":{"code":-32000,"message":"no"}}"#));
         assert!(!failed.is_ok);
         assert_eq!((failed.id, failed.channel), (Some(5), None));
-        assert_eq!(ResponseHead::parse(b"{").id, None);
+        assert_eq!(ResponseHead::parse(json(b"{")).id, None);
     }
 
     fn events_tell_what_changed() {
@@ -714,7 +697,7 @@ pub mod tests {
             let line = format!(
                 r#"{{"jsonrpc":"2.0","method":"event","params":{{"seq":4,"type":"{kind}","terminal":"rohan/t7","data":{data}}}}}"#
             );
-            parse_event("srv", line.as_bytes())
+            parse_event("srv", json(line.as_bytes()))
         };
         assert_eq!(
             event("created", r#"{"address":"rohan/t7","status":null}"#).refresh,
@@ -723,7 +706,7 @@ pub mod tests {
         assert_eq!(event("title", r#"{"title":"x"}"#).refresh, Refresh::Soon);
         assert_eq!(event("foreground", "null").refresh, Refresh::Soon);
         let doc = br#"{"jsonrpc":"2.0","method":"event","params":{"seq":43,"type":"doc","data":{"name":"herdr-app","version":2}}}"#;
-        assert_eq!(parse_event("srv", doc).refresh, Refresh::Soon);
+        assert_eq!(parse_event("srv", json(doc)).refresh, Refresh::Soon);
         let resized = event("size", r#"{"cols":120,"rows":40}"#);
         let want = SizeChange {
             server_id: String::from("srv"),
@@ -759,9 +742,9 @@ pub mod tests {
         assert_eq!((gone.notification, gone.status), (None, Some(want(ProgramStatus::Silent))));
 
         let heartbeat = br#"{"jsonrpc":"2.0","method":"heartbeat","params":{"seq":42}}"#;
-        assert_eq!(parse_event("srv", heartbeat).refresh, Refresh::No);
+        assert_eq!(parse_event("srv", json(heartbeat)).refresh, Refresh::No);
         let missed = br#"{"jsonrpc":"2.0","method":"missed","params":{"seq":57,"terminals":[{"address":"t1"}]}}"#;
-        assert_eq!(parse_event("srv", missed).refresh, Refresh::Now);
+        assert_eq!(parse_event("srv", json(missed)).refresh, Refresh::Now);
     }
 
     fn the_first_paint_ends_wherever_the_output_is_cut() {

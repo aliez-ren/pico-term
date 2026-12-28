@@ -202,7 +202,7 @@ impl PsramScrollback {
     }
 
     /// Stores text that starts at `offset`, dropping what lies outside the window.
-    pub(crate) fn store_text<P: PsramStore>(&self, psram: &mut P, offset: usize, text: &[u8]) {
+    pub(crate) fn store_text(&self, psram: &mut dyn PsramStore, offset: usize, text: &[u8]) {
         let n = text.len().min(self.total.saturating_sub(offset));
         psram.write(self.text_addr(offset), &text[..n]);
     }

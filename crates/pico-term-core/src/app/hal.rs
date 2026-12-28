@@ -2,6 +2,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use crate::config::{PicoConfig, WifiAp};
 use crate::events::{RexNotification, SizeChange, StatusChange};
@@ -104,14 +105,14 @@ pub trait PlatformHal {
         Vec::new()
     }
 
-    /// Calls a method of the server, with JSON as the parameters. Returns the message that answers it,
-    /// unless the server refuses.
+    /// Calls a method of the server, with JSON as the parameters. Returns where in the PSRAM the
+    /// message is that answers it, until the next call, unless the server refuses.
     async fn rpc(
         &mut self,
         server_id: &str,
         method: &'static str,
         params: String,
-    ) -> Result<Vec<u8>, ()>;
+    ) -> Result<Range<usize>, ()>;
 
     /// Polls all connected servers for incoming `rex.control.v1` events or connection state
     /// transitions (e.g. background server finished connecting or disconnected).

@@ -153,6 +153,7 @@ texts! {
     LEAVE_WITHOUT_SAVING: "Leave without saving?", "不保存就离开吗？", "不儲存就離開嗎？", "保存せずに戻りますか？";
     ADDRESS_MISSING: "The address is missing", "缺少地址", "缺少位址", "アドレスがありません";
     ADDRESS_NOT_IP: "This has to be an IP address, such as 192.168.1.50", "必须是 IP 地址，例如 192.168.1.50", "必須是 IP 位址，例如 192.168.1.50", "192.168.1.50 のような IP アドレスが必要です";
+    NO_PSRAM: "The PSRAM does not answer", "PSRAM 没有响应", "PSRAM 沒有回應", "PSRAM が応答しません";
     HERDR_NEEDS_SSH: "herdr-core needs SSH, not ws://", "herdr-core 需要 SSH，不能用 ws://", "herdr-core 需要 SSH，不能用 ws://", "herdr-core には ws:// ではなく SSH が必要です";
     SSH_NEEDS_USER: "SSH needs a user", "SSH 需要用户名", "SSH 需要使用者名稱", "SSH にはユーザー名が必要です";
 

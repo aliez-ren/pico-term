@@ -3,14 +3,15 @@
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ops::Range;
 use embassy_net::{IpAddress, IpEndpoint, Ipv4Address};
 use embassy_time::{Duration, Instant, with_deadline, with_timeout};
 use embedded_io_async::{Error, ErrorKind, ErrorType, Read, Write};
 use pico_term_core::rex_output::{Inflater, RexOutput};
 use pico_term_core::text;
 use pico_term_core::ws::{
-    WsDecoder, WsMessage, build_upgrade_request, encode_binary, encode_close, encode_pong,
-    encode_text, is_compression_accepted, parse_upgrade_response,
+    Short, StreamEvent, WsDecoder, WsEvent, build_upgrade_request, encode_binary, encode_close,
+    encode_pong, encode_text, is_compression_accepted, parse_upgrade_response,
 };
 use sunset_async::ChanInOut;
 
@@ -116,24 +117,26 @@ impl Write for Stream<'_> {
     }
 }
 
+/// How long a server has to answer.
+pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(12);
+
 pub struct WsClient<'c> {
     stream: Stream<'c>,
     decoder: WsDecoder,
     read_buf: Box<[u8]>,
+    /// What the decoder did not take yet.
+    unread: Range<usize>,
     mask_state: u32,
-    inflater: Option<Inflater>,
+    output: RexOutput,
 }
 
 impl<'c> WsClient<'c> {
-    /// Offers the server to compress if there is an `inflater`, which only
-    /// [`Self::start_rex_output`] uses.
-    #[expect(clippy::too_many_arguments, reason = "each is one of the connection's properties")]
+    /// Offers the server to compress if there is an `inflater`, for [`Self::next_output`].
     pub async fn connect_stream(
         mut stream: Stream<'c>,
         host_header: &str,
         path: &str,
         subprotocol: &str,
-        max_frame_bytes: usize,
         read_buf_bytes: usize,
         seed: u32,
         mut inflater: Option<Inflater>,
@@ -157,78 +160,80 @@ impl<'c> WsClient<'c> {
             .map_err(|_| NetError::HandshakeTimeout)?
             .map_err(|_| NetError::Io)?;
 
-        let mut resp_buf = Vec::new();
-        let mut tmp = [0u8; 256];
+        let mut read_buf = Vec::new();
+        read_buf.try_reserve_exact(read_buf_bytes).map_err(|_| NetError::Io)?;
+        read_buf.resize(read_buf_bytes, 0);
+        let mut len = 0;
         let deadline = Instant::now() + Duration::from_secs(10);
-        let leftover = loop {
-            let n = with_deadline(deadline, stream.read(&mut tmp))
+        let end = loop {
+            // An answer that does not fit is none.
+            let n = with_deadline(deadline, stream.read(&mut read_buf[len..]))
                 .await
                 .map_err(|_| NetError::HandshakeTimeout)?
                 .map_err(|_| NetError::Io)?;
             if n == 0 {
                 return Err(NetError::Handshake);
             }
-            resp_buf.try_reserve(n).map_err(|_| NetError::Handshake)?;
-            resp_buf.extend_from_slice(&tmp[..n]);
-            match parse_upgrade_response(&resp_buf) {
-                Ok(Some(end)) => {
-                    if !is_compression_accepted(&resp_buf[..end]) {
-                        inflater = None;
-                    }
-                    break resp_buf[end..].to_vec();
-                }
+            len += n;
+            match parse_upgrade_response(&read_buf[..len]) {
+                Ok(Some(end)) => break end,
                 Ok(None) => {}
                 Err(_) => return Err(NetError::Handshake),
             }
         };
-
-        let mut decoder = WsDecoder::new(max_frame_bytes);
-        if !leftover.is_empty() {
-            decoder.try_push_bytes(&leftover).map_err(|_| NetError::Protocol)?;
+        if !is_compression_accepted(&read_buf[..end]) {
+            inflater = None;
         }
-
-        let mut read_buf = Vec::new();
-        read_buf.try_reserve_exact(read_buf_bytes).map_err(|_| NetError::Io)?;
-        read_buf.resize(read_buf_bytes, 0);
 
         Ok(Self {
             stream,
-            decoder,
+            decoder: WsDecoder::new(),
             read_buf: read_buf.into_boxed_slice(),
+            unread: end..len,
             mask_state: st,
-            inflater,
+            output: RexOutput::new(inflater),
         })
-    }
-
-    /// The messages from now on are a terminal's output from Rex.
-    pub fn start_rex_output(&mut self) {
-        self.decoder.set_rex_output(RexOutput::new(self.inflater.take()));
     }
 
     /// Bytes of history that were dropped on arrival.
     pub fn dropped_history(&self) -> usize {
-        self.decoder.rex_output().map_or(0, RexOutput::dropped)
+        self.output.dropped()
     }
 
     pub fn into_inner(self) -> Stream<'c> {
         self.stream
     }
 
-    pub fn try_pop_message(&mut self) -> Result<Option<WsMessage>, NetError> {
-        self.decoder.next_message().map_err(|_| NetError::Protocol)
+    /// Takes the next part of what [`Self::fill`] read, or returns `None` once that has to read more.
+    pub fn next_event(&mut self) -> Result<Option<WsEvent<'_>>, NetError> {
+        let mut input = &self.read_buf[self.unread.clone()];
+        let event = self.decoder.next(&mut input).map_err(|_| NetError::Protocol);
+        self.unread.start = self.unread.end - input.len();
+        event
     }
 
-    pub fn try_pop_stream_event(&mut self) -> Result<Option<WsMessage>, NetError> {
-        self.decoder.next_stream_event().map_err(|_| NetError::Protocol)
+    /// The same, if the messages are a terminal's output from Rex.
+    pub fn next_output(&mut self) -> Result<Option<StreamEvent>, NetError> {
+        let mut input = &self.read_buf[self.unread.clone()];
+        let event = self.decoder.next_output(&mut self.output, &mut input);
+        self.unread.start = self.unread.end - input.len();
+        event.map_err(|_| NetError::Protocol)
     }
 
-    pub async fn read_raw_into_decoder(&mut self) -> Result<usize, NetError> {
-        let n = self.stream.read(&mut self.read_buf).await.map_err(|_| NetError::Io)?;
+    /// Waits for more, unless there is no room for it. Dropping this future loses nothing.
+    pub async fn fill(&mut self) -> Result<(), NetError> {
+        self.read_buf.copy_within(self.unread.clone(), 0);
+        self.unread = 0..self.unread.len();
+        let room = &mut self.read_buf[self.unread.end..];
+        if room.is_empty() {
+            return Ok(());
+        }
+        let n = self.stream.read(room).await.map_err(|_| NetError::Io)?;
         if n == 0 {
             return Err(NetError::Io);
         }
-        self.decoder.try_push_bytes(&self.read_buf[..n]).map_err(|_| NetError::Protocol)?;
-        Ok(n)
+        self.unread.end += n;
+        Ok(())
     }
 
     fn next_mask(&mut self) -> [u8; 4] {
@@ -251,9 +256,9 @@ impl<'c> WsClient<'c> {
             .map_err(|_| NetError::Io)
     }
 
-    pub async fn send_pong(&mut self, payload: &[u8]) {
-        let pong = encode_pong(payload, self.next_mask());
-        let _ = self.send(&pong, Duration::from_secs(2)).await;
+    pub async fn send_pong(&mut self, ping: Short) {
+        let answer = encode_pong(ping.as_bytes(), self.next_mask());
+        let _ = self.send(&answer, Duration::from_secs(2)).await;
     }
 
     pub async fn send_text(&mut self, text: &str) -> Result<(), NetError> {
@@ -271,17 +276,24 @@ impl<'c> WsClient<'c> {
         let _ = self.send(&frame, Duration::from_secs(2)).await;
     }
 
-    /// Reads the next WebSocket message (auto-replying to Ping frames) with a 12s deadline.
-    pub async fn recv(&mut self) -> Result<WsMessage, NetError> {
-        let deadline = Instant::now() + Duration::from_secs(12);
+    /// Waits for a message, which has to fit into `to`. Returns its length.
+    pub async fn receive(&mut self, to: &mut [u8]) -> Result<usize, NetError> {
+        let deadline = Instant::now() + ANSWER_TIMEOUT;
+        let mut len = 0;
         loop {
-            match self.try_pop_message()? {
-                Some(WsMessage::Ping(p)) => self.send_pong(&p).await,
-                Some(msg) => return Ok(msg),
+            match self.next_event()? {
+                Some(WsEvent::Part(part)) => {
+                    let room = to.get_mut(len..len + part.bytes.len()).ok_or(NetError::Protocol)?;
+                    room.copy_from_slice(part.bytes);
+                    len += part.bytes.len();
+                    if part.ends {
+                        return Ok(len);
+                    }
+                }
+                Some(WsEvent::Ping(ping)) => self.send_pong(ping).await,
+                Some(WsEvent::Close) => return Err(NetError::Io),
                 None => {
-                    with_deadline(deadline, self.read_raw_into_decoder())
-                        .await
-                        .map_err(|_| NetError::Timeout)??;
+                    with_deadline(deadline, self.fill()).await.map_err(|_| NetError::Timeout)??;
                 }
             }
         }

@@ -26,6 +26,7 @@ pub const TESTS: &[&[Test]] = &[
     crate::json::tests::TESTS,
     crate::protocol::tests::TESTS,
     crate::renderer::tests::TESTS,
+    crate::rex::tests::TESTS,
     crate::rex_output::tests::TESTS,
     crate::room::tests::TESTS,
     crate::snapshot_fit::tests::TESTS,
@@ -41,6 +42,7 @@ pub const TESTS: &[&[Test]] = &[
 /// Tests that need more of the board than its processor.
 pub const BOARD_TESTS: &[&[BoardTest]] = &[
     crate::psram::tests::BOARD_TESTS,
+    crate::inbox::tests::BOARD_TESTS,
     crate::ime::dict::tests::BOARD_TESTS,
     crate::snapshot_stream::tests::BOARD_TESTS,
     crate::app::tests::history::BOARD_TESTS,

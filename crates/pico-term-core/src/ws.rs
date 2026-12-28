@@ -22,16 +22,42 @@ pub enum WsError {
     BadHandshake,
     FrameTooLarge,
     Protocol,
-    InvalidUtf8,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WsMessage {
-    Text(String),
-    Binary(Vec<u8>),
-    Ping(Vec<u8>),
-    Pong(Vec<u8>),
-    Close(u16),
+/// What arrived next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WsEvent<'a> {
+    Part(Part<'a>),
+    Ping(Short),
+    Close,
+}
+
+/// The next bytes of a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Part<'a> {
+    pub bytes: &'a [u8],
+    /// The message is.
+    pub compressed: bool,
+    /// These are its last.
+    pub ends: bool,
+}
+
+/// What came with a ping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Short {
+    bytes: [u8; Self::MAX],
+    len: usize,
+}
+
+impl Short {
+    /// Longer ones are not allowed.
+    const MAX: usize = 125;
+    const EMPTY: Self = Self { bytes: [0; Self::MAX], len: 0 };
+
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
 }
 
 /// Builds an HTTP/1.1 WebSocket upgrade request with a caller-supplied 16-byte nonce.
@@ -143,272 +169,161 @@ pub fn encode_close(code: u16, mask: [u8; 4]) -> Vec<u8> {
     encode_client_frame(OP_CLOSE, &code.to_be_bytes(), mask)
 }
 
-struct FrameHeader {
-    /// The opcode and the flags.
-    b0: u8,
-    masked: bool,
-    /// Where the mask begins, or the payload if there is none.
-    start: usize,
-    /// Of the payload.
-    len: usize,
+/// Takes the frames of RFC 6455 apart as they arrive, without keeping any of the messages.
+pub struct WsDecoder {
+    /// Of the frame, and how much of it there is.
+    header: [u8; 10],
+    header_len: usize,
+    /// Bytes of the payload still to come, if the header is complete.
+    left: Option<usize>,
+    /// More frames of the message follow.
+    in_message: bool,
+    compressed: bool,
+    short: Short,
 }
 
-/// Streaming RFC 6455 frame & fragmented-message decoder.
-pub struct WsDecoder {
-    buf: Vec<u8>,
-    max_frame_bytes: usize,
-    frag_opcode: Option<u8>,
-    frag_buf: Vec<u8>,
-    stream_bin_remaining: usize,
-    /// The binary message being streamed is compressed, and this frame is its last.
-    stream_compressed: bool,
-    stream_fin: bool,
-    rex_output: Option<RexOutput>,
+impl Default for WsDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl WsDecoder {
     #[must_use]
-    pub fn new(max_frame_bytes: usize) -> Self {
+    pub const fn new() -> Self {
         Self {
-            buf: Vec::new(),
-            max_frame_bytes,
-            frag_opcode: None,
-            frag_buf: Vec::new(),
-            stream_bin_remaining: 0,
-            stream_compressed: false,
-            stream_fin: false,
-            rex_output: None,
+            header: [0; 10],
+            header_len: 0,
+            left: None,
+            in_message: false,
+            compressed: false,
+            short: Short::EMPTY,
         }
     }
 
-    /// From now on [`Self::next_stream_event`] returns what `output` makes of the messages.
-    pub fn set_rex_output(&mut self, output: RexOutput) {
-        self.rex_output = Some(output);
-    }
-
-    #[must_use]
-    pub const fn rex_output(&self) -> Option<&RexOutput> {
-        self.rex_output.as_ref()
-    }
-
-    /// Adds what was received. Returns `Err(WsError::FrameTooLarge)` if there is no memory for it,
-    /// instead of a panic.
+    /// Takes the next part off the front of `input`, or returns `None` once it needs more.
     ///
     /// # Errors
-    /// If there is not enough memory.
-    pub fn try_push_bytes(&mut self, data: &[u8]) -> Result<(), WsError> {
-        if self.buf.capacity() - self.buf.len() < data.len() {
-            // Grow to the size of the frame being received. Doubling instead asks for one block
-            // of up to twice that size, which a fragmented heap may not have.
-            let whole = self.buffered_frame_len().saturating_sub(self.buf.len());
-            if whole <= data.len() || self.buf.try_reserve_exact(whole).is_err() {
-                self.buf.try_reserve_exact(data.len()).map_err(|_| WsError::FrameTooLarge)?;
-            }
-        }
-        self.buf.extend_from_slice(data);
-        Ok(())
-    }
-
-    /// The header at the start of the buffer, or `None` if some of it is missing.
-    fn frame_header(&self) -> Result<Option<FrameHeader>, WsError> {
-        let Some((&[b0, b1], rest)) = self.buf.split_first_chunk() else {
-            return Ok(None);
-        };
-        let (start, len) = match (b1 & 0x7F, rest.first_chunk(), rest.first_chunk()) {
-            (126, Some(&len), _) => (4, u16::from_be_bytes(len).into()),
-            (127, _, Some(&len)) => {
-                let len = u64::from_be_bytes(len);
-                (10, usize::try_from(len).map_err(|_| WsError::FrameTooLarge)?)
-            }
-            (126.., ..) => return Ok(None),
-            (len, ..) => (2, len.into()),
-        };
-        Ok(Some(FrameHeader { b0, masked: b1 & 0x80 != 0, start, len }))
-    }
-
-    /// Total length of the frame at the start of the buffer if [`Self::next_message`] would wait
-    /// for all of it, otherwise 0.
-    fn buffered_frame_len(&self) -> usize {
-        let len = match self.frame_header() {
-            // Those with a longer header.
-            Ok(Some(frame)) if self.stream_bin_remaining == 0 && frame.start > 2 => {
-                frame.start.saturating_add(frame.len)
-            }
-            _ => 0,
-        };
-        if len > self.max_frame_bytes { 0 } else { len }
-    }
-
-    fn maybe_shrink_buf(&mut self) {
-        if self.buf.is_empty() && self.buf.capacity() > 1024 {
-            self.buf = Vec::new();
-        }
-    }
-
-    /// Streaming decoder for binary data channels (`/api/data`): yields unmasked
-    /// server->client binary frame payloads incrementally as bytes arrive without
-    /// ever buffering a whole 64 KiB+ WebSocket frame in SRAM.
-    ///
-    /// # Errors
-    /// If the server breaks the protocol, or a frame is too large.
-    pub fn next_stream_event(&mut self) -> Result<Option<WsMessage>, WsError> {
+    /// If the server breaks the protocol.
+    pub fn next<'a>(&mut self, input: &mut &'a [u8]) -> Result<Option<WsEvent<'a>>, WsError> {
         loop {
-            if let Some(output) = &mut self.rex_output
-                && let Some(chunk) = output.next_chunk().map_err(|_| WsError::Protocol)?
-            {
-                return Ok(Some(WsMessage::Binary(chunk)));
+            let left = match self.left {
+                Some(left) => left,
+                None => match self.read_header(input)? {
+                    Some(left) => left,
+                    None => return Ok(None),
+                },
+            };
+            if left > 0 && input.is_empty() {
+                self.left = Some(left);
+                return Ok(None);
             }
-            match (self.next_stream_part()?, &mut self.rex_output) {
-                (Some(WsMessage::Binary(part)), Some(output)) => {
-                    let ends = self.stream_fin && self.stream_bin_remaining == 0;
-                    output.push(part, self.stream_compressed, ends);
+            let (bytes, rest) = input.split_at(left.min(input.len()));
+            *input = rest;
+            let left = left - bytes.len();
+            self.left = (left > 0).then_some(left);
+            let [first, ..] = self.header;
+            match first & 0x0F {
+                OP_CONT | OP_TEXT | OP_BINARY => {
+                    let ends = left == 0 && !self.in_message;
+                    if ends || !bytes.is_empty() {
+                        let compressed = self.compressed;
+                        return Ok(Some(WsEvent::Part(Part { bytes, compressed, ends })));
+                    }
                 }
-                (event, _) => return Ok(event),
+                opcode => {
+                    let len = self.short.len + bytes.len();
+                    self.short.bytes[self.short.len..len].copy_from_slice(bytes);
+                    self.short.len = len;
+                    match opcode {
+                        _ if left > 0 => {}
+                        OP_PING => return Ok(Some(WsEvent::Ping(self.short))),
+                        OP_CLOSE => return Ok(Some(WsEvent::Close)),
+                        // A pong.
+                        _ => {}
+                    }
+                }
             }
         }
     }
 
-    fn next_stream_part(&mut self) -> Result<Option<WsMessage>, WsError> {
+    /// Returns the length of the payload once all of the header is there.
+    fn read_header(&mut self, input: &mut &[u8]) -> Result<Option<usize>, WsError> {
         loop {
-            if self.stream_bin_remaining > 0 {
-                if self.buf.is_empty() {
-                    return Ok(None);
-                }
-                let n = self.buf.len().min(self.stream_bin_remaining);
-                let mut chunk = Vec::new();
-                chunk.try_reserve_exact(n).map_err(|_| WsError::FrameTooLarge)?;
-                chunk.extend_from_slice(&self.buf[..n]);
-                self.buf.drain(..n);
-                self.maybe_shrink_buf();
-                self.stream_bin_remaining -= n;
-                return Ok(Some(WsMessage::Binary(chunk)));
+            let len = match self.header[1] & 0x7F {
+                _ if self.header_len < 2 => 2,
+                126 => 4,
+                127 => 10,
+                _ => 2,
+            };
+            if self.header_len == len {
+                break;
             }
-
-            let Some(FrameHeader { b0, masked, start, len }) = self.frame_header()? else {
+            let Some((&byte, rest)) = input.split_first() else {
                 return Ok(None);
             };
-            let opcode = b0 & 0x0F;
-            if !masked && (opcode == OP_BINARY || opcode == OP_CONT) {
-                self.buf.drain(..start);
-                self.maybe_shrink_buf();
-                self.stream_bin_remaining = len;
-                self.stream_fin = b0 & 0x80 != 0;
-                if opcode == OP_BINARY {
-                    self.stream_compressed = b0 & 0x40 != 0;
-                }
-                if len == 0 && self.stream_compressed {
-                    // It may still end a message.
-                    return Ok(Some(WsMessage::Binary(Vec::new())));
-                }
-                continue;
-            }
-
-            return self.next_message();
+            *input = rest;
+            self.header[self.header_len] = byte;
+            self.header_len += 1;
         }
+        self.header_len = 0;
+        let [first, second, long @ ..] = self.header;
+        let len = match second {
+            // Servers do not mask.
+            0x80.. => return Err(WsError::Protocol),
+            126 => u16::from_be_bytes([long[0], long[1]]).into(),
+            127 => usize::try_from(u64::from_be_bytes(long)).map_err(|_| WsError::FrameTooLarge)?,
+            len => len.into(),
+        };
+        let (is_last, opcode) = (first & 0x80 != 0, first & 0x0F);
+        match opcode {
+            OP_TEXT | OP_BINARY if !self.in_message => self.compressed = first & 0x40 != 0,
+            OP_CONT if self.in_message => {}
+            // They may come between the frames of a message.
+            OP_PING | OP_PONG | OP_CLOSE if is_last && len <= Short::MAX => {
+                self.short.len = 0;
+                return Ok(Some(len));
+            }
+            _ => return Err(WsError::Protocol),
+        }
+        self.in_message = !is_last;
+        Ok(Some(len))
     }
 
-    /// Pops the next complete WebSocket message if available in the internal buffer.
+    /// Like [`Self::next`] for a stream of terminal output, which goes through `output`.
     ///
     /// # Errors
-    /// If the server breaks the protocol, or a frame is too large.
-    pub fn next_message(&mut self) -> Result<Option<WsMessage>, WsError> {
+    /// If the server breaks the protocol, or there is not enough memory.
+    pub fn next_output(
+        &mut self,
+        output: &mut RexOutput,
+        input: &mut &[u8],
+    ) -> Result<Option<StreamEvent>, WsError> {
         loop {
-            let Some(FrameHeader { b0, masked, start, len }) = self.frame_header()? else {
-                return Ok(None);
-            };
-            let fin = (b0 & 0x80) != 0;
-            let opcode = b0 & 0x0F;
-            if len > self.max_frame_bytes {
-                return Err(WsError::FrameTooLarge);
+            if let Some(chunk) = output.next_chunk().map_err(|_| WsError::Protocol)? {
+                return Ok(Some(StreamEvent::Output(chunk)));
             }
-
-            let mask_len = if masked { 4 } else { 0 };
-            let total_len = start + mask_len + len;
-            if self.buf.len() < total_len {
-                return Ok(None);
-            }
-
-            let rest = self.buf.len() - total_len;
-            let in_place = !masked && len > 1024 && rest < len;
-            let mut payload = Vec::new();
-            payload
-                .try_reserve_exact(if in_place { rest } else { len })
-                .map_err(|_| WsError::FrameTooLarge)?;
-            if in_place {
-                // There may not be the memory for a long one twice.
-                payload.extend_from_slice(&self.buf[total_len..]);
-                core::mem::swap(&mut self.buf, &mut payload);
-                payload.truncate(total_len);
-                payload.drain(..start);
-            } else {
-                payload.extend_from_slice(&self.buf[start + mask_len..total_len]);
-            }
-            if masked {
-                let mask = [
-                    self.buf[start],
-                    self.buf[start + 1],
-                    self.buf[start + 2],
-                    self.buf[start + 3],
-                ];
-                for (i, b) in payload.iter_mut().enumerate() {
-                    *b ^= mask[i & 3];
+            match self.next(input)? {
+                None => return Ok(None),
+                Some(WsEvent::Ping(ping)) => return Ok(Some(StreamEvent::Ping(ping))),
+                Some(WsEvent::Close) => return Ok(Some(StreamEvent::Close)),
+                Some(WsEvent::Part(Part { bytes, compressed, ends })) => {
+                    let mut part = Vec::new();
+                    part.try_reserve_exact(bytes.len()).map_err(|_| WsError::FrameTooLarge)?;
+                    part.extend_from_slice(bytes);
+                    output.push(part, compressed, ends);
                 }
-            }
-            if !in_place {
-                self.buf.drain(..total_len);
-            }
-            self.maybe_shrink_buf();
-
-            // Control frames may be interleaved inside fragmented data messages.
-            match opcode {
-                OP_PING => return Ok(Some(WsMessage::Ping(payload))),
-                OP_PONG => return Ok(Some(WsMessage::Pong(payload))),
-                OP_CLOSE => {
-                    let code = if payload.len() >= 2 {
-                        u16::from_be_bytes([payload[0], payload[1]])
-                    } else {
-                        1000
-                    };
-                    return Ok(Some(WsMessage::Close(code)));
-                }
-                OP_TEXT | OP_BINARY => {
-                    if fin {
-                        return Ok(Some(Self::finish_data(opcode, payload)?));
-                    }
-                    if self.frag_opcode.is_some() {
-                        return Err(WsError::Protocol);
-                    }
-                    self.frag_opcode = Some(opcode);
-                    self.frag_buf = payload;
-                }
-                OP_CONT => {
-                    let Some(orig_op) = self.frag_opcode else {
-                        return Err(WsError::Protocol);
-                    };
-                    if self.frag_buf.len().saturating_add(payload.len()) > self.max_frame_bytes {
-                        return Err(WsError::FrameTooLarge);
-                    }
-                    self.frag_buf.try_reserve(payload.len()).map_err(|_| WsError::FrameTooLarge)?;
-                    self.frag_buf.extend_from_slice(&payload);
-                    if fin {
-                        self.frag_opcode = None;
-                        let combined = core::mem::take(&mut self.frag_buf);
-                        return Ok(Some(Self::finish_data(orig_op, combined)?));
-                    }
-                }
-                _ => return Err(WsError::Protocol),
             }
         }
     }
+}
 
-    fn finish_data(opcode: u8, payload: Vec<u8>) -> Result<WsMessage, WsError> {
-        if opcode == OP_TEXT {
-            let s = String::from_utf8(payload).map_err(|_| WsError::InvalidUtf8)?;
-            Ok(WsMessage::Text(s))
-        } else {
-            Ok(WsMessage::Binary(payload))
-        }
-    }
+/// What arrived next on a stream of terminal output.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StreamEvent {
+    Output(Vec<u8>),
+    Ping(Short),
+    Close,
 }
 
 /// Runs on the board. See `scripts/test.sh`.
@@ -419,8 +334,9 @@ pub mod tests {
 
     pub const TESTS: &[Test] = &test_list![
         upgrade_request_and_response,
-        frame_roundtrip_and_fragmentation,
-        streaming_binary_frame_yields_incremental_chunks_without_buffering,
+        frames_may_arrive_in_any_pieces,
+        broken_frames_are_refused,
+        our_frames_are_masked,
     ];
 
     fn upgrade_request_and_response() {
@@ -449,41 +365,80 @@ pub mod tests {
         assert_eq!(&resp[end..], b"EXTRA");
     }
 
-    fn frame_roundtrip_and_fragmentation() {
-        let frame = encode_text("hello rex!", [0x12, 0x34, 0x56, 0x78]);
-        let mut dec = WsDecoder::new(64 * 1024);
-        dec.try_push_bytes(&frame[..3]).unwrap();
-        assert_eq!(dec.next_message().unwrap(), None);
-        dec.try_push_bytes(&frame[3..]).unwrap();
-        assert_eq!(dec.next_message().unwrap(), Some(WsMessage::Text(String::from("hello rex!"))));
-
-        // Unmasked fragmented binary message from server
-        let f1 = [0x02u8, 0x03, b'a', b'b', b'c'];
-        let f2 = [0x80u8, 0x02, b'd', b'e'];
-        dec.try_push_bytes(&f1).unwrap();
-        assert_eq!(dec.next_message().unwrap(), None);
-        dec.try_push_bytes(&f2).unwrap();
-        assert_eq!(dec.next_message().unwrap(), Some(WsMessage::Binary(b"abcde".to_vec())));
+    /// The messages in `input`, which arrives in pieces of this size, and what is between them.
+    fn decode(input: &[u8], piece: usize) -> Result<Vec<Vec<u8>>, WsError> {
+        let mut decoder = WsDecoder::new();
+        let (mut all, mut message) = (Vec::new(), Vec::new());
+        for mut piece in input.chunks(piece) {
+            while let Some(event) = decoder.next(&mut piece)? {
+                match event {
+                    WsEvent::Part(Part { bytes, compressed, ends }) => {
+                        assert!(!compressed && (ends || !bytes.is_empty()));
+                        message.extend_from_slice(bytes);
+                        if ends {
+                            all.push(core::mem::take(&mut message));
+                        }
+                    }
+                    WsEvent::Ping(ping) => all.push([b"ping ", ping.as_bytes()].concat()),
+                    WsEvent::Close => all.push(b"close".to_vec()),
+                }
+            }
+            assert_eq!(piece, b"");
+        }
+        Ok(all)
     }
 
-    fn streaming_binary_frame_yields_incremental_chunks_without_buffering() {
-        // 200-byte unmasked binary frame header (len7=126, len=200)
-        let mut dec = WsDecoder::new(64); // max_frame_bytes < 200: streaming ignores cap!
-        let hdr = [0x82u8, 126, 0, 200];
-        dec.try_push_bytes(&hdr).unwrap();
-        assert_eq!(dec.next_stream_event().unwrap(), None);
-
-        let mut collected = Vec::new();
-        for i in 0..20u8 {
-            dec.try_push_bytes(&[i; 10]).unwrap();
-            if let Some(WsMessage::Binary(chunk)) = dec.next_stream_event().unwrap() {
-                assert_eq!(chunk.len(), 10);
-                collected.extend_from_slice(&chunk);
-            }
+    fn frames_may_arrive_in_any_pieces() {
+        let long = [b'x'; 300];
+        let input = [
+            &[0x81, 5][..],
+            b"hello",
+            // One in three frames, with a ping and a pong in between.
+            &[0x02, 3],
+            b"abc",
+            &[0x89, 2],
+            b"42",
+            &[0x00, 0, 0x8A, 1, b'!', 0x80, 2],
+            b"de",
+            &[0x81, 0],
+            &[0x82, 126, 1, 44],
+            &long,
+            &[0x82, 127, 0, 0, 0, 0, 0, 0, 0, 1, b'y'],
+            &[0x89, 0, 0x88, 2, 3, 0xE8],
+        ]
+        .concat();
+        let want = [&b"hello"[..], b"ping 42", b"abcde", b"", &long, b"y", b"ping ", b"close"];
+        for piece in 1..=input.len() {
+            assert!(decode(&input, piece).unwrap() == want, "pieces of {piece}");
         }
-        assert_eq!(collected.len(), 200);
-        // Followed immediately by a Close frame
-        dec.try_push_bytes(&[0x88u8, 2, 0x03, 0xE8]).unwrap();
-        assert_eq!(dec.next_stream_event().unwrap(), Some(WsMessage::Close(1000)));
+    }
+
+    fn broken_frames_are_refused() {
+        for (input, error) in [
+            // Masked, the rest of no message, another message in one, and a ping in two frames.
+            (&[0x81, 0x81, 1, 2, 3, 4, 5][..], WsError::Protocol),
+            (&[0x80, 0], WsError::Protocol),
+            (&[0x01, 0, 0x81, 0], WsError::Protocol),
+            (&[0x09, 0], WsError::Protocol),
+            (&[0x89, 126, 0, 126], WsError::Protocol),
+            (&[0x83, 0], WsError::Protocol),
+            (&[0x82, 127, 1, 0, 0, 0, 0, 0, 0, 0], WsError::FrameTooLarge),
+        ] {
+            assert_eq!(decode(input, 100), Err(error), "{input:?}");
+        }
+    }
+
+    fn our_frames_are_masked() {
+        let mask = [0x12, 0x34, 0x56, 0x78];
+        for len in [0, 5, 125, 126, 300] {
+            let text: String = ('a'..='z').cycle().take(len).collect();
+            let mut frame = encode_text(&text, mask);
+            let at = if len < 126 { 2 } else { 4 };
+            assert_eq!((frame[0], frame[1] & 0x80, &frame[at..at + 4]), (0x81, 0x80, &mask[..]));
+            for (i, byte) in frame[at + 4..].iter_mut().enumerate() {
+                *byte ^= mask[i % 4];
+            }
+            assert_eq!(&frame[at + 4..], text.as_bytes());
+        }
     }
 }

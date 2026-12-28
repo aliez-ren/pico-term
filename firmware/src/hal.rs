@@ -4,6 +4,7 @@ use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::ops::Range;
 use core::pin::pin;
 
 use embassy_futures::select::{Either, select};
@@ -125,8 +126,13 @@ impl<'a> MultiServerHal<'a> {
         }
     }
 
-    /// Has the worker of `server_id` carry out `cmd`, which it answers on `rpc_resp`.
-    async fn call(&mut self, server_id: &str, cmd: WorkerCmd) -> Result<Vec<u8>, ()> {
+    /// Has the worker of `server_id` make a call. Returns where the answer is.
+    async fn call(
+        &mut self,
+        server_id: &str,
+        method: &'static str,
+        params: String,
+    ) -> Result<Range<usize>, ()> {
         self.hw.mark_active().await;
         let pool = self.pool;
         let idx = pool.find_slot_by_id(server_id).ok_or(())?;
@@ -135,13 +141,15 @@ impl<'a> MultiServerHal<'a> {
         if slot.status.borrow().conn_state != ServerConnState::Connected {
             return Err(());
         }
-        slot.rpc_resp.reset();
-        if with_timeout(Duration::from_secs(2), slot.cmd_ch.send(cmd)).await.is_err() {
-            return Err(());
-        }
-        with_timeout(Duration::from_secs(14), self.store_output_until(slot.rpc_resp.wait()))
-            .await
-            .map_err(|_| ())?
+        let cmd = WorkerCmd::Rpc { call: slot.ask(pool), method, params };
+        let answer = async {
+            with_timeout(Duration::from_secs(2), slot.cmd_ch.send(cmd)).await.map_err(|_| ())?;
+            let answer = self.store_output_until(slot.rpc_resp.wait());
+            with_timeout(Duration::from_secs(14), answer).await.map_err(|_| ())?
+        };
+        let answer = answer.await;
+        slot.stop_asking();
+        answer
     }
 
     /// Waits for `done` and keeps the terminal's output flowing meanwhile: over SSH it shares the
@@ -311,8 +319,8 @@ impl PlatformHal for MultiServerHal<'_> {
         server_id: &str,
         method: &'static str,
         params: String,
-    ) -> Result<Vec<u8>, ()> {
-        self.call(server_id, WorkerCmd::Rpc { method, params }).await
+    ) -> Result<Range<usize>, ()> {
+        self.call(server_id, method, params).await
     }
 
     async fn poll_control_events(&mut self) -> Vec<String> {

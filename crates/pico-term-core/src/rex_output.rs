@@ -308,7 +308,7 @@ impl RexOutput {
 pub mod tests {
     use super::*;
     use crate::room::Room;
-    use crate::ws::{WsDecoder, WsError, WsMessage};
+    use crate::ws::{StreamEvent, WsDecoder, WsError};
     use pico_term_vt::num::{to_u8, to_u32};
     use pico_term_vt::{Test, test_list};
 
@@ -379,14 +379,13 @@ pub mod tests {
         inflater: Option<Inflater>,
         check: impl Fn(usize) -> u8,
     ) -> Result<(usize, usize), WsError> {
-        let mut decoder = WsDecoder::new(1024);
-        decoder.set_rex_output(RexOutput::new(inflater));
+        let mut decoder = WsDecoder::new();
+        let mut output = RexOutput::new(inflater);
         let mut len = 0;
         for frame in frames {
-            for bytes in frame.as_ref().chunks(step) {
-                decoder.try_push_bytes(bytes)?;
-                while let Some(event) = decoder.next_stream_event()? {
-                    let WsMessage::Binary(chunk) = event else {
+            for mut bytes in frame.as_ref().chunks(step) {
+                while let Some(event) = decoder.next_output(&mut output, &mut bytes)? {
+                    let StreamEvent::Output(chunk) = event else {
                         panic!("{event:?}");
                     };
                     assert!(!chunk.is_empty() && chunk.len() <= MAX_CHUNK + RECORD_HEADER_LEN);
@@ -397,7 +396,7 @@ pub mod tests {
                 }
             }
         }
-        Ok((len, decoder.rex_output().unwrap().dropped()))
+        Ok((len, output.dropped()))
     }
 
     fn frame(payload: &[u8]) -> Vec<u8> {

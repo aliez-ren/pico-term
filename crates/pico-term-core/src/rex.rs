@@ -10,7 +10,7 @@ use crate::app::PlatformHal;
 use crate::backend;
 use crate::config::ThemeMode;
 use crate::font::FontSize;
-use crate::json::{Array, Json, Object, Quoted, Text};
+use crate::json::{Array, Json, LongText, Object, Quoted, Reader};
 use crate::protocol::{
     DATA_SUBPROTOCOL, TERMINAL_DATA_REF, TerminalBlockMeta, TerminalSetThemeArgs,
     format_pane_display_title, is_alternate_screen, parse_other_app_client_ids,
@@ -25,26 +25,30 @@ use crate::scrollback::{
 use crate::tree::{New, PaneEntry, SessionNode, collect_ordered_panes, status_of};
 
 /// The message that answers a call.
-struct Answer(Vec<u8>);
+struct Answer<'h>(Reader<'h>);
 
-impl Answer {
+impl<'h> Answer<'h> {
     fn json(&self) -> Json<'_> {
-        response_payload(Json::parse(&self.0).unwrap_or(Json::NULL))
+        response_payload(self.0.json())
     }
 
     /// The string at `key`, which can be long.
-    fn into_text(self, key: &str) -> Result<Text, ()> {
-        Text::take(self.0, |message| response_payload(message).get(key)?.as_str()).ok_or(())
+    fn into_text(self, key: &str) -> Result<LongText<'h>, ()> {
+        self.0.into_text(|message| response_payload(message).get(key)?.as_str()).ok_or(())
     }
 }
 
-async fn rpc<H: PlatformHal>(
-    hal: &mut H,
+/// For the parts of a long string.
+const PART: usize = 512;
+
+async fn rpc<'h, H: PlatformHal>(
+    hal: &'h mut H,
     server_id: &str,
     method: &'static str,
     payload: Object,
-) -> Result<Answer, ()> {
-    hal.rpc(server_id, method, payload.end()).await.map(Answer)
+) -> Result<Answer<'h>, ()> {
+    let answer = hal.rpc(server_id, method, payload.end()).await?;
+    Ok(Answer(Reader::new(hal.psram_mut(), answer)))
 }
 
 fn session(session_id: &str) -> Object {
@@ -56,12 +60,12 @@ fn block(session_id: &str, block_id: &str) -> Object {
 }
 
 /// Asks the terminal of a pane for something.
-async fn ask_pane<H: PlatformHal>(
-    hal: &mut H,
+async fn ask_pane<'h, H: PlatformHal>(
+    hal: &'h mut H,
     pane: &PaneEntry,
     method: &'static str,
     args: Object,
-) -> Result<Answer, ()> {
+) -> Result<Answer<'h>, ()> {
     let payload = block(&pane.session_id, &pane.block_id).with("args", args);
     rpc(hal, &pane.server_id, method, payload).await
 }
@@ -239,15 +243,41 @@ pub(crate) async fn open_stream<H: PlatformHal>(hal: &mut H, pane: &PaneEntry) -
         .text("data_ref_id", TERMINAL_DATA_REF)
         .text("subprotocol", DATA_SUBPROTOCOL);
     let answer = rpc(hal, &pane.server_id, "data.connect", payload).await?;
-    let ticket = answer.into_text("ticket")?;
-    hal.open_data_stream(&pane.server_id, ticket.as_str()).await
+    let ticket = answer.json().get("ticket").and_then(Json::as_str).ok_or(())?.to_string();
+    hal.open_data_stream(&pane.server_id, &ticket).await
 }
 
-/// Like `SCROLLBACK_MAX_RESPONSE`, but there is less memory left while a snapshot arrives. Most
-/// screens fit.
+/// Most screens fit.
 const SCREEN_MAX_RESPONSE: usize = 6 * 1024;
 /// Not wanted in [`read_screen`]: it would take the memory of a second screen and look the same.
-const ALTERNATE_SCREEN: &str = "\x1b[?1049h";
+const ALTERNATE_SCREEN: &[u8] = b"\x1b[?1049h";
+
+/// Leaves [`ALTERNATE_SCREEN`] out of a text that comes in parts.
+#[derive(Default)]
+struct WithoutAlternate {
+    /// How much of it came last.
+    seen: usize,
+}
+
+impl WithoutAlternate {
+    fn pass(&mut self, part: &[u8], mut write: impl FnMut(&[u8])) {
+        let mut done = 0;
+        for (at, &byte) in part.iter().enumerate() {
+            if byte == ALTERNATE_SCREEN[self.seen] {
+                self.seen += 1;
+                if self.seen == ALTERNATE_SCREEN.len() {
+                    write(&part[done..(at + 1).saturating_sub(self.seen).max(done)]);
+                    (done, self.seen) = (at + 1, 0);
+                }
+            } else if self.seen > 0 {
+                // What came with an earlier part was none.
+                write(&ALTERNATE_SCREEN[..self.seen.saturating_sub(at)]);
+                self.seen = usize::from(byte == ALTERNATE_SCREEN[0]);
+            }
+        }
+        write(&part[done..(part.len() - self.seen.min(part.len())).max(done)]);
+    }
+}
 
 /// Asks for a terminal as text with escape sequences: only `trim`med, or with the state that goes with it.
 fn format_args(max_bytes: usize, trim: bool) -> Object {
@@ -290,26 +320,29 @@ pub(crate) async fn read_screen<H: PlatformHal>(
     *screen = None;
     let mut term = backend::new_terminal(theme, font).ok_or(())?;
     let (mut offset, mut line_feeds) = (0, 0);
+    let (mut shown, mut buf) = (WithoutAlternate::default(), [0; PART]);
+    let mut is_first = true;
     loop {
-        let text = answer.as_str();
-        // Servers before API revision 37 send the history too.
-        line_feeds += text.bytes().filter(|&byte| byte == b'\n').count();
-        if line_feeds >= usize::from(font.rows()) {
-            return Ok(false);
-        }
-        offset += text.len();
-        for part in text.split(ALTERNATE_SCREEN) {
-            term.vt_write(part.as_bytes());
+        let start = offset;
+        while let Some(part) = answer.next(&mut buf) {
+            // Servers before API revision 37 send the history too.
+            line_feeds += part.split(|&byte| byte == b'\n').count() - 1;
+            if line_feeds >= usize::from(font.rows()) {
+                return Ok(false);
+            }
+            offset += part.len();
+            shown.pass(part, |bytes| term.vt_write(bytes));
         }
         let Some(id) = id.filter(|_| offset < total) else {
             break;
         };
+        if offset == start && !is_first {
+            return Err(());
+        }
+        is_first = false;
         let args = blob_args(id, offset, SCREEN_MAX_RESPONSE);
         let resp = ask_pane(hal, pane, "com.superlogical.terminal.blob_read", args).await?;
         answer = resp.into_text("data")?;
-        if answer.as_str().is_empty() {
-            return Err(());
-        }
     }
     *screen = Some(term);
     Ok(true)
@@ -394,10 +427,14 @@ pub(crate) async fn open_scrollback<H: PlatformHal>(
             load_older_scrollback(hal, pane, &mut sb).await?;
         }
     } else {
-        let content = fmt_val.into_text("content")?;
-        let text = content.as_str().as_bytes();
-        sb = PsramScrollback::new(SCROLLBACK_PSRAM_BASE, text.len(), None, default_colors, font);
-        sb.store_text(hal.psram_mut(), 0, text);
+        let mut content = fmt_val.into_text("content")?;
+        let total = content.count();
+        sb = PsramScrollback::new(SCROLLBACK_PSRAM_BASE, total, None, default_colors, font);
+        let (mut offset, mut buf) = (0, [0; PART]);
+        while let Some(part) = content.next(&mut buf) {
+            sb.store_text(content.psram(), offset, part);
+            offset += part.len();
+        }
         sb.index_loaded(hal.psram_mut(), 0, true);
     }
     if sb.line_count() <= usize::from(font.rows()) {
@@ -425,21 +462,23 @@ pub(crate) async fn load_older_scrollback<H: PlatformHal>(
         let max_bytes = ((end - offset) * 2).clamp(256, SCROLLBACK_MAX_RESPONSE);
         let args = blob_args(id, offset, max_bytes);
         let val = ask_pane(hal, pane, "com.superlogical.terminal.blob_read", args).await?;
-        let data = val.into_text("data")?;
-        let mut text = data.as_str();
-        if text.is_empty() {
+        let mut data = val.into_text("data")?;
+        let (start, mut buf) = (offset, [0; PART]);
+        while let Some(mut part) = data.next(&mut buf) {
+            if first_read && from > 0 {
+                // Leave a character that starts before `from` to the next, older segment.
+                let stray = stray_utf8_bytes(part);
+                part = &part[stray * REPLACEMENT.len()..];
+                from += stray;
+                offset += stray;
+            }
+            first_read = false;
+            sb.store_text(data.psram(), offset, part);
+            offset += part.len();
+        }
+        if offset == start {
             return Err(());
         }
-        if first_read && from > 0 {
-            // Leave a character that starts before `from` to the next, older segment.
-            let stray = stray_utf8_bytes(text);
-            text = &text[stray * char::REPLACEMENT_CHARACTER.len_utf8()..];
-            from += stray;
-            offset += stray;
-        }
-        first_read = false;
-        sb.store_text(hal.psram_mut(), offset, text.as_bytes());
-        offset += text.len();
     }
     sb.index_loaded(hal.psram_mut(), from, oldest);
     Ok(())
@@ -449,6 +488,29 @@ pub(crate) async fn load_older_scrollback<H: PlatformHal>(
 ///
 /// If a read starts inside a multi-byte UTF-8 character, the server replaces each leftover
 /// continuation byte (1 source byte, at most 3) with a 3-byte U+FFFD.
-fn stray_utf8_bytes(chunk: &str) -> usize {
-    chunk.chars().take(3).take_while(|&c| c == char::REPLACEMENT_CHARACTER).count()
+fn stray_utf8_bytes(part: &[u8]) -> usize {
+    part.chunks(REPLACEMENT.len()).take(3).take_while(|&bytes| bytes == REPLACEMENT).count()
+}
+
+/// U+FFFD.
+const REPLACEMENT: &[u8] = "\u{fffd}".as_bytes();
+
+/// Runs on the board. See `scripts/test.sh`.
+#[cfg(feature = "selftest")]
+pub mod tests {
+    use super::*;
+    use pico_term_vt::{Test, test_list};
+
+    pub const TESTS: &[Test] = &test_list![the_other_screen_is_left_out_wherever_the_text_is_cut];
+
+    fn the_other_screen_is_left_out_wherever_the_text_is_cut() {
+        let text = b"\x1b[?1049h1\x1b[?10\x1b[?1049h2\x1b\x1b[?1049l3\x1b[?1049h\x1b[?1049h4";
+        for size in 1..=text.len() {
+            let (mut shown, mut out) = (WithoutAlternate::default(), Vec::new());
+            for part in text.chunks(size) {
+                shown.pass(part, |bytes| out.extend_from_slice(bytes));
+            }
+            assert_eq!(out, b"1\x1b[?102\x1b\x1b[?1049l34", "parts of {size}");
+        }
+    }
 }

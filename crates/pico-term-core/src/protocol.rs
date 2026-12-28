@@ -84,8 +84,7 @@ fn block_title(block: Json<'_>) -> Option<Str<'_>> {
 
 /// `None` if it is no message of the protocol.
 #[must_use]
-pub fn decode_control_incoming(message: &[u8]) -> Option<ControlIncoming<'_>> {
-    let message = Json::parse(message)?;
+pub fn decode_control_incoming(message: Json<'_>) -> Option<ControlIncoming<'_>> {
     let kind = str_at(message, "type")?;
     Some(if kind == "welcome" {
         ControlIncoming::Welcome

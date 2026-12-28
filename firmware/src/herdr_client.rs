@@ -2,6 +2,7 @@
 //! carries calls, events and terminal streams at once (see `pico_term_core::herdr`).
 
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use embassy_futures::select::{Either4, select, select4};
 use embassy_time::{Duration, Instant, Timer, with_timeout};
@@ -10,14 +11,16 @@ use embedded_io_async::{Read, Write};
 use pico_term_core::app::DataPoll;
 use pico_term_core::events::RexNotification;
 use pico_term_core::herdr::{
-    CLOSE, CREDIT, DATA, FrameDecoder, HELLO, Incoming, MAX_MESSAGE, Refresh, ResponseHead,
-    encode_frame, encode_request, hello_accepted, parse_event,
+    CLOSE, CREDIT, DATA, FrameDecoder, HELLO, Incoming, Refresh, ResponseHead, encode_frame,
+    encode_request, hello_accepted, parse_event,
 };
 use pico_term_core::i18n::Text;
+use pico_term_core::inbox::Inbox;
 use pico_term_core::text;
 use pico_term_core::tree::ServerConnState;
 use pico_term_vt::num::to_u32;
 
+use crate::hw::SharedPsram;
 use crate::server_pool::{
     LIVE_CREDIT_STEP, MAX_PENDING_DATA, Output, ServerPool, ServerSlot, WorkerCmd,
 };
@@ -42,15 +45,14 @@ fn fail<T>(reason: Text) -> Res<T> {
 /// What to do with the response to a call.
 enum Call {
     Subscribe,
-    Rpc,
+    /// See [`ServerSlot::answer`].
+    Rpc(u32),
     OpenData,
 }
 
-#[derive(Default)]
-struct Events {
+struct Events<'a> {
     channel: Option<u32>,
-    line: Vec<u8>,
-    line_too_long: bool,
+    lines: &'a mut Inbox<SharedPsram>,
     consumed: u32,
     refreshed: Option<Instant>,
     refresh_at: Option<Instant>,
@@ -61,11 +63,12 @@ struct Connection<'a, C> {
     pool: &'a ServerPool,
     slot: &'a ServerSlot,
     io: C,
+    inbox: &'a mut Inbox<SharedPsram>,
     last_id: u32,
     call: Option<(u32, Instant, Call)>,
     /// The channel of the open terminal stream.
     live: Option<u32>,
-    events: Events,
+    events: Events<'a>,
     output: Output<'a>,
 }
 
@@ -75,13 +78,15 @@ pub async fn serve_herdr_slot<C: Read + Write>(
     pool: &ServerPool,
     slot: &ServerSlot,
     mut io: C,
+    inbox: &mut Inbox<SharedPsram>,
+    lines: &mut Inbox<SharedPsram>,
 ) -> Res<Option<WorkerCmd>> {
     let mut buf = Vec::new();
     if buf.try_reserve_exact(READ_BUF).is_err() {
         return fail(text::HC_NO_MEMORY);
     }
     buf.resize(READ_BUF, 0);
-    let Ok(rest) = with_timeout(CALL_TIMEOUT, say_hello(&mut io, &mut buf)).await else {
+    let Ok(rest) = with_timeout(CALL_TIMEOUT, say_hello(&mut io, lines, &mut buf)).await else {
         return fail(text::HC_NO_ANSWER);
     };
     let rest = rest?;
@@ -90,16 +95,23 @@ pub async fn serve_herdr_slot<C: Read + Write>(
         pool,
         slot,
         io,
+        inbox,
         last_id: 0,
         call: None,
         live: None,
-        events: Events::default(),
+        events: Events {
+            channel: None,
+            lines,
+            consumed: 0,
+            refreshed: None,
+            refresh_at: None,
+            last_notification: None,
+        },
         output: Output::new(slot),
     };
     conn.start_call(Call::Subscribe, "events.subscribe", "{}").await?;
     let mut decoder = FrameDecoder::default();
-    conn.receive(&mut decoder, &rest).await?;
-    drop(rest);
+    conn.receive(&mut decoder, &buf[rest]).await?;
 
     loop {
         conn.output.flush();
@@ -133,26 +145,31 @@ pub async fn serve_herdr_slot<C: Read + Write>(
     }
 }
 
-/// Switches the connection to frames. Returns the first bytes of those.
-async fn say_hello<C: Read + Write>(io: &mut C, buf: &mut [u8]) -> Res<Vec<u8>> {
-    let mut received = Vec::new();
+/// Switches the connection to frames. Returns where the first bytes of those are in `buf`.
+async fn say_hello<C: Read + Write>(
+    io: &mut C,
+    lines: &mut Inbox<SharedPsram>,
+    buf: &mut [u8],
+) -> Res<Range<usize>> {
     if io.write_all(HELLO.as_bytes()).await.is_err() || io.flush().await.is_err() {
         return fail(text::HC_DROPPED);
     }
     loop {
-        while let Some(end) = received.iter().position(|&byte| byte == b'\n') {
-            let rest = received.split_off(end + 1);
-            match hello_accepted(&received) {
-                Some(true) => return Ok(rest),
-                Some(false) => return fail(text::HC_VERSION),
-                None => received = rest,
-            }
-        }
-        match io.read(buf).await {
-            Ok(n) if n > 0 && received.len() <= MAX_MESSAGE => {
-                received.extend_from_slice(&buf[..n]);
-            }
+        let len = match io.read(buf).await {
+            Ok(len) if len > 0 => len,
             _ => return fail(text::HC_FAILED),
+        };
+        let mut at = 0;
+        for part in buf[..len].split_inclusive(|&byte| byte == b'\n') {
+            at += part.len();
+            lines.push(part);
+            // Others are from something else, such as a login script.
+            if part.ends_with(b"\n")
+                && let Some(line) = lines.finish()
+                && let Some(accepted) = hello_accepted(lines.read(line).json())
+            {
+                return if accepted { Ok(at..len) } else { fail(text::HC_VERSION) };
+            }
         }
     }
 }
@@ -182,7 +199,9 @@ impl<C: Read + Write> Connection<'_, C> {
 
     async fn command(&mut self, cmd: WorkerCmd) -> Res<()> {
         match cmd {
-            WorkerCmd::Rpc { method, params } => self.start_call(Call::Rpc, method, &params).await,
+            WorkerCmd::Rpc { call, method, params } => {
+                self.start_call(Call::Rpc(call), method, &params).await
+            }
             WorkerCmd::OpenData { request } => {
                 self.close_live().await?;
                 self.start_call(Call::OpenData, "terminal.attach", &request).await
@@ -212,8 +231,15 @@ impl<C: Read + Write> Connection<'_, C> {
     async fn receive(&mut self, decoder: &mut FrameDecoder, mut input: &[u8]) -> Res<()> {
         while let Some(incoming) = decoder.next(&mut input) {
             match incoming {
-                Incoming::Message(message) => self.on_message(message).await?,
-                Incoming::TooLong => self.fail_call()?,
+                Incoming::Message { bytes, ends } => {
+                    self.inbox.push(bytes);
+                    if ends {
+                        match self.inbox.finish() {
+                            Some(message) => self.on_message(message).await?,
+                            None => self.fail_call()?,
+                        }
+                    }
+                }
                 Incoming::Stream { channel, bytes } => self.on_stream(channel, bytes).await?,
                 Incoming::Close { channel } => self.on_close(channel)?,
             }
@@ -221,8 +247,8 @@ impl<C: Read + Write> Connection<'_, C> {
         Ok(())
     }
 
-    async fn on_message(&mut self, message: Vec<u8>) -> Res<()> {
-        let head = ResponseHead::parse(&message);
+    async fn on_message(&mut self, message: Range<usize>) -> Res<()> {
+        let head = ResponseHead::parse(self.inbox.read(message.clone()).json());
         let Some((_, _, call)) = self.call.take_if(|(id, ..)| head.id == Some(*id)) else {
             // Nobody waits for this stream any more.
             return match head.channel {
@@ -231,8 +257,8 @@ impl<C: Read + Write> Connection<'_, C> {
             };
         };
         match call {
-            Call::Rpc if head.is_ok => {
-                self.slot.rpc_resp.signal(Ok(message));
+            Call::Rpc(call) if head.is_ok => {
+                self.slot.answer(self.pool, self.inbox, call, Ok(message));
                 return Ok(());
             }
             Call::Subscribe if head.channel.is_some() => {
@@ -257,7 +283,9 @@ impl<C: Read + Write> Connection<'_, C> {
         match self.call.take() {
             Some((.., Call::Subscribe)) => return fail(text::HC_NO_EVENTS),
             Some((.., Call::OpenData)) => self.slot.open_data_resp.signal(Err(())),
-            Some((.., Call::Rpc)) => self.slot.rpc_resp.signal(Err(())),
+            Some((.., Call::Rpc(call))) => {
+                self.slot.answer(self.pool, self.inbox, call, Err(()));
+            }
             None => {}
         }
         Ok(())
@@ -273,11 +301,7 @@ impl<C: Read + Write> Connection<'_, C> {
             }
         } else if self.events.channel == Some(channel) {
             for part in bytes.split_inclusive(|&byte| byte == b'\n') {
-                if self.events.line.len() + part.len() <= MAX_MESSAGE {
-                    self.events.line.extend_from_slice(part);
-                } else {
-                    self.events.line_too_long = true;
-                }
+                self.events.lines.push(part);
                 if part.ends_with(b"\n") {
                     self.on_event();
                 }
@@ -301,12 +325,12 @@ impl<C: Read + Write> Connection<'_, C> {
     }
 
     fn on_event(&mut self) {
-        let line = core::mem::take(&mut self.events.line);
-        if core::mem::take(&mut self.events.line_too_long) {
+        let Some(line) = self.events.lines.finish() else {
             self.refresh();
             return;
-        }
-        let event = parse_event(&self.slot.status.borrow().server_id, &line);
+        };
+        let line = self.events.lines.read(line);
+        let event = parse_event(&self.slot.status.borrow().server_id, line.json());
         match event.refresh {
             Refresh::No => {}
             Refresh::Now => self.refresh(),

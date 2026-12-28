@@ -5,3 +5,4 @@ target/
 *.uf2
 .DS_Store
 /firmware/vendor/tailfeather
+/.claude/

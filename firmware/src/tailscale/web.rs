@@ -6,7 +6,7 @@
 //! those the page answers at an address of Tailscale's own that no device has: it accepts once the
 //! user is logged in, and then sends a line of JSON whenever something changes. See `web/main.js`.
 
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::net::Ipv4Addr;
@@ -15,28 +15,14 @@ use embassy_futures::select::{Either, select};
 use embassy_net::Stack;
 use embassy_net::tcp::TcpSocket;
 use embedded_io_async::Write;
-use serde::Deserialize;
 
+use pico_term_core::json::Json;
 use pico_term_core::tailscale::{TailscaleDevice, TailscaleRequest, TailscaleState, TailscaleView};
 use pico_term_core::text;
 
 use super::Tailscale;
 
 const PAGE: (Ipv4Addr, u16) = (Ipv4Addr::new(100, 100, 100, 100), 80);
-
-#[derive(Deserialize)]
-struct Network {
-    /// Of the page.
-    address: String,
-    devices: Vec<Device>,
-}
-
-#[derive(Deserialize)]
-struct Device {
-    name: String,
-    address: Ipv4Addr,
-    online: bool,
-}
 
 /// Follows the page until that forgets the login.
 pub async fn session(this: &Tailscale, stack: Stack<'static>) -> Result<(), String> {
@@ -53,11 +39,13 @@ pub async fn session(this: &Tailscale, stack: Stack<'static>) -> Result<(), Stri
             Either::First(Ok(0) | Err(_)) => return Ok(()),
             Either::First(Ok(len)) => {
                 for &byte in &buf[..len] {
-                    if byte != b'\n' {
+                    if byte == b'\n' {
+                        if let Some(network) = Json::parse(&line) {
+                            show(this, network);
+                        }
+                        line.clear();
+                    } else {
                         line.push(byte);
-                    } else if let Ok(network) = serde_json::from_slice(&core::mem::take(&mut line))
-                    {
-                        show(this, network);
                     }
                 }
             }
@@ -75,14 +63,24 @@ pub async fn session(this: &Tailscale, stack: Stack<'static>) -> Result<(), Stri
     }
 }
 
-fn show(this: &Tailscale, network: Network) {
-    let devices = network.devices.into_iter();
+/// It has the address of the page, and the devices.
+fn show(this: &Tailscale, network: Json<'_>) {
+    let text = |json: Json<'_>, key| Some(json.get(key)?.as_str()?.to_string());
+    let device = |device: Json<'_>| {
+        Some(TailscaleDevice {
+            name: text(device, "name")?,
+            address: text(device, "address")?.parse().ok()?,
+            online: device.get("online")?.is_true(),
+        })
+    };
+    let Some(address) = text(network, "address") else {
+        return;
+    };
+    let devices = network.get("devices").unwrap_or(Json::NULL).items().filter_map(device);
     this.change(|view| {
         *view = TailscaleView {
-            state: TailscaleState::Ready(network.address),
-            devices: devices
-                .map(|Device { name, address, online }| TailscaleDevice { name, address, online })
-                .collect(),
+            state: TailscaleState::Ready(address),
+            devices: devices.collect(),
             note: String::new(),
         };
     });

@@ -648,7 +648,7 @@ async fn serve_connected_slot(
     mut ctrl_ws: WsClient<'_>,
     opener: DataOpener<'_, '_, '_>,
 ) -> Result<Option<WorkerCmd>, SshFailReason> {
-    let hello = encode_control_hello("other", Some("picocalc"));
+    let hello = encode_control_hello("other", "picocalc");
     if ctrl_ws.send_text(&hello).await.is_err() {
         return Err(SshFailReason::RexHelloFailed);
     }

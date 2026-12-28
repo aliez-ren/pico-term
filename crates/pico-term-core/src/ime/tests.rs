@@ -240,6 +240,6 @@ fn methods_take_turns() {
     assert_eq!(ime.handle_key(Key::Ctrl(' ')), ImeAction::PassThrough);
     // Which is why that one is free to take.
     assert_eq!(Key::Ctrl('`').to_vt_string(false), None);
-    assert_eq!(serde_json::to_string(&InputMethod::PinyinHant).unwrap(), "\"pinyin-hant\"");
+    assert_eq!(InputMethod::PinyinHant.key(), "pinyin-hant");
     assert_eq!(InputMethod::of_language(Language::Ja), InputMethod::Japanese);
 }

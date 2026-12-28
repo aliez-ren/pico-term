@@ -21,7 +21,6 @@ pub mod tests;
 
 use pico_term_vt::char_width;
 use pico_term_vt::num::{to_u8, to_u16};
-use serde::{Deserialize, Serialize};
 
 use crate::renderer::SCREEN_W;
 
@@ -32,16 +31,23 @@ pub const MAX_LINE_H: usize = 10;
 
 /// Which size of the font is in use, and with it the grid of the terminal. `F` on the homepage
 /// switches it, and `CONFIG.JSN` keeps it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum FontSize {
-    #[serde(rename = "8px")]
     Px8,
     #[default]
-    #[serde(rename = "10px")]
     Px10,
 }
 
 impl FontSize {
+    /// What the configuration calls it.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Px8 => "8px",
+            Self::Px10 => "10px",
+        }
+    }
+
     pub const ALL: [Self; 2] = [Self::Px8, Self::Px10];
 
     #[must_use]

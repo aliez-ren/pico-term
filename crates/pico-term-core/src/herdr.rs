@@ -16,7 +16,7 @@ use crate::backend;
 use crate::config::ThemeMode;
 use crate::events::{ProgramStatus, RexNotification, SizeChange, StatusChange, status_summary};
 use crate::font::FontSize;
-use crate::json::{Json, Quoted, array_at, number_at, str_at, string_at};
+use crate::json::{Array, Json, Object, Quoted, array_at, number_at, str_at, string_at};
 use crate::protocol::{TerminalBlockMeta, TerminalSetThemeArgs, format_pane_display_title};
 use crate::psram::{HISTORY_PSRAM_AREA, PsramStore};
 use crate::spaces::{self, Labels};
@@ -354,7 +354,7 @@ pub(crate) async fn fetch_sessions<H: PlatformHal>(
             continue;
         }
         let on = (!machine.is_empty()).then_some(machine);
-        let params = format!("{{\"name\":\"{}\",\"on\":{}}}", spaces::DOCUMENT, Quoted(on));
+        let params = Object::new().text("name", spaces::DOCUMENT).with("on", Quoted(on)).end();
         // Without it, the labels still tell most.
         let stored = call(hal, server_id, "doc.get", params).await;
         let document = stored.as_ref().ok().and_then(|stored| stored.json().get("value"));
@@ -366,16 +366,13 @@ pub(crate) async fn fetch_sessions<H: PlatformHal>(
 }
 
 /// Our colors and cell size as JSON, which answer the queries of programs.
-fn display(theme: ThemeMode, font: FontSize) -> String {
+fn display(theme: ThemeMode, font: FontSize) -> Object {
     let colors = TerminalSetThemeArgs::for_mode(theme);
-    format!(
-        "{{\"fg\":\"{}\",\"bg\":\"{}\",\"cursor\":\"{}\",\"cell\":[{},{}]}}",
-        colors.foreground,
-        colors.background,
-        colors.cursor,
-        font.cell_w(),
-        font.line_h()
-    )
+    Object::new()
+        .text("fg", colors.foreground)
+        .text("bg", colors.background)
+        .text("cursor", colors.cursor)
+        .with("cell", Array([font.cell_w(), font.line_h()].iter()))
 }
 
 /// A call that fails sooner was answered.
@@ -405,7 +402,7 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
     };
     let folder = match near.filter(|near| spaces::machine(near) == machine) {
         Some(near) => {
-            let params = format!("{{\"terminal\":{}}}", Quoted(Some(near)));
+            let params = Object::new().text("terminal", near).end();
             let near = call(hal, server_id, "terminal.get", params).await;
             near.ok().map(|near| {
                 let program = near.json().get("foreground").filter(|program| !program.is_null());
@@ -415,20 +412,23 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
         None => None,
     };
     let mut folder = folder.filter(|folder| !folder.is_empty());
-    let (cols, rows, display) = (font.cols(), font.rows(), display(theme, font));
-    let on = Quoted((!machine.is_empty()).then_some(machine));
-    let label = |key: &str, value: Option<&str>| {
-        value.map_or_default(|value| format!(",\"{key}\":{}", Quoted(Some(value))))
-    };
-    let space_label = label("herdr.space", Some(space).filter(|space| !space.is_empty()));
-    let tab_label = label("herdr.tab", tab.map(|tab| spaces::local_id(machine, tab)));
     // Nobody saw anything of it yet.
+    let mut labels = Object::new().text("herdr.seen", "0");
+    if !space.is_empty() {
+        labels = labels.text("herdr.space", space);
+    }
+    if let Some(tab) = tab {
+        labels = labels.text("herdr.tab", spaces::local_id(machine, tab));
+    }
     let params = |folder: Option<&str>| {
-        format!(
-            "{{\"size\":{{\"cols\":{cols},\"rows\":{rows}}},\"display\":{display},\"on\":{on},\
-             \"cwd\":{},\"keep\":true,\"labels\":{{\"herdr.seen\":\"0\"{space_label}{tab_label}}}}}",
-            Quoted(folder)
-        )
+        Object::new()
+            .with("size", Object::new().with("cols", font.cols()).with("rows", font.rows()))
+            .with("display", display(theme, font))
+            .with("on", Quoted((!machine.is_empty()).then_some(machine)))
+            .with("cwd", Quoted(folder))
+            .with("keep", true)
+            .with("labels", &labels)
+            .end()
     };
     let asked = hal.now_us();
     let mut created = call(hal, server_id, "terminal.run", params(folder.as_deref())).await;
@@ -442,11 +442,8 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
     if space.is_empty() {
         // No other terminal of the machine ever has its address, so no other space has this name.
         let space = format!("sp:{}", address.rsplit('/').next().unwrap_or(&address));
-        let params = format!(
-            "{{\"terminal\":{},\"labels\":{{\"herdr.space\":{}}}}}",
-            Quoted(Some(&address)),
-            Quoted(Some(&space))
-        );
+        let labels = Object::new().text("herdr.space", &space);
+        let params = Object::new().text("terminal", &address).with("labels", labels).end();
         // Otherwise it stays without a session.
         if call(hal, server_id, "terminal.label", params).await.is_ok() {
             session_id = spaces::session_id(machine, &space);
@@ -473,7 +470,7 @@ pub(crate) async fn close_pane<H: PlatformHal>(
     server_id: &str,
     address: &str,
 ) -> Result<(), ()> {
-    let params = format!("{{\"terminal\":{}}}", Quoted(Some(address)));
+    let params = Object::new().text("terminal", address).end();
     let killed = call(hal, server_id, "terminal.kill", params).await?;
     let state = str_at(killed.json(), "state").ok_or(())?;
     if state == "finished" { Ok(()) } else { Err(()) }
@@ -520,14 +517,15 @@ pub(crate) async fn open_stream<H: PlatformHal>(
     if hal.psram_mut().capacity() >= HISTORY_PSRAM_AREA.end {
         term.keep_history(HISTORY_PSRAM_AREA).map_err(|_| ())?;
     }
-    // `size_control` asks for in-band size reports to come from the core, as we send none.
-    let params = format!(
-        "{{\"terminal\":{},\"cols\":{},\"rows\":{},\"display\":{},\"size_control\":true,\"history\":{history}}}",
-        Quoted(Some(&pane.block_id)),
-        font.cols(),
-        font.rows(),
-        display(theme, font)
-    );
+    let params = Object::new()
+        .text("terminal", &pane.block_id)
+        .with("cols", font.cols())
+        .with("rows", font.rows())
+        .with("display", display(theme, font))
+        // Asks for in-band size reports to come from the core, as we send none.
+        .with("size_control", true)
+        .with("history", history)
+        .end();
     hal.open_data_stream(&pane.server_id, &params).await?;
     let give_up_us = hal.now_us() + FirstPaint::GIVE_UP_US;
     Ok((term, FirstPaint { history, matched: Some(0), give_up_us, has_oldest: false }))

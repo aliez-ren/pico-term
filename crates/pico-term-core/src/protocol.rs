@@ -8,14 +8,13 @@ use alloc::vec::Vec;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use serde::Serialize;
 
 use crate::agent::{Agent, program_name};
 use crate::config::ThemeMode;
 use crate::events::{
     ProgramStatus, RexNotification, SizeChange, StatusChange, status_summary, truncate_summary,
 };
-use crate::json::{Json, Str, array_at, number_at, str_at, string_at};
+use crate::json::{Array, Json, Object, Quoted, Str, array_at, number_at, str_at, string_at};
 use crate::text;
 use crate::tree::{BlockNode, LayerNode, LayoutTree, SessionNode, WindowNode};
 
@@ -35,25 +34,6 @@ pub enum ProtocolError {
     InvalidWelcome,
 }
 
-#[derive(Serialize)]
-struct ControlHello<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    api_revision: u32,
-    api_min_revision: u32,
-    client: ControlClientInfo<'a>,
-}
-
-#[derive(Serialize)]
-struct ControlClientInfo<'a> {
-    kind: &'static str,
-    platform: &'a str,
-    name: &'a str,
-    version: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    label: Option<&'a str>,
-}
-
 /// A message on the control stream.
 #[derive(Debug)]
 pub enum ControlIncoming<'a> {
@@ -68,31 +48,32 @@ pub enum ControlIncoming<'a> {
 }
 
 /// Encodes the initial `rex.control.v1` HELLO frame.
-#[expect(clippy::missing_panics_doc, reason = "strings and numbers always serialize")]
 #[must_use]
-pub fn encode_control_hello(platform: &str, label: Option<&str>) -> String {
-    let msg = ControlHello {
-        kind: "hello",
+pub fn encode_control_hello(platform: &str, label: &str) -> String {
+    let client = Object::new()
+        .text("kind", "app")
+        .text("platform", platform)
+        .text("name", "pico-term")
+        .text("version", env!("CARGO_PKG_VERSION"))
+        .text("label", label);
+    Object::new()
+        .text("type", "hello")
         // 37 is the first that can format only a part of a terminal.
-        api_revision: 37,
-        api_min_revision: 0,
-        client: ControlClientInfo {
-            kind: "app",
-            platform,
-            name: "pico-term",
-            version: env!("CARGO_PKG_VERSION"),
-            label,
-        },
-    };
-    serde_json::to_string(&msg).expect("hello serialization cannot fail")
+        .with("api_revision", 37)
+        .with("api_min_revision", 0)
+        .with("client", client)
+        .end()
 }
 
 /// Encodes a `rex.control.v1` JSON RPC request frame. `payload` is JSON.
 #[must_use]
 pub fn encode_control_request(id: u64, method: &str, payload: &str) -> String {
-    format!(
-        "{{\"type\":\"request\",\"id\":\"{id}\",\"method\":\"{method}\",\"payload\":{payload}}}"
-    )
+    Object::new()
+        .text("type", "request")
+        .with("id", format_args!("\"{id}\""))
+        .text("method", method)
+        .with("payload", payload)
+        .end()
 }
 
 /// The title of a block, or else its label.
@@ -125,133 +106,13 @@ pub fn response_payload(message: Json<'_>) -> Json<'_> {
     message.get("payload").unwrap_or(Json::NULL)
 }
 
-#[derive(Serialize)]
-pub struct BootstrapPayload<'a> {
-    pub event_scope: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub attach_session_ids: Option<Vec<&'a str>>,
-}
-
-#[derive(Serialize)]
-pub struct EmptyPayload {}
-
-#[derive(Serialize)]
-pub struct SessionAttachPayload<'a> {
-    pub session_id: &'a str,
-}
-
-#[derive(Serialize)]
-pub struct SessionOwnBlockPayload<'a> {
-    pub session_id: &'a str,
-    pub block_ids: [&'a str; 1],
-    pub mode: &'a str,
-}
-
-#[derive(Serialize)]
-pub struct SessionDisownBlockPayload<'a> {
-    pub session_id: &'a str,
-    pub block_ids: [&'a str; 1],
-}
-
-#[derive(Serialize)]
-pub struct BlockSpec<'a> {
-    pub flavor: &'a str,
-}
-
-#[derive(Serialize)]
-pub struct LayoutNodeSpec<'a> {
-    pub block: BlockSpec<'a>,
-}
-
-#[derive(Serialize)]
-pub struct InitialWindowSpec<'a> {
-    pub layout: LayoutNodeSpec<'a>,
-}
-
-#[derive(Serialize)]
-pub struct SessionCreatePayload<'a> {
-    pub initial_windows: [InitialWindowSpec<'a>; 1],
-}
-
+/// What the shell of a new pane, tab or session is made from.
 #[must_use]
-pub fn session_create_shell_payload() -> SessionCreatePayload<'static> {
-    SessionCreatePayload { initial_windows: [InitialWindowSpec { layout: SHELL_LAYOUT }] }
+pub fn shell_layout() -> Object {
+    Object::new().with("block", Object::new().text("flavor", TERMINAL_SHELL_FLAVOR))
 }
 
-#[derive(Serialize)]
-pub struct SessionNewSplitPayload<'a> {
-    pub session_id: &'a str,
-    /// The block whose space is split.
-    pub anchor_id: &'a str,
-    pub direction: &'static str,
-    pub side: &'static str,
-    pub layout: LayoutNodeSpec<'a>,
-}
-
-/// A shell alone.
-pub const SHELL_LAYOUT: LayoutNodeSpec<'static> =
-    LayoutNodeSpec { block: BlockSpec { flavor: TERMINAL_SHELL_FLAVOR } };
-
-#[derive(Serialize)]
-pub struct SessionNewWindowPayload<'a> {
-    pub session_id: &'a str,
-    pub layout: LayoutNodeSpec<'a>,
-}
-
-#[derive(Serialize)]
-pub struct SessionDestroyPayload<'a> {
-    pub session_id: &'a str,
-}
-
-#[derive(Serialize)]
-pub struct BlockClosePayload<'a> {
-    pub session_id: &'a str,
-    pub block_id: &'a str,
-}
-
-#[derive(Serialize)]
-pub struct DataConnectPayload<'a> {
-    pub session_id: &'a str,
-    pub block_id: &'a str,
-    pub data_ref_id: &'a str,
-    pub subprotocol: &'a str,
-}
-
-#[derive(Serialize)]
-pub struct TerminalWritePayload<'a> {
-    pub session_id: &'a str,
-    pub block_id: &'a str,
-    pub args: TerminalWriteArgs<'a>,
-}
-
-#[derive(Serialize)]
-pub struct TerminalWriteArgs<'a> {
-    pub data: &'a str,
-}
-
-#[derive(Serialize)]
-pub struct TerminalResizePayload<'a> {
-    pub session_id: &'a str,
-    pub block_id: &'a str,
-    pub args: TerminalResizeArgs,
-}
-
-#[derive(Serialize)]
-pub struct TerminalResizeArgs {
-    pub columns: u16,
-    pub rows: u16,
-    pub cell_width_px: u16,
-    pub cell_height_px: u16,
-}
-
-#[derive(Serialize)]
-pub struct TerminalSetThemePayload<'a> {
-    pub session_id: &'a str,
-    pub block_id: &'a str,
-    pub args: TerminalSetThemeArgs,
-}
-
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy)]
 pub struct TerminalSetThemeArgs {
     pub background: &'static str,
     pub foreground: &'static str,
@@ -261,6 +122,17 @@ pub struct TerminalSetThemeArgs {
 }
 
 impl TerminalSetThemeArgs {
+    #[must_use]
+    pub fn to_json(&self) -> Object {
+        let palette = self.palette.iter().map(|color| Quoted(Some(color)));
+        Object::new()
+            .text("background", self.background)
+            .text("foreground", self.foreground)
+            .text("cursor", self.cursor)
+            .text("scheme", self.scheme)
+            .with("palette", Array(palette))
+    }
+
     #[must_use]
     pub const fn for_mode(mode: ThemeMode) -> Self {
         match mode {
@@ -314,19 +186,6 @@ impl TerminalSetThemeArgs {
             },
         }
     }
-}
-
-#[derive(Serialize)]
-pub struct SwitchAppearanceArgs {
-    pub mode: &'static str,
-}
-
-#[derive(Serialize)]
-pub struct ClientPerformPayload<'a, A: Serialize> {
-    pub client_id: &'a str,
-    pub action: &'a str,
-    pub args: A,
-    pub timeout_ms: u32,
 }
 
 /// An event of a block, from a `rex.control.v1` `ControlIncoming::Event.payload`.
@@ -433,34 +292,6 @@ pub fn parse_other_app_client_ids(clients: Json<'_>) -> Vec<String> {
         })
         .filter_map(|client| Some(str_at(client, "client_id")?.to_string()))
         .collect()
-}
-
-#[derive(Serialize)]
-pub struct TerminalModesPayload<'a> {
-    pub session_id: &'a str,
-    pub block_id: &'a str,
-    pub args: EmptyPayload,
-}
-
-#[derive(Serialize)]
-pub struct TerminalTitlePayload<'a> {
-    pub session_id: &'a str,
-    pub block_id: &'a str,
-    pub args: EmptyPayload,
-}
-
-#[derive(Serialize)]
-pub struct TerminalProgramStatusPayload<'a> {
-    pub session_id: &'a str,
-    pub block_id: &'a str,
-    pub args: EmptyPayload,
-}
-
-#[derive(Serialize)]
-pub struct TerminalProcessPayload<'a> {
-    pub session_id: &'a str,
-    pub block_id: &'a str,
-    pub args: EmptyPayload,
 }
 
 /// Extracted metadata from `com.superlogical.terminal.title` and `com.superlogical.terminal.process`.
@@ -586,56 +417,6 @@ fn window_name(window_id: &str, label: &str) -> String {
 #[must_use]
 pub fn is_alternate_screen(modes: Json<'_>) -> bool {
     str_at(modes, "screen").is_some_and(|s| s == "alternate")
-}
-
-#[derive(Serialize)]
-pub struct TerminalFormatPayload<'a> {
-    pub session_id: &'a str,
-    pub block_id: &'a str,
-    pub args: TerminalFormatArgs<'a>,
-}
-
-#[derive(Serialize)]
-pub struct TerminalFormatArgs<'a> {
-    pub format: &'a str,
-    pub max_bytes: u32,
-    pub trim: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub area: Option<TerminalArea>,
-    pub extra_cursor: bool,
-    pub extra_modes: bool,
-}
-
-/// From a cell to the end of the screen.
-#[derive(Serialize)]
-pub struct TerminalArea {
-    pub from: TerminalPoint,
-}
-
-impl TerminalArea {
-    /// The screen without its history.
-    pub const SCREEN: Self = Self { from: TerminalPoint { tag: "active", x: 0, y: 0 } };
-}
-
-#[derive(Serialize)]
-pub struct TerminalPoint {
-    pub tag: &'static str,
-    pub x: u16,
-    pub y: u16,
-}
-
-#[derive(Serialize)]
-pub struct TerminalBlobReadPayload<'a> {
-    pub session_id: &'a str,
-    pub block_id: &'a str,
-    pub args: TerminalBlobReadArgs,
-}
-
-#[derive(Serialize)]
-pub struct TerminalBlobReadArgs {
-    pub id: u64,
-    pub offset: usize,
-    pub max_bytes: u32,
 }
 
 /// `depth` is how many splits may be in each other.
@@ -782,7 +563,7 @@ pub mod tests {
     }
 
     fn control_hello_is_compact() {
-        let h = encode_control_hello("other", Some("picocalc"));
+        let h = encode_control_hello("other", "picocalc");
         assert!(h.len() < 512);
         assert!(h.contains("\"type\":\"hello\""));
     }
@@ -827,23 +608,15 @@ pub mod tests {
     }
 
     fn theme_payload_and_app_client_filter() {
-        let dark = serde_json::to_value(TerminalSetThemePayload {
-            session_id: "session:1",
-            block_id: "block:2",
-            args: TerminalSetThemeArgs::for_mode(ThemeMode::Dark),
-        })
-        .unwrap();
-        assert_eq!(dark["args"]["scheme"], "dark");
-        assert_eq!(dark["args"]["palette"].as_array().unwrap().len(), 16);
-
-        let light = serde_json::to_value(TerminalSetThemePayload {
-            session_id: "session:1",
-            block_id: "block:2",
-            args: TerminalSetThemeArgs::for_mode(ThemeMode::Light),
-        })
-        .unwrap();
-        assert_eq!(light["args"]["scheme"], "light");
-        assert_eq!(light["args"]["background"], "#f8fafc");
+        let args = |mode| -> Value {
+            let args = TerminalSetThemeArgs::for_mode(mode).to_json().end();
+            serde_json::from_str(&args).unwrap()
+        };
+        let (dark, light) = (args(ThemeMode::Dark), args(ThemeMode::Light));
+        assert_eq!(dark["scheme"], "dark");
+        assert_eq!(dark["palette"].as_array().unwrap().len(), 16);
+        assert_eq!(light["scheme"], "light");
+        assert_eq!(light["background"], "#f8fafc");
 
         let list = serde_json::json!({
             "clients": [

@@ -4,16 +4,27 @@
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use serde::{Deserialize, Serialize};
+use core::fmt::Write;
 
 use crate::font::FontSize;
 use crate::i18n::{Language, Text};
 use crate::ime::InputMethod;
+use crate::json::{Array, Json, Object, Quoted, array_at, number_at, str_at, string_at};
 use crate::text;
 
+/// Which of the `choices` it is that the string at `key` names.
+fn choice_at<T: Copy, const N: usize>(
+    value: Json<'_>,
+    key: &str,
+    choices: [T; N],
+    name: fn(T) -> &'static str,
+) -> Option<T> {
+    let chosen = str_at(value, key)?;
+    choices.into_iter().find(|choice| chosen == name(*choice))
+}
+
 /// UI & Rex terminal color scheme (`Dark` or `Light`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ThemeMode {
     #[default]
     Dark,
@@ -21,6 +32,8 @@ pub enum ThemeMode {
 }
 
 impl ThemeMode {
+    pub const ALL: [Self; 2] = [Self::Dark, Self::Light];
+
     #[must_use]
     pub const fn toggle(self) -> Self {
         match self {
@@ -47,8 +60,7 @@ impl ThemeMode {
 }
 
 /// What a saved server runs.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ServerKind {
     #[default]
     Rex,
@@ -57,6 +69,14 @@ pub enum ServerKind {
 }
 
 impl ServerKind {
+    /// What the configuration calls it.
+    const fn key(self) -> &'static str {
+        match self {
+            Self::Rex => "rex",
+            Self::HerdrCore => "herdr-core",
+        }
+    }
+
     #[must_use]
     pub const fn toggle(self) -> Self {
         match self {
@@ -83,32 +103,48 @@ impl ServerKind {
 const HERDR_CORE_ID_PREFIX: &str = "herdr-core|";
 
 /// One saved Rex server connection profile with a user-defined alias.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RexServerProfile {
     /// Human-friendly alias shown in the row of the server in the homepage tree
     /// (e.g. `"MacBook"`, `"Home Lab"`, `"Local"`).
-    #[serde(default)]
     pub alias: String,
     /// Target host:
     /// - SSH (default): `"192.168.1.50"` or `"192.168.1.50:2222"`
     /// - Plain LAN WebSocket: `"ws://192.168.1.50:7297"`
-    #[serde(default)]
     pub host: String,
     /// SSH username (unused for `ws://`).
-    #[serde(default)]
     pub user: String,
     /// SSH password (optional if `/PICOTERM/SSH.KEY` or host SSH key is used).
-    #[serde(default)]
     pub pass: String,
-    #[serde(default)]
     pub kind: ServerKind,
     /// The fingerprint of its SSH host key, as `ssh-keygen -l` shows it, once the user said that it is
     /// the right one. Another key is refused.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub host_key: String,
 }
 
 impl RexServerProfile {
+    fn read(server: Json<'_>) -> Self {
+        let kinds = [ServerKind::Rex, ServerKind::HerdrCore];
+        Self {
+            alias: string_at(server, "alias"),
+            host: string_at(server, "host"),
+            user: string_at(server, "user"),
+            pass: string_at(server, "pass"),
+            kind: choice_at(server, "kind", kinds, ServerKind::key).unwrap_or_default(),
+            host_key: string_at(server, "host_key"),
+        }
+    }
+
+    fn write(&self) -> Object {
+        let written = Object::new()
+            .text("alias", &self.alias)
+            .text("host", &self.host)
+            .text("user", &self.user)
+            .text("pass", &self.pass)
+            .text("kind", self.kind.key());
+        if self.host_key.is_empty() { written } else { written.text("host_key", &self.host_key) }
+    }
+
     /// Stable key identifying a server endpoint (preserved across alias edits & list reorders).
     #[must_use]
     pub fn server_id(&self) -> String {
@@ -185,15 +221,14 @@ impl RexServerProfile {
 }
 
 /// A Wi-Fi network that was joined before.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WifiNetwork {
     pub ssid: String,
-    #[serde(default)]
     pub pass: String,
 }
 
 /// A pane that has one of the keys `F6` to `F10`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaneTag {
     /// 6 to 10.
     pub key: u8,
@@ -203,8 +238,7 @@ pub struct PaneTag {
 }
 
 /// Everything that is kept, in the JSON file on the SD card.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PicoConfig {
     pub wifi_ssid: String,
     pub wifi_pass: String,
@@ -219,7 +253,6 @@ pub struct PicoConfig {
     /// Whether servers at Tailscale's addresses (100.64.0.0/10) are reached through Tailscale.
     pub tailscale: bool,
     /// Set by the web page, which is in the Tailscale network itself. Not for a PicoCalc.
-    #[serde(skip_serializing_if = "core::ops::Not::not")]
     pub web: bool,
     /// Networks joined before, the last one first.
     pub known_wifi: Vec<WifiNetwork>,
@@ -230,15 +263,6 @@ pub struct PicoConfig {
     pub sound: bool,
     /// At most one for each key and each pane.
     pub tags: Vec<PaneTag>,
-    // Legacy single-server fields (auto-migrated into `servers` on load).
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub ssh_host: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub ssh_user: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub ssh_pass: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub ws_server: String,
 }
 
 impl Default for PicoConfig {
@@ -259,10 +283,6 @@ impl Default for PicoConfig {
             key_light: 20,
             sound: true,
             tags: Vec::new(),
-            ssh_host: String::new(),
-            ssh_user: String::new(),
-            ssh_pass: String::new(),
-            ws_server: String::new(),
         }
     }
 }
@@ -298,52 +318,109 @@ impl PicoConfig {
         self.known_wifi.truncate(Self::MAX_KNOWN_WIFI);
     }
 
+    /// What is missing in it, or damaged, is as in a new one.
     #[must_use]
     pub fn from_json_bytes(bytes: &[u8]) -> Self {
-        let mut cfg: Self = serde_json::from_slice(bytes).unwrap_or_default();
-        cfg.migrate_legacy();
+        let Some(json) = Json::parse(bytes) else {
+            return Self::default();
+        };
+        let new = Self::default();
+        let yes = |key, otherwise| json.get(key).map_or(otherwise, Json::is_true);
+        let inputs = json.get("inputs").filter(|inputs| !inputs.is_null()).map(|inputs| {
+            let is_in = |method: &InputMethod| {
+                inputs.items().filter_map(Json::as_str).any(|name| name == method.key())
+            };
+            InputMethod::ALL.into_iter().filter(is_in).collect()
+        });
+        let mut cfg = Self {
+            wifi_ssid: string_at(json, "wifi_ssid"),
+            wifi_pass: string_at(json, "wifi_pass"),
+            servers: array_at(json, "servers").map(RexServerProfile::read).collect(),
+            active_server: number_at(json, "active_server").unwrap_or_default(),
+            theme: choice_at(json, "theme", ThemeMode::ALL, ThemeMode::as_scheme)
+                .unwrap_or_default(),
+            font: choice_at(json, "font", FontSize::ALL, FontSize::key).unwrap_or_default(),
+            language: choice_at(json, "language", Language::ALL, Language::key),
+            inputs,
+            tailscale: yes("tailscale", new.tailscale),
+            web: yes("web", new.web),
+            known_wifi: array_at(json, "known_wifi")
+                .map(|known| WifiNetwork {
+                    ssid: string_at(known, "ssid"),
+                    pass: string_at(known, "pass"),
+                })
+                .collect(),
+            screen_light: number_at(json, "screen_light").unwrap_or(new.screen_light),
+            key_light: number_at(json, "key_light").unwrap_or(new.key_light),
+            sound: yes("sound", new.sound),
+            tags: array_at(json, "tags")
+                .filter_map(|tag| {
+                    let key = number_at(tag, "key")?;
+                    Some(PaneTag {
+                        key,
+                        server: string_at(tag, "server"),
+                        block: string_at(tag, "block"),
+                    })
+                })
+                .collect(),
+        };
+        if cfg.servers.is_empty() {
+            cfg.servers.extend(Self::read_only_server(json));
+        }
+        if cfg.active_server >= cfg.servers.len() {
+            cfg.active_server = 0;
+        }
         cfg
     }
 
-    fn migrate_legacy(&mut self) {
-        if self.servers.is_empty() {
-            if !self.ssh_host.trim().is_empty() {
-                self.servers.push(RexServerProfile {
-                    alias: String::new(),
-                    host: self.ssh_host.trim().to_string(),
-                    user: self.ssh_user.trim().to_string(),
-                    pass: self.ssh_pass.clone(),
-                    kind: ServerKind::Rex,
-                    host_key: String::new(),
-                });
-                self.active_server = 0;
-            } else if !self.ws_server.trim().is_empty() {
-                let raw = self.ws_server.trim();
-                let host =
-                    if raw.starts_with("ws://") { raw.to_string() } else { format!("ws://{raw}") };
-                self.servers.push(RexServerProfile {
-                    alias: String::new(),
-                    host,
-                    user: String::new(),
-                    pass: String::new(),
-                    kind: ServerKind::Rex,
-                    host_key: String::new(),
-                });
-                self.active_server = 0;
-            }
+    /// The server of a configuration from when there was only one.
+    fn read_only_server(json: Json<'_>) -> Option<RexServerProfile> {
+        let text = |key| Some(string_at(json, key).trim().to_string()).filter(|it| !it.is_empty());
+        if let Some(host) = text("ssh_host") {
+            let (user, pass) = (text("ssh_user").unwrap_or_default(), string_at(json, "ssh_pass"));
+            return Some(RexServerProfile { host, user, pass, ..Default::default() });
         }
-        self.ssh_host.clear();
-        self.ssh_user.clear();
-        self.ssh_pass.clear();
-        self.ws_server.clear();
-        if !self.servers.is_empty() && self.active_server >= self.servers.len() {
-            self.active_server = 0;
-        }
+        let address = text("ws_server")?;
+        let host = if address.starts_with("ws://") { address } else { format!("ws://{address}") };
+        Some(RexServerProfile { host, ..Default::default() })
     }
 
+    /// With a line for each member, as people may edit it.
     #[must_use]
     pub fn to_json_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec_pretty(self).unwrap_or_default()
+        let mut json = String::new();
+        let mut line = |key: &str, value: &dyn core::fmt::Display| {
+            let before = if json.is_empty() { "{" } else { "," };
+            // Nothing here fails.
+            let _ = write!(json, "{before}\n  \"{key}\": {value}");
+        };
+        line("wifi_ssid", &Quoted(Some(&self.wifi_ssid)));
+        line("wifi_pass", &Quoted(Some(&self.wifi_pass)));
+        line("servers", &Array(self.servers.iter().map(RexServerProfile::write)));
+        line("active_server", &self.active_server);
+        line("theme", &Quoted(Some(self.theme.as_scheme())));
+        line("font", &Quoted(Some(self.font.key())));
+        line("language", &Quoted(self.language.map(Language::key)));
+        if let Some(inputs) = &self.inputs {
+            line("inputs", &Array(inputs.iter().map(|method| Quoted(Some(method.key())))));
+        }
+        line("tailscale", &self.tailscale);
+        if self.web {
+            line("web", &true);
+        }
+        let known =
+            |known: &WifiNetwork| Object::new().text("ssid", &known.ssid).text("pass", &known.pass);
+        line("known_wifi", &Array(self.known_wifi.iter().map(known)));
+        line("screen_light", &self.screen_light);
+        line("key_light", &self.key_light);
+        line("sound", &self.sound);
+        let tag = |tag: &PaneTag| {
+            let written = Object::new().with("key", tag.key);
+            written.text("server", &tag.server).text("block", &tag.block)
+        };
+        line("tags", &Array(self.tags.iter().map(tag)));
+        json += "\n}\n";
+        json.into_bytes()
     }
 
     #[must_use]
@@ -460,6 +537,8 @@ pub mod tests {
             font: FontSize::Px10,
             screen_light: 30,
             sound: false,
+            language: Some(Language::ZhHant),
+            web: true,
             ..PicoConfig::default()
         };
         let profile = RexServerProfile {
@@ -478,6 +557,7 @@ pub mod tests {
         assert_eq!(cfg.upsert_server(None, profile), 0);
         assert_eq!(cfg.active_profile().unwrap().tree_label(), "MacBook · user@192.168.1.50 [hc]");
 
+        cfg.toggle_input(InputMethod::Japanese);
         for ssid in ["Home", "Phone", "Home"] {
             cfg.wifi_ssid = String::from(ssid);
             cfg.remember_wifi();
@@ -550,5 +630,14 @@ pub mod tests {
         assert_eq!(old.servers[0].kind, ServerKind::Rex);
         assert_eq!((migrated.theme, migrated.font), (ThemeMode::Dark, FontSize::Px10));
         assert_eq!((migrated.screen_light, migrated.sound), (70, true));
+        let web_socket = PicoConfig::from_json_bytes(br#"{"ws_server":"10.0.0.5:7297"}"#);
+        assert_eq!(web_socket.servers[0].host, "ws://10.0.0.5:7297");
+        // What is wrong does not take the rest with it.
+        let damaged = br#"{"wifi_ssid":"Net","theme":7,"font":"9px","servers":[3],"active_server":4,"tags":[{}]}"#;
+        let damaged = PicoConfig::from_json_bytes(damaged);
+        let servers = alloc::vec![RexServerProfile::default()];
+        let want = PicoConfig { wifi_ssid: String::from("Net"), servers, ..PicoConfig::default() };
+        assert_eq!(damaged, want);
+        assert_eq!(PicoConfig::from_json_bytes(b"{\"wifi_ssid\":\"Net\""), PicoConfig::default());
     }
 }

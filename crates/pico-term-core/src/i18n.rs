@@ -5,10 +5,7 @@ use alloc::string::String;
 use core::fmt;
 use core::sync::atomic::{AtomicU8, Ordering};
 
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Language {
     #[default]
     En,
@@ -18,6 +15,17 @@ pub enum Language {
 }
 
 impl Language {
+    /// What the configuration calls it.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::ZhHans => "zh-hans",
+            Self::ZhHant => "zh-hant",
+            Self::Ja => "ja",
+        }
+    }
+
     /// In the order of the texts in a [`Text`].
     pub const ALL: [Self; 4] = [Self::En, Self::ZhHans, Self::ZhHant, Self::Ja];
 
@@ -111,7 +119,7 @@ pub mod tests {
             assert_eq!(language.next().previous(), language);
             assert_eq!(Language::ALL[language as usize], language);
         }
-        assert_eq!(serde_json::to_string(&Language::ZhHant).unwrap(), "\"zh-hant\"");
+        assert_eq!(Language::ZhHant.key(), "zh-hant");
     }
 
     fn texts_can_be_drawn_and_fit() {

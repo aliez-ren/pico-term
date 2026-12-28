@@ -4,26 +4,18 @@
 use alloc::string::ToString;
 use alloc::vec::Vec;
 
-use pico_term_vt::num::{to_u16, to_u32};
 use pico_term_vt::{Rgb, Terminal};
 
 use crate::app::PlatformHal;
 use crate::backend;
 use crate::config::ThemeMode;
 use crate::font::FontSize;
-use crate::json::{Json, Text};
+use crate::json::{Array, Json, Object, Quoted, Text};
 use crate::protocol::{
-    BlockClosePayload, BootstrapPayload, ClientPerformPayload, DATA_SUBPROTOCOL,
-    DataConnectPayload, EmptyPayload, SHELL_LAYOUT, SessionAttachPayload, SessionDestroyPayload,
-    SessionDisownBlockPayload, SessionNewSplitPayload, SessionNewWindowPayload,
-    SessionOwnBlockPayload, SwitchAppearanceArgs, TERMINAL_DATA_REF, TerminalArea,
-    TerminalBlobReadArgs, TerminalBlobReadPayload, TerminalBlockMeta, TerminalFormatArgs,
-    TerminalFormatPayload, TerminalModesPayload, TerminalProcessPayload,
-    TerminalProgramStatusPayload, TerminalResizeArgs, TerminalResizePayload, TerminalSetThemeArgs,
-    TerminalSetThemePayload, TerminalTitlePayload, TerminalWriteArgs, TerminalWritePayload,
+    DATA_SUBPROTOCOL, TERMINAL_DATA_REF, TerminalBlockMeta, TerminalSetThemeArgs,
     format_pane_display_title, is_alternate_screen, parse_other_app_client_ids,
     parse_program_status_resp, parse_session_list, parse_session_view, parse_terminal_process_resp,
-    parse_terminal_title_resp, response_payload, session_create_shell_payload,
+    parse_terminal_title_resp, response_payload, shell_layout,
 };
 use crate::psram::PsramStore;
 use crate::scrollback::{
@@ -46,20 +38,38 @@ impl Answer {
     }
 }
 
-async fn rpc<H: PlatformHal, P: serde::Serialize>(
+async fn rpc<H: PlatformHal>(
     hal: &mut H,
     server_id: &str,
     method: &'static str,
-    payload: &P,
+    payload: Object,
 ) -> Result<Answer, ()> {
-    let payload = serde_json::to_string(payload).map_err(|_| ())?;
-    hal.rpc(server_id, method, payload).await.map(Answer)
+    hal.rpc(server_id, method, payload.end()).await.map(Answer)
+}
+
+fn session(session_id: &str) -> Object {
+    Object::new().text("session_id", session_id)
+}
+
+fn block(session_id: &str, block_id: &str) -> Object {
+    session(session_id).text("block_id", block_id)
+}
+
+/// Asks the terminal of a pane for something.
+async fn ask_pane<H: PlatformHal>(
+    hal: &mut H,
+    pane: &PaneEntry,
+    method: &'static str,
+    args: Object,
+) -> Result<Answer, ()> {
+    let payload = block(&pane.session_id, &pane.block_id).with("args", args);
+    rpc(hal, &pane.server_id, method, payload).await
 }
 
 /// Asks a server that just connected to report events.
 pub(crate) async fn bootstrap<H: PlatformHal>(hal: &mut H, server_id: &str) -> Result<(), ()> {
-    let payload = BootstrapPayload { event_scope: "session", attach_session_ids: None };
-    rpc(hal, server_id, "session.bootstrap", &payload).await.map(|_| ())
+    let payload = Object::new().text("event_scope", "session");
+    rpc(hal, server_id, "session.bootstrap", payload).await.map(|_| ())
 }
 
 pub(crate) async fn fetch_sessions<H: PlatformHal>(
@@ -67,12 +77,10 @@ pub(crate) async fn fetch_sessions<H: PlatformHal>(
     server_id: &str,
     known: &[SessionNode],
 ) -> Result<Vec<SessionNode>, ()> {
-    let ids =
-        parse_session_list(rpc(hal, server_id, "session.list", &EmptyPayload {}).await?.json());
+    let ids = parse_session_list(rpc(hal, server_id, "session.list", Object::new()).await?.json());
     let mut nodes = Vec::new();
     for session_id in &ids {
-        if let Ok(view) =
-            rpc(hal, server_id, "session.attach", &SessionAttachPayload { session_id }).await
+        if let Ok(view) = rpc(hal, server_id, "session.attach", session(session_id)).await
             && let Some(mut node) = parse_session_view(view.json())
         {
             enrich_session_titles(hal, server_id, &mut node, known).await;
@@ -98,46 +106,23 @@ async fn enrich_session_titles<H: PlatformHal>(
                 if !block.is_terminal {
                     continue;
                 }
+                let ask = || self::block(&sid, &block.block_id).with("args", Object::new());
                 let mut meta = TerminalBlockMeta::default();
-                if let Ok(val) = rpc(
-                    hal,
-                    server_id,
-                    "com.superlogical.terminal.title",
-                    &TerminalTitlePayload {
-                        session_id: &sid,
-                        block_id: &block.block_id,
-                        args: EmptyPayload {},
-                    },
-                )
-                .await
-                {
-                    parse_terminal_title_resp(val.json(), &mut meta);
+                let method = "com.superlogical.terminal.title";
+                if let Ok(answer) = rpc(hal, server_id, method, ask()).await {
+                    parse_terminal_title_resp(answer.json(), &mut meta);
                 }
-                if let Ok(val) = rpc(
-                    hal,
-                    server_id,
-                    "com.superlogical.terminal.process",
-                    &TerminalProcessPayload {
-                        session_id: &sid,
-                        block_id: &block.block_id,
-                        args: EmptyPayload {},
-                    },
-                )
-                .await
-                {
-                    parse_terminal_process_resp(val.json(), &mut meta);
+                let method = "com.superlogical.terminal.process";
+                if let Ok(answer) = rpc(hal, server_id, method, ask()).await {
+                    parse_terminal_process_resp(answer.json(), &mut meta);
                 }
                 (block.title, block.folder_len) = format_pane_display_title(&block.title, &meta);
                 block.agent = meta.agent;
                 block.status = status_of(known, &block.block_id);
                 if block.status.is_none() {
-                    let payload = TerminalProgramStatusPayload {
-                        session_id: &sid,
-                        block_id: &block.block_id,
-                        args: EmptyPayload {},
-                    };
                     let method = "com.superlogical.terminal.program_status";
-                    let answer = rpc(hal, server_id, method, &payload).await;
+                    let ask = self::block(&sid, &block.block_id).with("args", Object::new());
+                    let answer = rpc(hal, server_id, method, ask).await;
                     block.status = answer.ok().map(|val| parse_program_status_resp(val.json()));
                 }
             }
@@ -153,20 +138,23 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
 ) -> Result<PaneEntry, ()> {
     let created = match new {
         New::Pane { session_id, block_id, .. } => {
-            let payload = SessionNewSplitPayload {
-                session_id,
-                anchor_id: block_id,
-                direction: "horizontal",
-                side: "after",
-                layout: SHELL_LAYOUT,
-            };
-            rpc(hal, server_id, "session.new_split", &payload).await?
+            let payload = session(session_id)
+                // The block whose space is split.
+                .text("anchor_id", block_id)
+                .text("direction", "horizontal")
+                .text("side", "after")
+                .with("layout", shell_layout());
+            rpc(hal, server_id, "session.new_split", payload).await?
         }
         New::Tab { session_id, .. } => {
-            let payload = SessionNewWindowPayload { session_id, layout: SHELL_LAYOUT };
-            rpc(hal, server_id, "session.new_window", &payload).await?
+            let payload = session(session_id).with("layout", shell_layout());
+            rpc(hal, server_id, "session.new_window", payload).await?
         }
-        _ => rpc(hal, server_id, "session.create", &session_create_shell_payload()).await?,
+        _ => {
+            let window = Object::new().with("layout", shell_layout());
+            let payload = Object::new().with("initial_windows", Array([window].iter()));
+            rpc(hal, server_id, "session.create", payload).await?
+        }
     };
     let text = |key: &str| Some(created.json().get(key)?.as_str()?.to_string());
     let created_session = text("session_id");
@@ -183,9 +171,9 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
         }
         _ => None,
     };
-    let view = rpc(hal, server_id, "session.attach", &SessionAttachPayload { session_id }).await?;
-    let session = parse_session_view(view.json()).ok_or(())?;
-    collect_ordered_panes(server_id, &[session])
+    let view = rpc(hal, server_id, "session.attach", session(session_id)).await?;
+    let node = parse_session_view(view.json()).ok_or(())?;
+    collect_ordered_panes(server_id, &[node])
         .into_iter()
         .find(|pane| {
             window_id.as_ref().is_none_or(|id| pane.window_id == *id)
@@ -196,8 +184,8 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
 
 /// Ends what runs in the pane, and the pane.
 pub(crate) async fn close_pane<H: PlatformHal>(hal: &mut H, pane: &PaneEntry) -> Result<(), ()> {
-    let payload = BlockClosePayload { session_id: &pane.session_id, block_id: &pane.block_id };
-    rpc(hal, &pane.server_id, "block.close", &payload).await.map(|_| ())
+    let payload = block(&pane.session_id, &pane.block_id);
+    rpc(hal, &pane.server_id, "block.close", payload).await.map(|_| ())
 }
 
 /// Ends what runs in the session, and the session.
@@ -206,8 +194,12 @@ pub(crate) async fn close_session<H: PlatformHal>(
     server_id: &str,
     session_id: &str,
 ) -> Result<(), ()> {
-    let payload = SessionDestroyPayload { session_id };
-    rpc(hal, server_id, "session.destroy", &payload).await.map(|_| ())
+    rpc(hal, server_id, "session.destroy", session(session_id)).await.map(|_| ())
+}
+
+fn own_payload(pane: &PaneEntry) -> Object {
+    let blocks = [Quoted(Some(&pane.block_id))];
+    session(&pane.session_id).with("block_ids", Array(blocks.iter()))
 }
 
 /// Takes the pane over at our screen size and colors.
@@ -218,64 +210,30 @@ pub(crate) async fn claim_pane<H: PlatformHal>(
     font: FontSize,
 ) {
     // Claim ownership first so Rex applies our resize immediately on the PTY.
-    let _ = rpc(
-        hal,
-        &pane.server_id,
-        "session.own_block",
-        &SessionOwnBlockPayload {
-            session_id: &pane.session_id,
-            block_ids: [&pane.block_id],
-            mode: "take",
-        },
-    )
-    .await;
-
-    let _ = rpc(
-        hal,
-        &pane.server_id,
-        "com.superlogical.terminal.resize",
-        &TerminalResizePayload {
-            session_id: &pane.session_id,
-            block_id: &pane.block_id,
-            args: TerminalResizeArgs {
-                columns: font.cols(),
-                rows: font.rows(),
-                cell_width_px: to_u16(font.cell_w()),
-                cell_height_px: to_u16(font.line_h()),
-            },
-        },
-    )
-    .await;
+    let payload = own_payload(pane).text("mode", "take");
+    let _ = rpc(hal, &pane.server_id, "session.own_block", payload).await;
+    let args = Object::new()
+        .with("columns", font.cols())
+        .with("rows", font.rows())
+        .with("cell_width_px", font.cell_w())
+        .with("cell_height_px", font.line_h());
+    let _ = ask_pane(hal, pane, "com.superlogical.terminal.resize", args).await;
 
     set_pane_theme(hal, &pane.server_id, &pane.session_id, &pane.block_id, theme).await;
 }
 
 /// Gives the pane back.
 pub(crate) async fn release_pane<H: PlatformHal>(hal: &mut H, pane: &PaneEntry) {
-    let _ = rpc(
-        hal,
-        &pane.server_id,
-        "session.disown_block",
-        &SessionDisownBlockPayload { session_id: &pane.session_id, block_ids: [&pane.block_id] },
-    )
-    .await;
+    let _ = rpc(hal, &pane.server_id, "session.disown_block", own_payload(pane)).await;
 }
 
 /// Requests a one-time `/api/data` ticket and opens the binary stream.
 pub(crate) async fn open_stream<H: PlatformHal>(hal: &mut H, pane: &PaneEntry) -> Result<(), ()> {
-    let ticket_resp = rpc(
-        hal,
-        &pane.server_id,
-        "data.connect",
-        &DataConnectPayload {
-            session_id: &pane.session_id,
-            block_id: &pane.block_id,
-            data_ref_id: TERMINAL_DATA_REF,
-            subprotocol: DATA_SUBPROTOCOL,
-        },
-    )
-    .await?;
-    let ticket = ticket_resp.into_text("ticket")?;
+    let payload = block(&pane.session_id, &pane.block_id)
+        .text("data_ref_id", TERMINAL_DATA_REF)
+        .text("subprotocol", DATA_SUBPROTOCOL);
+    let answer = rpc(hal, &pane.server_id, "data.connect", payload).await?;
+    let ticket = answer.into_text("ticket")?;
     hal.open_data_stream(&pane.server_id, ticket.as_str()).await
 }
 
@@ -284,6 +242,20 @@ pub(crate) async fn open_stream<H: PlatformHal>(hal: &mut H, pane: &PaneEntry) -
 const SCREEN_MAX_RESPONSE: usize = 6 * 1024;
 /// Not wanted in [`read_screen`]: it would take the memory of a second screen and look the same.
 const ALTERNATE_SCREEN: &str = "\x1b[?1049h";
+
+/// Asks for a terminal as text with escape sequences: only `trim`med, or with the state that goes with it.
+fn format_args(max_bytes: usize, trim: bool) -> Object {
+    Object::new()
+        .text("format", "vt")
+        .with("max_bytes", max_bytes)
+        .with("trim", trim)
+        .with("extra_cursor", !trim)
+        .with("extra_modes", !trim)
+}
+
+fn blob_args(id: u64, offset: usize, max_bytes: usize) -> Object {
+    Object::new().with("id", id).with("offset", offset).with("max_bytes", max_bytes)
+}
 
 /// The ID and the length of the text that a terminal is formatted as, if it has more than the answer.
 fn blob_of(answer: Json<'_>) -> (Option<u64>, Option<usize>) {
@@ -299,17 +271,11 @@ pub(crate) async fn read_screen<H: PlatformHal>(
     font: FontSize,
     screen: &mut Option<Terminal>,
 ) -> Result<bool, ()> {
-    let args = TerminalFormatArgs {
-        format: "vt",
-        max_bytes: to_u32(SCREEN_MAX_RESPONSE),
-        trim: false,
-        area: Some(TerminalArea::SCREEN),
-        extra_cursor: true,
-        extra_modes: true,
-    };
-    let payload =
-        TerminalFormatPayload { session_id: &pane.session_id, block_id: &pane.block_id, args };
-    let resp = rpc(hal, &pane.server_id, "com.superlogical.terminal.format", &payload).await?;
+    // From the first cell to the last one, without the history.
+    let from = Object::new().text("tag", "active").with("x", 0).with("y", 0);
+    let args =
+        format_args(SCREEN_MAX_RESPONSE, false).with("area", Object::new().with("from", from));
+    let resp = ask_pane(hal, pane, "com.superlogical.terminal.format", args).await?;
     let (id, total) = blob_of(resp.json());
     let total = total.unwrap_or(0);
     let mut answer = resp.into_text("content")?;
@@ -332,14 +298,8 @@ pub(crate) async fn read_screen<H: PlatformHal>(
         let Some(id) = id.filter(|_| offset < total) else {
             break;
         };
-        let args = TerminalBlobReadArgs { id, offset, max_bytes: to_u32(SCREEN_MAX_RESPONSE) };
-        let payload = TerminalBlobReadPayload {
-            session_id: &pane.session_id,
-            block_id: &pane.block_id,
-            args,
-        };
-        let resp =
-            rpc(hal, &pane.server_id, "com.superlogical.terminal.blob_read", &payload).await?;
+        let args = blob_args(id, offset, SCREEN_MAX_RESPONSE);
+        let resp = ask_pane(hal, pane, "com.superlogical.terminal.blob_read", args).await?;
         answer = resp.into_text("data")?;
         if answer.as_str().is_empty() {
             return Err(());
@@ -354,18 +314,8 @@ pub(crate) async fn write_input<H: PlatformHal>(
     pane: &PaneEntry,
     input: &str,
 ) -> Result<(), ()> {
-    rpc(
-        hal,
-        &pane.server_id,
-        "com.superlogical.terminal.write",
-        &TerminalWritePayload {
-            session_id: &pane.session_id,
-            block_id: &pane.block_id,
-            args: TerminalWriteArgs { data: input },
-        },
-    )
-    .await
-    .map(|_| ())
+    let args = Object::new().text("data", input);
+    ask_pane(hal, pane, "com.superlogical.terminal.write", args).await.map(|_| ())
 }
 
 /// Switches the other apps connected to the server to `theme`. Returns how many did.
@@ -374,18 +324,17 @@ pub(crate) async fn switch_app_themes<H: PlatformHal>(
     server_id: &str,
     theme: ThemeMode,
 ) -> usize {
-    let Ok(clients) = rpc(hal, server_id, "client.list", &EmptyPayload {}).await else {
+    let Ok(clients) = rpc(hal, server_id, "client.list", Object::new()).await else {
         return 0;
     };
     let mut switched = 0;
     for client_id in parse_other_app_client_ids(clients.json()) {
-        let payload = ClientPerformPayload {
-            client_id: &client_id,
-            action: "client.appearance.switch_mode",
-            args: SwitchAppearanceArgs { mode: theme.as_scheme() },
-            timeout_ms: 1500,
-        };
-        switched += usize::from(rpc(hal, server_id, "client.perform", &payload).await.is_ok());
+        let payload = Object::new()
+            .text("client_id", &client_id)
+            .text("action", "client.appearance.switch_mode")
+            .with("args", Object::new().text("mode", theme.as_scheme()))
+            .with("timeout_ms", 1500);
+        switched += usize::from(rpc(hal, server_id, "client.perform", payload).await.is_ok());
     }
     switched
 }
@@ -398,12 +347,9 @@ pub(crate) async fn set_pane_theme<H: PlatformHal>(
     block_id: &str,
     theme: ThemeMode,
 ) -> bool {
-    let payload = TerminalSetThemePayload {
-        session_id,
-        block_id,
-        args: TerminalSetThemeArgs::for_mode(theme),
-    };
-    rpc(hal, server_id, "com.superlogical.terminal.set_theme", &payload).await.is_ok()
+    let args = TerminalSetThemeArgs::for_mode(theme).to_json();
+    let payload = block(session_id, block_id).with("args", args);
+    rpc(hal, server_id, "com.superlogical.terminal.set_theme", payload).await.is_ok()
 }
 
 /// Opens the pane's screen + scrollback for browsing: asks the server to format it, then
@@ -416,17 +362,8 @@ pub(crate) async fn open_scrollback<H: PlatformHal>(
     default_colors: (Rgb, Rgb),
     font: FontSize,
 ) -> Result<Option<PsramScrollback>, ()> {
-    if let Ok(modes) = rpc(
-        hal,
-        &pane.server_id,
-        "com.superlogical.terminal.modes",
-        &TerminalModesPayload {
-            session_id: &pane.session_id,
-            block_id: &pane.block_id,
-            args: EmptyPayload {},
-        },
-    )
-    .await
+    let modes = ask_pane(hal, pane, "com.superlogical.terminal.modes", Object::new()).await;
+    if let Ok(modes) = modes
         && is_alternate_screen(modes.json())
     {
         return Ok(None);
@@ -438,24 +375,8 @@ pub(crate) async fn open_scrollback<H: PlatformHal>(
     }
 
     // Reads go back from the end, so ask for little of the beginning.
-    let fmt_val = rpc(
-        hal,
-        &pane.server_id,
-        "com.superlogical.terminal.format",
-        &TerminalFormatPayload {
-            session_id: &pane.session_id,
-            block_id: &pane.block_id,
-            args: TerminalFormatArgs {
-                format: "vt",
-                max_bytes: 512,
-                trim: true,
-                area: None,
-                extra_cursor: false,
-                extra_modes: false,
-            },
-        },
-    )
-    .await?;
+    let fmt_val =
+        ask_pane(hal, pane, "com.superlogical.terminal.format", format_args(512, true)).await?;
     let (id, total) = blob_of(fmt_val.json());
 
     let mut sb;
@@ -493,23 +414,11 @@ pub(crate) async fn load_older_scrollback<H: PlatformHal>(
     let mut offset = from;
     let mut first_read = true;
     while offset < end {
-        let val = rpc(
-            hal,
-            &pane.server_id,
-            "com.superlogical.terminal.blob_read",
-            &TerminalBlobReadPayload {
-                session_id: &pane.session_id,
-                block_id: &pane.block_id,
-                args: TerminalBlobReadArgs {
-                    id,
-                    offset,
-                    // Enough for the rest of the segment in one read unless it is mostly
-                    // control characters. Reading past `end` only repeats known text.
-                    max_bytes: to_u32(((end - offset) * 2).clamp(256, SCROLLBACK_MAX_RESPONSE)),
-                },
-            },
-        )
-        .await?;
+        // Enough for the rest of the segment in one read unless it is mostly control characters.
+        // Reading past `end` only repeats known text.
+        let max_bytes = ((end - offset) * 2).clamp(256, SCROLLBACK_MAX_RESPONSE);
+        let args = blob_args(id, offset, max_bytes);
+        let val = ask_pane(hal, pane, "com.superlogical.terminal.blob_read", args).await?;
         let data = val.into_text("data")?;
         let mut text = data.as_str();
         if text.is_empty() {

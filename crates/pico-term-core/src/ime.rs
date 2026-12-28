@@ -25,8 +25,6 @@ use alloc::vec::Vec;
 use alloc::{format, vec};
 use core::ops::Range;
 
-use serde::{Deserialize, Serialize};
-
 use crate::font::FontSize;
 use crate::i18n::{Language, Text};
 use crate::key::Key;
@@ -70,8 +68,7 @@ pub enum ImeAction {
 }
 
 /// What the letters stand for.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum InputMethod {
     /// Simplified Chinese.
     #[default]
@@ -84,6 +81,17 @@ pub enum InputMethod {
 }
 
 impl InputMethod {
+    /// What the configuration calls it.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Pinyin => "pinyin",
+            Self::PinyinHant => "pinyin-hant",
+            Self::Zhuyin => "zhuyin",
+            Self::Japanese => "japanese",
+        }
+    }
+
     pub const ALL: [Self; 4] = [Self::Pinyin, Self::PinyinHant, Self::Zhuyin, Self::Japanese];
 
     /// The one for users of the app in this language, until they choose others.

@@ -1,5 +1,5 @@
 //! Reads JSON where it is, without memory for what is in it: what a server sends can be anything, and
-//! only little of it matters. To write some, there is [`Quoted`].
+//! only little of it matters. To write some, there is [`Object`].
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -216,6 +216,62 @@ fn unescape(text: &[u8]) -> (char, usize) {
     (simple, 2)
 }
 
+/// An object to write. It has all but the last brace.
+pub struct Object(String);
+
+impl Object {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(String::new())
+    }
+
+    /// Adds a member. `value` has to be JSON: a number, a `bool`, or one of the types here.
+    #[must_use]
+    pub fn with(mut self, key: &str, value: impl Display) -> Self {
+        let before = if self.0.is_empty() { '{' } else { ',' };
+        // It only fails if `value` does.
+        let _ = write!(self.0, "{before}\"{key}\":{value}");
+        self
+    }
+
+    #[must_use]
+    pub fn text(self, key: &str, text: &str) -> Self {
+        self.with(key, Quoted(Some(text)))
+    }
+
+    #[must_use]
+    pub fn end(mut self) -> String {
+        self.0 += if self.0.is_empty() { "{}" } else { "}" };
+        self.0
+    }
+}
+
+impl Default for Object {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Display for Object {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)?;
+        f.write_str(if self.0.is_empty() { "{}" } else { "}" })
+    }
+}
+
+/// An array to write.
+pub struct Array<I>(pub I);
+
+impl<I: Iterator<Item: Display> + Clone> Display for Array<I> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_char('[')?;
+        for (i, item) in self.0.clone().enumerate() {
+            write!(f, "{}{item}", if i > 0 { "," } else { "" })?;
+        }
+        f.write_char(']')
+    }
+}
+
 /// A string to write into JSON, or `null`.
 pub struct Quoted<'a>(pub Option<&'a str>);
 
@@ -282,8 +338,12 @@ pub mod tests {
     use pico_term_vt::{Test, test_list};
     use serde_json::json;
 
-    pub const TESTS: &[Test] =
-        &test_list![members_and_elements_are_found, strings_are_unescaped, damaged_json_is_safe];
+    pub const TESTS: &[Test] = &test_list![
+        members_and_elements_are_found,
+        strings_are_unescaped,
+        damaged_json_is_safe,
+        what_is_written_is_json,
+    ];
 
     fn members_and_elements_are_found() {
         let text = br#" {"a" : [1, "x]", {"b\"": null}, []], "n":{ "a":18446744073709551615 },"t":true } "#;
@@ -320,6 +380,22 @@ pub mod tests {
             let taken = Text::take(raw.as_bytes().to_vec(), |json| json.as_str()).unwrap();
             assert_eq!(taken.as_str(), text);
         }
+    }
+
+    fn what_is_written_is_json() {
+        assert_eq!((Object::new().end(), Object::new().to_string()), ("{}".into(), "{}".into()));
+        let inner = Object::new().text("a", "\"").with("b", Quoted(None));
+        let outer = Object::new()
+            .with("numbers", Array([1, 2].iter()))
+            .with("none", Array([0; 0].iter()))
+            .with("texts", Array(["x", "y"].iter().map(|text| Quoted(Some(*text)))))
+            .with("inner", inner)
+            .with("yes", true);
+        let want = json!({
+            "numbers": [1, 2], "none": [], "texts": ["x", "y"], "inner": {"a": "\"", "b": null}, "yes": true,
+        });
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&outer.to_string()).unwrap(), want);
+        assert_eq!(outer.to_string(), outer.end());
     }
 
     /// Cut anywhere, or with another byte anywhere, it is not read as more than there is.

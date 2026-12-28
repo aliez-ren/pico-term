@@ -7,7 +7,7 @@ description = "no_std Rex client core, protocol codec, PSRAM cache, and 320x320 
 
 [features]
 # Tests, which run on the board. See scripts/test.sh.
-selftest = ["pico-term-vt/selftest", "miniz_oxide/with-alloc"]
+selftest = ["pico-term-vt/selftest"]
 
 [dependencies]
 pico-term-vt = { path = "../pico-term-vt" }

@@ -433,8 +433,9 @@ impl SnapshotAssembler {
 #[cfg(feature = "selftest")]
 pub mod tests {
     use super::*;
-    use crate::selftest::Board;
-    use alloc::borrow::Cow;
+    use crate::psram::PICOCALC_PSRAM_BYTES;
+    use crate::rex_output::Inflater;
+    use crate::selftest::{Board, BoardPsram};
     use alloc::format;
     use alloc::string::String;
     use core::fmt::Write;
@@ -447,13 +448,50 @@ pub mod tests {
         skip_to_finish_handles_huge_history_with_zero_buffering,
     ];
 
-    /// `write_lines` to a terminal of a computer, whose pages hold more rows than the board's.
-    const PAGE_400_ROWS: &[u8] = include_bytes!("../assets/selftest/page-400-rows.snap");
+    /// `write_lines` to a terminal of a computer, whose pages hold more rows than the board's. Packed,
+    /// as there is little room for the tests.
+    const PAGE_60_ROWS: &[u8] = include_bytes!("../assets/selftest/page-60-rows.snap.deflate");
+    const PAGE_400_ROWS: &[u8] = include_bytes!("../assets/selftest/page-400-rows.snap.deflate");
 
-    /// The same with fewer rows. Packed, as there is little room for the tests.
-    fn page_60_rows() -> Vec<u8> {
-        const PACKED: &[u8] = include_bytes!("../assets/selftest/page-60-rows.snap.deflate");
-        miniz_oxide::inflate::decompress_to_vec(PACKED).unwrap()
+    /// A snapshot in the PSRAM, behind what the tests use of it, as the heap has no room for it.
+    struct Sample {
+        psram: BoardPsram,
+        len: usize,
+    }
+
+    impl Sample {
+        const BASE: usize = 4 * 1024 * 1024;
+
+        fn new(board: &Board, bytes: &[u8]) -> Self {
+            let mut sample = Self { psram: board.psram(PICOCALC_PSRAM_BYTES), len: 0 };
+            sample.push(bytes);
+            sample
+        }
+
+        fn unpack(board: &Board, mut packed: &[u8]) -> Self {
+            let mut sample = Self::new(board, b"");
+            let mut inflater = Inflater::new().unwrap();
+            while !inflater.is_done() {
+                let (read, made) = inflater.inflate(packed).unwrap();
+                packed = &packed[read..];
+                sample.push(inflater.output(made));
+            }
+            sample
+        }
+
+        fn push(&mut self, bytes: &[u8]) {
+            assert!(self.psram.write(Self::BASE + self.len, bytes));
+            self.len += bytes.len();
+        }
+
+        fn chunks(&self, len: usize) -> impl Iterator<Item = Vec<u8>> {
+            let mut psram = self.psram.clone();
+            (0..self.len).step_by(len).map(move |at| {
+                let mut chunk = alloc::vec![0; len.min(self.len - at)];
+                assert!(psram.read(Self::BASE + at, &mut chunk));
+                chunk
+            })
+        }
     }
 
     /// What a user sees: text and colors of each cell.
@@ -508,11 +546,12 @@ pub mod tests {
         for (rows, unique_styles, spills) in
             [(20, true, false), (60, false, true), (400, true, true)]
         {
-            // One at a time, as the heap has no room for all.
             let snapshot = match rows {
-                20 => Cow::Owned(write_lines(20, true).encode_snapshot(64 * 1024).unwrap()),
-                60 => Cow::Owned(page_60_rows()),
-                _ => Cow::Borrowed(PAGE_400_ROWS),
+                20 => {
+                    Sample::new(board, &write_lines(20, true).encode_snapshot(64 * 1024).unwrap())
+                }
+                60 => Sample::unpack(board, PAGE_60_ROWS),
+                _ => Sample::unpack(board, PAGE_400_ROWS),
             };
             let expected = write_lines(rows, unique_styles);
             for chunk_len in [137, 1000, 4096] {
@@ -520,8 +559,7 @@ pub mod tests {
                 let mut asm = SnapshotAssembler::new(160 * 1024, Some(0), 0..4 * 1024 * 1024);
                 let (mut term, mut tail, mut end) = (None, None, 0);
                 let mut chunks = snapshot.chunks(chunk_len).peekable();
-                while let Some(chunk) = chunks.next() {
-                    let mut chunk = chunk.to_vec();
+                while let Some(mut chunk) = chunks.next() {
                     if chunks.peek().is_none() {
                         chunk.extend_from_slice(b"live");
                     }
@@ -551,7 +589,7 @@ pub mod tests {
                 // Restored pages have room for 64 graphemes, two for each line.
                 assert_eq!(accents(&term), [48].repeat(rows.min(32)), "{rows} rows");
                 assert!(b"live".starts_with(&tail.unwrap()));
-                assert!(end <= snapshot.len());
+                assert!(end <= snapshot.len);
                 let mut start = [0u8; ENVELOPE.len()];
                 psram.read(0, &mut start);
                 assert_eq!(start != *ENVELOPE, spills, "{rows} rows, a page in PSRAM");
@@ -562,9 +600,9 @@ pub mod tests {
     fn damaged_oversized_page_is_rejected(board: &Board) {
         let mut psram = board.psram(4 * 1024 * 1024);
         let mut asm = SnapshotAssembler::new(160 * 1024, Some(0), 0..4 * 1024 * 1024);
-        let middle = PAGE_400_ROWS.len() / 2 / 4096;
-        let result = PAGE_400_ROWS.chunks(4096).enumerate().find_map(|(i, chunk)| {
-            let mut chunk = chunk.to_vec();
+        let snapshot = Sample::unpack(board, PAGE_400_ROWS);
+        let middle = snapshot.len / 2 / 4096;
+        let result = snapshot.chunks(4096).enumerate().find_map(|(i, mut chunk)| {
             chunk[0] ^= u8::from(i == middle);
             asm.push(&mut psram, &chunk).transpose()
         });
@@ -574,8 +612,9 @@ pub mod tests {
     /// The sizes are not what the checksums are for: whoever sends a snapshot makes those, too.
     fn impossible_sizes_are_refused(board: &Board) {
         let small = write_lines(20, false).encode_snapshot(64 * 1024).unwrap();
+        let page_60_rows = Sample::unpack(board, PAGE_60_ROWS).chunks(usize::MAX).next().unwrap();
         for (tag, snapshot) in
-            [(TAG_TERMINAL, &small[..]), (TAG_PAGE, &small[..]), (TAG_PAGE, &page_60_rows()[..])]
+            [(TAG_TERMINAL, &small[..]), (TAG_PAGE, &small[..]), (TAG_PAGE, &page_60_rows[..])]
         {
             let mut snapshot = snapshot.to_vec();
             let mut at = ENVELOPE.len();

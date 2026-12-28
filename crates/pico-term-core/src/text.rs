@@ -155,13 +155,13 @@ texts! {
     SSH_NEEDS_USER: "SSH needs a user", "SSH 需要用户名", "SSH 需要使用者名稱", "SSH にはユーザー名が必要です";
 
     // List of panes.
-    PANES: "Panes", "窗格", "窗格", "ペイン";
-    AGENTS: "Agents", "Agent", "Agent", "エージェント";
+    PANES: "Terminals", "终端", "終端機", "端末";
+    AGENTS: "Agents", "智能体", "智慧體", "エージェント";
     AGENTS_WAITING: "Waiting for you", "等您处理", "等您處理", "対応待ち";
     AGENTS_WORKING: "Working", "工作中", "工作中", "作業中";
     AGENTS_IDLE: "Idle", "空闲", "閒置", "アイドル";
     AGENTS_SILENT: "Unknown", "状态未知", "狀態不明", "状態不明";
-    NO_AGENTS: "No agent is running", "没有正在运行的 agent", "沒有正在執行的 agent", "実行中のエージェントはありません";
+    NO_AGENTS: "No agent is running", "没有正在运行的智能体", "沒有正在執行的智慧體", "実行中のエージェントはありません";
     LOADING: "Loading…", "正在加载…", "正在載入…", "読み込み中…";
     NO_SESSIONS: "No sessions", "没有会话", "沒有工作階段", "セッションなし";
     NO_SESSION: "No session", "无会话", "無工作階段", "セッション外";
@@ -288,7 +288,7 @@ texts! {
 
     // The page with the keys, which has room for 43 cells.
     KEYS_LIST: "List of panes", "窗格列表", "窗格清單", "ペイン一覧";
-    KEYS_AGENTS: "Agents, by what they are doing", "按状态分组的 agent 列表", "依狀態分組的 agent 清單", "状態別のエージェント一覧";
+    KEYS_AGENTS: "Agents, by what they are doing", "按状态分组的智能体列表", "依狀態分組的智慧體清單", "状態別のエージェント一覧";
     KEYS_OPEN: "Open the pane, connect, fold or unfold", "打开窗格、连接、折叠或展开", "開啟窗格、連線、收合或展開", "ペインを開く、接続、折りたたみと展開";
     KEYS_TAG: "Tag the pane with that key, or untag it", "用该键给窗格打标签，再按取消", "用該鍵為窗格加上標籤，再按取消", "ペインにそのキーを割り当て、または解除";
     KEYS_LAST: "Back to the last pane", "回到上一个窗格", "回到上一個窗格", "直前のペインに戻る";

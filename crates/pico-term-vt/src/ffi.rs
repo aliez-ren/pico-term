@@ -190,7 +190,7 @@ pub const GHOSTTY_TERMINAL_DATA_COLOR_PALETTE: Field<TerminalData, [GhosttyColor
 pub const GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE: Field<TerminalData, bool> = Field::new(32);
 pub const GHOSTTY_TERMINAL_DATA_MODE: Field<TerminalData, GhosttyTerminalModeConfig> =
     Field::new(37);
-/// From patches/libghostty-vt/0004-read-screen-from-terminal.patch.
+/// From patches/libghostty-vt/0001-read-screen-from-terminal.patch.
 pub const GHOSTTY_TERMINAL_DATA_CURSOR_VISUAL_STYLE: Field<TerminalData, GhosttyCursorStyle> =
     Field::new(1000);
 
@@ -241,7 +241,7 @@ pub struct GhosttyGridRef {
     pub y: u16,
 }
 
-/// Takes pages of a terminal. From patches/libghostty-vt/0008-pages-outside-of-sram.patch.
+/// Takes pages of a terminal. From patches/libghostty-vt/0005-pages-outside-of-sram.patch.
 #[repr(C)]
 pub struct GhosttyPageStore {
     pub userdata: *mut c_void,
@@ -305,7 +305,7 @@ unsafe extern "C" {
         option: GhosttyTerminalOption,
         value: *const c_void,
     ) -> GhosttyResult;
-    /// From patches/libghostty-vt/0008-pages-outside-of-sram.patch.
+    /// From patches/libghostty-vt/0005-pages-outside-of-sram.patch.
     pub fn ghostty_terminal_set_page_store(
         terminal: GhosttyTerminal,
         store: *const GhosttyPageStore,
@@ -323,14 +323,14 @@ unsafe extern "C" {
         point: GhosttyPoint,
         out_ref: *mut GhosttyGridRef,
     ) -> GhosttyResult;
-    /// From patches/libghostty-vt/0004-read-screen-from-terminal.patch.
+    /// From patches/libghostty-vt/0001-read-screen-from-terminal.patch.
     pub fn ghostty_grid_ref_row_cells(
         grid_ref: *const GhosttyGridRef,
         out_cells: *mut GhosttyCellsView,
     ) -> GhosttyResult;
-    /// From patches/libghostty-vt/0008-pages-outside-of-sram.patch.
+    /// From patches/libghostty-vt/0005-pages-outside-of-sram.patch.
     pub fn ghostty_page_attach(node: *mut c_void, memory: *mut u8);
-    /// From patches/libghostty-vt/0011-memory-of-a-fixed-size.patch.
+    /// From patches/libghostty-vt/0006-memory-of-a-fixed-size.patch.
     pub safe fn ghostty_page_len() -> usize;
     pub fn ghostty_grid_ref_style(
         grid_ref: *const GhosttyGridRef,
@@ -362,7 +362,7 @@ unsafe extern "C" {
         option: GhosttySnapshotDecoderOption,
         value: *const c_void,
     ) -> GhosttyResult;
-    /// From patches/libghostty-vt/0008-pages-outside-of-sram.patch.
+    /// From patches/libghostty-vt/0005-pages-outside-of-sram.patch.
     pub fn ghostty_snapshot_decoder_set_page_store(
         decoder: GhosttySnapshotDecoder,
         store: *const GhosttyPageStore,

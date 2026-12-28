@@ -4,10 +4,10 @@ The firmware never installs a callback for it, so all the messages were only for
 and the code for them are about 70 KB.
 
 diff --git a/src/lib_vt.zig b/src/lib_vt.zig
-index 636e13f..63d7eab 100644
+index dfe5272..aefcc79 100644
 --- a/src/lib_vt.zig
 +++ b/src/lib_vt.zig
-@@ -442,6 +442,10 @@ pub const std_options: std.Options = opts: {
+@@ -439,6 +439,10 @@ pub const std_options: std.Options = opts: {
              options.log_level = .err;
              options.logFn = @import("os/wasm/log.zig").noop;
          }

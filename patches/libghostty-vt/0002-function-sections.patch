@@ -6,9 +6,10 @@ to keep the functions that nobody calls.
 - build: `link_function_sections` for freestanding static libraries, except on Wasm.
 
 diff --git a/src/build/GhosttyLibVt.zig b/src/build/GhosttyLibVt.zig
+index a4d4797..53193c4 100644
 --- a/src/build/GhosttyLibVt.zig
 +++ b/src/build/GhosttyLibVt.zig
-@@ -288,6 +288,10 @@ fn initLib(
+@@ -286,6 +286,10 @@ fn initLib(
          // Native freestanding targets don't have a dynamic loader and some,
          // such as Xtensa, don't support PIC relocations.
          lib.root_module.pic = target.result.os.tag != .freestanding;

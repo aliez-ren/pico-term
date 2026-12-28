@@ -931,7 +931,7 @@ pub mod tests {
         const COLS: u16 = 64;
         const ROWS: u16 = 31;
         let mut term = Terminal::new(COLS, ROWS).expect("create terminal");
-        // More than one of the pieces in patches/libghostty-vt/0007-less-stack.patch.
+        // More than one of the pieces in patches/libghostty-vt/0006-memory-of-a-fixed-size.patch.
         term.vt_write(b"x\x1b[599b");
         let cursor = term.screen().cursor();
         assert_eq!((cursor.x, cursor.y), (600 % COLS, 600 / COLS));

@@ -1,6 +1,7 @@
 Give a terminal memory of a fixed size, which is always enough.
 
-A screen has pages of a single size, and no more than four of them, whatever the program sends. pico-term-vt has
+The RP2350 has 520 KiB of SRAM and no virtual memory, so memory that upstream only reserves is memory used. Here
+a screen has pages of a single size, and no more than four of them, whatever the program sends. pico-term-vt has
 static memory for these pages and a fifth one, through which those of a snapshot go. On freestanding targets other
 than Wasm:
 
@@ -10,14 +11,26 @@ than Wasm:
 - page: a cell keeps up to 16 codepoints besides the first. If a page has no room for more, other cells lose theirs.
 - ref_counted_set, bitmap_allocator: use all of the room, and take no more than what is asked for.
 - PageList: `Builder.appendRows` fills all pages but the last one from those of a snapshot. Nodes and pins are there
-  from the start.
-- snapshot: decode one screen at a time, each page into the same one. The table for the IDs of styles is no larger
-  than those of a page.
+  from the start, but no pages.
+- snapshot: decode one screen at a time, each page into the same one, as it is read. The empty screens that they
+  replace are freed before. Only the last rows of a page are kept, as many as the screen has: a server's page has
+  200-500, most of them history. The table for the IDs of styles is no larger than those of a page.
 - Terminal: no title and no folder, which have any length. DECCOLM does not change the size.
 - osc, dcs, c/terminal: sequences do not get memory for what is longer than the parser's own buffer, a color sequence
   has at most 254 requests, and there are no answers to programs, as nobody would send them.
 - C: ghostty_page_len, for pico-term-vt to check its memory.
 
+It also needs less of the stack:
+
+- stream, Terminal: decode text and repeat characters in pieces of 256 instead of 4096. No row is longer than that.
+- page: `exactRowCapacity` counts the IDs of styles and links with a set of 2048 instead of 65536, and goes over the
+  cells again for higher ones.
+- Terminal, snapshot: a function that returns a terminal or an error has the terminal on its stack first. With
+  `initInPlace`, `decodeInPlace` and `readyInPlace` the callers say where it goes. The decoders of the terminal and
+  of the screens are not inlined into the one that calls both.
+
+diff --git a/src/lib_vt.zig b/src/lib_vt.zig
+index 63d7eab..7a4f38d 100644
 --- a/src/lib_vt.zig
 +++ b/src/lib_vt.zig
 @@ -392,6 +392,7 @@ comptime {
@@ -28,9 +41,18 @@ than Wasm:
          @export(&c.grid_ref_row, .{ .name = "ghostty_grid_ref_row" });
          @export(&c.grid_ref_graphemes, .{ .name = "ghostty_grid_ref_graphemes" });
          @export(&c.grid_ref_hyperlink_uri, .{ .name = "ghostty_grid_ref_hyperlink_uri" });
+diff --git a/src/terminal/PageList.zig b/src/terminal/PageList.zig
+index 3cd3bf5..316c9d9 100644
 --- a/src/terminal/PageList.zig
 +++ b/src/terminal/PageList.zig
-@@ -41,12 +41,18 @@ const page_preheat = if (native_freestanding) 0 else 4;
+@@ -35,18 +35,24 @@ const native_freestanding = builtin.target.os.tag == .freestanding and
+ /// The number of pages we preheat the page pool with. For operating systems
+ /// that support it, pages are demand-paged (see PagePool) so this only
+ /// costs us address space. For other operating systems, we don't preheat.
+-const page_preheat = 4;
++const page_preheat = if (native_freestanding) 0 else 4;
+ 
+ /// The number of nodes we preheat the node pool with. Unlike pages, nodes
  /// are ordinary heap memory so every idle preheated node costs real
  /// memory. A new PageList needs exactly one node for its first page, so
  /// we preheat that one and let the pool grow on demand.
@@ -211,6 +233,8 @@ than Wasm:
      pub const FinishError = Allocator.Error || error{
          InvalidDimensions,
          InvalidPageDimensions,
+diff --git a/src/terminal/Screen.zig b/src/terminal/Screen.zig
+index afa8741..fa3e78c 100644
 --- a/src/terminal/Screen.zig
 +++ b/src/terminal/Screen.zig
 @@ -2833,6 +2833,9 @@ pub fn startHyperlink(
@@ -223,9 +247,78 @@ than Wasm:
      // Create our pending entry.
      const link: hyperlink.Hyperlink = .{
          .uri = uri,
+diff --git a/src/terminal/Terminal.zig b/src/terminal/Terminal.zig
+index 303663e..0c59d10 100644
 --- a/src/terminal/Terminal.zig
 +++ b/src/terminal/Terminal.zig
-@@ -4947,7 +4947,9 @@ pub fn deccolm(self: *Terminal, alloc: Allocator, mode: DeccolmMode) !void {
+@@ -37,6 +37,7 @@ const PageList = @import("PageList.zig");
+ const Screen = @import("Screen.zig");
+ const ScreenSet = @import("ScreenSet.zig");
+ const Page = pagepkg.Page;
++const native_freestanding = pagepkg.native_freestanding;
+ const Cell = pagepkg.Cell;
+ const Row = pagepkg.Row;
+ 
+@@ -354,6 +355,19 @@ pub fn init(
+     alloc: Allocator,
+     opts: Options,
+ ) !Terminal {
++    var result: Terminal = undefined;
++    try result.initInPlace(io_impl, alloc, opts);
++    return result;
++}
++
++/// The same without copies of the terminal on the stack. Nothing is there if
++/// this fails.
++pub fn initInPlace(
++    self: *Terminal,
++    io_impl: std.Io,
++    alloc: Allocator,
++    opts: Options,
++) !void {
+     const cols = opts.cols;
+     const rows = opts.rows;
+ 
+@@ -370,12 +384,13 @@ pub fn init(
+         .kitty_image_loading_limits = opts.kitty_image_loading_limits,
+     });
+     errdefer screen_set.deinit(alloc);
++    const tabstops: @FieldType(Terminal, "tabstops") = try .init(alloc, cols, TABSTOP_INTERVAL);
+ 
+-    var result: Terminal = .{
++    self.* = .{
+         .cols = cols,
+         .rows = rows,
+         .screens = screen_set,
+-        .tabstops = try .init(alloc, cols, TABSTOP_INTERVAL),
++        .tabstops = tabstops,
+         .scrolling_region = .{
+             .top = 0,
+             .bottom = rows - 1,
+@@ -395,9 +410,8 @@ pub fn init(
+         },
+         .default_xt_checksum = opts.default_xt_checksum,
+     };
+-    result.flags.xt_checksum = opts.default_xt_checksum;
+-    result.setCursorStyle(.default);
+-    return result;
++    self.flags.xt_checksum = opts.default_xt_checksum;
++    self.setCursorStyle(.default);
+ }
+ 
+ pub fn deinit(self: *Terminal, alloc: Allocator) void {
+@@ -589,7 +603,9 @@ pub fn printRepeat(self: *Terminal, count_req: usize) !void {
+     // unrolled into ~33KB of consecutive stores (LLVM won't re-roll
+     // or vectorize it, see quirks_memset.zig), and it would fill the
+     // whole buffer even for the typical small repeat counts.
+-    var buf: [4096]u32 = undefined;
++    //
++    // Microcontrollers have little stack.
++    var buf: [if (native_freestanding) 256 else 4096]u32 = undefined;
+     for (buf[0..@min(remaining, buf.len)]) |*cp| cp.* = c;
+     while (remaining > 0) {
+         const n = @min(remaining, buf.len);
+@@ -4944,7 +4960,9 @@ pub fn deccolm(self: *Terminal, alloc: Allocator, mode: DeccolmMode) !void {
      self.modes.set(.@"132_column", mode == .@"132_cols");
  
      // Resize to the requested size
@@ -236,7 +329,7 @@ than Wasm:
          .cols = switch (mode) {
              .@"132_cols" => 132,
              .@"80_cols" => 80,
-@@ -5679,6 +5681,9 @@ test "Terminal: alternate resize replacement failure falls back to primary" {
+@@ -5676,6 +5694,9 @@ test "Terminal: alternate resize replacement failure falls back to primary" {
  
  /// Set the pwd for the terminal.
  pub fn setPwd(self: *Terminal, pwd: []const u8) !void {
@@ -246,7 +339,7 @@ than Wasm:
      if (pwd.len == 0) {
          self.pwd.clearRetainingCapacity();
          return;
-@@ -5727,6 +5732,9 @@ test "Terminal: setPwd accepts its current value" {
+@@ -5724,6 +5745,9 @@ test "Terminal: setPwd accepts its current value" {
  
  /// Set the title for the terminal, as set by escape sequences (e.g. OSC 0/2).
  pub fn setTitle(self: *Terminal, t: []const u8) !void {
@@ -256,6 +349,8 @@ than Wasm:
      if (t.len == 0) {
          self.title.clearRetainingCapacity();
          return;
+diff --git a/src/terminal/bitmap_allocator.zig b/src/terminal/bitmap_allocator.zig
+index 695b1bd..e49180e 100644
 --- a/src/terminal/bitmap_allocator.zig
 +++ b/src/terminal/bitmap_allocator.zig
 @@ -2,6 +2,7 @@ const std = @import("std");
@@ -311,6 +406,8 @@ than Wasm:
                  .bitmap_count = bitmap_count,
                  .bitmap_start = bitmap_start,
                  .chunks_start = chunks_start,
+diff --git a/src/terminal/c/grid_ref.zig b/src/terminal/c/grid_ref.zig
+index c04d749..6d3c595 100644
 --- a/src/terminal/c/grid_ref.zig
 +++ b/src/terminal/c/grid_ref.zig
 @@ -89,6 +89,11 @@ pub fn page_attach(
@@ -339,6 +436,8 @@ than Wasm:
          }
      }
      return .success;
+diff --git a/src/terminal/c/main.zig b/src/terminal/c/main.zig
+index 4223d9d..c34df7b 100644
 --- a/src/terminal/c/main.zig
 +++ b/src/terminal/c/main.zig
 @@ -266,6 +266,7 @@ pub const unicode_grapheme_width = unicode.grapheme_width;
@@ -349,6 +448,82 @@ than Wasm:
  pub const grid_ref_row = grid_ref.grid_ref_row;
  pub const grid_ref_graphemes = grid_ref.grid_ref_graphemes;
  pub const grid_ref_hyperlink_uri = grid_ref.grid_ref_hyperlink_uri;
+diff --git a/src/terminal/c/snapshot.zig b/src/terminal/c/snapshot.zig
+index d972e08..57fc426 100644
+--- a/src/terminal/c/snapshot.zig
++++ b/src/terminal/c/snapshot.zig
+@@ -615,19 +615,12 @@ const ReadyTerminal = struct {
+ /// Decode READY with terminal-owned I/O and construct the C terminal.
+ fn decoderReadyTerminal(decoder: *DecoderWrapper) anyerror!ReadyTerminal {
+     const io: terminal_c.Io = .init;
+-    var decoded = try decoder.decoder.ready(
+-        decoder.alloc,
+-        io.io(),
+-        .{
+-            .max_continuation_bytes = decoder.max_continuation_bytes,
+-            .compress_history = decoder.compress_history,
+-            .kitty_image_storage_limit = if (decoder.kitty_image_storage_limit) |limit|
+-                std.math.cast(usize, limit) orelse std.math.maxInt(usize)
+-            else
+-                null,
+-            .page_store = decoder.page_store,
+-        },
+-    );
++
++    // On the heap, and by a function of its own, so that the copies of the
++    // terminal are off the stack before the continuation is replayed.
++    const decoded = try decoder.alloc.create(snapshot_core.Decoded);
++    defer decoder.alloc.destroy(decoded);
++    try @call(.never_inline, decoderReadyInto, .{ decoder, io, decoded });
+     defer decoded.deinit(decoder.alloc);
+ 
+     // Copy small query metadata before `fromDecoded` consumes the core result.
+@@ -637,18 +630,40 @@ fn decoderReadyTerminal(decoder: *DecoderWrapper) anyerror!ReadyTerminal {
+     };
+ 
+     // Move terminal state and I/O into their final C-owned allocation.
+-    const terminal = try terminal_c.fromDecoded(
++    // What this needs of the stack is not there during the decoding, either.
++    const terminal = try @call(.never_inline, terminal_c.fromDecoded, .{
+         decoder.alloc,
+         io,
+-        &decoded,
++        decoded,
+         if (decoder.retain_continuation)
+             decoder.max_continuation_bytes
+         else
+             0,
+-    );
++    });
+     return .{ .terminal = terminal, .metadata = metadata };
+ }
+ 
++fn decoderReadyInto(
++    decoder: *DecoderWrapper,
++    io: terminal_c.Io,
++    decoded: *snapshot_core.Decoded,
++) anyerror!void {
++    try decoder.decoder.readyInPlace(
++        decoder.alloc,
++        io.io(),
++        .{
++            .max_continuation_bytes = decoder.max_continuation_bytes,
++            .compress_history = decoder.compress_history,
++            .kitty_image_storage_limit = if (decoder.kitty_image_storage_limit) |limit|
++                std.math.cast(usize, limit) orelse std.math.maxInt(usize)
++            else
++                null,
++            .page_store = decoder.page_store,
++        },
++        decoded,
++    );
++}
++
+ /// Map decoder and source-adapter failures to public C result codes.
+ fn decoderMapError(decoder: *DecoderWrapper, err: anyerror) Result {
+     // Callback protocol failures are more specific than the core read error.
+diff --git a/src/terminal/c/terminal.zig b/src/terminal/c/terminal.zig
+index d1ddf16..0712374 100644
 --- a/src/terminal/c/terminal.zig
 +++ b/src/terminal/c/terminal.zig
 @@ -862,8 +862,12 @@ fn wrap(
@@ -365,6 +540,17 @@ than Wasm:
          .write_pty = &Effects.writePtyTrampoline,
          .bell = &Effects.bellTrampoline,
          .color_scheme = &Effects.colorSchemeTrampoline,
+@@ -1041,7 +1045,7 @@ fn new_(
+     const io: Io = .init;
+ 
+     // Setup our terminal
+-    t.* = try .init(
++    try t.initInPlace(
+         io.io(),
+         alloc,
+         .{
+diff --git a/src/terminal/dcs.zig b/src/terminal/dcs.zig
+index 61af585..c88d4bf 100644
 --- a/src/terminal/dcs.zig
 +++ b/src/terminal/dcs.zig
 @@ -81,7 +81,9 @@ pub const Handler = struct {
@@ -378,6 +564,8 @@ than Wasm:
                          .state = .{
                              .xtgettcap = try .initCapacity(
                                  alloc,
+diff --git a/src/terminal/formatter.zig b/src/terminal/formatter.zig
+index 44c0869..d941b90 100644
 --- a/src/terminal/formatter.zig
 +++ b/src/terminal/formatter.zig
 @@ -2203,10 +2203,11 @@ pub const PageFormatter = struct {
@@ -394,6 +582,8 @@ than Wasm:
  
              .bg_color_palette => .{
                  .bg_color = .palette(cell.content.color_palette.data),
+diff --git a/src/terminal/osc.zig b/src/terminal/osc.zig
+index 1b4b0fe..53ba7b6 100644
 --- a/src/terminal/osc.zig
 +++ b/src/terminal/osc.zig
 @@ -23,6 +23,7 @@ pub const program_status = parsers.program_status;
@@ -425,6 +615,8 @@ than Wasm:
          if (alloc) |a| {
              Capture.allocating(&self.capture, a, max_bytes) catch
                  Capture.fixed(&self.capture, &self.buffer);
+diff --git a/src/terminal/osc/parsers/color.zig b/src/terminal/osc/parsers/color.zig
+index 129a87d..96e1149 100644
 --- a/src/terminal/osc/parsers/color.zig
 +++ b/src/terminal/osc/parsers/color.zig
 @@ -8,6 +8,7 @@ const RGB = @import("../../color.zig").RGB;
@@ -511,6 +703,8 @@ than Wasm:
      req.* = .{ .reset = .{ .dynamic = color } };
      return result;
  }
+diff --git a/src/terminal/osc/parsers/kitty_color.zig b/src/terminal/osc/parsers/kitty_color.zig
+index c59391e..a915fcf 100644
 --- a/src/terminal/osc/parsers/kitty_color.zig
 +++ b/src/terminal/osc/parsers/kitty_color.zig
 @@ -6,6 +6,7 @@ const Parser = @import("../../osc.zig").Parser;
@@ -531,9 +725,22 @@ than Wasm:
          if (list.items.len >= @as(usize, kitty_color.Kind.max) * 2) {
              log.warn("exceeded limit for number of keys in kitty color protocol, ignoring", .{});
              parser.state = .invalid;
+diff --git a/src/terminal/page.zig b/src/terminal/page.zig
+index 282cd1c..6dc8db3 100644
 --- a/src/terminal/page.zig
 +++ b/src/terminal/page.zig
-@@ -93,7 +93,7 @@ const AllocWindows = struct {
+@@ -27,6 +27,10 @@ const alignForward = std.mem.alignForward;
+ 
+ const log = std.log.scoped(.page);
+ 
++/// Whether this is for a microcontroller.
++pub const native_freestanding = builtin.target.os.tag == .freestanding and
++    !builtin.target.cpu.arch.isWasm();
++
+ /// Page-aligned allocator used for terminal page backing memory. Pages
+ /// require page-aligned, zeroed memory obtained directly from the OS
+ /// (not the Zig allocator) because the allocation fast-path is
+@@ -89,7 +93,7 @@ const AllocWindows = struct {
  /// for alignment.
  const grapheme_chunk_len = 4;
  const grapheme_chunk = grapheme_chunk_len * @sizeOf(u21);
@@ -542,7 +749,7 @@ than Wasm:
  const GraphemeAlloc = BitmapAllocator(grapheme_chunk);
  const grapheme_count_default = GraphemeAlloc.bitmap_bit_size;
  pub const grapheme_bytes_default = grapheme_count_default * grapheme_chunk;
-@@ -494,7 +494,7 @@ pub const Page = struct {
+@@ -490,7 +494,7 @@ pub const Page = struct {
                  if (cell.style_id != stylepkg.default_id) {
                      // If a cell has a style, it must be present in the styles
                      // set. Accessing it with `get` asserts that.
@@ -551,7 +758,7 @@ than Wasm:
                          self.memory,
                          cell.style_id,
                      );
-@@ -650,7 +650,7 @@ pub const Page = struct {
+@@ -646,7 +650,7 @@ pub const Page = struct {
  
          // Verify there are no zombie styles, that is, styles in the
          // set with ref counts > 0, which are not present in the page.
@@ -560,16 +767,103 @@ than Wasm:
              const styles_table = self.styles.table.ptr(self.memory)[0..self.styles.layout.table_cap];
              const styles_items = self.styles.items.ptr(self.memory)[0..self.styles.layout.cap];
  
-@@ -804,7 +804,7 @@ pub const Page = struct {
-                 styles += id_set.count();
+@@ -752,7 +756,13 @@ pub const Page = struct {
+         // Track unique IDs using a bitset. Both style IDs and hyperlink IDs
+         // are CellCountInt (u16), so we reuse this set for both to save
+         // stack memory (~8KB instead of ~16KB).
+-        const CellCountSet = std.bit_set.Static(std.math.maxInt(size.CellCountInt) + 1);
++        //
++        // Microcontrollers have even less stack. There the set covers only
++        // some of the IDs, and further passes the others. Their pages are
++        // small, so that one pass is almost always enough.
++        const all_ids = std.math.maxInt(size.CellCountInt) + 1;
++        const ids_per_pass = if (native_freestanding) 2048 else all_ids;
++        const CellCountSet = std.bit_set.Static(ids_per_pass);
+         comptime assert(size.StyleCountInt == size.CellCountInt);
+         comptime assert(size.HyperlinkCountInt == size.CellCountInt);
+ 
+@@ -763,11 +773,13 @@ pub const Page = struct {
+ 
+         // First pass: count styles and grapheme bytes
+         const rows = self.rows.ptr(self.memory)[y_start..y_end];
++        var max_style_id: usize = 0;
+         for (rows) |*row| {
+             const cells = row.cells.ptr(self.memory)[0..self.size.cols];
+             for (cells) |*cell| {
+                 if (cell.style_id != stylepkg.default_id) {
+-                    id_set.set(cell.style_id);
++                    max_style_id = @max(max_style_id, cell.style_id);
++                    if (cell.style_id < ids_per_pass) id_set.set(cell.style_id);
+                 }
+ 
+                 if (cell.hasGrapheme()) {
+@@ -777,22 +789,44 @@ pub const Page = struct {
+                 }
              }
          }
--        const styles_cap = StyleSet.capacityForCount(styles);
+-        const styles_cap = StyleSet.capacityForCount(id_set.count());
++        var styles = id_set.count();
++        if (comptime ids_per_pass < all_ids) {
++            var first: usize = ids_per_pass;
++            while (first <= max_style_id) : (first += ids_per_pass) {
++                id_set = .empty;
++                for (rows) |*row| {
++                    const cells = row.cells.ptr(self.memory)[0..self.size.cols];
++                    for (cells) |*cell| {
++                        const id: usize = cell.style_id;
++                        if (id >= first and id - first < ids_per_pass) id_set.set(id - first);
++                    }
++                }
++                styles += id_set.count();
++            }
++        }
 +        const styles_cap = if (comptime native_freestanding) styles else StyleSet.capacityForCount(styles);
  
          // Second pass: count hyperlinks and string bytes
          // We count both unique hyperlinks (for hyperlink_set) and total
-@@ -1184,10 +1184,10 @@ pub const Page = struct {
+         // hyperlink cells (for hyperlink_map capacity).
+-        id_set = .empty;
+         var hyperlink_cells: usize = 0;
+-        for (rows) |*row| {
+-            const cells = row.cells.ptr(self.memory)[0..self.size.cols];
+-            for (cells) |*cell| {
+-                if (cell.hyperlink) {
+-                    hyperlink_cells += 1;
++        var hyperlinks: usize = 0;
++        var max_hyperlink_id: usize = 0;
++        var first_id: usize = 0;
++        while (first_id <= max_hyperlink_id) : (first_id += ids_per_pass) {
++            id_set = .empty;
++            for (rows) |*row| {
++                const cells = row.cells.ptr(self.memory)[0..self.size.cols];
++                for (cells) |*cell| {
++                    if (!cell.hyperlink) continue;
++                    if (first_id == 0) hyperlink_cells += 1;
+                     if (self.lookupHyperlink(cell)) |id| {
++                        max_hyperlink_id = @max(max_hyperlink_id, id);
++                        if (id < first_id or id - first_id >= ids_per_pass) continue;
++
+                         // Only count each unique hyperlink once for set sizing
+-                        if (!id_set.isSet(id)) {
+-                            id_set.set(id);
++                        if (!id_set.isSet(id - first_id)) {
++                            id_set.set(id - first_id);
+ 
+                             // Get the hyperlink entry to compute string bytes
+                             const entry = self.hyperlink_set.get(self.memory, id);
+@@ -808,9 +842,10 @@ pub const Page = struct {
+                     }
+                 }
+             }
++            hyperlinks += id_set.count();
+         }
+ 
+-        const hyperlink_bytes = hyperlinkBytesForCount(id_set.count());
++        const hyperlink_bytes = hyperlinkBytesForCount(hyperlinks);
+ 
+         // All the intCasts below are safe because we should have a
+         // capacity strictly less than or equal to this page's capacity.
+@@ -1149,10 +1184,10 @@ pub const Page = struct {
  
                      // Slow path: Get the style from the other
                      // page and add it to this page's style set.
@@ -582,7 +876,7 @@ than Wasm:
                          src_cell.style_id,
                      ) catch |e| {
                          if (mode == .lossy) break :style;
-@@ -1779,7 +1779,16 @@ pub const Page = struct {
+@@ -1744,7 +1779,16 @@ pub const Page = struct {
  
          const cell_offset = getOffset(Cell, self.memory, cell);
          var map = self.grapheme_map.map(self.memory);
@@ -600,7 +894,7 @@ than Wasm:
  
          const slice = self.grapheme_alloc.alloc(u21, self.memory, stored_cps.len) catch |e| {
              comptime assert(@TypeOf(e) == error{OutOfMemory});
-@@ -1805,6 +1814,54 @@ pub const Page = struct {
+@@ -1770,6 +1814,54 @@ pub const Page = struct {
          return;
      }
  
@@ -655,7 +949,7 @@ than Wasm:
      /// Append a codepoint to the given cell as a grapheme. Once the cell has
      /// grapheme_max_len suffix codepoints, additional codepoints are ignored.
      pub fn appendGrapheme(self: *Page, row: *Row, cell: *Cell, cp: u21) Allocator.Error!void {
-@@ -1812,6 +1869,15 @@ pub const Page = struct {
+@@ -1777,6 +1869,15 @@ pub const Page = struct {
  
          if (build_options.slow_runtime_safety) assert(cell.codepoint() != 0);
  
@@ -671,7 +965,7 @@ than Wasm:
          const cell_offset = getOffset(Cell, self.memory, cell);
          var map = self.grapheme_map.map(self.memory);
  
-@@ -2015,7 +2081,10 @@ pub const Page = struct {
+@@ -1980,7 +2081,10 @@ pub const Page = struct {
          return .{
              .styles = .{
                  .used = self.styles.count(),
@@ -683,7 +977,7 @@ than Wasm:
              },
              .grapheme_bytes = .{
                  .used = self.grapheme_alloc.usedBytes(self.memory),
-@@ -2140,7 +2209,10 @@ pub const Page = struct {
+@@ -2105,7 +2209,10 @@ pub const Page = struct {
  
          /// Compute the layout of the block for the given capacity.
          pub fn init(cap: Capacity) MetaLayout {
@@ -695,7 +989,7 @@ than Wasm:
              const styles_start = 0;
              const styles_end = styles_start + styles_layout.total_size;
  
-@@ -2196,22 +2268,57 @@ pub const Page = struct {
+@@ -2161,12 +2268,57 @@ pub const Page = struct {
      };
  };
  
@@ -747,23 +1041,15 @@ than Wasm:
  /// The standard capacity is chosen as the fast-path for allocation since
  /// pages of standard capacity use a pooled allocator instead of single-use
  /// mmaps.
--pub const std_capacity: Capacity = if (builtin.target.os.tag == .freestanding and !builtin.target.cpu.arch.isWasm()) .{
--    // Several of these make up a screen, so that a screen with scrollback does not need twice the
--    // memory. A page gets room for hyperlinks when it has one.
--    .cols = 80,
--    .rows = 14,
--    .styles = 32,
--    .grapheme_bytes = 128,
--    .string_bytes = 0,
--    .hyperlink_bytes = 0,
--    .hyperlink_cells = 0,
--} else .{
+-pub const std_capacity: Capacity = .{
 +pub const std_capacity: Capacity = if (native_freestanding)
 +    embeddedCapacity(64)
 +else .{
      .cols = 215,
      .rows = 215,
      .styles = 128,
+diff --git a/src/terminal/ref_counted_set.zig b/src/terminal/ref_counted_set.zig
+index 9697888..aa5e6bd 100644
 --- a/src/terminal/ref_counted_set.zig
 +++ b/src/terminal/ref_counted_set.zig
 @@ -3,6 +3,7 @@ const assert = @import("../quirks.zig").inlineAssert;
@@ -790,6 +1076,8 @@ than Wasm:
                      // The trim at the top leaves the last ID live, so a
                      // dead ID must exist below it.
                      const dead_id = self.reclaimDeadId(base, ctx) orelse {
+diff --git a/src/terminal/render.zig b/src/terminal/render.zig
+index 1489f80..0e67f0c 100644
 --- a/src/terminal/render.zig
 +++ b/src/terminal/render.zig
 @@ -2852,7 +2852,7 @@ const RowBuilder = struct {
@@ -801,9 +1089,74 @@ than Wasm:
              else
                  &.{};
  
+diff --git a/src/terminal/snapshot/grid.zig b/src/terminal/snapshot/grid.zig
+index 1bbb107..7c52e95 100644
 --- a/src/terminal/snapshot/grid.zig
 +++ b/src/terminal/snapshot/grid.zig
-@@ -1539,6 +1539,9 @@ fn storeCell(cell: *TerminalCell, bits: u64) void {
+@@ -846,6 +846,32 @@ pub fn decode(
+     style_remap: *const StyleRemap,
+     hyperlink_remap: *const HyperlinkRemap,
+ ) DecodeError!void {
++    return decodeWithSkip(page, reader, style_remap, hyperlink_remap, 0);
++}
++
++pub fn decodeWithSkip(
++    page: *TerminalPage,
++    reader: *std.Io.Reader,
++    style_remap: *const StyleRemap,
++    hyperlink_remap: *const HyperlinkRemap,
++    skip_rows: u16,
++) DecodeError!void {
++    for (0..skip_rows) |_| {
++        var row_header_bytes: [3]u8 = undefined;
++        if (reader.bufferedLen() >= 3) {
++            row_header_bytes = reader.buffered()[0..3].*;
++            reader.toss(3);
++        } else {
++            try reader.readSliceAll(&row_header_bytes);
++        }
++        const row_header: Row = @bitCast(row_header_bytes[0]);
++        const count = std.mem.readInt(u16, row_header_bytes[1..3], .little);
++        if (count > page.size.cols) return error.InvalidRowCellCount;
++        if (count > 0) {
++            try reader.discardAll(@as(usize, count) * row_header.cell_width.size());
++        }
++    }
++
+     for (0..page.size.rows) |y| {
+         // Read the row header and cell count.
+         const row_header: Row, const count: u16 = header: {
+@@ -952,7 +978,7 @@ pub fn decode(
+         }
+     }
+ 
+-    try decodeGraphemes(page, reader);
++    try decodeGraphemes(page, reader, skip_rows);
+ }
+ 
+ /// Decode one row of width-one or width-two cells.
+@@ -1322,6 +1348,7 @@ fn normalizeWide(row: *const TerminalRow, cells: []TerminalCell, x: usize) void
+ fn decodeGraphemes(
+     page: *TerminalPage,
+     reader: *std.Io.Reader,
++    skip_rows: u16,
+ ) DecodeError!void {
+     const entries = try io.readInt(reader, u32);
+     for (0..entries) |_| {
+@@ -1350,10 +1377,10 @@ fn decodeGraphemes(
+             row: *TerminalRow,
+             cell: *TerminalCell,
+         } = target: {
+-            if (y >= page.size.rows or x >= page.size.cols) {
++            if (y < skip_rows or y - skip_rows >= page.size.rows or x >= page.size.cols) {
+                 break :target null;
+             }
+-            const row = page.getRow(y);
++            const row = page.getRow(y - skip_rows);
+             const cell = &page.getCells(row)[x];
+ 
+             // Cell decoding stores every kind 1 cell as a plain codepoint,
+@@ -1512,6 +1539,9 @@ fn storeCell(cell: *TerminalCell, bits: u64) void {
      cell.* = native;
  }
  
@@ -813,74 +1166,103 @@ than Wasm:
  /// Maps encoded table IDs to IDs assigned by the destination page.
  ///
  /// Build this by inserting each decoded table entry into the page, then
-@@ -1548,35 +1551,43 @@ fn storeCell(cell: *TerminalCell, bits: u64) void {
+@@ -1520,6 +1550,47 @@ fn storeCell(cell: *TerminalCell, bits: u64) void {
+ /// grid decoder consults it for every styled or linked cell, so this is a
  /// direct-indexed table rather than a hash map.
  fn Remap(comptime Id: type) type {
-     if (@import("builtin").target.os.tag == .freestanding and !@import("builtin").target.cpu.arch.isWasm()) {
++    if (@import("builtin").target.os.tag == .freestanding and !@import("builtin").target.cpu.arch.isWasm()) {
 +        // IDs above those that the page has cannot be, so the table ends there.
-         return struct {
-             const Self = @This();
--            pub const capacity = std.math.maxInt(Id) + 1;
--            map: std.AutoHashMapUnmanaged(Id, Id),
--            alloc: ?Allocator,
++        return struct {
++            const Self = @This();
 +            pub const capacity = max_embedded_ids + 1;
 +
 +            /// Not in `native` yet.
 +            pub const none: Id = std.math.maxInt(Id);
- 
--            pub const empty: Self = .{ .map = .empty, .alloc = null };
++
 +            /// Indexed by encoded ID.
 +            native: []Id,
- 
--            pub fn init(alloc: Allocator) Allocator.Error!Self {
--                return .{ .map = .empty, .alloc = alloc };
++
 +            pub const empty: Self = .{ .native = &.{} };
 +
 +            pub fn initForMaxId(alloc: Allocator, max_id: Id) Allocator.Error!Self {
 +                const native = try alloc.alloc(Id, @as(usize, @min(max_id, max_embedded_ids)) + 1);
 +                @memset(native, none);
 +                return .{ .native = native };
-             }
- 
-             pub fn deinit(self: *Self, alloc: Allocator) void {
--                self.map.deinit(alloc);
++            }
++
++            pub fn deinit(self: *Self, alloc: Allocator) void {
 +                if (self.native.len != 0) alloc.free(self.native);
-                 self.* = undefined;
-             }
- 
-             pub fn put(self: *Self, encoded: Id, native: Id) void {
--                if (self.alloc) |a| {
--                    self.map.put(a, encoded, native) catch {};
--                }
++                self.* = undefined;
++            }
++
++            pub fn put(self: *Self, encoded: Id, native: Id) void {
 +                self.native[encoded] = native;
-             }
- 
++            }
++
 +            /// Whether a table entry with this ID is to be ignored.
-             pub fn contains(self: *const Self, encoded: Id) bool {
--                return self.map.contains(encoded);
++            pub fn contains(self: *const Self, encoded: Id) bool {
 +                return encoded >= self.native.len or self.native[encoded] != none;
-             }
- 
-             pub inline fn get(self: *const Self, encoded: Id) Id {
--                return self.map.get(encoded) orelse 0;
++            }
++
++            pub inline fn get(self: *const Self, encoded: Id) Id {
 +                if (encoded >= self.native.len) return 0;
 +                const native = self.native[encoded];
 +                return if (native == none) 0 else native;
-             }
-         };
-     }
++            }
++        };
++    }
+     return struct {
+         const Self = @This();
+ 
+diff --git a/src/terminal/snapshot/page.zig b/src/terminal/snapshot/page.zig
+index 01f650e..c60d8f5 100644
 --- a/src/terminal/snapshot/page.zig
 +++ b/src/terminal/snapshot/page.zig
-@@ -248,7 +248,7 @@ pub const Decoder = struct {
+@@ -196,6 +196,7 @@ pub fn decode(
+ pub const Decoder = struct {
+     record_reader: record.Reader,
+     header: Header,
++    skip_rows: u16 = 0,
+ 
+     /// Begin decoding one PAGE record and expose its required capacity.
+     /// After this, call `capacity` to get the capacity to allocate
+@@ -221,21 +222,33 @@ pub const Decoder = struct {
+             return error.UnexpectedRecordTag;
+         }
+ 
++        self.skip_rows = 0;
+         self.header = try Header.decode(self.record_reader.payloadReader());
+         _ = try self.header.pageCapacity();
+     }
+ 
++    /// Keep only the final `max_rows` rows of this page, discarding any older
++    /// incidental history prefix directly on the wire to save SRAM.
++    pub fn setMaxRows(self: *Decoder, max_rows: u16) void {
++        if (max_rows > 0 and self.header.rows > max_rows) {
++            self.skip_rows = self.header.rows - max_rows;
++        } else {
++            self.skip_rows = 0;
++        }
++    }
++
+     /// Return the exact native capacity advertised by the PAGE header.
+     /// This is the smallest capacity `decode` accepts.
+     pub fn capacity(self: *const Decoder) TerminalPageCapacity {
+-        return self.header.pageCapacity() catch unreachable;
++        return self.header.pageCapacityWithRows(self.header.rows - self.skip_rows) catch unreachable;
+     }
+ 
+     /// Largest remaining PAGE payload staged into one contiguous buffer.
+     /// This comfortably covers every payload a standard-capacity page can
      /// produce while keeping the allocation an untrusted length can force
      /// far below the record framing's four-byte length limit.
-     const max_staged_payload = if (@import("builtin").target.os.tag == .freestanding and
--        !@import("builtin").target.cpu.arch.isWasm()) 4 * 1024 else 8 * 1024 * 1024;
+-    const max_staged_payload = 8 * 1024 * 1024;
++    const max_staged_payload = if (@import("builtin").target.os.tag == .freestanding and
 +        !@import("builtin").target.cpu.arch.isWasm()) 0 else 8 * 1024 * 1024;
  
      /// Decode the remaining payload into caller-owned native page storage.
      ///
-@@ -266,6 +266,11 @@ pub const Decoder = struct {
+@@ -253,6 +266,11 @@ pub const Decoder = struct {
          if (destination.capacity.rows < expected.rows) {
              return error.InvalidDestinationCapacity;
          }
@@ -892,7 +1274,40 @@ than Wasm:
          expected.rows = destination.capacity.rows;
          if (!std.meta.eql(destination.capacity, expected)) {
              return error.InvalidDestinationCapacity;
-@@ -381,7 +386,11 @@ fn encodePayload(
+@@ -260,7 +278,7 @@ pub const Decoder = struct {
+ 
+         destination.size = .{
+             .cols = self.header.columns,
+-            .rows = self.header.rows,
++            .rows = self.header.rows - self.skip_rows,
+         };
+ 
+         // `init` consumed exactly the fixed header from the declared
+@@ -276,6 +294,7 @@ pub const Decoder = struct {
+                 alloc,
+                 destination,
+                 self.header,
++                self.skip_rows,
+             );
+         } else if (remaining <= max_staged_payload) {
+             // Stage the payload with one bulk read. The whole payload passes
+@@ -293,6 +312,7 @@ pub const Decoder = struct {
+                 alloc,
+                 destination,
+                 self.header,
++                self.skip_rows,
+             );
+             if (staged_reader.bufferedLen() != 0) {
+                 return error.PayloadNotExhausted;
+@@ -306,6 +326,7 @@ pub const Decoder = struct {
+                 alloc,
+                 destination,
+                 self.header,
++                self.skip_rows,
+             );
+         }
+         try self.record_reader.finish();
+@@ -365,7 +386,11 @@ fn encodePayload(
      var style_it = page.styles.iterator(page.memory);
      while (style_it.next()) |entry| {
          try io.writeInt(writer, TerminalStyleId, entry.id);
@@ -905,7 +1320,12 @@ than Wasm:
      }
  
      // Sparse hyperlinks
-@@ -412,6 +421,11 @@ fn decodePayload(
+@@ -392,10 +417,15 @@ fn decodePayload(
+     var page = TerminalPage.init(capacity) catch
+         return error.OutOfMemory;
+     errdefer page.deinit();
+-    try decodePayloadBody(reader, alloc, &page, header);
++    try decodePayloadBody(reader, alloc, &page, header, 0);
      return page;
  }
  
@@ -917,7 +1337,15 @@ than Wasm:
  /// Decode PAGE tables and grid after the header into initialized native page
  /// storage with at least the advertised capacity and exactly the advertised
  /// dimensions.
-@@ -429,13 +443,15 @@ fn decodePayloadBody(
+@@ -404,6 +434,7 @@ fn decodePayloadBody(
+     alloc: Allocator,
+     page: *TerminalPage,
+     header: Header,
++    skip_rows: u16,
+ ) PayloadDecodeError!void {
+     page.pauseIntegrityChecks(true);
+     defer page.pauseIntegrityChecks(false);
+@@ -412,13 +443,15 @@ fn decodePayloadBody(
      // scrollback, skip the remap tables entirely: every encoded cell ID
      // resolves to the default through the empty remap.
      var style_remap: grid.StyleRemap = if (header.style_count > 0)
@@ -935,38 +1363,142 @@ than Wasm:
      else
          .empty;
      defer hyperlink_remap.deinit(alloc);
-@@ -513,14 +529,12 @@ fn decodePayloadBody(
+@@ -481,11 +514,12 @@ fn decodePayloadBody(
+     }
+ 
+     // Rows and cells
+-    try grid.decode(
++    try grid.decodeWithSkip(
+         page,
+         reader,
+         &style_remap,
+         &hyperlink_remap,
++        skip_rows,
+     );
+ 
+     // Every accepted table entry took one reference through `add` so grid
+@@ -495,20 +529,24 @@ fn decodePayloadBody(
      // which deduplicated to the same native ID each surrender their own
      // reference; unused entries then become dead and disappear from
      // canonical re-encoding.
--    if (@hasField(@TypeOf(style_remap), "map")) {
--        var style_it = style_remap.map.valueIterator();
--        while (style_it.next()) |id_ptr| {
--            if (id_ptr.* != 0) page.styles.release(page.memory, id_ptr.*);
+-    var style_it = style_remap.seen.iterator(.{});
+-    while (style_it.next()) |encoded_id| {
+-        const id = style_remap.entries[encoded_id];
+-        if (id != 0) page.styles.release(page.memory, id);
+-    }
+-
+-    // Hyperlink insertion likewise creates one temporary reference for every
+-    // accepted wire table entry. Release through the encoded-ID remap rather
+-    // than the native set so duplicate values which deduplicated to the same
+-    // native ID each surrender their own reference.
+-    var hyperlink_it = hyperlink_remap.seen.iterator(.{});
+-    while (hyperlink_it.next()) |encoded_id| {
+-        const id = hyperlink_remap.entries[encoded_id];
+-        if (id != 0) page.hyperlink_set.release(page.memory, id);
 +    if (@hasField(@TypeOf(style_remap), "native")) {
 +        for (style_remap.native) |id| {
 +            if (id != 0 and id != grid.StyleRemap.none) page.styles.release(page.memory, id);
-         }
--        var hyperlink_it = hyperlink_remap.map.valueIterator();
--        while (hyperlink_it.next()) |id_ptr| {
--            if (id_ptr.* != 0) page.hyperlink_set.release(page.memory, id_ptr.*);
++        }
 +        for (hyperlink_remap.native) |id| {
 +            if (id != 0 and id != grid.HyperlinkRemap.none) page.hyperlink_set.release(page.memory, id);
++        }
++    } else {
++        var style_it = style_remap.seen.iterator(.{});
++        while (style_it.next()) |encoded_id| {
++            const id = style_remap.entries[encoded_id];
++            if (id != 0) page.styles.release(page.memory, id);
++        }
++        var hyperlink_it = hyperlink_remap.seen.iterator(.{});
++        while (hyperlink_it.next()) |encoded_id| {
++            const id = hyperlink_remap.entries[encoded_id];
++            if (id != 0) page.hyperlink_set.release(page.memory, id);
++        }
+     }
+ }
+ 
+@@ -643,7 +681,11 @@ pub const Header = struct {
+ 
+     /// Validate native allocation requirements and produce the page capacity.
+     fn pageCapacity(self: Header) CapacityError!TerminalPageCapacity {
+-        if (self.columns == 0 or self.rows == 0) {
++        return self.pageCapacityWithRows(self.rows);
++    }
++
++    fn pageCapacityWithRows(self: Header, kept_rows: u16) CapacityError!TerminalPageCapacity {
++        if (self.columns == 0 or kept_rows == 0) {
+             return error.InvalidDimensions;
          }
-     } else {
-         var style_it = style_remap.seen.iterator(.{});
-@@ -694,7 +708,7 @@ pub const Header = struct {
-         const cap: TerminalPageCapacity = if (is_embedded) .{
+ 
+@@ -652,7 +694,7 @@ pub const Header = struct {
+         // not in this sum are at most 16 bits wide, so there is room for
+         // them and for all the tables in the rest of the address space.
+         if (comptime @bitSizeOf(usize) <= 32) {
+-            const grid_bytes = @as(u64, self.rows) *
++            const grid_bytes = @as(u64, kept_rows) *
+                 (@sizeOf(terminal_page.Row) + @as(u64, self.columns) * @sizeOf(terminal_page.Cell));
+             const table_bytes = @as(u64, self.grapheme_capacity_bytes) + self.string_capacity_bytes;
+             if (grid_bytes + table_bytes > max_page_size / 4) {
+@@ -660,27 +702,35 @@ pub const Header = struct {
+             }
+         }
+ 
+-        // See `hyperlinkCapacityBytes` for how one hint sizes both
+-        // hyperlink tables. A saturated hint means the encoded page's
+-        // map was larger than the hint can say, so size the map for
+-        // every cell of the page: a page can't have more linked cells
+-        // than cells, so the payload always fits.
+-        const hyperlink_items = @divFloor(
+-            @as(usize, self.hyperlink_capacity_bytes),
+-            hyperlink_item_size,
+-        );
+-        const hyperlink_cells: usize = if (hyperlink_items >= max_hinted_hyperlink_items)
+-            @as(usize, self.columns) * @as(usize, self.rows)
+-        else
+-            hyperlink_items * terminal_page.hyperlink_cell_multiplier;
+-        const cap: TerminalPageCapacity = .{
++        const is_embedded = @import("builtin").target.os.tag == .freestanding and
++            !@import("builtin").target.cpu.arch.isWasm();
++
++        const cap: TerminalPageCapacity = if (is_embedded) .{
              .cols = self.columns,
-             .rows = kept_rows,
--            .styles = @intCast(@min(self.style_capacity, terminal_style.Set.capacityForCount(self.style_count +| 8))),
+-            .rows = self.rows,
+-            .styles = self.style_capacity,
+-            .hyperlink_bytes = self.hyperlink_capacity_bytes,
+-            .hyperlink_cells = @intCast(@min(hyperlink_cells, std.math.maxInt(u16))),
+-            .grapheme_bytes = self.grapheme_capacity_bytes,
+-            .string_bytes = self.string_capacity_bytes,
++            .rows = kept_rows,
 +            .styles = self.style_count,
-             .hyperlink_bytes = 0,
-             .hyperlink_cells = 0,
-             .grapheme_bytes = @min(self.grapheme_capacity_bytes, 1024),
++            .hyperlink_bytes = 0,
++            .hyperlink_cells = 0,
++            .grapheme_bytes = @min(self.grapheme_capacity_bytes, 1024),
++            .string_bytes = 0,
++        } else cap: {
++            const hyperlink_items = @divFloor(
++                @as(usize, self.hyperlink_capacity_bytes),
++                hyperlink_item_size,
++            );
++            const hyperlink_cells: usize = if (hyperlink_items >= max_hinted_hyperlink_items)
++                @as(usize, self.columns) * @as(usize, kept_rows)
++            else
++                hyperlink_items * terminal_page.hyperlink_cell_multiplier;
++            break :cap .{
++                .cols = self.columns,
++                .rows = kept_rows,
++                .styles = self.style_capacity,
++                .hyperlink_bytes = self.hyperlink_capacity_bytes,
++                .hyperlink_cells = @intCast(@min(hyperlink_cells, std.math.maxInt(u16))),
++                .grapheme_bytes = self.grapheme_capacity_bytes,
++                .string_bytes = self.string_capacity_bytes,
++            };
+         };
+ 
+         const page_layout = TerminalPage.layout(cap);
+diff --git a/src/terminal/snapshot/screen.zig b/src/terminal/snapshot/screen.zig
+index 93e72ff..20da0ff 100644
 --- a/src/terminal/snapshot/screen.zig
 +++ b/src/terminal/snapshot/screen.zig
-@@ -400,12 +400,11 @@ pub fn decode(
+@@ -400,7 +400,9 @@ pub fn decode(
  
          // Allocate each PAGE and decode directly into builder-owned storage,
          // avoiding an intermediate page representation.
@@ -976,13 +1508,8 @@ than Wasm:
 +        } else for (0..header.page_count) |i| {
              var decoder: page.Decoder = undefined;
              try decoder.init(source, try record.nextHeader(source));
--            if (comptime @import("builtin").target.os.tag == .freestanding and !@import("builtin").target.cpu.arch.isWasm()) {
--                decoder.setMaxRows(options.rows);
--            }
  
-             // A PAGE header advertises only the rows the page held when it
-             // was encoded. The last page is where new output goes, so give
-@@ -1156,6 +1155,29 @@ pub fn encodeCursorHyperlink(
+@@ -1153,6 +1155,29 @@ pub fn encodeCursorHyperlink(
      try writer.writeByte(0);
  }
  
@@ -1012,9 +1539,115 @@ than Wasm:
  /// Decode one allocator-owned optional cursor hyperlink.
  ///
  /// The caller owns a non-null returned value and must call `Hyperlink.deinit`.
+diff --git a/src/terminal/snapshot/snapshot.zig b/src/terminal/snapshot/snapshot.zig
+index 25f4591..1ca1e54 100644
 --- a/src/terminal/snapshot/snapshot.zig
 +++ b/src/terminal/snapshot/snapshot.zig
-@@ -533,9 +533,8 @@ pub const Decoder = struct {
+@@ -437,6 +437,20 @@ pub const Decoder = struct {
+         io_: std.Io,
+         options: DecodeOptions,
+     ) ReadyError!Decoded {
++        var decoded: Decoded = undefined;
++        try self.readyInPlace(alloc, io_, options, &decoded);
++        return decoded;
++    }
++
++    /// The same without copies of the terminal on the stack. Nothing is there
++    /// if this fails.
++    pub fn readyInPlace(
++        self: *Decoder,
++        alloc: Allocator,
++        io_: std.Io,
++        options: DecodeOptions,
++        decoded: *Decoded,
++    ) ReadyError!void {
+         assert(self.state == .start);
+         errdefer self.state = .failed;
+         const reader = self.source;
+@@ -448,12 +462,18 @@ pub const Decoder = struct {
+         // screen slots with their final routing. SCREEN values replace those
+         // slots in place so ScreenSet pointers, including the active
+         // pointer, stay valid.
+-        var result = try terminal.decode(
++        //
++        // Neither this nor the screens are inlined, so that what one of them
++        // needs of the stack is free again for the next.
++        decoded.terminal = @as(Terminal, undefined);
++        const result = &decoded.terminal.?;
++        try @call(.never_inline, terminal.decodeInPlace, .{
++            result,
+             reader,
+             try record.nextHeader(reader),
+             io_,
+             alloc,
+-        );
++        });
+         errdefer result.deinit(alloc);
+ 
+         // TERMINAL initializes exactly the number of screen slots it
+@@ -481,43 +501,57 @@ pub const Decoder = struct {
+             screen_options.kitty_image_storage_limit = limit;
+         }
+ 
++        // The empty screens take as much memory as the ones that replace them.
++        // Without them, the slots have nothing to free until a screen moves in.
++        const free_empty_screens = @import("builtin").target.os.tag == .freestanding and
++            !@import("builtin").target.cpu.arch.isWasm();
++        var routed: std.EnumSet(TerminalScreenKey) = .empty;
++        errdefer if (comptime free_empty_screens) {
++            for (std.enums.values(TerminalScreenKey)) |key| {
++                if (routed.contains(key)) continue;
++                if (result.screens.all.fetchRemove(key)) |slot| alloc.destroy(slot);
++            }
++        };
++        if (comptime free_empty_screens) {
++            var slots = result.screens.all.iterator();
++            while (slots.next()) |entry| entry.value.*.deinit();
++        }
++
+         // Each SCREEN sequence may be followed by that screen's optional
+         // KITTY_IMAGE_STORAGE record. The header after it is read ahead to find
+         // out, so each loop starts with the next record's header in hand.
+         // The header left over at the end belongs to CONTINUATION.
+-        var routed: std.EnumSet(TerminalScreenKey) = .empty;
+         var history_rows: std.EnumMap(TerminalScreenKey, u64) = .init(.{});
+         var header = try record.nextHeader(reader);
+         for (0..screen_count) |_| {
+             // Decode the screen and move it into the slot for its key.
+             const key = key: {
+-                var decoded = try screen.decode(
++                var decoded_screen = try @call(.never_inline, screen.decode, .{
+                     reader,
+                     header,
+                     io_,
+                     alloc,
+                     screen_options,
+-                );
+-                errdefer decoded.deinit();
++                });
++                errdefer decoded_screen.deinit();
+ 
+-                const slot = result.screens.get(decoded.key) orelse
++                const slot = result.screens.get(decoded_screen.key) orelse
+                     return error.UnexpectedScreenKey;
+-                if (routed.contains(decoded.key)) return error.DuplicateScreen;
+-                routed.insert(decoded.key);
+-                history_rows.put(decoded.key, decoded.history_rows);
+-
+-                slot.deinit();
+-                slot.* = decoded.screen;
+-                decoded.screen = undefined;
+-                break :key decoded.key;
++                if (routed.contains(decoded_screen.key)) return error.DuplicateScreen;
++                routed.insert(decoded_screen.key);
++                history_rows.put(decoded_screen.key, decoded_screen.history_rows);
++
++                if (comptime !free_empty_screens) slot.deinit();
++                slot.* = decoded_screen.screen;
++                decoded_screen.screen = undefined;
++                break :key decoded_screen.key;
+             };
+ 
              if (options.page_store) |store| {
                  // Both need the contents.
                  if (key == .primary) result.setScrollbackMaxBytes(0);
@@ -1026,7 +1659,7 @@ than Wasm:
              }
  
              // A KITTY_IMAGE_STORAGE record right after the screen holds its
-@@ -556,6 +555,10 @@ pub const Decoder = struct {
+@@ -538,6 +572,10 @@ pub const Decoder = struct {
              }
          }
  
@@ -1037,6 +1670,24 @@ than Wasm:
          // CONTINUATION is required after every active screen. Nonempty bytes
          // are owned locally until the READY prefix validates.
          const decoded_continuation = try continuation.decode(
+@@ -583,12 +621,9 @@ pub const Decoder = struct {
+             .page_options = .{ .compress = options.compress_history },
+             .kitty_generations = kitty_generations,
+         } };
+-        return .{
+-            .terminal = result,
+-            .continuation = decoded_continuation,
+-            .history_rows = history_rows,
+-            .kitty = kitty_counts,
+-        };
++        decoded.continuation = decoded_continuation;
++        decoded.history_rows = history_rows;
++        decoded.kitty = kitty_counts;
+     }
+ 
+     /// One record consumed by `next`.
+diff --git a/src/terminal/snapshot/terminal.zig b/src/terminal/snapshot/terminal.zig
+index e8d23aa..0225845 100644
 --- a/src/terminal/snapshot/terminal.zig
 +++ b/src/terminal/snapshot/terminal.zig
 @@ -888,14 +888,12 @@ fn decodePayload(
@@ -1079,21 +1730,55 @@ than Wasm:
  /// Errors possible while encoding one native TERMINAL record.
  pub const EncodeError = HeaderInitError ||
      PayloadEncodeError ||
-@@ -984,9 +998,12 @@ pub fn decode(
+@@ -957,6 +971,20 @@ pub fn decode(
+     io_: std.Io,
+     alloc: Allocator,
+ ) DecodeError!Terminal {
++    var result: Terminal = undefined;
++    try decodeInPlace(&result, source, record_header, io_, alloc);
++    return result;
++}
++
++/// The same without copies of the terminal on the stack. Nothing is there if
++/// this fails.
++pub fn decodeInPlace(
++    result: *Terminal,
++    source: *std.Io.Reader,
++    record_header: record.Header,
++    io_: std.Io,
++    alloc: Allocator,
++) DecodeError!void {
+     // Finish the complete record before constructing native terminal state.
+     var payload: DecodedPayload = payload: {
+         var record_reader: record.Reader = undefined;
+@@ -965,7 +993,10 @@ pub fn decode(
+             return error.UnexpectedRecordTag;
+         }
+ 
+-        var payload = try decodePayload(record_reader.payloadReader(), alloc);
++        var payload = try @call(.never_inline, decodePayload, .{
++            record_reader.payloadReader(),
++            alloc,
++        });
+         errdefer payload.deinit(alloc);
+         try record_reader.finish();
+         break :payload payload;
+@@ -981,9 +1012,12 @@ pub fn decode(
      );
  
      // Terminal.init establishes native pools, pins, defaults, and ownership.
+-    var result = Terminal.init(io_, alloc, .{
 +    //
 +    // A microcontroller only has memory for the screens that come next.
 +    const native_freestanding = @import("../page.zig").native_freestanding;
-     var result = Terminal.init(io_, alloc, .{
++    result.initInPlace(io_, alloc, .{
          .cols = header.columns,
 -        .rows = header.rows,
 +        .rows = if (comptime native_freestanding) 1 else header.rows,
          .max_scrollback_bytes = max_scrollback_bytes,
          .max_scrollback_lines = max_scrollback_lines,
          .colors = .{
-@@ -1005,6 +1022,7 @@ pub fn decode(
+@@ -1002,6 +1036,7 @@ pub fn decode(
          else => |e| return e,
      };
      errdefer result.deinit(alloc);
@@ -1101,7 +1786,7 @@ than Wasm:
  
      // The terminal owns the decoded palette now, so the payload must not
      // release it.
-@@ -1015,7 +1033,7 @@ pub fn decode(
+@@ -1012,7 +1047,7 @@ pub fn decode(
      if (header.screen_count == 2) {
          _ = try result.screens.getInit(io_, alloc, .alternate, .{
              .cols = header.columns,
@@ -1110,6 +1795,38 @@ than Wasm:
              .max_scrollback_bytes = 0,
          });
      }
+@@ -1063,7 +1098,6 @@ pub fn decode(
+     payload.tabstops = initialized_tabstops;
+ 
+     result.screens.active.pages.assertIntegrity();
+-    return result;
+ }
+ 
+ fn enumFromInt(comptime T: type, raw: anytype) ?T {
+diff --git a/src/terminal/stream.zig b/src/terminal/stream.zig
+index ccce46b..77a90fe 100644
+--- a/src/terminal/stream.zig
++++ b/src/terminal/stream.zig
+@@ -19,6 +19,7 @@ const osc = @import("osc.zig");
+ const sgr = @import("sgr.zig");
+ const continuationpkg = @import("stream_continuation.zig");
+ const UTF8Decoder = @import("UTF8Decoder.zig");
++const native_freestanding = @import("page.zig").native_freestanding;
+ const MouseShape = @import("mouse.zig").Shape;
+ 
+ const log = std.log.scoped(.stream);
+@@ -864,7 +865,8 @@ pub fn Stream(comptime H: type) type {
+             // This is the maximum number of codepoints we can decode
+             // at one time for this function call. This is somewhat arbitrary
+             // so if someone can demonstrate a better number then we can switch.
+-            var cp_buf: [4096]u32 = undefined;
++            // It is on the stack, of which microcontrollers have little.
++            var cp_buf: [if (native_freestanding) 256 else 4096]u32 = undefined;
+ 
+             // Split the input into chunks that fit into cp_buf.
+             var i: usize = 0;
+diff --git a/src/terminal/style.zig b/src/terminal/style.zig
+index 5413dcd..32d06b0 100644
 --- a/src/terminal/style.zig
 +++ b/src/terminal/style.zig
 @@ -33,7 +33,7 @@ pub const Style = packed struct(u128) {

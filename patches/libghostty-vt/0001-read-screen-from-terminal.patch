@@ -6,12 +6,15 @@ grid references instead, for which this adds:
 - ghostty_grid_ref_row_cells: all cells of a row at once.
 - GHOSTTY_TERMINAL_DATA_CURSOR_VISUAL_STYLE. The number stays clear of upstream's.
 
+diff --git a/include/ghostty/vt/grid_ref.h b/include/ghostty/vt/grid_ref.h
+index 5bbe41b..4827e5f 100644
 --- a/include/ghostty/vt/grid_ref.h
 +++ b/include/ghostty/vt/grid_ref.h
-@@ -123,6 +123,15 @@
+@@ -122,6 +122,15 @@ typedef struct {
+ GHOSTTY_API GhosttyResult ghostty_grid_ref_cell(const GhosttyGridRef *ref,
                                      GhosttyCell *out_cell);
  
- /**
++/**
 + * Get all cells of the row that a grid reference is in, without copying them.
 + * They are valid until the terminal changes.
 + *
@@ -20,13 +23,14 @@ grid references instead, for which this adds:
 +GHOSTTY_API GhosttyResult ghostty_grid_ref_row_cells(const GhosttyGridRef *ref,
 +                                    GhosttyCellsView *out_cells);
 +
-+/**
+ /**
   * Get the row from a grid reference.
   *
-  * @param ref Pointer to the grid reference (NULL returns
+diff --git a/include/ghostty/vt/terminal.h b/include/ghostty/vt/terminal.h
+index 6a27446..4cceb67 100644
 --- a/include/ghostty/vt/terminal.h
 +++ b/include/ghostty/vt/terminal.h
-@@ -3122,6 +3122,13 @@
+@@ -3122,6 +3122,13 @@ typedef enum GHOSTTY_ENUM_TYPED {
     * Output type: bool *
     */
    GHOSTTY_TERMINAL_DATA_MODIFY_OTHER_KEYS_STATE_2 = 44,
@@ -40,9 +44,11 @@ grid references instead, for which this adds:
    GHOSTTY_TERMINAL_DATA_MAX_VALUE = GHOSTTY_ENUM_MAX_VALUE,
  } GhosttyTerminalData;
  
+diff --git a/src/lib_vt.zig b/src/lib_vt.zig
+index 2e60d51..dfe5272 100644
 --- a/src/lib_vt.zig
 +++ b/src/lib_vt.zig
-@@ -388,6 +388,7 @@
+@@ -388,6 +388,7 @@ comptime {
          @export(&c.kitty_graphics_placement_source_rect, .{ .name = "ghostty_kitty_graphics_placement_source_rect" });
          @export(&c.kitty_graphics_placement_render_info, .{ .name = "ghostty_kitty_graphics_placement_render_info" });
          @export(&c.grid_ref_cell, .{ .name = "ghostty_grid_ref_cell" });
@@ -50,9 +56,11 @@ grid references instead, for which this adds:
          @export(&c.grid_ref_row, .{ .name = "ghostty_grid_ref_row" });
          @export(&c.grid_ref_graphemes, .{ .name = "ghostty_grid_ref_graphemes" });
          @export(&c.grid_ref_hyperlink_uri, .{ .name = "ghostty_grid_ref_hyperlink_uri" });
+diff --git a/src/terminal/c/grid_ref.zig b/src/terminal/c/grid_ref.zig
+index bdf9654..3d051ea 100644
 --- a/src/terminal/c/grid_ref.zig
 +++ b/src/terminal/c/grid_ref.zig
-@@ -63,6 +63,19 @@
+@@ -63,6 +63,19 @@ pub fn grid_ref_cell(
      return .success;
  }
  
@@ -72,9 +80,11 @@ grid references instead, for which this adds:
  pub fn grid_ref_row(
      ref_: ?*const CGridRef,
      out: ?*row_c.CRow,
+diff --git a/src/terminal/c/main.zig b/src/terminal/c/main.zig
+index 151439d..4c9cf62 100644
 --- a/src/terminal/c/main.zig
 +++ b/src/terminal/c/main.zig
-@@ -262,6 +262,7 @@
+@@ -262,6 +262,7 @@ pub const unicode_codepoint_width = unicode.codepoint_width;
  pub const unicode_grapheme_width = unicode.grapheme_width;
  
  pub const grid_ref_cell = grid_ref.grid_ref_cell;
@@ -82,9 +92,11 @@ grid references instead, for which this adds:
  pub const grid_ref_row = grid_ref.grid_ref_row;
  pub const grid_ref_graphemes = grid_ref.grid_ref_graphemes;
  pub const grid_ref_hyperlink_uri = grid_ref.grid_ref_hyperlink_uri;
+diff --git a/src/terminal/c/terminal.zig b/src/terminal/c/terminal.zig
+index dc810f3..2080602 100644
 --- a/src/terminal/c/terminal.zig
 +++ b/src/terminal/c/terminal.zig
-@@ -1982,6 +1982,7 @@
+@@ -1982,6 +1982,7 @@ pub const TerminalData = enum(c_int) {
      memory_usage = 42,
      mouse_shift_capture = 43,
      modify_other_keys_state_2 = 44,
@@ -92,7 +104,7 @@ grid references instead, for which this adds:
  
      _,
  
-@@ -2001,6 +2002,7 @@
+@@ -2001,6 +2002,7 @@ pub const TerminalData = enum(c_int) {
              .modify_other_keys_state_2,
              => bool,
              .mouse_shape => mouse.Shape,
@@ -100,7 +112,7 @@ grid references instead, for which this adds:
              .active_screen => TerminalScreen,
              .kitty_keyboard_flags => u8,
              .scrollbar => TerminalScrollbar,
-@@ -2091,6 +2093,7 @@
+@@ -2091,6 +2093,7 @@ fn getTyped(
          .cursor_pending_wrap => out.* = t.screens.active.cursor.pending_wrap,
          .active_screen => out.* = t.screens.active_key,
          .cursor_visible => out.* = t.modes.get(.cursor_visible),

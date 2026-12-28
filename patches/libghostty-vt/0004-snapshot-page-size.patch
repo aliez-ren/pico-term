@@ -5,10 +5,10 @@ but where usize has 32 bits it wraps around before that, and the page gets less 
 ReleaseFast does not notice either. The snapshot comes from the server, so check it with 64 bits first.
 
 diff --git a/src/terminal/snapshot/page.zig b/src/terminal/snapshot/page.zig
-index 94aca17..2240622 100644
+index 5f25716..01f650e 100644
 --- a/src/terminal/snapshot/page.zig
 +++ b/src/terminal/snapshot/page.zig
-@@ -675,6 +675,19 @@ pub const Header = struct {
+@@ -647,6 +647,19 @@ pub const Header = struct {
              return error.InvalidDimensions;
          }
  
@@ -17,7 +17,7 @@ index 94aca17..2240622 100644
 +        // not in this sum are at most 16 bits wide, so there is room for
 +        // them and for all the tables in the rest of the address space.
 +        if (comptime @bitSizeOf(usize) <= 32) {
-+            const grid_bytes = @as(u64, kept_rows) *
++            const grid_bytes = @as(u64, self.rows) *
 +                (@sizeOf(terminal_page.Row) + @as(u64, self.columns) * @sizeOf(terminal_page.Cell));
 +            const table_bytes = @as(u64, self.grapheme_capacity_bytes) + self.string_capacity_bytes;
 +            if (grid_bytes + table_bytes > max_page_size / 4) {
@@ -25,6 +25,6 @@ index 94aca17..2240622 100644
 +            }
 +        }
 +
-         const is_embedded = @import("builtin").target.os.tag == .freestanding and
-             !@import("builtin").target.cpu.arch.isWasm();
- 
+         // See `hyperlinkCapacityBytes` for how one hint sizes both
+         // hyperlink tables. A saturated hint means the encoded page's
+         // map was larger than the hint can say, so size the map for

@@ -2564,14 +2564,21 @@ impl<D: DictSource> PicoTermApp<D> {
             // The bar says how much there is.
             self.need_full_redraw |= is_arriving && got_chunk && scrollback.is_some();
             if !is_arriving && let Some(Scrollback::Lines(view)) = scrollback {
-                if term.on_alternate_screen() {
-                    // The program has the whole screen now, and no history.
-                    *scrollback = None;
-                    self.need_full_redraw = true;
-                } else {
-                    view.settle(&term.lines(), self.renderer.font());
-                }
+                view.settle(&term.lines(), self.renderer.font());
             }
+        }
+        if let AppMode::Terminal {
+            term: Some(term),
+            assembler: None,
+            scrollback: scrollback @ Some(_),
+            ..
+        } = &mut self.mode
+            && !is_arriving
+            && term.on_alternate_screen()
+        {
+            // The program has the whole screen now, and no history.
+            *scrollback = None;
+            self.need_full_redraw = true;
         }
 
         // Most of the history does not even get here.
@@ -2749,6 +2756,7 @@ pub mod tests {
         herdr_core_sessions_are_made_and_closed_as_in_the_herdr_app,
         herdr_core_pane_shows_output_and_takes_input,
         size_is_taken_back_with_a_key,
+        panes_are_alike_on_both_kinds_of_servers,
         herdr_core_history_is_that_of_the_terminal,
         homepage_switches_the_font,
         herdr_core_pane_stays_within_heap_budget,
@@ -2856,6 +2864,7 @@ pub mod tests {
 
     /// Serves `blob` like Rex server: reads end on a character boundary, but each stray
     /// continuation byte at the start of a read is replaced with U+FFFD.
+    #[expect(clippy::struct_excessive_bools, reason = "each is something else that may go wrong")]
     struct BlobHal {
         blob: Blob,
         psram: BoardPsram,
@@ -2879,6 +2888,13 @@ pub mod tests {
         network_lost: bool,
         /// What the pane got on Rex.
         typed: String,
+        beeps: usize,
+        /// The next chunk of output is lost.
+        loses_output: bool,
+        /// The program has ended.
+        ended: bool,
+        /// No request is answered.
+        unreachable: bool,
     }
 
     /// Id of a Rex server.
@@ -2902,6 +2918,8 @@ pub mod tests {
         /// The sizes that were set after taking the pane over.
         sizes: Vec<(u64, u64)>,
         owned: bool,
+        /// Whether the program has the whole screen.
+        on_alternate: bool,
     }
 
     impl FakeRex {
@@ -3045,6 +3063,9 @@ pub mod tests {
         fn notify_sound(&mut self) {
             self.chimes += 1;
         }
+        fn beep(&mut self) {
+            self.beeps += 1;
+        }
         fn is_standby(&self) -> bool {
             self.standby
         }
@@ -3070,6 +3091,9 @@ pub mod tests {
             method: &str,
             params: &Value,
         ) -> Result<Vec<u8>, ()> {
+            if self.unreachable {
+                return Err(());
+            }
             let result = self.herdr.answer(method, params)?;
             Ok(serde_json::json!({"id": 1, "result": result}).to_string().into_bytes())
         }
@@ -3077,6 +3101,9 @@ pub mod tests {
             core::mem::take(&mut self.sizes)
         }
         async fn write_data_stream(&mut self, input: &[u8]) -> Result<(), ()> {
+            if self.unreachable {
+                return Err(());
+            }
             self.herdr.input.extend_from_slice(input);
             Ok(())
         }
@@ -3086,9 +3113,15 @@ pub mod tests {
             method: &str,
             payload: &Value,
         ) -> Result<Value, ()> {
+            if self.unreachable {
+                return Err(());
+            }
             let max_bytes = payload["args"]["max_bytes"].as_u64().map_or(0, to_usize);
             match method {
-                "com.superlogical.terminal.modes" => Ok(serde_json::json!({"screen": "primary"})),
+                "com.superlogical.terminal.modes" => {
+                    let screen = if self.rex.on_alternate { "alternate" } else { "primary" };
+                    Ok(serde_json::json!({"screen": screen}))
+                }
                 "com.superlogical.terminal.format" => {
                     let (content, _) = self.read(0, max_bytes);
                     let total = self.blob.len;
@@ -3176,6 +3209,9 @@ pub mod tests {
             Vec::new()
         }
         async fn open_data_stream(&mut self, server_id: &str, request: &str) -> Result<(), ()> {
+            if self.unreachable {
+                return Err(());
+            }
             if server_id == HERDR {
                 let request: Value = serde_json::from_str(request).unwrap();
                 self.output.clear();
@@ -3202,8 +3238,11 @@ pub mod tests {
                 return Ok(DataPoll::None);
             }
             self.display.clock_us += if self.output.is_empty() { 3000 } else { 1000 };
-            if self.snapshot_after_loss.is_some() {
+            if self.snapshot_after_loss.is_some() || core::mem::take(&mut self.loses_output) {
                 return Ok(DataPoll::Lost);
+            }
+            if self.ended {
+                return Ok(DataPoll::Closed);
             }
             Ok(self.output.pop_front().map_or(DataPoll::None, DataPoll::Chunk))
         }
@@ -3291,6 +3330,10 @@ pub mod tests {
             standby: false,
             network_lost: false,
             typed: String::new(),
+            beeps: 0,
+            loses_output: false,
+            ended: false,
+            unreachable: false,
         }
     }
 
@@ -4768,6 +4811,154 @@ pub mod tests {
         hal.keys = [Key::F(1)].into();
         assert!(block_on(app.step(&mut hal)));
         assert!(matches!(app.mode, AppMode::Picker));
+    }
+
+    /// What the user and the program notice of a pane: the pixels, the input, and the beeps.
+    type Noticed = (&'static str, u64, String, usize);
+
+    /// The program in the pane wrote `lines` lines, and the server has them.
+    fn set_lines(hal: &mut BlobHal, lines: usize) {
+        hal.herdr.lines = lines;
+        let mut live = backend::new_terminal(ThemeMode::Dark, FontSize::Px8).unwrap();
+        live.vt_write(hal.herdr.paint(0).as_bytes());
+        hal.rex.snapshot = live.encode_snapshot(64 * 1024).unwrap();
+        hal.blob.len = 0;
+        for i in 0..lines {
+            write!(hal.blob, "{}{}", if i > 0 { "\r\n" } else { "" }, herdr_line(i)).unwrap();
+        }
+    }
+
+    /// The first line on the screen while browsing the history.
+    fn first_line(app: &TestApp, hal: &mut BlobHal) -> String {
+        let AppMode::Terminal { scrollback: Some(Scrollback::Text(sb)), .. } = &app.mode else {
+            return history_top(app, hal);
+        };
+        let line = sb.read_line_range(&mut hal.psram, sb.top_line, sb.top_line + 1).remove(0);
+        String::from(line.split(['m', '\x1b']).nth(2).unwrap())
+    }
+
+    /// Uses a pane in all ways that a user can. What differs between the servers is only what is
+    /// named here.
+    fn use_pane(board: &Board, server_id: &str) -> Vec<Noticed> {
+        let mut noticed = Vec::new();
+        let mut app = test_app();
+        let mut hal = test_hal(blob(board, [""]));
+        let pane = PaneEntry {
+            server_id: String::from(server_id),
+            title: String::from("shell"),
+            ..herdr_pane()
+        };
+        let mut look = |step, app: &mut TestApp, hal: &mut BlobHal, keys: &[Key]| {
+            hal.keys.extend(keys.iter().copied());
+            assert!(block_on(app.step(hal)));
+            while !hal.output.is_empty() {
+                assert!(block_on(app.step(hal)));
+            }
+            draw_all(app, hal);
+            let pixels = hal.display.pixels.iter().fold(0, |hash: u64, strip| {
+                (hash ^ strip).wrapping_mul(0x100_0000_01B3).rotate_left(7)
+            });
+            let input = core::mem::take(&mut hal.typed)
+                + &String::from_utf8(core::mem::take(&mut hal.herdr.input)).unwrap();
+            noticed.push((step, pixels, input, core::mem::take(&mut hal.beeps)));
+        };
+        let line = |i: usize| format!("line {i}");
+        // herdr-core has a blank line between the history and the screen.
+        let blank = usize::from(server_id == HERDR);
+        let top = 1000 - ROWS;
+
+        set_lines(&mut hal, 1000);
+        block_on(app.enter_pane(&mut hal, pane.clone()));
+        look("open", &mut app, &mut hal, &[]);
+        assert_eq!([0, 38].map(|y| row_text(&app, y)), [line(top), line(999)]);
+        look("type", &mut app, &mut hal, &[Key::Char('l'), Key::Char('s'), Key::Enter]);
+        hal.output.push_back(b"\x1b[?1h\x1b[2J\x1b[H$ ls\r\nfile\x07".to_vec());
+        look("output", &mut app, &mut hal, &[]);
+        assert_eq!([0, 1].map(|y| row_text(&app, y)), ["$ ls", "file"]);
+        look("cursor keys", &mut app, &mut hal, &[Key::Up, Key::Ctrl('c')]);
+
+        // The history. Its place in it, and so what the screen shows, is off by that line.
+        hal.loses_output = true;
+        look("lost output", &mut app, &mut hal, &[]);
+        assert_eq!(row_text(&app, 38), line(999));
+        assert!(block_on(async {
+            hal.keys.push_back(Key::PageUp);
+            app.step(&mut hal).await
+        }));
+        assert_eq!(first_line(&app, &mut hal), line(top + blank - PAGE_STEP));
+        // herdr-core sends it again with the older history.
+        hal.output.push_back(format!("\r\n{}\x1b[39;9H", herdr_line(1000)).into_bytes());
+        hal.herdr.lines += 1;
+        draw_all(&mut app, &mut hal);
+        assert_eq!(first_line(&app, &mut hal), line(top + blank - PAGE_STEP));
+        for (key, first) in [
+            (Key::Up, top + blank - PAGE_STEP - 1),
+            (Key::Home, 0),
+            (Key::PageDown, PAGE_STEP),
+            (Key::Char('j'), PAGE_STEP + 1),
+        ] {
+            hal.keys.push_back(key);
+            for _ in 0..100 {
+                assert!(block_on(app.step(&mut hal)));
+            }
+            assert_eq!(first_line(&app, &mut hal), line(first), "{key:?}");
+        }
+        look("leave the history", &mut app, &mut hal, &[Key::Esc]);
+        assert_eq!(row_text(&app, 38), line(1000));
+        look("type in the history", &mut app, &mut hal, &[Key::PageUp, Key::Char('x')]);
+
+        // A program with the whole screen scrolls by itself.
+        assert!(block_on(app.step(&mut hal)));
+        hal.keys.push_back(Key::PageUp);
+        draw_all(&mut app, &mut hal);
+        hal.output.push_back(b"\x1b[?1049h\x1b[Hvim".to_vec());
+        hal.rex.on_alternate = true;
+        look("whole screen", &mut app, &mut hal, &[]);
+        look("scroll there", &mut app, &mut hal, &[Key::PageUp]);
+        hal.output.push_back(b"\x1b[?1049l".to_vec());
+        hal.rex.on_alternate = false;
+        look("leave that", &mut app, &mut hal, &[]);
+
+        let news = |block_id: &str| RexNotification {
+            server_id: String::from(server_id),
+            session_id: String::new(),
+            block_id: String::from(block_id),
+            summary: String::from("done"),
+        };
+        hal.news = alloc::vec![news("t7"), news("t8")];
+        look("notifications", &mut app, &mut hal, &[]);
+
+        // Without history, the program gets the key.
+        set_lines(&mut hal, 20);
+        look("back to the list", &mut app, &mut hal, &[Key::F(1)]);
+        block_on(app.enter_pane(&mut hal, pane.clone()));
+        look("no history", &mut app, &mut hal, &[]);
+        look("scroll there", &mut app, &mut hal, &[Key::PageUp]);
+
+        hal.ended = true;
+        look("end", &mut app, &mut hal, &[]);
+        assert!(matches!(app.mode, AppMode::Picker));
+        hal.ended = false;
+        block_on(app.enter_pane(&mut hal, pane.clone()));
+        look("open again", &mut app, &mut hal, &[]);
+        hal.unreachable = true;
+        look("type to nobody", &mut app, &mut hal, &[Key::Char('x')]);
+        assert!(matches!(app.mode, AppMode::Picker));
+        block_on(app.enter_pane(&mut hal, pane));
+        look("open nothing", &mut app, &mut hal, &[]);
+        assert!(matches!(app.mode, AppMode::Picker));
+        noticed
+    }
+
+    fn panes_are_alike_on_both_kinds_of_servers(board: &Board) {
+        let (rex, herdr) = (use_pane(board, REX), use_pane(board, HERDR));
+        let steps = rex.iter().zip(&herdr);
+        let different: Vec<_> = steps.filter(|(rex, herdr)| rex != herdr).collect();
+        assert!(different.is_empty(), "{different:?}");
+        let input: Vec<&str> =
+            rex.iter().map(|step| step.2.as_str()).filter(|input| !input.is_empty()).collect();
+        assert_eq!(input, ["ls\r", "\x1bOA\x03", "x", "\x1b[5~", "\x1b[5~"]);
+        assert_eq!(rex.iter().map(|step| step.3).sum::<usize>(), 1);
     }
 
     fn homepage_switches_the_font(board: &Board) {

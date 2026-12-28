@@ -275,9 +275,6 @@ pub struct TextInput {
 }
 
 impl TextInput {
-    /// Longer than any host, name or password.
-    const MAX_LEN: usize = 64;
-
     /// With the cursor at the end.
     #[must_use]
     pub fn new(text: &str) -> Self {
@@ -322,7 +319,7 @@ impl TextInput {
     }
 
     fn insert(&mut self, c: char) {
-        if self.text.len() + c.len_utf8() <= Self::MAX_LEN {
+        if self.text.len() + c.len_utf8() <= crate::config::MAX_TEXT {
             self.text.insert(self.cursor, c);
             self.cursor += c.len_utf8();
         }
@@ -380,7 +377,7 @@ pub mod tests {
         for _ in 0..99 {
             input.handle_key(Key::Char('x'));
         }
-        assert_eq!(input.text().len(), TextInput::MAX_LEN);
+        assert_eq!(input.text().len(), crate::config::MAX_TEXT);
         input.handle_key(Key::Ctrl('u'));
         assert_eq!(input, TextInput::default());
     }

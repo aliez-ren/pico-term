@@ -167,14 +167,15 @@ impl SdCardStorage {
 
     /// Loads `/PICOTERM/CONFIG.JSN`.
     pub fn load_config(&mut self) -> PicoConfig {
-        let bytes = self.load_file("CONFIG.JSN", 8 * 1024);
+        let bytes = self.load_file("CONFIG.JSN", PicoConfig::MAX_FILE);
         PicoConfig::from_json_bytes(&bytes)
     }
 
     /// Saves `/PICOTERM/CONFIG.JSN`.
     pub fn save_config(&mut self, cfg: &PicoConfig) -> bool {
         let bytes = cfg.to_json_bytes();
-        self.write_small_file("CONFIG.JSN", &bytes)
+        // A longer one could not be read again.
+        bytes.len() <= PicoConfig::MAX_FILE && self.write_small_file("CONFIG.JSN", &bytes)
     }
 
     /// Loads the optional OpenSSH Ed25519 private key `/PICOTERM/SSH.KEY` (or `/SSH.KEY`).

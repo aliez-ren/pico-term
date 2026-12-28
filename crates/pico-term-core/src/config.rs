@@ -12,6 +12,8 @@ use crate::ime::InputMethod;
 use crate::json::{Array, Json, Object, Quoted, array_at, number_at, str_at, string_at};
 use crate::text;
 
+/// The most bytes of a host, name or password.
+pub const MAX_TEXT: usize = 64;
 /// The most servers that are saved.
 pub const MAX_SERVERS: usize = 8;
 
@@ -291,6 +293,8 @@ impl Default for PicoConfig {
 }
 
 impl PicoConfig {
+    /// The most bytes that the file has. All that can be typed fits.
+    pub const MAX_FILE: usize = 16 * 1024;
     /// More than anyone needs, and little on the card.
     const MAX_KNOWN_WIFI: usize = 8;
 
@@ -541,7 +545,39 @@ pub mod tests {
         old_configs_still_work,
         tags_belong_to_one_pane_and_follow_its_server,
         host_keys_stay_with_their_server,
+        the_longest_config_fits_the_file,
     ];
+
+    fn the_longest_config_fits_the_file() {
+        // Each of these takes two bytes in the file.
+        let long = || "\"".repeat(MAX_TEXT);
+        let mut cfg = PicoConfig::default();
+        for _ in 0..=PicoConfig::MAX_KNOWN_WIFI {
+            // Another name each time.
+            cfg.wifi_ssid = format!("{}{}", cfg.known_wifi.len(), &long()[1..]);
+            cfg.wifi_pass = long();
+            cfg.remember_wifi();
+        }
+        for n in 0..MAX_SERVERS {
+            let profile = RexServerProfile {
+                alias: long(),
+                host: format!("{n}{}", &long()[1..]),
+                user: long(),
+                pass: long(),
+                kind: ServerKind::HerdrCore,
+                host_key: format!("SHA256:{}", "x".repeat(43)),
+            };
+            cfg.upsert_server(None, profile);
+        }
+        for key in 6..=10 {
+            let server_id = cfg.servers[0].server_id();
+            cfg.toggle_tag(key, &server_id, &format!("{key}{}", "x".repeat(2 * MAX_TEXT)));
+        }
+        assert_eq!((cfg.servers.len(), cfg.tags.len()), (MAX_SERVERS, 5));
+        let json = cfg.to_json_bytes();
+        assert!(json.len() <= PicoConfig::MAX_FILE, "{} bytes", json.len());
+        assert_eq!(PicoConfig::from_json_bytes(&json), cfg);
+    }
 
     fn config_survives_the_card() {
         let mut cfg = PicoConfig {

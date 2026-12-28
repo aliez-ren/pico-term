@@ -34,6 +34,7 @@ class Page {
       if (m.id) { page.waiting.get(m.id)?.(m); page.waiting.delete(m.id); }
       if (m.method === "Runtime.consoleAPICalled") log.push(m.params.args.map((a) => a.value).join(" "));
       if (m.method === "Runtime.exceptionThrown") log.push(`EXCEPTION ${m.params.exceptionDetails.exception?.description}`);
+      if (m.method === "Fetch.requestPaused") page.held = m.params.requestId;
       if (m.method === "Log.entryAdded") log.push(`${m.params.entry.level}: ${m.params.entry.text}`);
     };
     for (const domain of ["Runtime", "Log", "Page"]) await page.call(`${domain}.enable`);
@@ -198,6 +199,37 @@ async function layout(page) {
 }
 
 const scenarios = {
+  // Before the picture of the PicoCalc is there, everything is where it is afterwards.
+  async loading() {
+    const page = await Page.open("about:blank");
+    await page.call("Fetch.enable", { patterns: [{ urlPattern: "*/chassis.wasm" }] });
+    await page.call("Page.navigate", { url: PAGE });
+    await wait("the shell is requested", 20, () => page.held);
+    const boxes = async (when) => {
+      const all = {};
+      for (const [name, width, height] of [["upright", 390, 844], ["sideways", 844, 390], ["window", 1000, 1000]]) {
+        await page.call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+        await sleep(200);
+        // The text below is centred, and changes.
+        all[name] = await page.eval(`["device", "shell", "lcd", "below"].map((id) => {
+          const { left, top, width, height } = document.getElementById(id).getBoundingClientRect();
+          return id === "below" ? [top, height] : [left, top, width, height];
+        })`);
+        await page.shot(`loading-${name}-${when}`);
+      }
+      return all;
+    };
+    const before = await boxes("before");
+    if (await page.eval("document.body.dataset.ready")) bad("it did not wait for the shell");
+    await page.call("Fetch.continueRequest", { requestId: page.held });
+    await page.until("page", "document.body?.dataset.ready");
+    const after = await boxes("after");
+    for (const name in before) {
+      const moved = before[name].flat().some((v, i) => Math.abs(v - after[name].flat()[i]) > 0.5);
+      if (moved) bad(`${name}: moves from ${JSON.stringify(before[name])} to ${JSON.stringify(after[name])}`);
+      else ok(`${name}: nothing moves when the shell is there`);
+    }
+  },
   // A server is typed on the PicoCalc, which connects as soon as the page is signed in.
   async typed() {
     const page = await open();

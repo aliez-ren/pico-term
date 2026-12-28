@@ -121,9 +121,9 @@ wait_for "$TMP/rex.sock"
 export TMP PAGE="http://127.0.0.1:$page/" CONFIG="$DIR/config.yaml" OUT="$DIR"
 touch "$TMP/logins"
 result=0 runs=()
-for scenario in typed rex herdr-core; do
+for scenario in loading typed rex herdr-core; do
   timeout 100 node "$HERE/browser.mjs" "$scenario" >"test-$scenario.log" 2>&1 & runs+=($!)
 done
 for run in "${runs[@]}"; do wait "$run" || result=1; done
-cat test-{typed,rex,herdr-core}.log
+cat test-{loading,typed,rex,herdr-core}.log
 exit $result

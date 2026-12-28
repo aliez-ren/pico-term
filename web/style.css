@@ -9,15 +9,21 @@ body { box-sizing: border-box; min-height: 100dvh; margin: 0; padding: var(--top
        color: #c9d1dc; font: 14px/1.5 system-ui, sans-serif;
        display: flex; flex-direction: column; align-items: center; }
 [hidden] { display: none !important; }
-#device { position: relative; flex: none; margin: 12px auto 0; --ratio: 0.6;
+/* The sizes are those of crates/picocalc-chassis, so that all is in its place before that is loaded.
+   device.js sets what it really says. */
+#device { position: relative; flex: none; margin: 12px auto 0; --ratio: calc(978 / 1610); aspect-ratio: 978 / 1610;
+          --x: 16.769%; --y: 9.503%; --w: 65.44%; --h: 39.752%;
           width: min(calc(var(--width) - 16px), calc((var(--height) - 56px) * var(--ratio)));
           user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
-#shell { width: 100%; height: 100%; display: block; touch-action: none; }
+/* The body and the glass of the PicoCalc, until its picture covers them. */
+#device::before { content: ""; position: absolute; left: 1.95%; top: 1.17%; width: 95.9%; height: 97.5%; border-radius: 5.35% / 3.2%;
+                  background: linear-gradient(#07090c, #07090c) 49.6% 10.74% / 85.58% 45.94% no-repeat, linear-gradient(#43484a, #3d4243); }
+#shell { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
 #lcd { position: absolute; left: var(--x); top: var(--y); width: var(--w); height: var(--h);
        image-rendering: pixelated; background: #000; touch-action: none; }
 /* The LCD alone, as large as the page has room for. */
 html.zoomed { background: #000; }
-.zoomed #shell, .zoomed #below { visibility: hidden; }
+.zoomed #device::before, .zoomed #shell, .zoomed #below { visibility: hidden; }
 .zoomed #lcd { --side: min(var(--width), var(--height)); position: fixed; width: var(--side); height: var(--side);
                left: calc(var(--left) + (var(--width) - var(--side)) / 2); top: calc(var(--top) + (var(--height) - var(--side)) / 2); }
 p { margin: 6px 12px 0; text-align: center; }

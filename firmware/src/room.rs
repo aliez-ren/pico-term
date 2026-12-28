@@ -16,7 +16,7 @@ const CONNECTIONS: usize = MAX_CONCURRENT_SERVERS + 1;
 const ALL_BUFFERS: usize = (RECEIVE + SEND) * CONNECTIONS;
 /// For an update, as much as fits into the memory of all of them.
 const RECEIVE_ALONE: usize = ALL_BUFFERS - SEND;
-static BUFFERS: Room<ALL_BUFFERS, CONNECTIONS> = Room::new();
+static BUFFERS: Room<{ RECEIVE + SEND }, CONNECTIONS> = Room::new();
 
 /// The buffers of a TCP connection.
 pub enum TcpBuffers {
@@ -27,13 +27,14 @@ pub enum TcpBuffers {
 impl TcpBuffers {
     /// `None` while there are as many connections as there may be.
     pub fn one() -> Option<Self> {
-        BUFFERS.any()?.hold(|| [0; RECEIVE], || [0; SEND]).map(Self::One)
+        BUFFERS.any().map(|space| Self::One(space.hold(|| [0; RECEIVE], || [0; SEND])))
     }
 
     /// Larger ones, unless there is any other connection.
     #[expect(clippy::large_stack_arrays, reason = "it is made where it stays")]
     pub fn alone() -> Option<Self> {
-        BUFFERS.all()?.hold(|| [0; RECEIVE_ALONE], || [0; SEND]).map(Self::Alone)
+        let all = BUFFERS.all::<ALL_BUFFERS>()?;
+        Some(Self::Alone(all.hold(|| [0; RECEIVE_ALONE], || [0; SEND])))
     }
 
     /// To receive, and to send.
@@ -54,7 +55,7 @@ impl TcpBuffers {
 /// Where a connection to a server puts what it reads.
 pub const READ: usize = 1536;
 /// For the control stream of a server, and that of a terminal.
-pub type ReadBuffers = Room<{ 2 * READ }, 2>;
+pub type ReadBuffers = Room<READ, 2>;
 pub type ReadBuffer<'r> = Held<'r, (), [u8; READ]>;
 
 /// [`TcpBuffers`] for a connection through Tailscale, which gives them back when it is gone.
@@ -70,10 +71,7 @@ const RELAY_RECEIVE: usize = 4096;
 const RELAY_SEND: usize = 2048;
 /// Two relays and the control server.
 const TAILSCALE_CONNECTIONS: usize = 3;
-static TAILSCALE_BUFFERS: Room<
-    { (RELAY_RECEIVE + RELAY_SEND) * TAILSCALE_CONNECTIONS },
-    TAILSCALE_CONNECTIONS,
-> = Room::new();
+static TAILSCALE_BUFFERS: Room<{ RELAY_RECEIVE + RELAY_SEND }, TAILSCALE_CONNECTIONS> = Room::new();
 
 /// The same for Tailscale's own connections.
 #[expect(unsafe_code, reason = "the connection knows how long it needs them")]
@@ -85,10 +83,10 @@ pub const TAILSCALE_LENDER: Lender = Lender {
 
 /// They are not free again before [`Room::free`].
 #[expect(unsafe_code, reason = "the connection knows how long it needs them")]
-fn lend<const RX: usize, const TX: usize, const N: usize, const PARTS: usize>(
-    room: &'static Room<N, PARTS>,
+fn lend<const RX: usize, const TX: usize, const PART: usize, const PARTS: usize>(
+    room: &'static Room<PART, PARTS>,
 ) -> Option<Lent> {
-    let mut held = room.any()?.hold(|| [0; RX], || [0; TX])?;
+    let mut held = room.any()?.hold(|| [0; RX], || [0; TX]);
     let (receive, send) = held.both();
     // SAFETY: they stay where they are, and as `held` is forgotten nobody else gets them until they
     // are given back.
@@ -104,12 +102,13 @@ fn lend<const RX: usize, const TX: usize, const N: usize, const PARTS: usize>(
 }
 
 /// What Tailscale keeps while it is on, 54.4 KiB. It is off during an update.
-pub static ALONE: Room<{ 109 * 512 }, 1> = Room::new();
+const ALONE_BYTES: usize = 109 * 512;
+pub static ALONE: Room<ALONE_BYTES, 1> = Room::new();
 
 /// Waits until nobody else has it.
-pub async fn alone() -> Space<'static> {
+pub async fn alone() -> Space<'static, ALONE_BYTES> {
     loop {
-        if let Some(space) = ALONE.all() {
+        if let Some(space) = ALONE.any() {
             return space;
         }
         Timer::after_millis(20).await;
@@ -118,5 +117,5 @@ pub async fn alone() -> Space<'static> {
 
 /// The file with the configuration, to read it before anything else needs the room.
 pub fn config_file() -> Option<Held<'static, (), [u8; PicoConfig::MAX_FILE]>> {
-    ALONE.all()?.hold(|| (), || [0; PicoConfig::MAX_FILE])
+    ALONE.any().map(|space| space.hold(|| (), || [0; PicoConfig::MAX_FILE]))
 }

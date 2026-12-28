@@ -299,21 +299,22 @@ async fn session(
         set_clock(stack).await?;
     }
     starting(text::TS_CONNECTING);
-    let space = room::alone().await;
-    let mut udp_buffers = space.place(UdpBuffers::new).ok_or(text::TS_NO_MEMORY)?;
+    let mut space = room::alone().await;
+    let (mut udp_buffers, mut space) = space.place(UdpBuffers::new);
     let network = udp_buffers.open(stack)?;
     let identity = Identity { card, this };
     let config = config();
-    let mut node = space.place(|| runtime::fresh(&config, &network)).ok_or(text::TS_NO_MEMORY)?;
+    let (mut node, mut space) = space.place(|| runtime::fresh(&config, &network));
     let node: &mut Node = &mut node;
     runtime::restore_into(node, &config, &identity).map_err(|error| match error {
         DAMAGED => text::TS_LOGIN_DAMAGED.into(),
         error => text::ts_failed(error),
     })?;
-    let runtime = space.place(|| Runtime::unprepared(config, node, &network, &identity));
-    let runtime = &*runtime.ok_or(text::TS_NO_MEMORY)?;
+    let (runtime, mut space) =
+        space.place(|| Runtime::unprepared(config, node, &network, &identity));
+    let runtime = &*runtime;
     runtime.prepare().map_err(text::ts_failed)?;
-    let run = space.place(|| runtime.run_in(this.tcp, &stage)).ok_or(text::TS_NO_MEMORY)?;
+    let (run, _) = space.place(|| runtime.run_in(this.tcp, &stage));
     match select(run, follow(this, stack, runtime, stage)).await {
         Either::First(Err(error)) => Err(text::ts_failed(error)),
         Either::First(Ok(())) => Err(text::TS_STOPPED.into()),

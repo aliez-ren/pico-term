@@ -515,12 +515,10 @@ async fn draw_text<H: PlatformHal>(
     renderer: &mut StripRenderer,
     sb: &PsramScrollback,
 ) {
-    let Some(space) = WORK.all() else {
+    let Some(mut space) = WORK.any() else {
         return;
     };
-    let Some(mut buf) = space.place(|| [0; MAX_LINE]) else {
-        return;
-    };
+    let (mut buf, _) = space.place(|| [0; MAX_LINE]);
     let mut history = TextHistory::new(sb.default_colors, sb.joins_characters);
     for line in sb.top_line.saturating_sub(SCROLLBACK_CONTEXT_LINES)..sb.top_line {
         history.skip(sb.read_line(hal.psram_mut(), line, &mut buf));

@@ -165,7 +165,7 @@ impl<'c> WsClient<'c> {
             .map_err(|_| NetError::HandshakeTimeout)?
             .map_err(|_| NetError::Io)?;
 
-        let read_buf = buffers.any().and_then(|part| part.hold(|| (), || [0; READ]));
+        let read_buf = buffers.any().map(|part| part.hold(|| (), || [0; READ]));
         let mut read_buf = read_buf.ok_or(NetError::Io)?;
         let mut len = 0;
         let deadline = Instant::now() + Duration::from_secs(10);

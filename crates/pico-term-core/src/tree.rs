@@ -260,7 +260,7 @@ struct Lists {
 
 /// There is one app, but the tests make the next one before the last one is gone.
 const APPS: usize = if cfg!(feature = "selftest") { 2 } else { 1 };
-static LISTS: Room<{ size_of::<Lists>().next_multiple_of(16) * APPS }, APPS> = Room::new();
+static LISTS: Room<{ size_of::<Lists>().next_multiple_of(16) }, APPS> = Room::new();
 
 fn count_label(count: usize, label: fn(usize, &str) -> fixed::Line) -> fixed::Line {
     label(count, if count == 1 { "" } else { "s" })
@@ -432,7 +432,7 @@ impl TreePickerState {
     /// If there are more of them than apps.
     #[must_use]
     pub fn new() -> Self {
-        let lists = LISTS.any().and_then(|space| space.hold(|| (), Lists::new));
+        let lists = LISTS.any().map(|space| space.hold(|| (), Lists::new));
         let mut tree = Self {
             servers: heapless::Vec::new(),
             lists: lists.expect("there is only one app"),

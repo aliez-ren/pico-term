@@ -925,8 +925,8 @@ pub async fn server_worker_task(
             let profile = slot.profile.borrow().clone();
             let space = dialer.stage.server(slot_idx);
             let run = || run_server(pool, slot_idx, inboxes, dialer, &profile);
-            let ended = match space.as_ref().and_then(|space| space.place(run)) {
-                Some(run) => run.await,
+            let ended = match &space {
+                Some(space) => space.run(run).await,
                 None => Err(SshFailReason::Detail(text::NO_PSRAM.into())),
             };
             Output { live: &pool.live, slot: slot_idx }.close();

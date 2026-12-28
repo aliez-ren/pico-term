@@ -231,7 +231,6 @@ texts! {
     TS_ADMIN: "An administrator has to approve this device", "需要管理员批准此设备", "需要管理員核准此裝置", "管理者がこのデバイスを承認する必要があります";
     TS_DEVICE_INFO: "Enter makes a server of it", "按 Enter 将其添加为服务器", "按 Enter 將其新增為伺服器", "Enter でサーバーとして追加します";
     TS_SCAN_THIS: "Scan this to approve the device", "扫描二维码以批准此设备", "掃描 QR 碼以核准此裝置", "スキャンしてデバイスを承認してください";
-    TS_NO_MEMORY: "not enough memory, leave the terminal first", "内存不足，请先离开终端", "記憶體不足，請先離開終端機", "メモリ不足です。先に端末を閉じてください";
     TS_NOT_IN_NETWORK: "this device is not in your network", "此设备不在您的网络中", "此裝置不在您的網路中", "このデバイスはネットワーク内にありません";
     TS_REFUSED: "connection refused", "连接被拒绝", "連線遭拒", "接続が拒否されました";
     TS_NO_ANSWER: "no answer from this device", "此设备没有响应", "此裝置沒有回應", "このデバイスから応答がありません";
@@ -288,7 +287,6 @@ texts! {
     WS_IO: "WS: network I/O error", "WS：网络读写错误", "WS：網路讀寫錯誤", "WS：ネットワーク I/O エラー";
     WS_PROTOCOL: "WS: frame protocol error", "WS：帧协议错误", "WS：訊框協定錯誤", "WS：フレームのプロトコルエラー";
     WS_TIMEOUT: "WS: read/write timeout", "WS：读写超时", "WS：讀寫逾時", "WS：読み書きがタイムアウトしました";
-    HC_NO_MEMORY: "hc: out of memory", "hc：内存不足", "hc：記憶體不足", "hc：メモリが足りません";
     HC_NO_ANSWER: "hc: no answer", "hc：没有响应", "hc：沒有回應", "hc：応答がありません";
     HC_DROPPED: "hc: connection dropped", "hc：连接已断开", "hc：連線已中斷", "hc：接続が切れました";
     HC_VERSION: "hc: unsupported version", "hc：不支持的版本", "hc：不支援的版本", "hc：対応していないバージョンです";

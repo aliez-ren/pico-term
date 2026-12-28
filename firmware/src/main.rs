@@ -255,8 +255,8 @@ async fn main(spawner: Spawner) {
     };
     // Before anything needs a key. In the room, as `main` is in the static memory.
     {
-        let room = room::alone().await;
-        let seed = room.place(|| random::seed(p.TRNG)).expect("it is large enough");
+        let mut room = room::alone().await;
+        let (seed, _) = room.place(|| random::seed(p.TRNG));
         while_waving(pin!(join(seed, set_up)), &mut wave).await;
     }
 
@@ -334,10 +334,10 @@ async fn main(spawner: Spawner) {
             Timer::after(Duration::from_secs(1)).await;
             tailscale.stop();
             {
-                let room = room::alone().await;
-                let mut buffers = room.place(update::Buffers::new).expect("it is large enough");
-                let run = room.place(|| run_update(app, &mut hw, dialer, &mut buffers));
-                run.expect("it is large enough").await;
+                let mut room = room::alone().await;
+                let (mut buffers, mut room) = room.place(update::Buffers::new);
+                let (run, _) = room.place(|| run_update(app, &mut hw, dialer, &mut buffers));
+                run.await;
             }
             tailscale.configure(hw.cfg);
         }

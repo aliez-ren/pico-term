@@ -35,7 +35,7 @@ const _: () = {
 };
 
 type Stage = stage::Stage<'static, SharedPsram, USERS>;
-pub type Space = stage::Space<'static, SharedPsram, USERS>;
+type Space = stage::Space<'static, SharedPsram, USERS>;
 pub type InflaterMemory = StagedMemory<'static, SharedPsram, USERS>;
 pub type Inflater = rex_output::Inflater<InflaterMemory>;
 
@@ -63,13 +63,23 @@ impl SharedStage {
     }
 
     /// For the connection to a server. `None` if it is taken, or there is no PSRAM.
-    pub fn server(self, slot: usize) -> Option<Space> {
-        self.0.space(SERVERS + slot)
+    pub fn server(self, slot: usize) -> Option<ServerSpace> {
+        self.0.space(SERVERS + slot).map(ServerSpace)
     }
 
     /// `None` while something else decompresses, or without a PSRAM.
     pub fn inflater(self) -> Option<Inflater> {
         Inflater::new(self.0.space(INFLATER)?)
+    }
+}
+
+pub struct ServerSpace(Space);
+
+impl ServerSpace {
+    /// Runs the connection there, which has to fit.
+    pub async fn run<F: Future>(&self, make: impl FnOnce() -> F) -> F::Output {
+        const { assert!(size_of::<F>() <= SERVER_BYTES, "a server needs more") };
+        self.0.place(make).expect("nothing else is there").await
     }
 }
 

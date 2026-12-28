@@ -322,12 +322,10 @@ fn join(before: u8, after: u8) -> i32 {
 pub fn convert(kana: &[char], after: u8, chosen: &UserDb) -> Sentence {
     let kana = &kana[..kana.len().min(MAX_KANA)];
     let as_it_is = || Sentence { text: kana.iter().collect(), class: after, first: kana.len() };
-    let Some(space) = WORK.all() else {
+    let Some(mut space) = WORK.any() else {
         return as_it_is();
     };
-    let Some(mut lattice) = space.place(|| Lattice([const { Vec::new() }; MAX_KANA])) else {
-        return as_it_is();
-    };
+    let (mut lattice, _) = space.place(|| Lattice([const { Vec::new() }; MAX_KANA]));
     // For the word after it, and for the one before.
     let noun = (JOINS[CLASSES * CLASSES], JOINS[CLASSES * CLASSES + 1]);
     let text: Line = kana.iter().collect();

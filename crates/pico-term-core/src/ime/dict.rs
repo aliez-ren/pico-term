@@ -105,12 +105,10 @@ impl<B: DictSource, P: PsramStore, const SLOTS: usize> DictSource for PsramCache
             if hit.is_none() {
                 let page_off = (page_idx as usize) * CACHE_PAGE_SIZE;
                 let avail = (total_len - page_off).min(CACHE_PAGE_SIZE);
-                let Some(space) = WORK.all() else {
+                let Some(mut space) = WORK.any() else {
                     return false;
                 };
-                let Some(mut page) = space.place(|| [0; CACHE_PAGE_SIZE]) else {
-                    return false;
-                };
+                let (mut page, _) = space.place(|| [0; CACHE_PAGE_SIZE]);
                 if !self.backing.read_at(page_off, &mut page[..avail]) {
                     return false;
                 }

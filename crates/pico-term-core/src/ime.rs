@@ -61,8 +61,7 @@ struct Candidates {
 
 /// There is one app, but the tests make the next one before the last one is gone.
 const APPS: usize = if cfg!(feature = "selftest") { 2 } else { 1 };
-static CANDIDATES: Room<{ size_of::<Candidates>().next_multiple_of(16) * APPS }, APPS> =
-    Room::new();
+static CANDIDATES: Room<{ size_of::<Candidates>().next_multiple_of(16) }, APPS> = Room::new();
 
 impl Candidates {
     const fn new() -> Self {
@@ -329,7 +328,7 @@ impl<S: DictSource> Ime<S> {
     /// If there are more of them than apps.
     #[must_use]
     pub fn new(dict: Option<PrdbDict<S>>, userdb: UserDb) -> Self {
-        let candidates = CANDIDATES.any().and_then(|space| space.hold(|| (), Candidates::new));
+        let candidates = CANDIDATES.any().map(|space| space.hold(|| (), Candidates::new));
         Self {
             dict,
             userdb,

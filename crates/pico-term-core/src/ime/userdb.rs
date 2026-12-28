@@ -24,7 +24,7 @@ const MEMORY: usize = 8 * 1024;
 type Entries = Vec<u8, MEMORY>;
 /// There is one, but the tests make the next one before the last one is gone.
 const PARTS: usize = if cfg!(feature = "selftest") { 2 } else { 1 };
-static ROOM: Room<{ size_of::<Entries>().next_multiple_of(16) * PARTS }, PARTS> = Room::new();
+static ROOM: Room<{ size_of::<Entries>().next_multiple_of(16) }, PARTS> = Room::new();
 
 /// A word that was chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,7 +54,7 @@ impl UserDb {
     /// If there are more of them than apps.
     #[must_use]
     pub fn new(max_entries: usize) -> Self {
-        let entries = ROOM.any().and_then(|space| space.hold(|| (), Entries::new));
+        let entries = ROOM.any().map(|space| space.hold(|| (), Entries::new));
         Self {
             entries: entries.expect("there is only one app"),
             len: 0,

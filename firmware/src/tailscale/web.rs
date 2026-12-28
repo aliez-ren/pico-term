@@ -34,12 +34,12 @@ pub async fn session(this: &Tailscale, stack: Stack<'static>) -> Result<(), Line
     this.show(TailscaleState::Starting(text::TS_WAITING_FOR_WIFI));
     stack.wait_config_up().await;
     this.show(TailscaleState::Starting(text::TS_CONNECTING));
-    let space = room::alone().await;
-    let mut rx = space.place(|| [0; 2048]).ok_or(text::TS_NO_MEMORY)?;
+    let mut space = room::alone().await;
+    let (mut rx, mut space) = space.place(|| [0; 2048]);
     let mut tx = [0; 64];
     let mut page = TcpSocket::new(stack, &mut *rx, &mut tx);
     page.connect(PAGE).await.map_err(|_| text::TS_NOT_LOGGED_IN)?;
-    let mut line = space.place(Vec::<u8, MAX_LINE>::new).ok_or(text::TS_NO_MEMORY)?;
+    let (mut line, _) = space.place(Vec::<u8, MAX_LINE>::new);
     loop {
         let mut buf = [0; 256];
         match select(page.read(&mut buf), this.changed.wait()).await {

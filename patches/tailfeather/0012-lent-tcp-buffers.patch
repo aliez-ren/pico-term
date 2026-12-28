@@ -1,0 +1,201 @@
+Let the application lend the buffers of TCP connections.
+
+A stack made with NetStack::with_lender asks for the buffers of a connection when it opens, and gives them
+back when it is gone. The application can so have a fixed number of them for all its connections, also those
+without Tailscale, and none of them is on the heap. One that is still closing makes way for a new one.
+
+diff --git a/crates/tailfeather-reactor/src/tcp.rs b/crates/tailfeather-reactor/src/tcp.rs
+index 65d0c3f..59204e6 100644
+--- a/crates/tailfeather-reactor/src/tcp.rs
++++ b/crates/tailfeather-reactor/src/tcp.rs
+@@ -6,8 +6,9 @@
+ #[cfg(feature = "ipv6")]
+ use core::net::Ipv6Addr;
+ use core::net::{IpAddr, Ipv4Addr, SocketAddr};
+-use heapless::{Deque, Vec};
+-use smoltcp::iface::SocketStorage;
++use heapless::Vec;
++pub use heapless::Deque;
++pub use smoltcp::iface::SocketStorage;
+ 
+ use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+ use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+@@ -326,8 +327,25 @@ fn zeroed(len: usize) -> Result<alloc::vec::Vec<u8>, &'static str> {
+     Ok(bytes)
+ }
+ 
++/// The buffers of one connection, and what [`Lender::give_back`] knows them by.
++pub struct Lent {
++    pub receive: &'static mut [u8],
++    pub send: &'static mut [u8],
++    pub which: usize,
++}
++
++/// Has the buffers of connections, which others may use in turn.
++#[derive(Clone, Copy)]
++pub struct Lender {
++    pub lend: fn() -> Option<Lent>,
++    /// Called once for each, when nothing refers to them any more.
++    pub give_back: fn(usize),
++}
++
+ enum Pool<'a, const N: usize> {
+     Borrowed(Vec<tcp::Socket<'a>, N>),
++    /// Sockets that have borrowed their buffers, and which.
++    Lent(Lender, Vec<(SocketHandle, usize), N>),
+     /// Receive and send buffer bytes allocated per connection.
+     #[cfg(feature = "alloc")]
+     Owned { receive: usize, send: usize },
+@@ -387,6 +405,11 @@ impl<'a, const N: usize, const Q: usize, B: PacketQueue<Q>> NetStack<'a, N, Q, B
+         )
+     }
+ 
++    /// Connections get their buffers from `lender` while they are open.
++    pub fn with_lender(id: u64, sockets: &'a mut [SocketStorage<'a>; N], lender: Lender) -> Self {
++        Self::build(id, SocketSet::new(&mut sockets[..]), Pool::Lent(lender, Vec::new()))
++    }
++
+     fn build(id: u64, sockets: SocketSet<'a>, pool: Pool<'a, N>) -> Self {
+         assert!(N > 0 && Q > 0, "TCP capacities must be nonzero");
+         Self {
+@@ -407,12 +430,22 @@ impl<'a, const N: usize, const Q: usize, B: PacketQueue<Q>> NetStack<'a, N, Q, B
+         }
+     }
+ 
+-    fn socket(&mut self) -> Result<tcp::Socket<'a>, &'static str> {
++    /// With what its buffers are known by, if they are lent.
++    fn socket(&mut self) -> Result<(tcp::Socket<'a>, usize), &'static str> {
+         if self.live.len() >= N {
+             return Err("TCP session capacity reached");
+         }
++        let mut which = 0;
+         let mut socket = match &mut self.pool {
+             Pool::Borrowed(free) => free.pop().ok_or("TCP session capacity reached")?,
++            Pool::Lent(lender, _) => {
++                let lent = (lender.lend)().ok_or("no buffers for TCP")?;
++                which = lent.which;
++                tcp::Socket::new(
++                    tcp::SocketBuffer::new(lent.receive),
++                    tcp::SocketBuffer::new(lent.send),
++                )
++            }
+             #[cfg(feature = "alloc")]
+             Pool::Owned { receive, send } => tcp::Socket::new(
+                 tcp::SocketBuffer::new(zeroed(*receive)?),
+@@ -420,23 +453,30 @@ impl<'a, const N: usize, const Q: usize, B: PacketQueue<Q>> NetStack<'a, N, Q, B
+             ),
+         };
+         socket.set_nagle_enabled(false);
+-        Ok(socket)
++        Ok((socket, which))
+     }
+ 
+-    fn recycle(&mut self, mut socket: tcp::Socket<'a>) {
++    fn recycle(&mut self, mut socket: tcp::Socket<'a>, which: usize) {
+         socket.abort();
+         match &mut self.pool {
+             Pool::Borrowed(free) => {
+                 let _ = free.push(socket);
+             }
++            Pool::Lent(lender, _) => {
++                drop(socket);
++                (lender.give_back)(which);
++            }
+             #[cfg(feature = "alloc")]
+             Pool::Owned { .. } => {}
+         }
+     }
+ 
+-    fn insert(&mut self, socket: tcp::Socket<'a>) -> TcpHandle {
++    fn insert(&mut self, socket: tcp::Socket<'a>, which: usize) -> TcpHandle {
+         self.generation = self.generation.wrapping_add(1);
+         let socket = self.sockets.add(socket);
++        if let Pool::Lent(_, lent) = &mut self.pool {
++            let _ = lent.push((socket, which));
++        }
+         let _ = self.live.push((socket, self.generation));
+         TcpHandle {
+             stack: self.id,
+@@ -726,14 +766,14 @@ impl<'a, const N: usize, const Q: usize, B: PacketQueue<Q>> NetStack<'a, N, Q, B
+             IpAddress::Ipv6(_) => self.address6.map(IpAddress::Ipv6),
+         }
+         .ok_or("this node has no tailnet address of that family")?;
+-        let mut socket = self.socket()?;
++        let (mut socket, which) = self.socket()?;
+         let iface = self.iface.as_mut().unwrap();
+         socket.set_keep_alive(Some(smoltcp::time::Duration::from_secs(25)));
+         if socket
+             .connect(iface.context(), (remote, port), (source, local_port))
+             .is_err()
+         {
+-            self.recycle(socket);
++            self.recycle(socket, which);
+             return Err("invalid TCP connection endpoint");
+         }
+         self.next_port = if local_port == u16::MAX {
+@@ -741,7 +781,7 @@ impl<'a, const N: usize, const Q: usize, B: PacketQueue<Q>> NetStack<'a, N, Q, B
+         } else {
+             local_port + 1
+         };
+-        Ok(self.insert(socket))
++        Ok(self.insert(socket, which))
+     }
+ 
+     pub fn close_outcome(&mut self, handle: TcpHandle) -> Option<bool> {
+@@ -787,12 +827,12 @@ impl<'a, const N: usize, const Q: usize, B: PacketQueue<Q>> NetStack<'a, N, Q, B
+         if self.live.len() >= N {
+             return Err("TCP session capacity reached");
+         }
+-        let mut socket = self.socket()?;
++        let (mut socket, which) = self.socket()?;
+         if socket.listen(port).is_err() {
+-            self.recycle(socket);
++            self.recycle(socket, which);
+             return Err("invalid TCP listener port");
+         }
+-        Ok(self.insert(socket))
++        Ok(self.insert(socket, which))
+     }
+     /// smoltcp consumes a listening socket as soon as a SYN arrives. Reserve
+     /// several sockets before polling packets, otherwise simultaneous SYNs
+@@ -948,7 +988,13 @@ impl<'a, const N: usize, const Q: usize, B: PacketQueue<Q>> NetStack<'a, N, Q, B
+                 #[allow(unreachable_patterns)]
+                 _ => unreachable!("TCP-only stack"),
+             };
+-            self.recycle(socket);
++            let mut which = 0;
++            if let Pool::Lent(_, lent) = &mut self.pool
++                && let Some(at) = lent.iter().position(|(key, _)| *key == handle.socket)
++            {
++                which = lent.swap_remove(at).1;
++            }
++            self.recycle(socket, which);
+             self.fins.retain(|fin| fin.socket != handle.socket);
+             self.received_fins
+                 .retain(|(key, _, _)| *key != handle.socket);
+diff --git a/crates/tailfeather-reactor/src/tcp_async.rs b/crates/tailfeather-reactor/src/tcp_async.rs
+index 0d526e8..ff83c1e 100644
+--- a/crates/tailfeather-reactor/src/tcp_async.rs
++++ b/crates/tailfeather-reactor/src/tcp_async.rs
+@@ -246,11 +246,16 @@ impl<'a, const N: usize, const Q: usize, B: PacketQueue<Q>> Tcp<'a, N, Q, B> {
+         port: u16,
+         local_port: u16,
+     ) -> Result<Stream<'_, 'a, N, Q, B>, Error> {
+-        let handle = self
+-            .stack
+-            .borrow_mut()
+-            .connect(address, port, local_port)
+-            .map_err(|_| Error::Unavailable)?;
++        let address = address.into();
++        let connect = || self.stack.borrow_mut().connect(address, port, local_port);
++        let mut connected = connect();
++        // One that is still closing makes way.
++        while connected.is_err() && !self.closing.borrow().is_empty() {
++            let (oldest, _) = self.closing.borrow_mut().remove(0);
++            self.stack.borrow_mut().remove(oldest);
++            connected = connect();
++        }
++        let handle = connected.map_err(|_| Error::Unavailable)?;
+         let stream = Stream { tcp: self, handle };
+         self.changed.signal(());
+         reactor

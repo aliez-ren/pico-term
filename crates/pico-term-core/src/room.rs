@@ -12,40 +12,56 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU8, Ordering::AcqRel, Ordering::Acquire};
 
 const ALIGN: usize = 16;
-const ALL: u8 = 0b11;
 
 #[repr(C, align(16))]
 struct Memory<const N: usize>(UnsafeCell<MaybeUninit<[u8; N]>>);
 
-/// Two halves of `N` bytes together, for one each or for one that needs both.
-pub struct Room<const N: usize> {
+/// `N` bytes in up to eight equal parts, for one each or for one that needs all of it.
+pub struct Room<const N: usize, const PARTS: usize> {
     memory: Memory<N>,
-    /// A bit for each half.
+    /// A bit for each part.
     taken: AtomicU8,
 }
 
-// SAFETY: `taken` says who may use a half.
-unsafe impl<const N: usize> Sync for Room<N> {}
+// SAFETY: `taken` says who may use a part.
+unsafe impl<const N: usize, const PARTS: usize> Sync for Room<N, PARTS> {}
 
-impl<const N: usize> Room<N> {
-    const HALF: usize = N / 2 / ALIGN * ALIGN;
+impl<const N: usize, const PARTS: usize> Room<N, PARTS> {
+    const PART: usize = N / PARTS / ALIGN * ALIGN;
+    const ALL: u8 = {
+        assert!(PARTS > 0 && PARTS <= 8);
+        u8::MAX >> (8 - PARTS)
+    };
 
     #[must_use]
     pub const fn new() -> Self {
         Self { memory: Memory(UnsafeCell::new(MaybeUninit::uninit())), taken: AtomicU8::new(0) }
     }
 
-    /// The first (0) or the second half (1), unless someone has it.
+    /// One of the parts, unless someone has it.
     #[must_use]
-    pub fn half(&self, which: usize) -> Option<Space<'_>> {
-        let second = which > 0;
-        self.take(if second { 0b10 } else { 0b01 }, usize::from(second) * Self::HALF, Self::HALF)
+    pub fn part(&self, which: usize) -> Option<Space<'_>> {
+        if which < PARTS { self.take(1 << which, which * Self::PART, Self::PART) } else { None }
+    }
+
+    /// Whichever part nobody has.
+    #[must_use]
+    pub fn any(&self) -> Option<Space<'_>> {
+        (0..PARTS).find_map(|which| self.part(which))
+    }
+
+    /// Frees a part whose [`Space`] was forgotten, so that it was never dropped.
+    ///
+    /// # Safety
+    /// Nobody may use what is in there any more.
+    pub unsafe fn free(&self, which: usize) {
+        self.taken.fetch_and(!(1 << which), AcqRel);
     }
 
     /// All of it, unless someone has a part.
     #[must_use]
     pub fn all(&self) -> Option<Space<'_>> {
-        self.take(ALL, 0, N)
+        self.take(Self::ALL, 0, N)
     }
 
     fn take(&self, bits: u8, start: usize, len: usize) -> Option<Space<'_>> {
@@ -64,7 +80,7 @@ impl<const N: usize> Room<N> {
     }
 }
 
-impl<const N: usize> Default for Room<N> {
+impl<const N: usize, const PARTS: usize> Default for Room<N, PARTS> {
     fn default() -> Self {
         Self::new()
     }
@@ -83,6 +99,12 @@ pub struct Space<'r> {
 }
 
 impl<'r> Space<'r> {
+    /// Which part it is, or the first of them.
+    #[must_use]
+    pub const fn part(&self) -> usize {
+        self.bits.trailing_zeros() as usize
+    }
+
     /// Makes a value right there, without a copy on the stack. `None` if it does not fit behind the
     /// others.
     #[inline(never)]
@@ -104,7 +126,7 @@ impl<'r> Space<'r> {
     ) -> Option<Held<'r, A, B>> {
         let first = Part(self.put(first)?);
         let second = Part(self.put(second)?);
-        Some(Held { first, second, _space: self })
+        Some(Held { first, second, space: self })
     }
 
     #[inline(never)]
@@ -165,10 +187,16 @@ impl<T> Drop for Placed<'_, T> {
 pub struct Held<'r, A, B> {
     first: Part<A>,
     second: Part<B>,
-    _space: Space<'r>,
+    space: Space<'r>,
 }
 
 impl<A, B> Held<'_, A, B> {
+    /// See [`Space::part`].
+    #[must_use]
+    pub const fn part(&self) -> usize {
+        self.space.part()
+    }
+
     #[must_use]
     pub fn second(&self) -> &B {
         // SAFETY: it is there, and only this has it.
@@ -198,13 +226,14 @@ pub mod tests {
     use alloc::rc::Rc;
     use pico_term_vt::{Test, test_list};
 
-    pub const TESTS: &[Test] = &test_list![halves_and_all_take_turns, values_live_in_the_space];
+    pub const TESTS: &[Test] = &test_list![parts_and_all_take_turns, values_live_in_the_space];
 
-    fn halves_and_all_take_turns() {
-        let room = Room::<100>::new();
-        let first = room.half(0).unwrap();
-        assert!(room.half(0).is_none() && room.all().is_none());
-        let second = room.half(1).unwrap();
+    fn parts_and_all_take_turns() {
+        let room = Room::<100, 2>::new();
+        let first = room.part(0).unwrap();
+        assert!(room.part(0).is_none() && room.all().is_none() && room.part(2).is_none());
+        let second = room.any().unwrap();
+        assert_eq!((first.part(), second.part(), room.any().is_none()), (0, 1, true));
         // They do not get into each other's way.
         let mut a = first.place(|| [1_u8; 48]).unwrap();
         let b = second.place(|| [2_u8; 48]).unwrap();
@@ -212,15 +241,15 @@ pub mod tests {
         assert_eq!((a[0], a[47], b[0], b[47]), (1, 3, 2, 2));
         drop((a, b));
         drop(first);
-        assert!(room.half(0).is_some() && room.all().is_none());
+        assert!(room.part(0).is_some() && room.all().is_none());
         drop(second);
         let all = room.all().unwrap();
-        assert!(room.half(0).is_none() && room.half(1).is_none());
+        assert!(room.any().is_none());
         assert!(all.place(|| [0_u8; 100]).is_some());
     }
 
     fn values_live_in_the_space() {
-        let room = Room::<64>::new();
+        let room = Room::<64, 1>::new();
         let there = Rc::new(());
         let space = room.all().unwrap();
         let byte = space.place(|| 1_u8).unwrap();
@@ -247,5 +276,8 @@ pub mod tests {
         core::mem::forget(space.place(|| 1_u8));
         drop(space);
         assert!(room.all().is_none());
+        // SAFETY: the reference to it is gone.
+        unsafe { room.free(0) };
+        assert!(room.all().is_some());
     }
 }

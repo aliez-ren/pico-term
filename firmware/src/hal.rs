@@ -106,7 +106,7 @@ impl<'a> MultiServerHal<'a> {
 
     fn start_connect(&mut self, profile: RexServerProfile) {
         let ssh_key = self.hw.load_ssh_key();
-        self.pool.start_connect(profile, ssh_key, self.hw.sd.is_some());
+        self.pool.start_connect(profile, &ssh_key, self.hw.sd.is_some());
         self.last_connect = Instant::now();
     }
 

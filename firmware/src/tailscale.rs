@@ -9,7 +9,6 @@
 mod web;
 
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
@@ -34,7 +33,7 @@ use tailfeather::state::{SLOT_SIZE, SlotStorage, TwoSlot};
 use tailfeather_reactor::embassy::EmbassyNetwork;
 use tailfeather_reactor::exec::{Clock, Reactor};
 use tailfeather_reactor::runtime::{self, Config, Phase, State};
-use tailfeather_reactor::tcp::{MTU, NetStack, Packet};
+use tailfeather_reactor::tcp::{Deque, NetStack, Packet, SocketStorage};
 use tailfeather_reactor::tcp_async::{self, Tcp};
 
 use pico_term_core::config::PicoConfig;
@@ -56,10 +55,6 @@ const PEERS: usize = 8;
 const QUEUE: usize = 4;
 /// One per server, and one more for the terminal of a `ws://` server.
 const SOCKETS: usize = 8;
-/// Four full packets, as five servers have one each: next to the connection to a relay, there is not
-/// the memory for more.
-const TCP_RX_BUF: usize = 4 * (MTU - 40);
-const TCP_TX_BUF: usize = 1024;
 const DATAGRAM: usize = tailfeather::tunnel::MAX_DATAGRAM_LEN;
 
 /// In one piece each, so that what else is on the heap is not left without any.
@@ -75,7 +70,7 @@ const CONTROL_CA: &[u8] = include_bytes!(env!("CA_DER"));
 #[cfg(not(test_ca))]
 const CONTROL_CA: &[u8] = &[];
 
-type Queue = VecDeque<Packet>;
+type Queue = Deque<Packet, QUEUE>;
 type TcpStack = Tcp<'static, SOCKETS, QUEUE, Queue>;
 pub type TailscaleStream = tcp_async::Stream<'static, 'static, SOCKETS, QUEUE, Queue>;
 type Net<'a> = EmbassyNetwork<'a, fn() -> Rng, WallClock>;
@@ -102,15 +97,16 @@ pub struct Tailscale {
     tcp: &'static TcpStack,
 }
 
-/// Connections, whose buffers are on the heap. It is here also while Tailscale is off.
+/// Connections, whose buffers are in the room for those of all connections. It is here also while Tailscale is off.
 static TCP: StaticCell<TcpStack> = StaticCell::new();
 
 impl Tailscale {
     /// To be called once.
     pub fn new() -> Self {
-        let tcp = Tcp::new(NetStack::with_buffer_sizes(1, TCP_RX_BUF, TCP_TX_BUF));
+        static STORAGE: StaticCell<[SocketStorage<'static>; SOCKETS]> = StaticCell::new();
+        let storage = STORAGE.init_with(|| [const { SocketStorage::EMPTY }; SOCKETS]);
         Self {
-            tcp: TCP.init(tcp),
+            tcp: TCP.init_with(|| Tcp::new(NetStack::with_lender(1, storage, room::LENDER))),
             on: Cell::new(false),
             on_web: Cell::new(false),
             wanted: RefCell::new(Vec::new()),

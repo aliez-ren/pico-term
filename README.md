@@ -33,6 +33,7 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
   - CYW43439 Wi-Fi (`PIO0`, `GP23/GP24/GP25/GP29`) with live AP scanning + DHCPv4 + on-device runtime setup UI (no compile-time credentials)
   - Embedded `#![no_std]` SSH client (`sunset` 0.6.0, Curve25519 + Ed25519 / password) multiplexing `rex __internal dial-stdio` channels (no `--allow-anonymous` or plain HTTP port required), with plain TCP WebSocket fallback; for herdr-core, one `hc connect` channel
   - Tailscale ([tailfeather](https://github.com/no-std-rs/tailfeather), pinned by `flake.nix` and patched with `patches/tailfeather/`): WireGuard directly to a device or over a relay, about 50 KiB of heap while it is on
+  - Memory of its own for each of the five servers, and TCP buffers for six connections (`room.rs`), so that there is always enough to connect
   - 78 KiB of memory (`room.rs`) that takes turns, so that it is always enough: for the relays of Tailscale, or for logging in and reading its devices, during which the relays are gone for a few seconds. While Tailscale is off, updates and the terminal output of Rex are decompressed there; while it is on, Rex sends that output uncompressed, and an update turns Tailscale off until it is done
 
 ## Quick Start

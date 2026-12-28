@@ -53,9 +53,6 @@ pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("PICO_TE
 #[used]
 static INFO: [u8; INFO_LEN] = firmware_info(VERSION);
 
-/// Nothing else is connected meanwhile, so there is memory for a large window.
-const TCP_RX_BUF: usize = 32 * 1024;
-
 /// The newest release. Another address is for tests.
 const LATEST: &str = match option_env!("UPDATE_URL") {
     Some(url) => url,
@@ -147,7 +144,7 @@ async fn get<P: PsramStore>(
     let addresses = with_timeout(Duration::from_secs(10), query).await;
     let address = addresses.ok().and_then(Result::ok).and_then(|found| found.first().copied());
     let address = address.ok_or(text::GITHUB_NO_ADDRESS.get())?;
-    let socket = dialer.dial(IpEndpoint::new(address, 443), TCP_RX_BUF).await;
+    let socket = dialer.dial_alone(IpEndpoint::new(address, 443)).await;
     let socket = socket.map_err(|error| match error {
         DialError::NoMemory => text::NOT_ENOUGH_MEMORY.into(),
         DialError::Timeout | DialError::Refused => text::GITHUB_NO_ANSWER.into(),

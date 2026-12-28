@@ -367,7 +367,7 @@ pub mod tests {
     /// # Panics
     /// If there is still another one.
     pub fn inflater() -> Inflater {
-        static ROOM: Room<{ Inflater::BYTES }> = Room::new();
+        static ROOM: Room<{ Inflater::BYTES }, 1> = Room::new();
         Inflater::new(ROOM.all().unwrap()).unwrap()
     }
 

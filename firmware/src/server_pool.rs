@@ -2,10 +2,11 @@
 //!
 //! Each worker task independently maintains one encrypted SSH (`sunset`) or plain TCP
 //! WebSocket tunnel + `/api/control` heartbeat & event stream, while sharing a single
-//! active `/api/data` terminal stream across the device. State and I/O buffers (~21 KiB per
-//! SSH server) are allocated fallibly on the heap only while a slot is active.
+//! active `/api/data` terminal stream across the device. State and SSH buffers are part of
+//! the task, and TCP buffers are in `room.rs`, so that there is always memory to connect.
 
 use alloc::collections::VecDeque;
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
@@ -33,7 +34,7 @@ use pico_term_core::ws::WsMessage;
 use pico_term_vt::num::to_u32;
 
 use crate::herdr_client::serve_herdr_slot;
-use crate::net::{Dialer, alloc_zeroed_box, try_boxed};
+use crate::net::Dialer;
 use crate::room;
 use crate::ssh::{
     DEFAULT_DIAL_STDIO_CMD, HC_CONNECT_CMD, SshConfig, SshFailReason, SshTunnel, run_ssh_tunnel,
@@ -46,10 +47,6 @@ pub const MAX_CONCURRENT_SERVERS: usize = 5;
 /// Heap buffers for reads from the control and data WebSockets.
 const CTRL_READ_BUF: usize = 1024;
 const DATA_READ_BUF: usize = 2048;
-
-/// TCP receive buffer of connections that carry terminal output: the most that can arrive per
-/// round trip.
-const STREAM_TCP_RX_BUF: usize = 8 * 1024;
 
 /// The longest SSH packet: 4 KiB of data, as sunset allows, with what is around it. Others, such as the
 /// lists of algorithms and a banner, have to fit as well.
@@ -71,7 +68,7 @@ pub const LIVE_CREDIT_STEP: u32 = 32 * 1024;
 pub enum WorkerCmd {
     Connect {
         profile: RexServerProfile,
-        ssh_key: String,
+        ssh_key: Rc<str>,
         sd_mounted: bool,
     },
     Disconnect,
@@ -233,6 +230,8 @@ pub struct ServerPool {
     /// Set when they reach [`LIVE_CREDIT_STEP`].
     pub live_credit: Signal<NoopRawMutex, ()>,
     use_counter: RefCell<u64>,
+    /// The same one for all servers.
+    ssh_key: RefCell<Option<Rc<str>>>,
 }
 
 impl ServerPool {
@@ -242,6 +241,7 @@ impl ServerPool {
             live_consumed: Cell::new(0),
             live_credit: Signal::new(),
             use_counter: RefCell::new(0),
+            ssh_key: RefCell::new(None),
         }
     }
 
@@ -269,13 +269,19 @@ impl ServerPool {
     pub fn start_connect(
         &self,
         profile: RexServerProfile,
-        ssh_key: String,
+        ssh_key: &str,
         sd_mounted: bool,
     ) -> usize {
         let sid = profile.server_id();
         let label = profile.tree_label();
         let seq = self.next_use_seq();
 
+        let mut shared = self.ssh_key.borrow_mut();
+        let ssh_key = match &*shared {
+            Some(key) if **key == *ssh_key => key.clone(),
+            _ => shared.insert(ssh_key.into()).clone(),
+        };
+        drop(shared);
         let connect = WorkerCmd::Connect { profile, ssh_key, sd_mounted };
 
         // 1. Reuse existing slot for the same endpoint if already present.
@@ -392,7 +398,7 @@ impl<'c> DataOpener<'_, 'c, '_> {
         let (stream, host_header) = match self {
             Self::Ssh(tunnel) => (Stream::Ssh(tunnel.open_dial_stdio().await?), "localhost"),
             Self::Tcp { dialer, endpoint, host_header } => {
-                let socket = dialer.dial(*endpoint, STREAM_TCP_RX_BUF).await?;
+                let socket = dialer.dial(*endpoint).await?;
                 (Stream::Tcp(socket), host_header.as_str())
             }
         };
@@ -746,7 +752,7 @@ async fn run_server(
     slot_idx: usize,
     dialer: Dialer,
     profile: RexServerProfile,
-    ssh_key: String,
+    ssh_key: Rc<str>,
     sd_mounted: bool,
 ) -> Result<Option<WorkerCmd>, SshFailReason> {
     let slot = &pool.slots[slot_idx];
@@ -761,7 +767,7 @@ async fn run_server(
         let endpoint = parse_ipv4_endpoint_with_default_port(ws_addr, 7297)
             .map_err(|_| SshFailReason::Detail(text::BAD_WS_HOST.into()))?;
         let connect = async {
-            let stream = Stream::Tcp(dialer.dial(endpoint, 4096).await?);
+            let stream = Stream::Tcp(dialer.dial(endpoint).await?);
             open_control(stream, ws_addr, slot_idx).await
         };
         let ctrl_ws = match select(connect, slot.cmd_ch.receive()).await {
@@ -775,16 +781,13 @@ async fn run_server(
 
     let endpoint = parse_ipv4_endpoint_with_default_port(profile.host.trim(), 22)
         .map_err(|_| SshFailReason::Detail(text::BAD_SSH_HOST.into()))?;
-    let dial = select(dialer.dial(endpoint, STREAM_TCP_RX_BUF), slot.cmd_ch.receive());
+    let dial = select(dialer.dial(endpoint), slot.cmd_ch.receive());
     let sock = match dial.await {
         Either::First(result) => result?,
         Either::Second(interrupt) => return Ok(Some(interrupt)),
     };
-    let (Some(mut ssh_in), Some(mut ssh_out)) =
-        (alloc_zeroed_box(SSH_IN), alloc_zeroed_box(SSH_OUT))
-    else {
-        return Err(SshFailReason::Detail(text::SSH_NO_MEMORY.into()));
-    };
+    let mut ssh_in = [0; SSH_IN];
+    let mut ssh_out = [0; SSH_OUT];
     let ssh_cfg = SshConfig {
         user: profile.user.trim(),
         pass: &profile.pass,
@@ -853,15 +856,10 @@ pub async fn server_worker_task(pool: &'static ServerPool, slot_idx: usize, dial
             }
         };
 
-        // Large, and only needed for servers in use.
-        let connection =
-            try_boxed(|| run_server(pool, slot_idx, dialer, profile, ssh_key, sd_mounted));
         // In a block, as each worker would keep what is left of the result during the pause below.
         let state = {
-            let ended = match connection {
-                Some(connection) => connection.await,
-                None => Err(SshFailReason::Detail(text::NOT_ENOUGH_MEMORY.into())),
-            };
+            // With its buffers this is most of the task, so each server has its memory from the start.
+            let ended = run_server(pool, slot_idx, dialer, profile, ssh_key, sd_mounted).await;
             // Release any active data state.
             slot.drain_data_channel();
             match ended {

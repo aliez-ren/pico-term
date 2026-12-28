@@ -8,14 +8,16 @@ use core::pin::Pin;
 
 use embassy_net::tcp::{TcpReader, TcpSocket, TcpWriter};
 use embassy_net::{IpAddress, IpEndpoint, Stack};
-use embassy_time::{Duration, with_timeout};
+use embassy_time::{Duration, Timer, with_timeout};
 use embedded_io_async::{Error as _, ErrorKind, ErrorType, Read, Write};
 
+use crate::room::TcpBuffers;
 use crate::tailscale::{Tailscale, TailscaleStream};
 
 pub const KEEP_ALIVE: Duration = Duration::from_secs(15);
 pub const TIMEOUT: Duration = Duration::from_secs(60);
-const TX_BUF: usize = 1024;
+/// Longer than a connection through Tailscale takes to close.
+const CLOSING: Duration = Duration::from_secs(6);
 
 pub enum DialError {
     NoMemory,
@@ -32,14 +34,37 @@ pub struct Dialer {
 }
 
 impl Dialer {
-    /// Connects to `endpoint`. `rx_len` is the size of the receive buffer over Wi-Fi.
-    pub async fn dial(&self, endpoint: IpEndpoint, rx_len: usize) -> Result<Socket, DialError> {
+    /// Connects to `endpoint`, as one of several connections.
+    pub async fn dial(&self, endpoint: IpEndpoint) -> Result<Socket, DialError> {
+        self.dial_with(endpoint, TcpBuffers::one).await
+    }
+
+    /// The same for the only connection that there is, which gets more memory.
+    pub async fn dial_alone(&self, endpoint: IpEndpoint) -> Result<Socket, DialError> {
+        self.dial_with(endpoint, TcpBuffers::alone).await
+    }
+
+    async fn dial_with(
+        &self,
+        endpoint: IpEndpoint,
+        buffers: fn() -> Option<TcpBuffers>,
+    ) -> Result<Socket, DialError> {
         let IpAddress::Ipv4(address) = endpoint.addr;
         if self.tailscale.reaches(address) {
             let stream = self.tailscale.connect(address, endpoint.port).await;
             return stream.map(Socket::Tailscale).map_err(DialError::Tailscale);
         }
-        let mut wifi = WifiSocket::try_new(self.stack, rx_len).ok_or(DialError::NoMemory)?;
+        // One that is closing may still have them, but not for long.
+        let free = async {
+            loop {
+                match buffers() {
+                    Some(buffers) => return buffers,
+                    None => Timer::after_millis(50).await,
+                }
+            }
+        };
+        let buffers = with_timeout(CLOSING, free).await.map_err(|_| DialError::NoMemory)?;
+        let mut wifi = WifiSocket::new(self.stack, buffers);
         let sock = &mut wifi.sock;
         // Keep-alive MUST be set whenever `set_timeout` is enabled in smoltcp/embassy-net,
         // otherwise idle connections are forcibly closed after the timeout expires!
@@ -82,17 +107,15 @@ pub fn try_boxed<T>(make: impl FnOnce() -> T) -> Option<Pin<Box<T>>> {
 /// A socket with its buffers, which have to go after it.
 pub struct WifiSocket {
     sock: TcpSocket<'static>,
-    _rx: Box<[u8]>,
-    _tx: Box<[u8]>,
+    _buffers: TcpBuffers,
 }
 
 impl WifiSocket {
     #[expect(unsafe_code, reason = "the socket borrows from the same struct")]
-    fn try_new(stack: Stack<'static>, rx_len: usize) -> Option<Self> {
-        let mut rx = alloc_zeroed_box(rx_len)?;
-        let mut tx = alloc_zeroed_box(TX_BUF)?;
+    fn new(stack: Stack<'static>, mut buffers: TcpBuffers) -> Self {
+        let (rx, tx) = buffers.both();
         // SAFETY: only the socket uses them, nobody gets it out of the `WifiSocket`, and they are freed
-        // after it, as the fields are dropped in order. Moving the boxes leaves them where they are.
+        // after it, as the fields are dropped in order. Moving `buffers` leaves them where they are.
         let (rx_slice, tx_slice): (&'static mut [u8], &'static mut [u8]) = unsafe {
             (
                 core::slice::from_raw_parts_mut(rx.as_mut_ptr(), rx.len()),
@@ -100,7 +123,7 @@ impl WifiSocket {
             )
         };
         let sock = TcpSocket::new(stack, rx_slice, tx_slice);
-        Some(Self { sock, _rx: rx, _tx: tx })
+        Self { sock, _buffers: buffers }
     }
 }
 

@@ -1,7 +1,6 @@
 //! Serves a slot of the server pool from herdr-core: `hc connect` over one SSH channel, which
 //! carries calls, events and terminal streams at once (see `pico_term_core::herdr`).
 
-use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use embassy_futures::select::{Either4, select, select4};
@@ -20,8 +19,7 @@ use pico_term_core::tree::ServerConnState;
 use pico_term_vt::num::to_u32;
 
 use crate::server_pool::{
-    LIVE_CREDIT_STEP, RpcReply, ServerPool, ServerSlot, WorkerCmd, flush_pending_data,
-    pending_data_can_move,
+    LIVE_CREDIT_STEP, MAX_PENDING_DATA, Output, RpcReply, ServerPool, ServerSlot, WorkerCmd,
 };
 use crate::ssh::SshFailReason;
 
@@ -29,9 +27,6 @@ const READ_BUF: usize = 2048;
 const CALL_TIMEOUT: Duration = Duration::from_secs(12);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Reading stops while the app has yet to take this much terminal output. It always does soon:
-/// during a call, whose response may be behind that output, the app moves it to PSRAM.
-const MAX_PENDING_DATA: usize = 8 * 1024;
 /// Small pieces of output are put together up to this size.
 const CHUNK: usize = 2048;
 
@@ -71,7 +66,7 @@ struct Connection<'a, C> {
     /// The channel of the open terminal stream.
     live: Option<u32>,
     events: Events,
-    pending_data: VecDeque<DataPoll>,
+    output: Output<'a>,
 }
 
 /// Runs a connected slot. Returns `Ok(Some(cmd))` if interrupted by a newer `Connect` command,
@@ -99,7 +94,7 @@ pub async fn serve_herdr_slot<C: Read + Write>(
         call: None,
         live: None,
         events: Events::default(),
-        pending_data: VecDeque::new(),
+        output: Output::new(slot),
     };
     conn.start_call(Call::Subscribe, "events.subscribe", "{}").await?;
     let mut decoder = FrameDecoder::default();
@@ -107,18 +102,20 @@ pub async fn serve_herdr_slot<C: Read + Write>(
     drop(rest);
 
     loop {
-        flush_pending_data(slot, &mut conn.pending_data);
+        conn.output.flush();
         conn.send_live_credit().await?;
-        let room = conn.has_room();
+        // The app always makes room soon: during a call, whose response may be behind the output, it
+        // moves that to PSRAM.
+        let room = conn.output.bytes() < MAX_PENDING_DATA;
         let wake_at = conn.wake_at();
-        let Connection { io, live, pending_data, .. } = &mut conn;
+        let Connection { io, live, output, .. } = &mut conn;
         let read = async {
             if !room {
                 core::future::pending::<()>().await;
             }
             io.read(&mut buf).await
         };
-        let app_took_something = select(pending_data_can_move(slot, pending_data), async {
+        let app_took_something = select(output.can_move(), async {
             if live.is_none() {
                 core::future::pending::<()>().await;
             }
@@ -206,10 +203,7 @@ impl<C: Read + Write> Connection<'_, C> {
     }
 
     async fn close_live(&mut self) -> Res<()> {
-        self.pending_data.clear();
-        self.slot.drain_data_channel();
-        self.slot.data_lost.set(false);
-        self.slot.status.borrow_mut().data_open = false;
+        self.output.clear();
         self.pool.live_consumed.set(0);
         match self.live.take() {
             Some(channel) => self.send(&encode_frame(channel, CLOSE, &[])).await,
@@ -246,11 +240,7 @@ impl<C: Read + Write> Connection<'_, C> {
             Call::Subscribe if head.channel().is_some() => {
                 self.events.channel = head.channel();
                 // Not before: the app makes calls at once, and the first would take the place of this.
-                let mut st = self.slot.status.borrow_mut();
-                st.conn_state = ServerConnState::Connected;
-                st.last_error = None;
-                st.has_event = true;
-                st.data_open = false;
+                self.slot.set_state(ServerConnState::Connected);
             }
             Call::OpenData if head.channel().is_some() => {
                 self.live = head.channel();
@@ -277,11 +267,11 @@ impl<C: Read + Write> Connection<'_, C> {
 
     async fn on_stream(&mut self, channel: u32, bytes: &[u8]) -> Res<()> {
         if self.live == Some(channel) {
-            match self.pending_data.back_mut() {
+            match self.output.waiting.back_mut() {
                 Some(DataPoll::Chunk(last)) if last.len() + bytes.len() <= CHUNK => {
                     last.extend_from_slice(bytes);
                 }
-                _ => self.pending_data.push_back(DataPoll::Chunk(bytes.to_vec())),
+                _ => self.output.waiting.push_back(DataPoll::Chunk(bytes.to_vec())),
             }
         } else if self.events.channel == Some(channel) {
             for part in bytes.split_inclusive(|&byte| byte == b'\n') {
@@ -305,8 +295,7 @@ impl<C: Read + Write> Connection<'_, C> {
 
     fn on_close(&mut self, channel: u32) -> Res<()> {
         if self.live.take_if(|live| *live == channel).is_some() {
-            self.pending_data.push_back(DataPoll::Closed);
-            self.slot.status.borrow_mut().data_open = false;
+            self.output.end();
         } else if self.events.channel == Some(channel) {
             return fail(text::HC_NO_EVENTS);
         }
@@ -364,18 +353,6 @@ impl<C: Read + Write> Connection<'_, C> {
             self.fail_call()?;
         }
         Ok(())
-    }
-
-    fn has_room(&self) -> bool {
-        let pending: usize = self
-            .pending_data
-            .iter()
-            .map(|item| match item {
-                DataPoll::Chunk(chunk) => chunk.len(),
-                _ => 0,
-            })
-            .sum();
-        pending < MAX_PENDING_DATA
     }
 
     async fn send_live_credit(&mut self) -> Res<()> {

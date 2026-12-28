@@ -145,15 +145,15 @@ impl<'c> SshTunnel<'c, '_> {
 /// Performs SSH handshake & authentication over `sock` via `sunset`, and runs `app(SshTunnel)` concurrently with the SSH transport pump
 /// and event loop until any of them finishes or fails.
 #[expect(clippy::too_many_lines, reason = "one loop, whose parts share the connection")]
-pub async fn run_ssh_tunnel<'buf, F>(
+pub async fn run_ssh_tunnel<'buf, F, T>(
     mut sock: Socket,
     cfg: SshConfig<'_>,
     ssh_in_buf: &'buf mut [u8],
     ssh_out_buf: &'buf mut [u8],
     app: F,
-) -> Result<(), SshFailReason>
+) -> Result<T, SshFailReason>
 where
-    F: AsyncFnOnce(SshTunnel<'_, 'buf>) -> Result<(), SshFailReason>,
+    F: AsyncFnOnce(SshTunnel<'_, 'buf>) -> Result<T, SshFailReason>,
 {
     let (mut tcp_rx, mut tcp_tx) = sock.split();
     let client = SSHClient::new(ssh_in_buf, ssh_out_buf);

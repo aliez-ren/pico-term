@@ -5,7 +5,7 @@ body { background: #1b1e20; color: #c9d1dc; font: 14px/1.5 system-ui, sans-serif
        display: flex; flex-direction: column; align-items: center; }
 [hidden] { display: none !important; }
 #device { position: relative; flex: none; margin: 12px auto 0; --ratio: 0.6;
-          width: min(calc(100vw - 16px), calc((100vh - 110px) * var(--ratio))); }
+          width: min(calc(100vw - 16px), calc((100vh - 56px) * var(--ratio))); }
 #shell { width: 100%; height: 100%; display: block; touch-action: none; }
 #lcd { position: absolute; image-rendering: pixelated; background: #000; pointer-events: none; }
 p { margin: 6px 12px 0; text-align: center; }
@@ -27,5 +27,5 @@ textarea { box-sizing: border-box; width: 100%; min-width: 0; font: 12px ui-mono
        background: #1b1e20; border: 1px solid #4a5055; border-radius: 6px; padding: 6px 8px; }
 button { font: inherit; font-weight: 600; padding: 8px 14px; border: 0; border-radius: 6px; background: #8cb4ff; color: #10141a; cursor: pointer; }
 button:disabled { opacity: 0.5; cursor: default; }
-button.link { background: none; color: #8cb4ff; font-weight: 400; padding: 0 6px; text-decoration: underline; }
+button.link { background: none; color: #8cb4ff; font-weight: 400; padding: 0; text-decoration: underline; }
 :focus-visible { outline: 2px solid #8cb4ff; outline-offset: 2px; }

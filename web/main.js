@@ -84,7 +84,6 @@ async function join(tab) {
         for (const tell of readers) tell();
         if (isJoined) return;
         isJoined = true;
-        $("connect").hidden = true;
         // Known since an earlier visit, or by the browser, so the tab was not needed.
         if (tab && !tab.closed) tab.close();
         settle();
@@ -118,7 +117,6 @@ function serveDevices(callbacks) {
 function loginAgain() {
   leave();
   isJoined = joining = false;
-  $("connect").hidden = false;
   // All its connections are gone.
   boot();
   ask();
@@ -193,34 +191,7 @@ $("dialog").addEventListener("close", () => { if (!$("dialog").open) answer(fals
 
 // ---- Below the PicoCalc
 
-$("connect").addEventListener("click", async () => {
-  if (!await ask() || readers.size) return;
-  // Its Tailscale is off, or waits after an earlier no.
-  setConfig({ ...config(), tailscale: true });
-  save();
-  boot();
-});
-
-// Nobody wants to type a key on the PicoCalc.
-$("key").addEventListener("click", () => {
-  $("has-key").hidden = !files["SSH.KEY"];
-  pause(true);
-  $("key-dialog").showModal();
-});
-$("key-dialog").addEventListener("close", () => pause(false));
-$("key-cancel").addEventListener("click", () => $("key-dialog").close());
-$("key-form").addEventListener("submit", (e) => {
-  e.preventDefault();
-  const key = $("key-text").value.trim();
-  if (key) files["SSH.KEY"] = new TextEncoder().encode(`${key}\n`);
-  else delete files["SSH.KEY"];
-  $("key-form").reset();
-  $("key-dialog").close();
-  save();
-  boot();
-});
-
-$("forget").addEventListener("click", () => {
+$("forget-button").addEventListener("click", () => {
   if (!confirm("Delete the servers, passwords and the Tailscale login that this browser keeps?")) return;
   remember = false;
   leave();
@@ -243,8 +214,6 @@ navigator.locks.request("pico-term", { ifAvailable: true }, async (lock) => {
   $("forget").hidden = !remember;
   if (remember) join(null);
   boot();
-  $("connect").hidden = isJoined;
-  $("key").hidden = false;
   document.body.dataset.ready = "true";
   await new Promise(() => {});
 });

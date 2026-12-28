@@ -115,7 +115,6 @@ async function open() {
   await page.settled(20);
   await page.shot(`${kind}-start`);
   if (await page.eval(visible("dialog"))) bad("asks before it has to");
-  if (!await page.eval(visible("connect"))) bad("no button to connect Tailscale");
   return page;
 }
 const press = (id) => `document.getElementById("${id}").click()`;
@@ -129,19 +128,12 @@ async function keys(page, ...codes) {
   for (const code of codes) await page.key(code);
   await page.settled(20);
 }
-// The key is on the SD card from then on, and the PicoCalc starts again.
-async function saveKey(page) {
-  await page.eval(`{ ${press("key")}; document.getElementById("key-text").value = ${JSON.stringify(readFileSync(`${TMP}/user`, "utf8"))};
-    document.querySelector("#key-form button:not([type])").click(); }`);
-  await sleep(1000);
-  await page.settled(20);
-}
 // On the page of Tailscale, which lists the only other device.
 async function choose(page) {
   await page.settled(20);
   await page.shot(`${kind}-devices`);
   const before = logins();
-  await keys(page, "ArrowDown", "ArrowDown", "ArrowDown", "Enter");
+  await keys(page, "Home", "ArrowDown", "ArrowDown", "ArrowDown", "Enter");
   await page.shot(`${kind}-form`);
   await page.type(`${userInfo().username}\n\n\n`);
   if (kind === "herdr-core") await page.key("ArrowRight");
@@ -184,13 +176,12 @@ const scenarios = {
   // Tailscale is turned on on the PicoCalc, which then lists the devices.
   async rex() {
     const page = await open();
-    await saveKey(page);
     await page.key("Enter");
     await page.until("asks for Tailscale", visible("dialog"), 10);
     if (await page.eval(visible("wanted"))) bad("names the address of the page");
     await page.shot("rex-asks");
     await signIn(page, true);
-    await page.until("signed in", `!${visible("dialog")} && !${visible("connect")}`);
+    await page.until("signed in", `!${visible("dialog")}`);
     await sleep(1000);
     await choose(page);
 
@@ -212,24 +203,26 @@ const scenarios = {
     if (await page.eval(visible("dialog"))) bad("asks after a reload");
     const saved = await page.eval(kept);
     if (saved === "pico-term.files,tailfeather.state") ok(`kept: ${saved}`); else bad(`kept: ${saved}`);
-    await page.eval(`window.confirm = () => true; ${press("forget")}`);
+    await page.eval(`window.confirm = () => true; ${press("forget-button")}`);
     await sleep(1500);
     const left = await page.eval(kept);
     if (left) bad(`left after signing out: ${left}`); else ok("nothing left after signing out");
   },
-  // The same, but declined, and then connected with the button of the page.
+  // The same, but declined at first.
   async "herdr-core"() {
     const page = await open();
-    await saveKey(page);
     await page.key("Enter");
     await page.until("asks for Tailscale", visible("dialog"), 10);
     await page.eval(press("not-now"));
     await sleep(4000);
     if (await page.eval(visible("dialog"))) bad("asks again after Not now"); else ok("does not ask again after Not now");
     await page.shot("herdr-core-declined");
-    await page.eval(press("connect"));
+    // Try again, which is what the PicoCalc has for it.
+    await keys(page, "ArrowDown");
+    await page.key("Enter");
+    await page.until("asks when it is to try again", visible("dialog"), 10);
     await signIn(page, false);
-    await page.until("signed in", `!${visible("dialog")} && !${visible("connect")}`);
+    await page.until("signed in", `!${visible("dialog")}`);
     await sleep(1000);
     await choose(page);
 

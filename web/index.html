@@ -11,9 +11,7 @@
 </head>
 <body>
 <div id="device"><canvas id="shell"></canvas><canvas id="lcd" width="320" height="320"></canvas></div>
-<p id="status">Loading</p>
-<p><button id="connect" type="button" class="link" hidden>Connect Tailscale</button> <button id="key" type="button" class="link" hidden>SSH key</button> <button id="forget" type="button" class="link" hidden>Sign out and forget everything</button></p>
-<p><kbd>F1</kbd> lists the panes, <kbd>?</kbd> there shows all keys · <a href="https://github.com/aliez-ren/pico-term">Source code</a> · <a href="licenses.txt">Licenses</a></p>
+<p id="below"><span id="status">Loading</span> · <a href="https://github.com/aliez-ren/pico-term">Source code</a> · <a href="licenses.txt">Licenses</a><span id="forget" hidden> · <button id="forget-button" type="button" class="link">Sign out</button></span></p>
 <dialog id="dialog" aria-labelledby="title">
   <h1 id="title">Connect Tailscale</h1>
   <p id="wanted"></p>
@@ -23,15 +21,6 @@
     <p id="login" hidden>Sign in on the page that opened, or <a id="login-link" target="_blank" rel="noopener noreferrer">open it here</a>. This goes on by itself.</p>
     <p id="network" role="status"></p>
     <div class="buttons"><button type="button" id="not-now" class="cancel">Not now</button><button id="join-button">Sign in with Tailscale</button></div>
-  </form>
-</dialog>
-<dialog id="key-dialog" aria-labelledby="key-title">
-  <h1 id="key-title">SSH key</h1>
-  <form id="key-form" autocomplete="off">
-    <p>An OpenSSH Ed25519 private key without a passphrase. The PicoCalc uses it for all servers that have no password, and starts again with it.</p>
-    <p id="has-key" hidden>There is one already. Save without text to delete it.</p>
-    <textarea id="key-text" rows="6" spellcheck="false" aria-label="SSH key" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
-    <div class="buttons"><button type="button" id="key-cancel" class="cancel">Cancel</button><button>Save</button></div>
   </form>
 </dialog>
 <script type="module" src="main.js"></script>

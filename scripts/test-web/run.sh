@@ -79,6 +79,15 @@ background python3 -I "$HERE/proxy.py" cert.pem key.pem "$control" "$http" >prox
 touch "$TMP/empty.lua"
 background "$REX" server run --listen "unix://$TMP/rex.sock" --state-dir "$TMP/rex" --restore=false --config "$TMP/empty.lua" >rex.log 2>&1
 for name in host user; do ssh-keygen -q -t ed25519 -N '' -C test -f "$TMP/$name"; done
+# On the SD card from the start, as a user's own sshd cannot check passwords.
+python3 -I - site/main.js "$TMP/user" <<'PY'
+import json, sys
+page, old = open(sys.argv[1]).read(), "let files = {},"
+if page.count(old) != 1:
+    sys.exit("main.js has no place for the key")
+key = json.dumps(open(sys.argv[2]).read())
+open(sys.argv[1], "w").write(page.replace(old, 'let files = { "SSH.KEY": new TextEncoder().encode(%s) },' % key))
+PY
 # A herdr-core of its own, too: with this environment it does not find that of whoever runs this.
 mkdir -m 700 "$TMP/run" "$TMP/home"
 hc() { env -i PATH="$PATH" HOME="$TMP/home" XDG_RUNTIME_DIR="$TMP/run" HC_SESSION=test SHELL=/bin/sh PS1='$ ' "$HC" "$@"; }

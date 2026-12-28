@@ -1,16 +1,27 @@
-# Builds the firmware. For a tag `v1.2.3` it also makes the release that devices update to, so
+# Builds the firmware for a tag `v1.2.3`, and makes the release that devices update to, so
 # firmware/Cargo.toml has to have that version. scripts/release.sh does both. page.yml puts it
 # on the web page.
 #
 # Two caches, and both are only found by exactly what they were made from, never by something similar:
-# so nothing old is in them, and they do not grow from one build to the next. Only `main` writes them.
+# so nothing old is in them, and they do not grow from one build to the next. Only `main` writes them, as
+# a tag cannot use what another tag wrote. So `main` builds too, but only when the tools have changed, or
+# when a release did not find the crates that it needs.
 name: Firmware
 
 on:
   push:
-    branches: [main]
     tags: ["v*"]
-  pull_request:
+    branches: [main]
+    # Only for `main`: GitHub does not look at them for a tag. All that is in the key of the tools, and
+    # none that scripts/release.sh changes.
+    paths:
+      - .github/workflows/firmware.yml
+      - flake.nix
+      - flake.lock
+      - patches/embedded-tls/**
+      - patches/libghostty-vt/**
+      - patches/tailfeather/**
+      - scripts/ci-shell.sh
   workflow_dispatch:
 
 permissions:
@@ -27,10 +38,10 @@ concurrency:
 
 jobs:
   build:
-    # scripts/release.sh pushes its commit to `main` and as a tag, and the run of the tag is enough.
-    if: github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'Release ')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      cached: ${{ steps.shell.outputs.cache-hit == 'true' && steps.crates.outputs.cache-hit == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -68,6 +79,14 @@ jobs:
           ./scripts/link-tailfeather.sh
           ./scripts/fetch-cyw43-firmware.sh
           git ls-files -z firmware/vendor | xargs -0 touch -h -d @1
+      # Without our own version, or no release would find them.
+      - id: dependencies
+        run: |
+          hash="$({
+            sed '0,/^version = /{//d}' firmware/Cargo.toml
+            sed '/^name = "pico-term-fw"$/{n;d}' firmware/Cargo.lock
+          } | sha256sum | cut -d' ' -f1)"
+          echo "hash=$hash" >>"$GITHUB_OUTPUT"
       - id: crates
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -75,7 +94,7 @@ jobs:
             firmware/target
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
-          key: crates-${{ steps.shell.outputs.cache-primary-key }}-${{ hashFiles('firmware/Cargo.toml', 'firmware/Cargo.lock', 'firmware/.cargo/**', 'firmware/vendor/cyw43/**', 'firmware/vendor/cyw43-pio/**', 'firmware/vendor/sunset/**') }}
+          key: crates-${{ steps.shell.outputs.cache-primary-key }}-${{ steps.dependencies.outputs.hash }}-${{ hashFiles('firmware/.cargo/**', 'firmware/vendor/cyw43/**', 'firmware/vendor/cyw43-pio/**', 'firmware/vendor/sunset/**') }}
 
       - name: Build
         run: nix develop "$CI_SHELL" -c ./scripts/build-uf2.sh
@@ -134,5 +153,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
       # A release that a workflow makes starts no other by itself.
       - run: gh workflow run page.yml --repo "$GITHUB_REPOSITORY" --ref main
+        env:
+          GH_TOKEN: ${{ github.token }}
+      # For the next one.
+      - if: needs.build.outputs.cached != 'true'
+        run: gh workflow run firmware.yml --repo "$GITHUB_REPOSITORY" --ref main
         env:
           GH_TOKEN: ${{ github.token }}

@@ -234,7 +234,7 @@ Nix sees only files that Git tracks, so `git add` a new patch before building.
 ./scripts/release.sh 0.2.0
 ```
 
-Writes the version into `firmware/Cargo.toml`, commits that and pushes it with the tag `v0.2.0`. `.github/workflows/firmware.yml` then builds it and makes the release, which is what *Update* on the device finds and what the web page runs. It also builds each push to `main` and each pull request, and keeps the `pico-term.uf2` of those with the run.
+Writes the version into `firmware/Cargo.toml`, commits that and pushes it with the tag `v0.2.0`. `.github/workflows/firmware.yml` then builds it and makes the release, which is what *Update* on the device finds and what the web page runs. Nothing else starts it, but a change to the tools on `main`, which fills the caches.
 
 The workflow builds in a devShell of its own, `ci`, with only what the firmware needs (2 GB). It has two caches: that shell with libghostty-vt (600 MB, `scripts/ci-shell.sh`), and the compiled crates of others (200 MB). Each is found only by exactly what it was made from, so neither collects old files. What the disk holds in the end is in the summary of each run.
 

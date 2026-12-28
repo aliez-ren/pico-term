@@ -65,7 +65,6 @@ texts! {
     EDIT: "Edit", "编辑", "編輯", "編集";
     FIND: "Find", "查找", "尋找", "検索";
     FOLD: "Fold", "折叠", "收合", "折りたたむ";
-    GET_IT: "Get it", "获取", "取得", "取得";
     GO_ON_EDITING: "Go on editing", "继续编辑", "繼續編輯", "編集を続ける";
     JOIN: "Join", "加入", "加入", "接続";
     KEEP: "Keep", "保留", "保留", "やめる";
@@ -107,7 +106,7 @@ texts! {
     ABOUT: "About", "关于", "關於", "情報";
     WHAT_KEYS_DO: "what they all do", "所有按键的作用", "所有按鍵的作用", "すべてのキーの説明";
     UPDATE: "Update", "更新", "更新", "アップデート";
-    UPDATE_FROM: "from a server, over Wi-Fi", "通过 Wi-Fi 从服务器获取", "透過 Wi-Fi 從伺服器取得", "Wi-Fi でサーバーから取得";
+    UPDATE_FROM: "from GitHub, over Wi-Fi", "通过 Wi-Fi 从 GitHub 获取", "透過 Wi-Fi 從 GitHub 取得", "Wi-Fi で GitHub から取得";
     VERSION: "Version", "版本", "版本", "バージョン";
     ADDRESS: "Address", "地址", "位址", "アドレス";
     SD_CARD: "SD card", "SD 卡", "SD 卡", "SD カード";
@@ -193,12 +192,12 @@ texts! {
     SCREEN_DAMAGED: "Its screen came damaged", "收到的屏幕内容已损坏", "收到的螢幕內容已損壞", "受信した画面が壊れています";
 
     // Update.
-    UPDATE_SERVER: "Server", "服务器", "伺服器", "サーバー";
-    FILE: "File", "文件", "檔案", "ファイル";
-    UPDATE_SERVER_INFO: "One that is reached over SSH", "需要能通过 SSH 连接", "需要能透過 SSH 連線", "SSH で接続できるもの";
-    UPDATE_FILE_INFO: "In your home folder there, or a whole path", "服务器主目录中的文件，或完整路径", "伺服器家目錄中的檔案，或完整路徑", "サーバーのホームフォルダー内か、絶対パス";
-    UPDATE_START_INFO: "Asks again before it installs anything", "安装前会再次询问", "安裝前會再次詢問", "インストール前にもう一度確認します";
-    UPDATE_NEEDS_SSH: "This needs a server that is reached over SSH", "需要一台能通过 SSH 连接的服务器", "需要一台能透過 SSH 連線的伺服器", "SSH で接続できるサーバーが必要です";
+    LOOKING_FOR_UPDATE: "Looking for a new version on GitHub…", "正在 GitHub 上查找新版本…", "正在 GitHub 上尋找新版本…", "GitHub で新しいバージョンを探しています…";
+    NO_RELEASE: "There is no version to download yet", "还没有可下载的版本", "還沒有可下載的版本", "ダウンロードできるバージョンがまだありません";
+    GITHUB_NO_ADDRESS: "Cannot find GitHub (DNS)", "找不到 GitHub 的地址（DNS）", "找不到 GitHub 的位址（DNS）", "GitHub のアドレスが不明です（DNS）";
+    GITHUB_NO_ANSWER: "GitHub does not answer", "GitHub 没有响应", "GitHub 沒有回應", "GitHub が応答しません";
+    GITHUB_UNEXPECTED: "GitHub answers, but not as expected", "GitHub 有响应，但内容不符合预期", "GitHub 有回應，但內容不符預期", "GitHub の応答が想定と異なります";
+    NOT_TRUSTED: "The certificate of GitHub is not trusted. Update over USB", "GitHub 的证书不受信任，请通过 USB 更新", "GitHub 的憑證不受信任，請透過 USB 更新", "GitHub の証明書を信頼できません。USB で更新してください";
     NOT_UF2: "This is not a UF2 file", "这不是 UF2 文件", "這不是 UF2 檔案", "UF2 ファイルではありません";
     OTHER_CHIP: "This is not for the Pico 2 W", "此文件不适用于 Pico 2 W", "此檔案不適用於 Pico 2 W", "Pico 2 W 用ではありません";
     FILE_DAMAGED: "The file is damaged", "文件已损坏", "檔案已損壞", "ファイルが壊れています";
@@ -211,7 +210,6 @@ texts! {
     ESC_NOT_NOW: "Esc: not now", "Esc：暂不安装", "Esc：暫不安裝", "Esc：後で";
     PLUG_IT_IN: "The battery is low: plug it in first", "电量不足：请先接通电源", "電量不足：請先接上電源", "電池残量不足：先に充電してください";
     NEEDS_PSRAM: "This needs the PSRAM, which does not answer", "需要 PSRAM，但它没有响应", "需要 PSRAM，但它沒有回應", "必要な PSRAM が応答しません";
-    SERVER_ADDRESS_WRONG: "The address of the server is not right", "服务器地址不正确", "伺服器位址不正確", "サーバーのアドレスが正しくありません";
     UPDATE_STOPPED: "Stopped. Nothing was changed", "已停止，未作任何更改", "已停止，未作任何變更", "中止しました。何も変更していません";
     CONNECTION_WAS_LOST: "The connection was lost", "连接已中断", "連線已中斷", "接続が切れました";
     SERVER_STOPPED_SENDING: "The server stopped sending", "服务器停止了发送", "伺服器停止了傳送", "サーバーからの送信が止まりました";
@@ -354,12 +352,12 @@ formats! {
     no_address(ssid: &str): "{ssid} gave us no address", "{ssid} 没有分配地址", "{ssid} 沒有分配位址", "{ssid} からアドレスを取得できませんでした";
 
     installing(version: &str): "Installing {version}…", "正在安装 {version}…", "正在安裝 {version}…", "{version} をインストールしています…";
-    getting(file: &str, server: &str): "Getting {file} from {server}…", "正在从 {server} 获取 {file}…", "正在從 {server} 取得 {file}…", "{server} から {file} を取得しています…";
+    getting(version: &str): "Getting {version}…", "正在获取 {version}…", "正在取得 {version}…", "{version} を取得しています…";
+    github_answers(status: u16): "GitHub answers with error {status}", "GitHub 返回错误 {status}", "GitHub 傳回錯誤 {status}", "GitHub がエラー {status} を返しました";
     progress(done: usize, total: usize): "{done} of {total} KB", "{done} / {total} KB", "{done} / {total} KB", "{done} / {total} KB";
     runs_already(version: &str): "{version} is what runs already", "当前运行的就是 {version}", "目前執行的就是 {version}", "{version} はすでに動作中です";
     ask_install(new: &str, old: &str): "Install {new} over {old}?", "用 {new} 替换 {old}？", "用 {new} 取代 {old}？", "{old} を {new} に更新しますか？";
     enter_installs(kb: usize): "Enter: install, {kb} KB are new", "Enter：安装，更新 {kb} KB", "Enter：安裝，更新 {kb} KB", "Enter：インストール（{kb} KB 更新）";
-    no_such_file(file: &str): "There is no {file} on the server", "服务器上没有 {file}", "伺服器上沒有 {file}", "サーバーに {file} がありません";
 
     ssh_too_long(stage: &str): "SSH took too long ({stage})", "SSH 超时（{stage}）", "SSH 逾時（{stage}）", "SSH がタイムアウトしました（{stage}）";
     machine_login(machine: &str): "Run on the server: hc machine login {machine}", "请在服务器上运行：hc machine login {machine}", "請在伺服器上執行：hc machine login {machine}", "サーバーで実行：hc machine login {machine}";

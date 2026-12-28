@@ -781,128 +781,6 @@ impl ServerForm {
 }
 
 // ============================================================================
-// Update
-// ============================================================================
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UpdateAction {
-    None,
-    Redraw,
-    Back,
-    /// Read this file from the server with this index.
-    Start(usize, String),
-}
-
-/// Where to get a new firmware from.
-pub struct UpdatePage {
-    /// Index and name of those that can have it.
-    servers: Vec<(usize, String)>,
-    chosen: usize,
-    file: TextInput,
-    pub selection: Selection,
-}
-
-impl UpdatePage {
-    const SERVER: usize = 0;
-    const FILE: usize = 1;
-    const START: usize = 2;
-
-    /// Only SSH says who the server is and keeps others from changing what it sends.
-    #[must_use]
-    pub fn new(cfg: &PicoConfig) -> Self {
-        let servers = cfg.servers.iter().enumerate().filter(|(_, s)| s.is_valid() && !s.is_ws());
-        let servers: Vec<_> =
-            servers.map(|(idx, server)| (idx, String::from(server.display_name()))).collect();
-        Self {
-            chosen: servers.iter().position(|(idx, _)| *idx == cfg.active_server).unwrap_or(0),
-            servers,
-            file: TextInput::new(&cfg.update_file),
-            selection: Selection { at: Self::START, top: 0 },
-        }
-    }
-
-    pub fn handle_key(&mut self, key: Key) -> UpdateAction {
-        if matches!(key, Key::Esc | Key::F(1)) {
-            return UpdateAction::Back;
-        }
-        if self.servers.is_empty() {
-            return UpdateAction::None;
-        }
-        let at = self.selection.at;
-        if at == Self::FILE && self.file.handle_key(key) {
-            return UpdateAction::Redraw;
-        }
-        if let Some(moved) = self.selection.handle_key(key, Self::START + 1) {
-            return if moved { UpdateAction::Redraw } else { UpdateAction::None };
-        }
-        let count = self.servers.len();
-        match key {
-            Key::Enter if at == Self::START => {
-                let file = self.file.text().trim();
-                if file.is_empty() {
-                    self.selection.at = Self::FILE;
-                    return UpdateAction::Redraw;
-                }
-                UpdateAction::Start(self.servers[self.chosen].0, String::from(file))
-            }
-            Key::Enter => {
-                self.selection.at += 1;
-                UpdateAction::Redraw
-            }
-            Key::Left if at == Self::SERVER => {
-                self.chosen = (self.chosen + count - 1) % count;
-                UpdateAction::Redraw
-            }
-            Key::Right if at == Self::SERVER => {
-                self.chosen = (self.chosen + 1) % count;
-                UpdateAction::Redraw
-            }
-            _ => UpdateAction::None,
-        }
-    }
-
-    #[must_use]
-    pub fn view(&self) -> View<'_> {
-        let at = self.selection.at;
-        let server = self.servers.get(self.chosen);
-        let (rows, info, hints): (_, _, &[Hint<'_>]) = if let Some((_, name)) = server {
-            let file = self.file.field("pico-term.uf2", at == Self::FILE, false);
-            let rows = alloc::vec![
-                Row::new(text::UPDATE_SERVER).value(name.as_str()),
-                Row { field: Some(file), ..Row::new(text::FILE) },
-                Row::default(),
-                Row::new(text::GET_IT).tone(Tone::Good),
-            ];
-            let info = match at {
-                Self::SERVER => text::UPDATE_SERVER_INFO.get(),
-                Self::FILE => text::UPDATE_FILE_INFO.get(),
-                _ => text::UPDATE_START_INFO.get(),
-            };
-            let hints: &[Hint<'_>] = match at {
-                Self::SERVER => &[("←→", text::CHANGE), ("↲", text::NEXT), ("↑↓", text::MOVE), ("Esc", text::BACK)],
-                Self::FILE => &[("↲", text::NEXT), ("Ctrl+U", text::CLEAR), ("↑↓", text::MOVE), ("Esc", text::BACK)],
-                _ => &[("↲", text::GET_IT), ("↑↓", text::MOVE), ("Esc", text::BACK)],
-            };
-            (rows, info, hints)
-        } else {
-            let row = Row::new(text::UPDATE_NEEDS_SSH).tone(Tone::Dim);
-            (alloc::vec![row], "", &[("Esc", text::BACK)])
-        };
-        View {
-            title: text::UPDATE.into(),
-            status: Cow::Borrowed(""),
-            status_tone: Tone::Dim,
-            battery: None,
-            rows,
-            selected: server.map(|_| if at == Self::START { at + 1 } else { at }),
-            info: Cow::Borrowed(info),
-            info_tone: Tone::Dim,
-            hints,
-        }
-    }
-}
-
-// ============================================================================
 // Keys
 // ============================================================================
 
@@ -990,7 +868,6 @@ pub mod tests {
         server_form_checks_what_was_typed,
         servers_are_deleted_only_when_confirmed,
         settings_stay_in_range,
-        updates_come_from_ssh_servers,
     ];
 
     fn type_text(text: &str, mut press: impl FnMut(Key)) {
@@ -1156,32 +1033,5 @@ pub mod tests {
             let view = page.view();
             assert_eq!(view.rows[view.selected.unwrap()].label, label);
         }
-    }
-
-    fn updates_come_from_ssh_servers() {
-        let mut cfg = PicoConfig::default();
-        let mut page = UpdatePage::new(&cfg);
-        assert_eq!(page.handle_key(Key::Enter), UpdateAction::None);
-        assert_eq!(page.view().selected, None);
-        for host in ["ws://10.0.0.5", "10.0.0.6", "10.0.0.7"] {
-            cfg.servers.push(RexServerProfile { host: String::from(host), ..RexServerProfile::default() });
-        }
-        cfg.active_server = 2;
-        page = UpdatePage::new(&cfg);
-        let file = String::from("pico-term.uf2");
-        assert_eq!(page.handle_key(Key::Enter), UpdateAction::Start(2, file));
-        page.handle_key(Key::Home);
-        page.handle_key(Key::Right);
-        page.handle_key(Key::Down);
-        page.handle_key(Key::Ctrl('u'));
-        page.handle_key(Key::Down);
-        // It needs a name.
-        assert_eq!(page.handle_key(Key::Enter), UpdateAction::Redraw);
-        type_text("/a", |key| {
-            page.handle_key(key);
-        });
-        page.handle_key(Key::Enter);
-        assert_eq!(page.handle_key(Key::Enter), UpdateAction::Start(1, String::from("/a")));
-        assert_eq!(page.handle_key(Key::Esc), UpdateAction::Back);
     }
 }

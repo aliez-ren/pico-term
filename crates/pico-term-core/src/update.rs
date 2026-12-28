@@ -229,17 +229,6 @@ impl Receiver {
     }
 }
 
-/// The command that prints the file on the server. It is looked for in the home folder.
-#[must_use]
-pub fn read_command(file: &str) -> String {
-    let file = file.trim();
-    let file = file.strip_prefix("~/").unwrap_or(file);
-    let mut command = String::from("exec cat -- '");
-    command.push_str(&file.replace('\'', r"'\''"));
-    command.push_str("' 2>/dev/null");
-    command
-}
-
 /// Runs on the board. See `scripts/test.sh`.
 #[cfg(feature = "selftest")]
 pub mod tests {
@@ -247,15 +236,10 @@ pub mod tests {
     use crate::selftest::Board;
     use pico_term_vt::{Test, test_list};
 
-    pub const TESTS: &[Test] = &test_list![files_are_quoted_for_the_shell, checksum_is_the_usual_one];
+    pub const TESTS: &[Test] = &test_list![checksum_is_the_usual_one];
 
     pub const BOARD_TESTS: &[Test<fn(&Board)>] =
         &test_list![firmware_is_put_in_its_place, other_files_are_refused];
-
-    fn files_are_quoted_for_the_shell() {
-        assert_eq!(read_command(" ~/a b.uf2"), "exec cat -- 'a b.uf2' 2>/dev/null");
-        assert_eq!(read_command("/x'; rm y"), r"exec cat -- '/x'\''; rm y' 2>/dev/null");
-    }
 
     fn checksum_is_the_usual_one() {
         assert_eq!(!crc(b"123456789"), 0xCBF4_3926);

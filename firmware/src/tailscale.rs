@@ -241,15 +241,13 @@ pub async fn tailscale_task(
     card: Option<Rc<RefCell<SdCardStorage>>>,
     trng: Peri<'static, TRNG>,
 ) -> ! {
-    let mut trng = Some(trng);
+    // Also for updates, which need no Tailscale.
+    seed(trng).await;
     loop {
         if !this.on.get() {
             this.change(|view| *view = TailscaleView::default());
             this.changed.wait().await;
             continue;
-        }
-        if let Some(trng) = trng.take() {
-            seed(trng).await;
         }
         if this.request.take() == Some(TailscaleRequest::NewLogin)
             && let Some(card) = &card
@@ -480,7 +478,7 @@ impl Clock for SystemClock {
 }
 
 /// BLAKE2s in counter mode, seeded from the TRNG and the ring oscillator. Either is enough alone.
-struct Rng;
+pub struct Rng;
 
 static SEED: Mutex<Cell<[u8; 32]>> = Mutex::new(Cell::new([0; 32]));
 
@@ -537,7 +535,7 @@ impl rand_core::CryptoRng for Rng {}
 /// Unix time at boot, or 0 while unknown.
 static BOOT_TIME: AtomicU32 = AtomicU32::new(0);
 
-struct WallClock;
+pub struct WallClock;
 
 impl embedded_tls::TlsClock for WallClock {
     fn now() -> Option<u64> {
@@ -564,7 +562,15 @@ const fn number(text: &str) -> u64 {
     number
 }
 
-/// Asks one time server after another until one answers. Certificates need the time.
+/// Certificates need the time.
+pub async fn need_clock(stack: Stack<'static>) -> Result<(), &'static str> {
+    if <WallClock as embedded_tls::TlsClock>::now().is_some() {
+        return Ok(());
+    }
+    set_clock(stack).await
+}
+
+/// Asks one time server after another until one answers.
 async fn set_clock(stack: Stack<'static>) -> Result<(), &'static str> {
     let (mut rx_meta, mut tx_meta) = ([PacketMetadata::EMPTY; 1], [PacketMetadata::EMPTY; 1]);
     let (mut rx, mut tx) = ([0; 128], [0; 64]);

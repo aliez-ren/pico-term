@@ -24,7 +24,7 @@ use crate::key::Key;
 use crate::agents::{AgentList, pane_tone};
 use crate::pages::{
     FormAction, HelpPage, LanguageAction, LanguagePage, ServerForm, ServersAction, ServersPage,
-    SettingsAction, SettingsPage, UpdateAction, UpdatePage, WifiAction, WifiPage, server_look,
+    SettingsAction, SettingsPage, WifiAction, WifiPage, server_look,
 };
 use crate::prediction::Prediction;
 use crate::protocol::{
@@ -226,9 +226,8 @@ pub trait PlatformHal {
 
     fn tailscale_request(&mut self, _request: TailscaleRequest) {}
 
-    /// Notes to get a new firmware from this file on the server with this index in the
-    /// configuration, once the app stops for it.
-    fn update_firmware(&mut self, _config_idx: usize, _file: &str) {}
+    /// Notes to get the newest firmware, once the app stops for it.
+    fn update_firmware(&mut self) {}
 }
 
 /// Platform memory limits for `PicoTermApp` (defaults match PicoCalc hardware constraints).
@@ -289,7 +288,6 @@ enum Page {
     Servers(ServersPage),
     Server(ServerForm),
     Tailscale(TailscalePage),
-    Update(UpdatePage),
     Help(HelpPage),
 }
 
@@ -303,7 +301,6 @@ impl Page {
             Self::Servers(page) => &mut page.selection.top,
             Self::Server(page) => &mut page.selection.top,
             Self::Tailscale(page) => &mut page.selection.top,
-            Self::Update(page) => &mut page.selection.top,
             Self::Help(page) => &mut page.top,
         }
     }
@@ -1175,7 +1172,6 @@ impl<D: DictSource> PicoTermApp<D> {
             Page::Servers(page) => page.view(state),
             Page::Server(page) => page.view(),
             Page::Tailscale(page) => page.view(),
-            Page::Update(page) => page.view(),
             Page::Help(page) => page.view(),
         };
         // Questions and mistakes are more important.
@@ -1790,6 +1786,10 @@ impl<D: DictSource> PicoTermApp<D> {
                     // Not for each step of the brightness.
                     hal.save_config(&page.cfg);
                 }
+                if action == SettingsAction::Update {
+                    hal.update_firmware();
+                    return false;
+                }
                 self.settings_action(hal, action).await;
             }
             Some(Page::Wifi(page)) => match page.handle_key(key) {
@@ -1829,27 +1829,14 @@ impl<D: DictSource> PicoTermApp<D> {
                 let on = page.on;
                 self.tailscale_action(hal, action, on);
             }
-            Some(Page::Update(page)) => match page.handle_key(key) {
-                UpdateAction::None => {}
-                UpdateAction::Redraw => self.need_full_redraw = true,
-                UpdateAction::Back => self.close_page(hal),
-                UpdateAction::Start(server, file) => {
-                    let mut cfg = hal.load_config();
-                    if cfg.update_file != file {
-                        cfg.update_file.clone_from(&file);
-                        hal.save_config(&cfg);
-                    }
-                    hal.update_firmware(server, &file);
-                    return false;
-                }
-            },
         }
         true
     }
 
     async fn settings_action<H: PlatformHal>(&mut self, hal: &mut H, action: SettingsAction) {
         match action {
-            SettingsAction::None | SettingsAction::Changed => {}
+            // The app stops for an update, see `page_key`.
+            SettingsAction::None | SettingsAction::Changed | SettingsAction::Update => {}
             SettingsAction::Redraw => self.need_full_redraw = true,
             SettingsAction::Back => self.close_page(hal),
             SettingsAction::Theme | SettingsAction::Font => {
@@ -1884,9 +1871,6 @@ impl<D: DictSource> PicoTermApp<D> {
                 self.open_page(Page::Tailscale(TailscalePage::new(hal.load_config().tailscale)));
             }
             SettingsAction::Help => self.open_page(Page::Help(HelpPage { top: 0 })),
-            SettingsAction::Update => {
-                self.open_page(Page::Update(UpdatePage::new(&hal.load_config())));
-            }
         }
     }
 
@@ -3616,7 +3600,7 @@ pub mod tests {
         assert_eq!(hal.idles, 8);
         // Back to where the page was opened.
         app.mode = AppMode::Picker;
-        hal.keys = [Key::Char('s'), Key::End, Key::Enter].into();
+        hal.keys = [Key::Char('s'), Key::End, Key::Up, Key::Enter].into();
         (0..2).for_each(|_| assert!(block_on(app.step(&mut hal))));
         assert!(matches!(&app.mode, AppMode::Pages(pages) if pages.len() == 2));
         for left in [Some(1), None] {
@@ -3628,6 +3612,9 @@ pub mod tests {
             };
             assert_eq!(pages, left);
         }
+        // The app stops for an update.
+        hal.keys = [Key::Char('s'), Key::End, Key::Enter].into();
+        assert!((0..2).any(|_| !block_on(app.step(&mut hal))));
     }
 
     fn settings_are_saved_when_leaving(board: &Board) {

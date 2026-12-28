@@ -11,6 +11,7 @@ mod backend;
 pub mod config;
 pub mod font;
 pub mod herdr;
+pub mod http;
 pub mod i18n;
 pub mod ime;
 pub mod key;

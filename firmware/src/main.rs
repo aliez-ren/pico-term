@@ -204,8 +204,8 @@ struct HwCtx {
     wifi_power_save: bool,
     /// What [`keyboard::is_standby`] was when the app asked for a key last.
     standby: bool,
-    /// The server and the file on it to update from.
-    update: Option<(RexServerProfile, String)>,
+    /// Whether to look for a new firmware.
+    update: bool,
 }
 
 impl HwCtx {
@@ -883,9 +883,8 @@ impl PlatformHal for MultiServerHal<'_> {
         self.hw.tailscale.request(request);
     }
 
-    fn update_firmware(&mut self, config_idx: usize, file: &str) {
-        let server = self.hw.cfg.servers.get(config_idx);
-        self.hw.update = server.map(|server| (server.clone(), String::from(file)));
+    fn update_firmware(&mut self) {
+        self.hw.update = true;
     }
 }
 
@@ -916,10 +915,9 @@ async fn run_update(
     app: &mut PicoTermApp<FirmwareDictSource>,
     hw: &mut HwCtx,
     dialer: Dialer,
-    (server, file): (RexServerProfile, String),
 ) {
     hw.mark_active().await;
-    let message = match get_update(app, hw, dialer, &server, &file).await {
+    let message = match get_update(app, hw, dialer).await {
         Ok(Some((firmware, sectors))) => {
             app.draw_splash(&mut hw.display, &text::installing(&firmware.version), splash::STILL);
             app.draw_status_bar(&mut hw.display, text::DO_NOT_SWITCH_OFF.get(), "");
@@ -953,33 +951,35 @@ async fn get_update(
     app: &mut PicoTermApp<FirmwareDictSource>,
     hw: &mut HwCtx,
     dialer: Dialer,
-    server: &RexServerProfile,
-    file: &str,
 ) -> Result<Option<(Firmware, Vec<Sector>)>, String> {
-    let ssh_key = hw.load_ssh_key();
-    let message = text::getting(file, server.display_name());
-    app.draw_splash(&mut hw.display, &message, now_ms());
-    app.draw_status_bar(&mut hw.display, text::CONNECTING.get(), "");
+    app.draw_splash(&mut hw.display, text::LOOKING_FOR_UPDATE.get(), now_ms());
+    app.draw_status_bar(&mut hw.display, text::CONNECTING.get(), text::ESC_STOP.get());
     let mut shown = 0;
     // For the progress and the name, which take turns.
     let screen = RefCell::new((&mut *app, &mut hw.display));
     let psram = &mut hw.psram;
-    let progress = |done: usize, total: usize| {
-        // Not for each packet.
-        if done >= shown + 64 * 1024 || done == total {
-            shown = done;
-            let text = text::progress(done / 1024, total / 1024);
-            let (app, display) = &mut *screen.borrow_mut();
-            app.draw_status_bar(*display, &text, text::ESC_STOP.get());
+    let progress = |step: update::Step<'_>| {
+        let (app, display) = &mut *screen.borrow_mut();
+        match step {
+            update::Step::Found(version) => {
+                app.draw_splash(*display, &text::getting(version), now_ms());
+                app.draw_status_bar(*display, text::CONNECTING.get(), text::ESC_STOP.get());
+            }
+            // Not for each packet.
+            update::Step::Got(done, total) if done >= shown + 64 * 1024 || done == total => {
+                shown = done;
+                let text = text::progress(done / 1024, total / 1024);
+                app.draw_status_bar(*display, &text, text::ESC_STOP.get());
+            }
+            update::Step::Got(..) => {}
         }
     };
-    let sd_mounted = hw.sd.is_some();
     let wave = |ms| {
         let (app, display) = &mut *screen.borrow_mut();
         app.draw_splash_name(*display, ms);
     };
     let firmware = while_waving(
-        pin!(update::download(dialer, server, &ssh_key, sd_mounted, file, psram, progress)),
+        pin!(update::download(dialer, psram, progress)),
         wave,
     )
     .await?;
@@ -1240,7 +1240,7 @@ async fn main(spawner: Spawner) {
         last_activity: Instant::now(),
         wifi_power_save: false,
         standby: false,
-        update: None,
+        update: false,
     };
 
     // Each round is one network: joining it, then the app with all its servers.
@@ -1276,10 +1276,10 @@ async fn main(spawner: Spawner) {
         app.shutdown(&mut hal).await;
         pool.disconnect_all();
         Timer::after(Duration::from_millis(100)).await;
-        if let Some(from) = hw.update.take() {
+        if core::mem::take(&mut hw.update) {
             // The servers take a moment to give their memory back.
             Timer::after(Duration::from_secs(1)).await;
-            Box::pin(run_update(app, &mut hw, dialer, from)).await;
+            Box::pin(run_update(app, &mut hw, dialer)).await;
         }
     }
 }

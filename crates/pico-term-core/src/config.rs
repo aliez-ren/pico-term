@@ -233,8 +233,6 @@ pub struct PicoConfig {
     pub key_light: u8,
     /// Whether bells and notifications make a sound.
     pub sound: bool,
-    /// The new firmware on the server that it was read from last.
-    pub update_file: String,
     /// At most one for each key and each pane.
     pub tags: Vec<PaneTag>,
     // Legacy single-server fields (auto-migrated into `servers` on load).
@@ -264,7 +262,6 @@ impl Default for PicoConfig {
             screen_light: 70,
             key_light: 20,
             sound: true,
-            update_file: String::from("pico-term.uf2"),
             tags: Vec::new(),
             ssh_host: String::new(),
             ssh_user: String::new(),

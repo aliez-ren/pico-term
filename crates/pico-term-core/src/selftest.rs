@@ -29,6 +29,7 @@ pub const TESTS: &[&[Test]] = &[
     crate::splash::tests::TESTS,
     crate::tailscale::tests::TESTS,
     crate::ui::tests::TESTS,
+    crate::http::tests::TESTS,
     crate::update::tests::TESTS,
     crate::ws::tests::TESTS,
 ];

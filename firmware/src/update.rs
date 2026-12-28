@@ -1,4 +1,4 @@
-//! Replaces the firmware with one from a server: [`download`] puts it into the PSRAM, and
+//! Replaces the firmware with the newest release on GitHub: [`download`] puts it into the PSRAM, and
 //! [`install`] from there into the flash.
 //!
 //! There is no room for two of them in the flash, so what runs is overwritten. The first sector is
@@ -6,31 +6,38 @@
 //! UF2 file over USB, as with BOOTSEL held down. So if the power fails on the way, that is all it
 //! takes to repair it.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::hint::black_box;
 use core::num::NonZeroUsize;
+use core::pin::Pin;
 use core::ptr::{read_volatile, write_volatile};
 
+use embassy_futures::select::{Either, select};
+use embassy_net::IpEndpoint;
+use embassy_net::dns::DnsQueryType;
 use embassy_rp::rom_data;
-use embassy_time::{Duration, with_timeout};
-use embedded_io_async::Read;
-use pico_term_core::config::RexServerProfile;
+use embassy_time::{Duration, Timer, with_timeout};
+use embedded_io_async::Write;
+use embedded_tls::{TlsConfig, TlsConnection, TlsContext, TlsError};
+use pico_term_core::http::{HeadReader, Url, release_tag};
 use pico_term_core::key::Key;
 use pico_term_core::psram::PsramStore;
+use pico_term_core::text;
 use pico_term_core::update::{
     CRC_START, FLASH_BYTES, Firmware, INFO_LEN, Receiver, SECTOR, Sector, crc, crc_step,
-    firmware_info, read_command,
+    firmware_info,
 };
-use pico_term_core::i18n::Text;
-use pico_term_core::text;
+use tailfeather::control::tls::{
+    RsaWorkspace, Suite, TLS_READ_BUFFER, TLS_WRITE_BUFFER, VerifyingProvider,
+};
 
 use crate::keyboard;
-use crate::net::{Dialer, alloc_zeroed_box};
+use crate::net::{DialError, Dialer, alloc_zeroed_box, try_boxed};
 use crate::psram::{READ_CHUNK, ram_psram_read};
-use crate::ssh::{SshConfig, SshFailReason, run_ssh_tunnel};
-use crate::ws_client::parse_ipv4_endpoint_with_default_port;
+use crate::tailscale::{self, Rng, WallClock};
 
 /// `scripts/build-uf2.sh` says which commit this is.
 pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("PICO_TERM_BUILD"), ")");
@@ -42,66 +49,154 @@ static INFO: [u8; INFO_LEN] = firmware_info(VERSION);
 /// Nothing else is connected meanwhile, so there is memory for a large window.
 const TCP_RX_BUF: usize = 32 * 1024;
 
-/// Reads `file` from the server into the PSRAM. `progress` hears how many bytes of how many came,
-/// which is 0 until it is known.
+/// The newest release. Another address is for tests.
+const LATEST: &str = match option_env!("UPDATE_URL") {
+    Some(url) => url,
+    None => "https://github.com/aliez-ren/pico-term/releases/latest/download/pico-term.uf2",
+};
+/// The tag of the release that this is, if .github/workflows/firmware.yml built it for one.
+const RELEASE: Option<&str> = option_env!("PICO_TERM_RELEASE");
+/// GitHub needs two: to the newest release, and to where its files are.
+const MAX_REDIRECTS: usize = 4;
+
+/// How far [`download`] is.
+pub enum Step<'a> {
+    /// This version was found.
+    Found(&'a str),
+    /// So many bytes of so many came.
+    Got(usize, usize),
+}
+
+/// For one connection after the other.
+struct Buffers {
+    rsa: Pin<Box<RsaWorkspace>>,
+    rx: Box<[u8]>,
+    tx: Box<[u8]>,
+}
+
+impl Buffers {
+    fn new() -> Option<Self> {
+        Some(Self {
+            rsa: try_boxed(RsaWorkspace::new)?,
+            rx: alloc_zeroed_box(TLS_READ_BUFFER)?,
+            tx: alloc_zeroed_box(TLS_WRITE_BUFFER)?,
+        })
+    }
+}
+
+enum Answer {
+    Moved(String),
+    Firmware(Firmware),
+}
+
+/// Reads the newest release from GitHub into the PSRAM, unless it is what runs.
 pub async fn download<P: PsramStore>(
     dialer: Dialer,
-    server: &RexServerProfile,
-    ssh_key: &str,
-    sd_mounted: bool,
-    file: &str,
     psram: &mut P,
-    mut progress: impl FnMut(usize, usize),
+    mut progress: impl FnMut(Step<'_>),
 ) -> Result<Firmware, String> {
-    if psram.capacity() < FLASH_BYTES {
-        return Err(text::NEEDS_PSRAM.into());
-    }
-    let endpoint = parse_ipv4_endpoint_with_default_port(server.host.trim(), 22)
-        .map_err(|_| String::from(text::SERVER_ADDRESS_WRONG))?;
-    let no_memory = || String::from(text::NOT_ENOUGH_MEMORY);
-    let mut ssh_in = alloc_zeroed_box(8192).ok_or_else(no_memory)?;
-    let mut ssh_out = alloc_zeroed_box(1536).ok_or_else(no_memory)?;
-    let mut buf = alloc_zeroed_box(2048).ok_or_else(no_memory)?;
-    let sock = dialer
-        .dial(endpoint, TCP_RX_BUF)
-        .await
-        .map_err(|error| SshFailReason::from(error).message())?;
-    let command = read_command(file);
-    let cfg = SshConfig {
-        user: server.user.trim(),
-        pass: &server.pass,
-        key: ssh_key,
-        sd_mounted,
-        cmd: &command,
-    };
-
-    let mut receiver = Receiver::default();
-    let fail = |text: Text| SshFailReason::Detail(text.into());
-    run_ssh_tunnel(sock, cfg, &mut ssh_in, &mut ssh_out, async |tunnel| {
-        let mut io = tunnel.open_dial_stdio().await.map_err(|_| SshFailReason::ChannelTimeout)?;
-        while !receiver.is_complete() {
-            if keyboard::try_poll_key() == Some(Key::Esc) {
-                return Err(fail(text::UPDATE_STOPPED));
-            }
-            let read = with_timeout(Duration::from_secs(20), io.read(&mut buf)).await;
-            match read {
-                Ok(Ok(0)) => break,
-                Ok(Ok(n)) => receiver.push(psram, &buf[..n]).map_err(|e| fail(e.message()))?,
-                Ok(Err(_)) => return Err(fail(text::CONNECTION_WAS_LOST)),
-                Err(_) => return Err(fail(text::SERVER_STOPPED_SENDING)),
-            }
-            let (done, total) = receiver.progress();
-            progress(done, total);
+    let work = async {
+        if psram.capacity() < FLASH_BYTES {
+            return Err(text::NEEDS_PSRAM.into());
         }
-        Ok(())
-    })
-    .await
-    .map_err(|error| error.message())?;
-
-    if receiver.progress().0 == 0 {
-        return Err(text::no_such_file(file));
+        tailscale::need_clock(dialer.stack).await?;
+        let mut buffers = Buffers::new().ok_or(text::NOT_ENOUGH_MEMORY.get())?;
+        let mut url = String::from(LATEST);
+        for _ in 0..=MAX_REDIRECTS {
+            match get(dialer, &url, &mut buffers, psram, &mut progress).await? {
+                Answer::Firmware(firmware) => return Ok(firmware),
+                Answer::Moved(to) => url = to,
+            }
+            if let Some(tag) = release_tag(&url) {
+                if RELEASE == Some(tag) {
+                    return Err(text::runs_already(VERSION));
+                }
+                progress(Step::Found(tag));
+            }
+        }
+        Err(text::GITHUB_UNEXPECTED.into())
+    };
+    let stop = async {
+        while keyboard::try_poll_key() != Some(Key::Esc) {
+            Timer::after_millis(20).await;
+        }
+    };
+    match select(work, stop).await {
+        Either::First(result) => result,
+        Either::Second(()) => Err(text::UPDATE_STOPPED.into()),
     }
-    receiver.finish(psram).map_err(|error| String::from(error.message()))
+}
+
+/// Asks for `url`, and puts it into the PSRAM if it is a file.
+async fn get<P: PsramStore>(
+    dialer: Dialer,
+    url: &str,
+    buffers: &mut Buffers,
+    psram: &mut P,
+    progress: &mut impl FnMut(Step<'_>),
+) -> Result<Answer, String> {
+    let url = Url::parse(url).ok_or(text::GITHUB_UNEXPECTED.get())?;
+    let query = dialer.stack.dns_query(url.host, DnsQueryType::A);
+    let addresses = with_timeout(Duration::from_secs(10), query).await;
+    let address = addresses.ok().and_then(Result::ok).and_then(|found| found.first().copied());
+    let address = address.ok_or(text::GITHUB_NO_ADDRESS.get())?;
+    let socket = dialer.dial(IpEndpoint::new(address, 443), TCP_RX_BUF).await;
+    let socket = socket.map_err(|error| match error {
+        DialError::NoMemory => text::NOT_ENOUGH_MEMORY.into(),
+        DialError::Timeout | DialError::Refused => text::GITHUB_NO_ANSWER.into(),
+        DialError::Tailscale(error) => error,
+    })?;
+
+    let Buffers { rsa, rx, tx } = buffers;
+    let mut tls = TlsConnection::<_, Suite>::new(socket, rx, tx);
+    // The servers with the files have RSA certificates.
+    let config = TlsConfig::new().with_server_name(url.host).enable_rsa_signatures();
+    let trust = VerifyingProvider::<_, WallClock>::new(Rng, None, rsa);
+    match with_timeout(Duration::from_secs(20), tls.open(TlsContext::new(&config, trust))).await {
+        Ok(Ok(())) => {}
+        Ok(Err(
+            TlsError::InvalidCertificate
+            | TlsError::InvalidCertificateEntry
+            | TlsError::InvalidSignature
+            | TlsError::InvalidSignatureScheme,
+        )) => return Err(text::NOT_TRUSTED.into()),
+        Ok(Err(_)) => return Err(text::CONNECTION_WAS_LOST.into()),
+        Err(_) => return Err(text::GITHUB_NO_ANSWER.into()),
+    }
+    let lost = |_: TlsError| String::from(text::CONNECTION_WAS_LOST);
+    tls.write_all(url.request().as_bytes()).await.map_err(lost)?;
+    tls.flush().await.map_err(lost)?;
+
+    let mut head = HeadReader::default();
+    let mut receiver = None;
+    loop {
+        let read = with_timeout(Duration::from_secs(20), tls.read_buffered()).await;
+        let mut read = read.map_err(|_| text::SERVER_STOPPED_SENDING.get())?.map_err(lost)?;
+        let mut bytes = read.pop_all();
+        if bytes.is_empty() {
+            return Err(text::CONNECTION_WAS_LOST.into());
+        }
+        if receiver.is_none() {
+            let answer = head.push(bytes).map_err(|_| text::GITHUB_UNEXPECTED.get())?;
+            let Some((head, rest)) = answer else { continue };
+            match (head.status, head.location) {
+                (200, _) => receiver = Some(Receiver::default()),
+                (301 | 302 | 303 | 307 | 308, Some(to)) => return Ok(Answer::Moved(to)),
+                (404, _) => return Err(text::NO_RELEASE.into()),
+                (status, _) => return Err(text::github_answers(status)),
+            }
+            bytes = rest;
+        }
+        if let Some(receiver) = &mut receiver {
+            receiver.push(psram, bytes).map_err(|error| String::from(error.message()))?;
+            let (done, total) = receiver.progress();
+            progress(Step::Got(done, total));
+        }
+        if let Some(receiver) = receiver.take_if(|receiver| receiver.is_complete()) {
+            let firmware = receiver.finish(psram).map_err(|error| String::from(error.message()))?;
+            return Ok(Answer::Firmware(firmware));
+        }
+    }
 }
 
 /// The sectors that are not in the flash yet.

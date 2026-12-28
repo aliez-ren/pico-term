@@ -130,7 +130,7 @@ No compile-time credential environment variables are required—Wi-Fi and Rex se
 
 Hold **BOOTSEL** on the Pico 2 W, plug in USB, and copy `pico-term.uf2` to the `RP2350` mass-storage drive (or flash with `picotool load -f pico-term.uf2`).
 
-Later versions can come over Wi-Fi: see *Update* below. The first one with *Update* in its settings has to be flashed over USB.
+Or take `pico-term.uf2` from the [releases](https://github.com/aliez-ren/pico-term/releases). Later releases can come over Wi-Fi: see *Update* below. A build of your own always goes over USB, and so does the first version whose *Update* asks GitHub.
 
 ### 4. Settings on the Device
 
@@ -142,8 +142,8 @@ Later versions can come over Wi-Fi: see *Update* below. The first one with *Upda
   - `Name`: what the list shows
   - `Runs`: `Rex` or `herdr-core`. The lists show the dinosaur of Rex or the ram of Herdr in front of the server: green while it is connected, blue while it connects, yellow after an error, and gray otherwise
 - **Settings (`S`)**: theme, text size, language, light of the screen and the keys, sound, input methods, and the way to all other pages.
-- **Update (`S`, then *Update*)**: gets a new `pico-term.uf2` from a server that is reached over SSH, and installs it.
-  - `File` is in your home folder there, or a whole path. The build leaves it in this repository, so `~/Projects/pico-term/pico-term.uf2` for example.
+- **Update (`S`, then *Update*)**: gets the newest [release](https://github.com/aliez-ren/pico-term/releases) from GitHub over HTTPS, and installs it. It needs no server. If the newest release is what runs, nothing is downloaded.
+  - The certificates have to lead to Let's Encrypt's roots, which are built in. Should GitHub change to others, that version has to be flashed over USB.
   - It is read completely into the PSRAM and checked first. Then the screen says which version it is and asks; until you press `Enter` nothing is changed.
   - Only what differs is written, not the fonts and the dictionary as long as they are the same. Below 20 % of battery it has to be plugged in.
   - If the power fails while it writes, nothing starts any more, but nothing is broken either: the Pico shows up as the `RP2350` drive over USB, and takes `pico-term.uf2` as in step 3. The settings are on the SD card.
@@ -210,6 +210,16 @@ For the emulator, `runPhase configurePhase` once and `runPhase buildPhase` after
 For tailfeather, `TAILFEATHER=poc/edit/source ./scripts/build-uf2.sh` builds with those sources. The build scripts link them, or the pinned ones, to `firmware/vendor/tailfeather`; before the first `cargo build` of your own, run `./scripts/link-tailfeather.sh`.
 
 Nix sees only files that Git tracks, so `git add` a new patch before building.
+
+### 8. Making a Release
+
+```sh
+./scripts/release.sh 0.2.0
+```
+
+Writes the version into `firmware/Cargo.toml`, commits that and pushes it with the tag `v0.2.0`. `.github/workflows/firmware.yml` then builds it and makes the release, which is what *Update* on the device finds. It also builds each push to `main` and each pull request, and keeps the `pico-term.uf2` of those with the run.
+
+The workflow builds in a devShell of its own, `ci`, with only what the firmware needs (2 GB). It has two caches: that shell with libghostty-vt (600 MB, `scripts/ci-shell.sh`), and the compiled crates of others (200 MB). Each is found only by exactly what it was made from, so neither collects old files. What the disk holds in the end is in the summary of each run.
 
 ## License
 

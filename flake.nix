@@ -66,7 +66,7 @@
             };
             patches = patchesIn ./patches/libghostty-vt;
 
-            nativeBuildInputs = [ zigPkg pkgs.llvmPackages.bintools-unwrapped ]
+            nativeBuildInputs = [ zigPkg pkgs.llvmPackages.bintools-unwrapped pkgs.removeReferencesTo ]
               ++ lib.optionals stdenv.hostPlatform.isDarwin [ pkgs.darwin.cctools pkgs.xcbuild ];
 
             dontConfigure = true;
@@ -86,9 +86,13 @@
               # copy words.
               llvm-objcopy $(printf -- '--localize-symbol=%s ' mem{cpy,move,set,cmp} bcmp \
                 __aeabi_mem{cpy,move,set,clr}{,4,8}) "$out/lib/libghostty-vt.a"
+              # The names of source files in panics. With them, whoever gets the library from a cache
+              # would get Zig, too, 400 MB.
+              remove-references-to -t ${zigPkg} -t "$deps" "$out/lib/libghostty-vt.a"
               cp -r zig-out/include "$out/"
               runHook postInstall
             '';
+            allowedReferences = [ ];
             # Nothing in a static library needs it, and this computer's strip does not know the RP2350.
             dontFixup = true;
           });
@@ -170,29 +174,34 @@
 
       devShells = forAllSystems (pkgs:
         let
-          rustToolchain = pkgs.rust-bin.stable.latest.default.override {
-            extensions = [
-              "rust-src"
-              "rust-analyzer"
-              "clippy"
-              "rustfmt"
-              "llvm-tools"
-            ];
+          # `minimal` is without the documentation, 770 MB.
+          rustToolchain = extensions: pkgs.rust-bin.stable.latest.minimal.override {
+            inherit extensions;
             targets = [
               "thumbv8m.main-none-eabihf"
             ];
           };
+          # What scripts/build-uf2.sh needs.
+          buildTools = [
+            pkgs.flip-link
+            pkgs.picotool
+            pkgs.llvmPackages.bintools
+          ];
+          # crates/pico-term-vt links this.
+          LIBGHOSTTY_VT = self.packages.${pkgs.stdenv.hostPlatform.system}.libghostty-vt;
         in
         {
+          # Only to build the firmware, for .github/workflows/firmware.yml.
+          ci = pkgs.mkShell {
+            packages = [ (rustToolchain [ ]) ] ++ buildTools;
+            inherit LIBGHOSTTY_VT;
+          };
+
           default = pkgs.mkShell {
             packages = [
-              rustToolchain
-
-              # RP2350 / Cortex-M33 embedded tools
-              pkgs.flip-link
-              pkgs.picotool
+              (rustToolchain [ "rust-src" "rust-analyzer" "clippy" "rustfmt" "llvm-tools" ])
+            ] ++ buildTools ++ [
               pkgs.probe-rs-tools
-              pkgs.llvmPackages.bintools
 
               # Build & protocol inspection utilities
               pkgs.pkg-config
@@ -201,8 +210,7 @@
               pkgs.websocat
             ];
 
-            # crates/pico-term-vt links this.
-            LIBGHOSTTY_VT = self.packages.${pkgs.stdenv.hostPlatform.system}.libghostty-vt;
+            inherit LIBGHOSTTY_VT;
 
             CFLAGS = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin "-Wno-error=unguarded-availability -mmacosx-version-min=14.0";
 

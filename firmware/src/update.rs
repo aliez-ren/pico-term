@@ -9,6 +9,7 @@
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::hint::black_box;
 use core::num::NonZeroUsize;
 use core::ptr::{read_volatile, write_volatile};
 
@@ -170,6 +171,8 @@ unsafe extern "C" fn write_flash(plan: *const Plan) -> ! {
     const ERASE_64K: u8 = 0xD8;
     let plan = unsafe { &*plan };
     let count = plan.count.get();
+    // Unknown to the compiler, which would otherwise write out the loops, in RAM that is scarce.
+    let (load_tries, write_tries, size) = (black_box(8), black_box(3), black_box(SECTOR));
     let mut erased_until = 0;
     let mut at = 1;
     unsafe {
@@ -186,7 +189,7 @@ unsafe extern "C" fn write_flash(plan: *const Plan) -> ! {
             let mut tries = 0;
             while ram_load(offset, plan.buf) != (*sector).crc {
                 tries += 1;
-                if tries == 8 {
+                if tries == load_tries {
                     ram_give_up(plan);
                 }
             }
@@ -206,7 +209,7 @@ unsafe extern "C" fn write_flash(plan: *const Plan) -> ! {
                 (plan.enter_xip)();
                 let mut crc = CRC_START;
                 let mut byte = 0;
-                while byte < SECTOR {
+                while byte < size {
                     crc = crc_step(crc, read_volatile((FLASH_UNCACHED + offset + byte) as *const u8));
                     byte += 1;
                 }
@@ -216,7 +219,7 @@ unsafe extern "C" fn write_flash(plan: *const Plan) -> ! {
                     break;
                 }
                 tries += 1;
-                if tries == 3 {
+                if tries == write_tries {
                     // Not a firmware that starts, but is not right.
                     (plan.erase)(0, SECTOR, 1 << 31, 0);
                     ram_give_up(plan);

@@ -1,0 +1,194 @@
+Verify ECDSA signatures with less code.
+
+The arithmetic modulo the order of P-384 was 60 KB of unrolled code, for one inversion and two products per
+signature. crypto-bigint, which RSA uses already, does that in loops. The points are computed as before. A new
+test compares the results with those of the crates of the curves.
+
+diff --git a/crates/tailfeather/src/control/tls/x509.rs b/crates/tailfeather/src/control/tls/x509.rs
+index dd5c07d..0a92b7c 100644
+--- a/crates/tailfeather/src/control/tls/x509.rs
++++ b/crates/tailfeather/src/control/tls/x509.rs
+@@ -4,6 +4,8 @@ mod teletex;
+ 
+ use core::str::FromStr as _;
+ 
++use crypto_bigint::modular::constant_mod::Residue;
++use crypto_bigint::{Encoding as _, U256, U384, impl_modulus};
+ use embedded_tls::{CertificateEntryRef, CertificateRef, TlsClock, TlsError};
+ use sha2::Digest as _;
+ use zeroize::Zeroize as _;
+@@ -1217,16 +1219,28 @@ fn verify_certificate_signature(
+     right
+ }
+ 
++impl_modulus!(
++    P256Order,
++    U256,
++    "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
++);
++impl_modulus!(
++    P384Order,
++    U384,
++    "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973"
++);
++
+ /// ECDSA that looks at two bits of both scalars at a time, so that it doubles half as often as two
+ /// multiplications. That does not take the same time for all signatures, but nothing here is secret.
+ macro_rules! ecdsa {
+-    ($name:ident, $curve:ident, $uint:ident) => {
++    ($name:ident, $curve:ident, $uint:ty, $order:ident) => {
+         #[inline(never)]
+         pub(super) fn $name(key: &[u8], digest: &[u8], signature: &[u8]) -> bool {
++            use $curve::ProjectivePoint;
+             use $curve::elliptic_curve::group::Group as _;
+-            use $curve::elliptic_curve::ops::{Invert as _, Reduce};
+             use $curve::elliptic_curve::point::AffineCoordinates as _;
+-            use $curve::{ProjectivePoint, Scalar};
++            use $order as Order;
++            type Scalar = Residue<Order, { <$uint>::LIMBS }>;
+ 
+             let Ok(key) = $curve::ecdsa::VerifyingKey::from_sec1_bytes(key) else {
+                 return false;
+@@ -1234,17 +1248,17 @@ macro_rules! ecdsa {
+             let Ok(signature) = $curve::ecdsa::Signature::from_der(signature) else {
+                 return false;
+             };
+-            let reduce = |bytes: &$curve::FieldBytes| {
+-                <Scalar as Reduce<$curve::elliptic_curve::bigint::$uint>>::reduce_bytes(bytes)
+-            };
++            // Of any number with as many bits as the order.
++            let reduce = |bytes: &$curve::FieldBytes| Scalar::new(&<$uint>::from_be_slice(bytes));
+             let mut hash = $curve::FieldBytes::default();
+             let len = digest.len().min(hash.len());
+             let start = hash.len() - len;
+             hash[start..].copy_from_slice(&digest[..len]);
+-            let (r, s) = signature.split_scalars();
+-            let inverse = *s.invert();
+-            let base = (reduce(&hash) * inverse).to_bytes();
+-            let other = (*r * inverse).to_bytes();
++            // Neither is zero, nor as large as the order.
++            let (r, s) = signature.split_bytes();
++            let (r, inverse) = (reduce(&r), reduce(&s).invert().0);
++            let base = reduce(&hash).mul(&inverse).retrieve().to_be_bytes();
++            let other = r.mul(&inverse).retrieve().to_be_bytes();
+ 
+             // The one at `i + 4 * j` is `i` times the generator and `j` times the key.
+             let mut sums = [ProjectivePoint::IDENTITY; 16];
+@@ -1269,8 +1283,8 @@ macro_rules! ecdsa {
+         }
+     };
+ }
+-ecdsa!(ecdsa_p256, p256, U256);
+-ecdsa!(ecdsa_p384, p384, U384);
++ecdsa!(ecdsa_p256, p256, U256, P256Order);
++ecdsa!(ecdsa_p384, p384, U384, P384Order);
+ 
+ fn verify_ecdsa(
+     verify: fn(&[u8], &[u8], &[u8]) -> bool,
+@@ -1971,6 +1985,7 @@ mod tests {
+         }
+     }
+ 
++    #[cfg(not(feature = "ascii-names"))]
+     #[test]
+     fn teletex_capital_eth_folds_as_eth_without_aliasing_d_with_stroke() {
+         let eth = string_value(0x14, &[0xe2]);
+@@ -1994,7 +2009,6 @@ mod tests {
+         ));
+     }
+ 
+-    #[cfg(not(feature = "ascii-names"))]
+     #[test]
+     fn teletex_vertical_line_matches_each_unicode_directory_encoding() {
+         let teletex = string_value(0x14, b"Root|CA");
+@@ -2025,6 +2039,7 @@ mod tests {
+         }
+     }
+ 
++    #[cfg(not(feature = "ascii-names"))]
+     #[test]
+     fn teletex_accent_pairs_follow_the_defined_case_sensitive_repertoire() {
+         // T.61 Annex B defines lowercase g acute and uppercase G cedilla,
+@@ -2042,7 +2057,6 @@ mod tests {
+         }
+     }
+ 
+-    #[cfg(not(feature = "ascii-names"))]
+     #[test]
+     fn hosted_rsa_path_rejects_name_time_order_overflow_and_tbs_mutation() {
+         let certificates = rsa_chain();
+@@ -2488,6 +2502,74 @@ mod tests {
+         ));
+     }
+ 
++    #[test]
++    fn ecdsa_agrees_with_the_crates_of_the_curves() {
++        use crypto_bigint::modular::constant_mod::ResidueParams as _;
++        use p256::elliptic_curve::Curve;
++        assert_eq!(P256Order::MODULUS, p256::NistP256::ORDER);
++        assert_eq!(P384Order::MODULUS, p384::NistP384::ORDER);
++
++        macro_rules! check {
++            ($verify:ident, $curve:ident, $order:ident, $size:literal) => {
++                use $curve::ecdsa::signature::hazmat::{PrehashSigner as _, PrehashVerifier as _};
++                let order = $order::MODULUS.to_be_bytes();
++                for round in 0..40_u8 {
++                    let bytes = |label: u8| {
++                        let mut bytes = [0; $size];
++                        for (index, part) in bytes.chunks_mut(32).enumerate() {
++                            let hash = sha2::Sha256::digest([round, label, index as u8]);
++                            part.copy_from_slice(&hash[..part.len()]);
++                        }
++                        bytes
++                    };
++                    // Also hashes that are larger than the order, or zero.
++                    let digest = match round {
++                        0 => [0; $size],
++                        1 => [0xff; $size],
++                        2 => order,
++                        _ => bytes(0),
++                    };
++                    let key = $curve::ecdsa::SigningKey::from_slice(&bytes(1)).unwrap();
++                    let point = key.verifying_key().to_encoded_point(round % 2 == 0);
++                    let signature: $curve::ecdsa::Signature = key.sign_prehash(&digest).unwrap();
++                    let verify = |digest: &[u8; $size], signature: &$curve::ecdsa::Signature| {
++                        let valid =
++                            $verify(point.as_bytes(), digest, signature.to_der().as_bytes());
++                        assert_eq!(
++                            valid,
++                            key.verifying_key()
++                                .verify_prehash(digest, signature)
++                                .is_ok()
++                        );
++                        valid
++                    };
++                    assert!(verify(&digest, &signature));
++                    let mut other = digest;
++                    other[$size - 1] ^= 1;
++                    assert!(!verify(&other, &signature));
++                    let (r, s) = signature.split_bytes();
++                    for (r, s) in [(s, r), (s, s), (r, r)] {
++                        assert!(!verify(
++                            &digest,
++                            &$curve::ecdsa::Signature::from_scalars(r, s).unwrap()
++                        ));
++                    }
++                    // The other half of the points with this coordinate: as valid.
++                    let negated = -*signature.s();
++                    let negated =
++                        $curve::ecdsa::Signature::from_scalars(r, negated.to_bytes()).unwrap();
++                    assert!(verify(&digest, &negated));
++                }
++            };
++        }
++        {
++            check!(ecdsa_p256, p256, P256Order, 32);
++        }
++        {
++            check!(ecdsa_p384, p384, P384Order, 48);
++        }
++    }
++
+     #[test]
+     fn failed_path_clears_the_leaf_and_pkcs1_certverify_is_rejected() {
+         let certificates = rsa_chain();

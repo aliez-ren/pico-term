@@ -62,7 +62,7 @@ serde = { version = "1", default-features = false, features = ["derive", "alloc"
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 
 # The build scripts link this folder to the patched sources, `nix build .#tailfeather`.
-tailfeather = { path = "vendor/tailfeather/crates/tailfeather", default-features = false, features = ["small-policy"] }
+tailfeather = { path = "vendor/tailfeather/crates/tailfeather", default-features = false, features = ["small-policy", "ascii-names"] }
 tailfeather-reactor = { path = "vendor/tailfeather/crates/tailfeather-reactor", default-features = false, features = ["alloc", "embassy", "peer-names"] }
 # The same one as tailfeather's.
 embedded-tls = { git = "https://github.com/pawelchcki/embedded-tls", rev = "48fef49e6e7cbdaa44e9003a45078656f8955d3d", default-features = false }
@@ -90,47 +90,15 @@ cast_possible_truncation = "allow"
 # Matters of taste.
 too_many_lines = "allow"
 
+# Speed matters more than size for everything. What makes that fit is in .cargo/config.toml.
 [profile.release]
-opt-level = "z"
+opt-level = 3
 lto = true
 codegen-units = 1
 debug = false
 strip = false
 
-# Terminal output over SSH is limited by how fast it can be received and decrypted.
 [profile.release.package]
-chacha20 = { opt-level = 3 }
-poly1305 = { opt-level = 3 }
-universal-hash = { opt-level = 3 }
-cipher = { opt-level = 3 }
-aes = { opt-level = 3 }
-ctr = { opt-level = 3 }
-inout = { opt-level = 3 }
-# Unrolled, SHA-512 is larger than the cache of the flash, and takes 18 times as long.
-sha2 = { opt-level = "s" }
-curve25519-dalek = { opt-level = 3 }
-sunset = { opt-level = 3 }
-miniz_oxide = { opt-level = 3 }
-sunset-async = { opt-level = 3 }
-smoltcp = { opt-level = 3 }
-embassy-net = { opt-level = 3 }
-cyw43 = { opt-level = 3 }
-cyw43-pio = { opt-level = 3 }
-# Tailscale: its handshakes, certificates and tunnel.
-p256 = { opt-level = 3 }
-# With 3 it is larger and slower, again for the cache. With less than 2 it is several times slower.
-p384 = { opt-level = 2 }
-primeorder = { opt-level = 3 }
-elliptic-curve = { opt-level = 3 }
-crypto-bigint = { opt-level = 3 }
-ecdsa = { opt-level = 3 }
-aes-gcm = { opt-level = 3 }
-ghash = { opt-level = 3 }
-polyval = { opt-level = 3 }
-salsa20 = { opt-level = 3 }
-crypto_box = { opt-level = 3 }
-# The generic code of chacha20 and poly1305 is compiled here, for each packet of the tunnel.
-wirefeather = { opt-level = 3 }
-# Drawing the screen.
-pico-term-core = { opt-level = 3 }
-pico-term-vt = { opt-level = 3 }
+# It has 17 KB of tables otherwise, to print floating-point numbers faster, which we never do. Its build
+# script looks at this.
+zmij = { opt-level = "s" }

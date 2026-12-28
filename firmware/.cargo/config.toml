@@ -8,6 +8,11 @@ rustflags = [
     "-C", "target-cpu=cortex-m33",
     "-C", "link-arg=-Tlink.x",
     "-C", "link-arg=--gc-sections",
+    # One copy of functions that came out the same.
+    "-C", "link-arg=--icf=all",
+    # With opt-level 3 and the default, the code is larger than its part of the flash. The tests take as
+    # long with 75, and longer with 150: more of the code does not fit in the cache of the flash then.
+    "-C", "llvm-args=-inline-threshold=100",
     "--cfg", "getrandom_backend=\"custom\"",
     # See sha2 in Cargo.toml.
     "--cfg", "sha2_backend_soft=\"compact\"",

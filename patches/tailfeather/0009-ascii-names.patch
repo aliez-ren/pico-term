@@ -1,0 +1,385 @@
+Compare the names in certificates without the tables of Unicode, which are about 110 KB.
+
+With the new feature `ascii-names`, names with other characters than ASCII are never the same, so a chain of
+certificates with them is refused. So is every certificate that a name constraint with such a name is for, or
+that has such a name itself where there is a constraint: it could be one of those that are excluded. Names in
+ASCII compare as before. All certificates of Let's Encrypt, the only authority that is trusted, have those.
+
+Also with the tables, a name that cannot be compared, such as a malformed one, was the same as any other: neither
+matched anything, and no matches on both sides counted as equal.
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 6dcdd9f..a8ee8b8 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -378,7 +378,6 @@ dependencies = [
+ [[package]]
+ name = "embedded-tls"
+ version = "0.19.0"
+-source = "git+https://github.com/pawelchcki/embedded-tls?rev=48fef49e6e7cbdaa44e9003a45078656f8955d3d#48fef49e6e7cbdaa44e9003a45078656f8955d3d"
+ dependencies = [
+  "aes-gcm",
+  "digest",
+diff --git a/crates/tailfeather/Cargo.toml b/crates/tailfeather/Cargo.toml
+index 18bd51c..c1aa810 100644
+--- a/crates/tailfeather/Cargo.toml
++++ b/crates/tailfeather/Cargo.toml
+@@ -35,6 +35,9 @@ hosted-policy = []
+ # Keep a single rule of the packet filter. What does not fit is refused, so this is for devices that only
+ # connect to others.
+ small-policy = []
++# Compare names in certificates without the tables of Unicode, about 110 KB. Those with other characters than
++# ASCII are never the same, and name constraints with them refuse the certificate.
++ascii-names = []
+ # Grow the peer table, per-peer path state and WireGuard peers on the heap up
+ # to `PEERS`, which may be `UNBOUNDED`, instead of reserving them inline. The
+ # DERP map and packet-filter tables also grow without a configured limit.
+diff --git a/crates/tailfeather/src/control/tls/x509.rs b/crates/tailfeather/src/control/tls/x509.rs
+index 5d19afe..dd5c07d 100644
+--- a/crates/tailfeather/src/control/tls/x509.rs
++++ b/crates/tailfeather/src/control/tls/x509.rs
+@@ -400,7 +400,8 @@ fn rdn_equal(left: Tlv<'_>, right: Tlv<'_>) -> bool {
+             };
+             right_matches += usize::from(attribute_equal(attribute, candidate));
+         }
+-        if left_matches != right_matches {
++        // One that cannot be compared is not even equal to itself.
++        if left_matches == 0 || left_matches != right_matches {
+             return false;
+         }
+     }
+@@ -465,18 +466,21 @@ fn directory_value_equal(left: Tlv<'_>, right: Tlv<'_>) -> bool {
+         && left.value == right.value
+ }
+ 
++#[cfg(not(feature = "ascii-names"))]
+ type PreparedDirectoryString<'a> = NormalizedDirectoryString<
+     UnicodeNormalizedChars<
+         crate::unicode_normalization::CaseFold<UnicodeNormalizedChars<DirectoryChars<'a>>>,
+     >,
+ >;
+ 
++#[cfg(not(feature = "ascii-names"))]
+ fn directory_string_failed(value: &PreparedDirectoryString<'_>) -> bool {
+     // Both bounded normalization stages must finish without overflow. The
+     // folding iterator deliberately does not hide the inner stage's state.
+     value.input.failed || value.input.input.input.get_ref().failed
+ }
+ 
++#[cfg(not(feature = "ascii-names"))]
+ fn normalized_directory_string(input: DirectoryChars<'_>) -> PreparedDirectoryString<'_> {
+     // Normalize before folding as well as after it: folding U+0345 emits a
+     // starter (iota), so canonical reordering must happen before that mapping.
+@@ -487,6 +491,66 @@ fn normalized_directory_string(input: DirectoryChars<'_>) -> PreparedDirectorySt
+     ))
+ }
+ 
++#[cfg(feature = "ascii-names")]
++type PreparedDirectoryString<'a> = NormalizedDirectoryString<AsciiFolded<DirectoryChars<'a>>>;
++
++#[cfg(feature = "ascii-names")]
++fn directory_string_failed(value: &PreparedDirectoryString<'_>) -> bool {
++    value.input.failed
++}
++
++#[cfg(feature = "ascii-names")]
++fn normalized_directory_string(input: DirectoryChars<'_>) -> PreparedDirectoryString<'_> {
++    NormalizedDirectoryString::new(AsciiFolded {
++        input,
++        failed: false,
++    })
++}
++
++/// For ASCII, normalization changes nothing, and folding only the case of letters. It fails at any other
++/// character.
++#[cfg(feature = "ascii-names")]
++struct AsciiFolded<I> {
++    input: I,
++    failed: bool,
++}
++
++#[cfg(feature = "ascii-names")]
++impl<I: Iterator<Item = char>> Iterator for AsciiFolded<I> {
++    type Item = char;
++
++    fn next(&mut self) -> Option<Self::Item> {
++        if self.failed {
++            return None;
++        }
++        let value = self.input.next()?;
++        self.failed = !value.is_ascii();
++        (!self.failed).then_some(value.to_ascii_lowercase())
++    }
++}
++
++/// Whether all strings of a name can be compared. A name that cannot must not pass as one that is outside of
++/// an excluded subtree.
++#[cfg(feature = "ascii-names")]
++fn name_is_comparable(name: &[u8]) -> Result<bool, TlsError> {
++    let name = single_tlv(name, 0x30)?;
++    let mut rdn_offset = 0;
++    while rdn_offset < name.value.len() {
++        let rdn = next_tlv(name.value, &mut rdn_offset)?;
++        let mut attribute_offset = 0;
++        while attribute_offset < rdn.value.len() {
++            let attribute = next_tlv(rdn.value, &mut attribute_offset)?;
++            let mut field_offset = 0;
++            next_tlv(attribute.value, &mut field_offset)?;
++            let value = next_tlv(attribute.value, &mut field_offset)?;
++            if directory_chars(value).is_some_and(|mut chars| chars.any(|c| !c.is_ascii())) {
++                return Ok(false);
++            }
++        }
++    }
++    Ok(true)
++}
++
+ enum DirectoryChars<'a> {
+     Utf8(core::str::Chars<'a>),
+     Bmp(core::slice::ChunksExact<'a, u8>),
+@@ -542,9 +606,12 @@ fn directory_chars(value: Tlv<'_>) -> Option<DirectoryChars<'_>> {
+     }
+ }
+ 
++#[cfg(not(feature = "ascii-names"))]
+ const MAX_CHAR_DECOMPOSITION: usize = 32;
++#[cfg(not(feature = "ascii-names"))]
+ const MAX_COMBINING_SEQUENCE: usize = 64;
+ 
++#[cfg(not(feature = "ascii-names"))]
+ struct CompatibilityDecomposed<I> {
+     input: I,
+     buffer: [char; MAX_CHAR_DECOMPOSITION],
+@@ -553,6 +620,7 @@ struct CompatibilityDecomposed<I> {
+     failed: bool,
+ }
+ 
++#[cfg(not(feature = "ascii-names"))]
+ impl<I: Iterator<Item = char>> CompatibilityDecomposed<I> {
+     fn new(input: I) -> Self {
+         Self {
+@@ -565,6 +633,7 @@ impl<I: Iterator<Item = char>> CompatibilityDecomposed<I> {
+     }
+ }
+ 
++#[cfg(not(feature = "ascii-names"))]
+ impl<I: Iterator<Item = char>> Iterator for CompatibilityDecomposed<I> {
+     type Item = char;
+ 
+@@ -596,6 +665,7 @@ impl<I: Iterator<Item = char>> Iterator for CompatibilityDecomposed<I> {
+     }
+ }
+ 
++#[cfg(not(feature = "ascii-names"))]
+ struct UnicodeNormalizedChars<I> {
+     input: CompatibilityDecomposed<I>,
+     combining: heapless::Vec<(u8, char), MAX_COMBINING_SEQUENCE>,
+@@ -604,6 +674,7 @@ struct UnicodeNormalizedChars<I> {
+     failed: bool,
+ }
+ 
++#[cfg(not(feature = "ascii-names"))]
+ impl<I: Iterator<Item = char>> UnicodeNormalizedChars<I> {
+     fn new(input: I) -> Self {
+         Self {
+@@ -649,6 +720,7 @@ impl<I: Iterator<Item = char>> UnicodeNormalizedChars<I> {
+     }
+ }
+ 
++#[cfg(not(feature = "ascii-names"))]
+ impl<I: Iterator<Item = char>> Iterator for UnicodeNormalizedChars<I> {
+     type Item = char;
+ 
+@@ -880,6 +952,10 @@ fn check_constrained_name(constraints: &[u8], name_tag: u8, name: &[u8]) -> Resu
+             if base.tag != name_tag {
+                 continue;
+             }
++            #[cfg(feature = "ascii-names")]
++            if name_tag == 0xa4 && !(name_is_comparable(name)? && name_is_comparable(base.value)?) {
++                return Err(TlsError::InvalidCertificate);
++            }
+             let matches = match name_tag {
+                 0x81 => email_within_constraint(name, base.value),
+                 0x82 if group.tag == 0xa1 => dns_overlaps_constraint(name, base.value),
+@@ -1050,11 +1126,23 @@ fn check_certificate_signature(
+         (
+             algorithm @ (SignatureAlgorithm::EcdsaSha256 | SignatureAlgorithm::EcdsaSha384),
+             PublicKey::P256(key),
+-        ) => verify_ecdsa(ecdsa_p256, key, certificate.tbs, certificate.signature, algorithm),
++        ) => verify_ecdsa(
++            ecdsa_p256,
++            key,
++            certificate.tbs,
++            certificate.signature,
++            algorithm,
++        ),
+         (
+             algorithm @ (SignatureAlgorithm::EcdsaSha256 | SignatureAlgorithm::EcdsaSha384),
+             PublicKey::P384(key),
+-        ) => verify_ecdsa(ecdsa_p384, key, certificate.tbs, certificate.signature, algorithm),
++        ) => verify_ecdsa(
++            ecdsa_p384,
++            key,
++            certificate.tbs,
++            certificate.signature,
++            algorithm,
++        ),
+         (SignatureAlgorithm::RsaPkcs1(hash), PublicKey::Rsa(key)) => {
+             rsa::verify_pkcs1_with_workspace(
+                 key,
+@@ -1177,7 +1265,7 @@ macro_rules! ecdsa {
+                     }
+                 }
+             }
+-            !bool::from(sum.is_identity()) && reduce(&sum.to_affine().x()) == *r
++            !bool::from(sum.is_identity()) && reduce(&sum.to_affine().x()) == r
+         }
+     };
+ }
+@@ -1192,12 +1280,8 @@ fn verify_ecdsa(
+     algorithm: SignatureAlgorithm,
+ ) -> bool {
+     match algorithm {
+-        SignatureAlgorithm::EcdsaSha256 => {
+-            verify(key, &sha2::Sha256::digest(message), signature)
+-        }
+-        SignatureAlgorithm::EcdsaSha384 => {
+-            verify(key, &sha2::Sha384::digest(message), signature)
+-        }
++        SignatureAlgorithm::EcdsaSha256 => verify(key, &sha2::Sha256::digest(message), signature),
++        SignatureAlgorithm::EcdsaSha384 => verify(key, &sha2::Sha384::digest(message), signature),
+         _ => false,
+     }
+ }
+@@ -1803,6 +1887,7 @@ mod tests {
+         }
+     }
+ 
++    #[cfg(not(feature = "ascii-names"))]
+     #[test]
+     fn directory_strings_full_fold_all_unicode_encodings_and_canonical_forms() {
+         let cases = [
+@@ -1854,6 +1939,7 @@ mod tests {
+         ));
+     }
+ 
++    #[cfg(not(feature = "ascii-names"))]
+     #[test]
+     fn teletex_directory_strings_compare_to_unicode_and_reject_invalid_suffixes() {
+         for (input, expected) in [
+@@ -1908,6 +1994,7 @@ mod tests {
+         ));
+     }
+ 
++    #[cfg(not(feature = "ascii-names"))]
+     #[test]
+     fn teletex_vertical_line_matches_each_unicode_directory_encoding() {
+         let teletex = string_value(0x14, b"Root|CA");
+@@ -1955,6 +2042,7 @@ mod tests {
+         }
+     }
+ 
++    #[cfg(not(feature = "ascii-names"))]
+     #[test]
+     fn hosted_rsa_path_rejects_name_time_order_overflow_and_tbs_mutation() {
+         let certificates = rsa_chain();
+@@ -2167,6 +2255,45 @@ mod tests {
+         assert!(parse_extensions(&unknown_critical).is_err());
+     }
+ 
++    #[cfg(feature = "ascii-names")]
++    #[test]
++    fn other_names_than_ascii_are_never_the_same_nor_outside_of_a_constraint() {
++        fn sequence(tag: u8, value: &[u8]) -> std::vec::Vec<u8> {
++            let mut result = std::vec![tag, value.len() as u8];
++            result.extend_from_slice(value);
++            result
++        }
++        let name = |tag, value: &str| {
++            let mut attribute = std::vec![0x06, 0x03, 0x55, 0x04, 0x03];
++            attribute.extend(sequence(tag, value.as_bytes()));
++            sequence(0x30, &sequence(0x31, &sequence(0x30, &attribute)))
++        };
++        let constraint = |group, base: &[u8]| {
++            sequence(
++                0x30,
++                &sequence(group, &sequence(0x30, &sequence(0xa4, base))),
++            )
++        };
++        let (ascii, other) = (name(0x13, " Example  CA"), name(0x0c, "École CA"));
++        assert!(name_equal(&ascii, &name(0x0c, "example ca")));
++        assert!(!name_equal(&ascii, &name(0x0c, "example cb")));
++        assert!(!name_equal(&other, &other));
++        assert!(!name_equal(&name(0x0c, "\u{212a}"), &name(0x0c, "k")));
++
++        const PERMITTED: u8 = 0xa0;
++        const EXCLUDED: u8 = 0xa1;
++        let check = |group, base: &[u8], name: &[u8]| {
++            check_constrained_name(&constraint(group, base), 0xa4, name).is_ok()
++        };
++        assert!(check(PERMITTED, &ascii, &ascii));
++        assert!(!check(EXCLUDED, &ascii, &ascii));
++        assert!(check(EXCLUDED, &ascii, &name(0x0c, "another ca")));
++        for (base, name) in [(&other, &other), (&other, &ascii), (&ascii, &other)] {
++            assert!(!check(PERMITTED, base, name));
++            assert!(!check(EXCLUDED, base, name));
++        }
++    }
++
+     #[test]
+     fn names_compare_canonically_and_constraints_cover_supported_name_forms() {
+         fn name(tag: u8, value: &[u8]) -> std::vec::Vec<u8> {
+@@ -2196,20 +2323,27 @@ mod tests {
+         let printable = name(0x13, b" Example   CA ");
+         let utf8 = name(0x0c, b"example ca");
+         assert!(name_equal(&printable, &utf8));
+-        let composed = name(0x0c, " École CA ".as_bytes());
+-        let decomposed = name(0x0c, "e\u{301}cole   ca".as_bytes());
+-        assert!(name_equal(&composed, &decomposed));
+-        let teletex = name(
+-            0x14,
+-            &[0xc2, b'E', b'c', b'o', b'l', b'e', b' ', b'C', b'A'],
+-        );
+-        assert!(name_equal(&teletex, &composed));
+-        let greek = name(0x0c, "\u{345}".as_bytes());
+-        let folded_greek = name(0x1e, &[0x03, 0xb9]);
+-        assert!(name_equal(&greek, &folded_greek));
+-        let macron_composed = name(0x0c, "Ārbol CA".as_bytes());
+-        let macron_decomposed = name(0x0c, "a\u{304}rbol ca".as_bytes());
+-        assert!(name_equal(&macron_composed, &macron_decomposed));
++        // Malformed: not the same as anything, nor as itself.
++        let malformed = name(0x14, &[0xc2]);
++        assert!(!name_equal(&malformed, &printable));
++        assert!(!name_equal(&malformed, &malformed));
++        #[cfg(not(feature = "ascii-names"))]
++        {
++            let composed = name(0x0c, " École CA ".as_bytes());
++            let decomposed = name(0x0c, "e\u{301}cole   ca".as_bytes());
++            assert!(name_equal(&composed, &decomposed));
++            let teletex = name(
++                0x14,
++                &[0xc2, b'E', b'c', b'o', b'l', b'e', b' ', b'C', b'A'],
++            );
++            assert!(name_equal(&teletex, &composed));
++            let greek = name(0x0c, "\u{345}".as_bytes());
++            let folded_greek = name(0x1e, &[0x03, 0xb9]);
++            assert!(name_equal(&greek, &folded_greek));
++            let macron_composed = name(0x0c, "Ārbol CA".as_bytes());
++            let macron_decomposed = name(0x0c, "a\u{304}rbol ca".as_bytes());
++            assert!(name_equal(&macron_composed, &macron_decomposed));
++        }
+         let bmp = name(
+             0x1e,
+             &[
+diff --git a/crates/tailfeather/src/lib.rs b/crates/tailfeather/src/lib.rs
+index e016c1d..7829b9e 100644
+--- a/crates/tailfeather/src/lib.rs
++++ b/crates/tailfeather/src/lib.rs
+@@ -43,6 +43,7 @@ pub mod state;
+ pub mod stun;
+ pub mod time;
+ 
++#[cfg(not(feature = "ascii-names"))]
+ mod unicode_normalization;
+ 
+ pub use micro_h2 as http2;

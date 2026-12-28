@@ -22,7 +22,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Memory budgets in bytes. The linker only fails once nothing is left, not even for the stack.
-FLASH_MAX=$((3840 * 1024)) # of 4 MB
+FLASH_MAX=$((4096 * 1024)) # all of it; the linker also limits the code and the assets, see memory.x
 STATIC_MAX=$((60 * 1024)) # SRAM besides the heap and the Core 0 stack
 STACK_MIN=$((45 * 1024)) # Core 0; the deepest calls can take 38 KiB, see also scripts/test-tailscale/run.sh
 

@@ -1,0 +1,20 @@
+Leave out the log, as on Wasm.
+
+The firmware never installs a callback for it, so all the messages were only formatted to be thrown away. They
+and the code for them are about 70 KB.
+
+diff --git a/src/lib_vt.zig b/src/lib_vt.zig
+index 636e13f..63d7eab 100644
+--- a/src/lib_vt.zig
++++ b/src/lib_vt.zig
+@@ -442,6 +442,10 @@ pub const std_options: std.Options = opts: {
+             options.log_level = .err;
+             options.logFn = @import("os/wasm/log.zig").noop;
+         }
++    } else if (native_freestanding) {
++        // Nor on a microcontroller, where nobody reads it.
++        options.log_level = .err;
++        options.logFn = @import("os/wasm/log.zig").noop;
+     } else if (terminal.options.c_abi) {
+         // For C ABI builds, use a custom log function that dispatches to an
+         // embedder-provided callback (or silently discards when none is set).

@@ -22,11 +22,9 @@ dialog #network:empty { display: none; }
 .buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
 .cancel { background: #3a3f43; color: inherit; }
 h1 { font-size: 17px; margin: 0; text-wrap: balance; }
-label { display: grid; grid-template-columns: 80px 1fr; align-items: center; gap: 8px; }
-label.check { grid-template-columns: auto 1fr; }
-input:not([type=checkbox]), select, textarea { box-sizing: border-box; width: 100%; min-width: 0; font: inherit; color: inherit;
+label { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 8px; }
+textarea { box-sizing: border-box; width: 100%; min-width: 0; font: 12px ui-monospace, monospace; color: inherit;
        background: #1b1e20; border: 1px solid #4a5055; border-radius: 6px; padding: 6px 8px; }
-textarea { font-family: ui-monospace, monospace; font-size: 12px; margin-top: 6px; }
 button { font: inherit; font-weight: 600; padding: 8px 14px; border: 0; border-radius: 6px; background: #8cb4ff; color: #10141a; cursor: pointer; }
 button:disabled { opacity: 0.5; cursor: default; }
 button.link { background: none; color: #8cb4ff; font-weight: 400; padding: 0 6px; text-decoration: underline; }

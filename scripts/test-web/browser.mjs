@@ -5,7 +5,7 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 
 const { PAGE, TMP, CONFIG, OUT } = process.env;
-const kind = process.argv[2]; // The scenario, and what the server runs
+const kind = process.argv[2]; // The scenario, and except for "typed" what the server runs
 const started = performance.now();
 const seconds = (since = started) => `${((performance.now() - since) / 1000).toFixed(1)} s`;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -115,12 +115,8 @@ async function open() {
   await page.settled(20);
   await page.shot(`${kind}-start`);
   if (await page.eval(visible("dialog"))) bad("asks before it has to");
-  await named(page, "Connect Tailscale");
+  if (!await page.eval(visible("connect"))) bad("no button to connect Tailscale");
   return page;
-}
-// The button below the PicoCalc says what it does next.
-async function named(page, name) {
-  await page.until(`button: ${name}`, `document.getElementById("add").textContent === ${JSON.stringify(name)}`);
 }
 const press = (id) => `document.getElementById("${id}").click()`;
 async function signIn(page, remember) {
@@ -129,20 +125,33 @@ async function signIn(page, remember) {
   await page.shot(`${kind}-login`);
   execFileSync("headscale", ["-c", CONFIG, "auth", "register", "--auth-id", link.split("/").pop(), "--user", "test"], { stdio: "ignore" });
 }
+async function keys(page, ...codes) {
+  for (const code of codes) await page.key(code);
+  await page.settled(20);
+}
+// The key is on the SD card from then on, and the PicoCalc starts again.
+async function saveKey(page) {
+  await page.eval(`{ ${press("key")}; document.getElementById("key-text").value = ${JSON.stringify(readFileSync(`${TMP}/user`, "utf8"))};
+    document.querySelector("#key-form button:not([type])").click(); }`);
+  await sleep(1000);
+  await page.settled(20);
+}
+// On the page of Tailscale, which lists the only other device.
 async function choose(page) {
-  await named(page, "Add a server");
-  await page.until("devices", `${visible("server")} && document.querySelector("#device-ip option")?.textContent`);
-  // Other pages, also those of earlier visits, are no computers to connect to.
-  const listed = await page.eval(`document.getElementById("device-ip").textContent`);
-  if (/^server · [\d.]+$/.test(listed)) ok(`listed: ${listed}`); else bad(`listed: ${listed}`);
-  await page.eval(`{ const f = document.getElementById("server").elements; f.user.value = ${JSON.stringify(userInfo().username)};
-    f.kind.value = ${JSON.stringify(kind)}; f.key.value = ${JSON.stringify(readFileSync(`${TMP}/user`, "utf8"))}; }`);
+  await page.settled(20);
   await page.shot(`${kind}-devices`);
   const before = logins();
-  await page.eval(press("connect"));
-  await wait("SSH login", 40, () => logins() > before);
-  if (await page.eval(visible("dialog"))) bad("the dialog is still there");
+  await keys(page, "ArrowDown", "ArrowDown", "ArrowDown", "Enter");
+  await page.shot(`${kind}-form`);
+  await page.type(`${userInfo().username}\n\n\n`);
+  if (kind === "herdr-core") await page.key("ArrowRight");
+  await page.key("Enter");
   await page.settled(20);
+  await page.shot(`${kind}-filled`);
+  await page.key("Enter");
+  await wait("SSH login", 40, () => logins() > before);
+  await page.settled(20);
+  await page.shot(`${kind}-panes`);
   await page.key("Enter");
   await page.settled(20);
   await typed(page);
@@ -153,18 +162,36 @@ const kept = `Object.keys(localStorage).filter((k) => k !== "tailfeather.wg-time
 
 const scenarios = {
   // A server is typed on the PicoCalc, which connects as soon as the page is signed in.
-  async rex() {
+  async typed() {
     const page = await open();
+    await keys(page, "Escape");
+    await keys(page, "KeyS");
+    await keys(page, "End", "ArrowUp", "ArrowUp", "ArrowUp", "Enter");
+    await page.shot("typed-servers");
+    await keys(page, "Enter");
     await page.type("100.64.0.1\nnosuchuser\n\n\n\n\n");
     const wanted = await page.until("asks for Tailscale", `${visible("wanted")} && document.getElementById("wanted").textContent`);
     if (wanted.includes("100.64.0.1")) ok(wanted); else bad(wanted);
-    await page.shot("rex-asks");
+    await page.shot("typed-asks");
     // Longer than the 10 s after which the firmware gives up, if time went by for it.
     await sleep(12000);
-    await signIn(page, true);
+    await signIn(page, false);
     await wait("the same connection goes on", 15, () => readFileSync(`${OUT}/sshd.log`, "utf8").includes("nosuchuser"));
     if (await page.eval(visible("dialog"))) bad("the dialog is still there");
-    await page.eval(press("add"));
+    await page.settled(20);
+    await page.shot("typed-refused");
+  },
+  // Tailscale is turned on on the PicoCalc, which then lists the devices.
+  async rex() {
+    const page = await open();
+    await saveKey(page);
+    await page.key("Enter");
+    await page.until("asks for Tailscale", visible("dialog"), 10);
+    if (await page.eval(visible("wanted"))) bad("names the address of the page");
+    await page.shot("rex-asks");
+    await signIn(page, true);
+    await page.until("signed in", `!${visible("dialog")} && !${visible("connect")}`);
+    await sleep(1000);
     await choose(page);
 
     await page.type("clear\n");
@@ -190,28 +217,31 @@ const scenarios = {
     const left = await page.eval(kept);
     if (left) bad(`left after signing out: ${left}`); else ok("nothing left after signing out");
   },
-  // The PicoCalc's own Tailscale is turned on in the settings.
+  // The same, but declined, and then connected with the button of the page.
   async "herdr-core"() {
     const page = await open();
-    const turnOn = async () => {
-      await page.key("Escape");
-      await page.settled(20);
-      await page.type("s");
-      await page.settled(20);
-      for (const key of ["End", "ArrowUp", "ArrowUp", "Enter"]) await page.key(key);
-      await page.settled(20);
-      await page.shot("herdr-core-settings");
-      await page.key("Enter");
-      await page.until("asks for Tailscale", visible("dialog"), 10);
-    };
-    await turnOn();
-    await page.eval(`document.querySelector("#join .cancel").click()`);
+    await saveKey(page);
+    await page.key("Enter");
+    await page.until("asks for Tailscale", visible("dialog"), 10);
+    await page.eval(press("not-now"));
     await sleep(4000);
     if (await page.eval(visible("dialog"))) bad("asks again after Not now"); else ok("does not ask again after Not now");
-    await page.settled(20);
-    await turnOn();
+    await page.shot("herdr-core-declined");
+    await page.eval(press("connect"));
     await signIn(page, false);
+    await page.until("signed in", `!${visible("dialog")} && !${visible("connect")}`);
+    await sleep(1000);
     await choose(page);
+
+    const before = logins();
+    await keys(page, "F1");
+    await keys(page, "KeyS");
+    await keys(page, "End", "ArrowUp", "ArrowUp", "Enter");
+    await page.shot("herdr-core-again");
+    for (const key of ["ArrowDown", "ArrowDown", "Enter", "Enter"]) await page.key(key);
+    await page.until("asks again for a new device", visible("dialog"), 10);
+    await signIn(page, false);
+    await wait("SSH login of the new device", 40, () => logins() > before);
     await page.call("Page.navigate", { url: `${PAGE}licenses.txt` });
     await sleep(500);
     const left = await page.eval(kept);

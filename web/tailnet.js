@@ -22,7 +22,7 @@ async function nearestRelay() {
 }
 
 export class Tailnet {
-  // on: { login(url), status(text), devices([{ name, ip, online }]) }
+  // on: { login(url), status(text), devices([{ name, ip, online }], ownIp) }
   static async join({ remember }, on) {
     const [homeDerp] = await Promise.all([nearestRelay(), init()]);
     if (!remember) forgetNode();
@@ -37,7 +37,7 @@ export class Tailnet {
         on.devices(peers
           // Not other visits to this page. Tailscale numbers devices of the same name.
           .filter(({ name, ip }) => ip && !new RegExp(`^${HOSTNAME}(-\\d+)?$`).test(name)).map(({ name, ip, online }) => ({ name: name || ip, ip, online }))
-          .sort((a, b) => b.online - a.online || a.name.localeCompare(b.name)));
+          .sort((a, b) => b.online - a.online || a.name.localeCompare(b.name)), self.ip);
       },
     });
     return net;

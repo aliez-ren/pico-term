@@ -6,6 +6,8 @@
 //! for a few seconds. After that the control server is not needed to reach a device, so the
 //! connection to it ends, and this device looks offline to others.
 
+mod web;
+
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::format;
@@ -86,6 +88,8 @@ type Runtime<'a> = runtime::Runtime<'a, Net<'a>, Identity, PEERS, QUEUE>;
 /// Shared by the pages, the connections to servers and [`tailscale_task`].
 pub struct Tailscale {
     on: Cell<bool>,
+    /// See [`web`].
+    on_web: Cell<bool>,
     /// Addresses of saved servers.
     wanted: RefCell<Vec<Ipv4Addr>>,
     request: Cell<Option<TailscaleRequest>>,
@@ -111,6 +115,7 @@ impl Tailscale {
         Self {
             tcp: unsafe { (*addr_of_mut!(TCP)).write(tcp) },
             on: Cell::new(false),
+            on_web: Cell::new(false),
             wanted: RefCell::new(Vec::new()),
             request: Cell::new(None),
             changed: Signal::new(),
@@ -128,6 +133,7 @@ impl Tailscale {
             .iter()
             .filter_map(pico_term_core::config::RexServerProfile::tailscale_address)
             .collect();
+        self.on_web.set(cfg.web);
         if self.on.replace(cfg.tailscale) != cfg.tailscale {
             self.changed.signal(());
         }
@@ -165,7 +171,7 @@ impl Tailscale {
 
     /// Whether connections to `address` go through Tailscale.
     pub fn reaches(&self, address: Ipv4Addr) -> bool {
-        self.on.get() && is_tailscale_address(address)
+        !self.on_web.get() && self.on.get() && is_tailscale_address(address)
     }
 
     pub async fn connect(&'static self, address: Ipv4Addr, port: u16) -> Result<TailscaleStream, String> {
@@ -259,9 +265,17 @@ pub async fn tailscale_task(
                 Timer::after_millis(100).await;
             }
         };
-        let result = match try_boxed(|| session(this, stack, card.as_ref())) {
-            Some(session) => select(session, off).await,
-            None => Either::First(Err(text::TS_NO_MEMORY.into())),
+        let no_memory = Either::First(Err(text::TS_NO_MEMORY.into()));
+        let result = if this.on_web.get() {
+            match try_boxed(|| web::session(this, stack)) {
+                Some(session) => select(session, off).await,
+                None => no_memory,
+            }
+        } else {
+            match try_boxed(|| session(this, stack, card.as_ref())) {
+                Some(session) => select(session, off).await,
+                None => no_memory,
+            }
         };
         this.peers.borrow_mut().clear();
         if let Either::First(Err(error)) = result {
@@ -271,8 +285,13 @@ pub async fn tailscale_task(
             });
             this.syncs.set(this.syncs.get().wrapping_add(1));
             this.changed.reset();
-            // Until something is asked for, or the network may be better.
-            let _ = with_timeout(Duration::from_secs(60), this.changed.wait()).await;
+            // Until something is asked for, or the network may be better. The page asks the user, though,
+            // who said no.
+            if this.on_web.get() {
+                this.changed.wait().await;
+            } else {
+                let _ = with_timeout(Duration::from_secs(60), this.changed.wait()).await;
+            }
         }
     }
 }

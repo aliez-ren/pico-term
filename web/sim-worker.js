@@ -64,6 +64,7 @@ async function main(files) {
   self.onmessage = ({ data: m }) => {
     if (m.type === "key") return sim._web_key(m.key, m.down);
     if (m.type === "pause") {
+      if (paused === m.on) return;
       paused = m.on;
       if (!paused) { host0 = performance.now(); emu0 = now; again.port2.postMessage(0); }
       return;
@@ -84,9 +85,9 @@ async function main(files) {
   const same = (a, b) => a && b && a.length === b.length && a.every((v, i) => v === b[i]);
   const seen = {};
   setInterval(() => {
+    // It may have been paused while it writes.
+    if (paused) return;
     for (const name of KEPT) {
-      // It may have been paused while it writes. The page can tell for the settings alone.
-      if (paused && name !== "CONFIG.JSN") continue;
       const read = withBytes(text(IMAGE), (image) => withBytes(text(`/${FOLDER}/${name}`), (from) =>
         withBytes(text("/read"), (to) => sim._web_card_read(image, from, to))));
       const now = read ? sim.FS.readFile("/read") : null;

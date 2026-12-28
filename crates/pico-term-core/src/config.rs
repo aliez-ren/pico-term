@@ -226,6 +226,9 @@ pub struct PicoConfig {
     pub inputs: Option<Vec<InputMethod>>,
     /// Whether servers at Tailscale's addresses (100.64.0.0/10) are reached through Tailscale.
     pub tailscale: bool,
+    /// Set by the web page, which is in the Tailscale network itself. Not for a PicoCalc.
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    pub web: bool,
     /// Networks joined before, the last one first.
     pub known_wifi: Vec<WifiNetwork>,
     /// Brightness in percent.
@@ -258,6 +261,7 @@ impl Default for PicoConfig {
             language: None,
             inputs: None,
             tailscale: false,
+            web: false,
             known_wifi: Vec::new(),
             screen_light: 70,
             key_light: 20,

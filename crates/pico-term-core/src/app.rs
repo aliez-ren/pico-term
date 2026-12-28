@@ -729,7 +729,10 @@ impl<D: DictSource> PicoTermApp<D> {
         self.ime_bar_dirty = false;
         let cfg = hal.load_config();
         self.apply_config(&cfg);
-        self.mode = if cfg.servers.is_empty() {
+        self.mode = if cfg.servers.is_empty() && cfg.web {
+            // They are all in the Tailscale network.
+            AppMode::Pages(alloc::vec![Page::Tailscale(TailscalePage::new(cfg.tailscale))])
+        } else if cfg.servers.is_empty() {
             // Without one there is nothing else to do.
             let form = ServerForm::new(None, RexServerProfile::default());
             AppMode::Pages(alloc::vec![Page::Server(form)])

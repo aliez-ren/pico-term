@@ -4,7 +4,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use crate::config::{PicoConfig, WifiAp};
+use crate::config::{PicoConfig, ServerId, WifiAp};
 use crate::events::{RexNotification, SizeChange, StatusChange};
 use crate::i18n::Text;
 use crate::key::Key;
@@ -27,7 +27,7 @@ pub enum DataPoll {
 /// Snapshot of one managed Rex server slot reported by the HAL to `PicoTermApp`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HalServerInfo {
-    pub server_id: String,
+    pub server_id: ServerId,
     pub label: String,
     pub config_idx: Option<usize>,
     pub state: ServerConnState,
@@ -109,7 +109,7 @@ pub trait PlatformHal {
     /// message is that answers it, until the next call, unless the server refuses.
     async fn rpc(
         &mut self,
-        server_id: &str,
+        server_id: ServerId,
         method: &'static str,
         params: String,
     ) -> Result<Range<usize>, ()>;
@@ -117,11 +117,11 @@ pub trait PlatformHal {
     /// Polls all connected servers for incoming `rex.control.v1` events or connection state
     /// transitions (e.g. background server finished connecting or disconnected).
     /// Returns the list of `server_id`s that need tree/session refresh.
-    async fn poll_control_events(&mut self) -> Vec<String>;
+    async fn poll_control_events(&mut self) -> Vec<ServerId>;
 
     /// Opens the terminal stream on `server_id`. `request` is the single-use ticket for the
     /// `/api/data` stream of Rex, or the JSON parameters of herdr-core's `terminal.attach`.
-    async fn open_data_stream(&mut self, server_id: &str, request: &str) -> Result<(), ()>;
+    async fn open_data_stream(&mut self, server_id: ServerId, request: &str) -> Result<(), ()>;
 
     /// Bytes of history in the terminal stream that were dropped without giving them to the app.
     fn dropped_history(&mut self) -> usize {

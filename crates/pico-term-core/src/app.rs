@@ -20,7 +20,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::agents::AgentList;
-use crate::config::{PicoConfig, RexServerProfile, ThemeMode};
+use crate::config::{PicoConfig, RexServerProfile, ServerId, ThemeMode};
 use crate::events::RexNotification;
 use crate::font::FontSize;
 use crate::i18n::Language;
@@ -54,7 +54,7 @@ enum AppMode {
 
 /// What a notice says, and about which pane.
 fn notice_text(tree: &TreePickerState, notice: &RexNotification) -> String {
-    match tree.find_pane(&notice.server_id, &notice.block_id) {
+    match tree.find_pane(notice.server_id, &notice.block_id) {
         Some(pane) if notice.summary.is_empty() => pane.title.clone(),
         Some(pane) => format!("{}: {}", pane.title, notice.summary),
         None => notice.summary.clone(),
@@ -74,14 +74,14 @@ pub struct PicoTermApp<D: DictSource> {
     toast: Option<(String, Tone, u64)>,
     closing: Option<Box<Closing>>,
     /// Server and block of the pane that was opened last, and of the one before.
-    last_pane: Option<(String, String)>,
-    previous_pane: Option<(String, String)>,
+    last_pane: Option<(ServerId, String)>,
+    previous_pane: Option<(ServerId, String)>,
     /// A server that was just found to have a new key.
-    new_key: Option<String>,
+    new_key: Option<ServerId>,
     /// The pane that a lost network closed.
-    resume: Option<(String, String)>,
+    resume: Option<(ServerId, String)>,
     /// Servers whose sessions changed since they were read.
-    stale_servers: Vec<String>,
+    stale_servers: Vec<ServerId>,
     next_refresh_us: u64,
     /// Attempts to read a server that connected.
     bootstraps: usize,
@@ -91,7 +91,7 @@ pub struct PicoTermApp<D: DictSource> {
     agents: AgentList,
     /// Whether [`AppMode::Picker`] has the list of agents instead of that of all panes.
     shows_agents: bool,
-    bootstrapped_servers: Vec<String>,
+    bootstrapped_servers: Vec<ServerId>,
     mode: AppMode,
     need_full_redraw: bool,
     prediction: Prediction,
@@ -333,11 +333,11 @@ impl<D: DictSource> PicoTermApp<D> {
         self.say_now(hal, text::theme_syncing(next.label()));
         let mut apps = 0;
         for server_id in self.bootstrapped_servers.clone() {
-            apps += backend::switch_app_themes(hal, &server_id, next).await;
+            apps += backend::switch_app_themes(hal, server_id, next).await;
         }
         let mut synced = 0;
         for pane in &panes {
-            let (server, session, block) = (&pane.server_id, &pane.session_id, &pane.block_id);
+            let (server, session, block) = (pane.server_id, &pane.session_id, &pane.block_id);
             synced += usize::from(backend::set_pane_theme(hal, server, session, block, next).await);
         }
         let text = match (synced, apps) {
@@ -362,7 +362,7 @@ impl<D: DictSource> PicoTermApp<D> {
     pub async fn step<H: PlatformHal>(&mut self, hal: &mut H) -> bool {
         if !matches!(self.mode, AppMode::Pages(_)) && hal.is_network_lost() {
             if let AppMode::Terminal(open) = &self.mode {
-                self.resume = Some((open.pane().server_id.clone(), open.pane().block_id.clone()));
+                self.resume = Some((open.pane().server_id, open.pane().block_id.clone()));
             }
             return false;
         }

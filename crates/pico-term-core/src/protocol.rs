@@ -10,7 +10,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 use crate::agent::{Agent, program_name};
-use crate::config::ThemeMode;
+use crate::config::{ServerId, ThemeMode};
 use crate::events::{
     ProgramStatus, RexNotification, SizeChange, StatusChange, status_summary, truncate_summary,
 };
@@ -225,7 +225,7 @@ pub fn parse_program_status_resp(answer: Json<'_>) -> ProgramStatus {
 
 /// Reads a [`ControlIncoming::Event`] for what a program says that it does.
 #[must_use]
-pub fn parse_rex_status(server_id: &str, event: Json<'_>) -> Option<StatusChange> {
+pub fn parse_rex_status(server_id: ServerId, event: Json<'_>) -> Option<StatusChange> {
     let BlockEvent { block_id, name, payload, .. } = BlockEvent::parse(event)?;
     let status = if name == "program_status_changed" {
         let record = payload.get("record").filter(|record| record.get("id").is_none())?;
@@ -237,15 +237,15 @@ pub fn parse_rex_status(server_id: &str, event: Json<'_>) -> Option<StatusChange
     } else {
         return None;
     };
-    Some(StatusChange { server_id: server_id.to_string(), block_id, status })
+    Some(StatusChange { server_id, block_id, status })
 }
 
 /// Reads a [`ControlIncoming::Event`] for the new size of a terminal.
 #[must_use]
-pub fn parse_rex_size(server_id: &str, event: Json<'_>) -> Option<SizeChange> {
+pub fn parse_rex_size(server_id: ServerId, event: Json<'_>) -> Option<SizeChange> {
     let event = BlockEvent::parse(event).filter(|event| event.name == "size_changed")?;
     Some(SizeChange {
-        server_id: server_id.to_string(),
+        server_id,
         cols: number_at(event.payload, "columns")?,
         rows: number_at(event.payload, "rows")?,
         block_id: event.block_id,
@@ -255,7 +255,7 @@ pub fn parse_rex_size(server_id: &str, event: Json<'_>) -> Option<SizeChange> {
 /// Reads a [`ControlIncoming::Event`] for terminal completion / attention notifications
 /// (`desktop_notification` or `program_status_changed` with state `done`, `blocked`, or `error`).
 #[must_use]
-pub fn parse_rex_notification(server_id: &str, event: Json<'_>) -> Option<RexNotification> {
+pub fn parse_rex_notification(server_id: ServerId, event: Json<'_>) -> Option<RexNotification> {
     let BlockEvent { session_id, block_id, name, payload } = BlockEvent::parse(event)?;
     let summary = if name == "desktop_notification" {
         let (title, body) = (string_at(payload, "title"), string_at(payload, "body"));
@@ -275,7 +275,7 @@ pub fn parse_rex_notification(server_id: &str, event: Json<'_>) -> Option<RexNot
     } else {
         return None;
     };
-    Some(RexNotification { server_id: server_id.to_string(), session_id, block_id, summary })
+    Some(RexNotification { server_id, session_id, block_id, summary })
 }
 
 /// Extracts connected non-`pico-term` Rex app client IDs from a `client.list` response
@@ -524,8 +524,11 @@ pub fn decode_data_welcome(bytes: &[u8]) -> Result<DataWelcome, ProtocolError> {
 #[cfg(feature = "selftest")]
 pub mod tests {
     use super::*;
+    use crate::config::ServerKind;
     use pico_term_vt::{Test, test_list};
     use serde_json::Value;
+
+    const SRV: ServerId = ServerId::new(ServerKind::Rex, "srv");
 
     pub const TESTS: &[Test] = &test_list![
         data_hello_and_welcome_roundtrip,
@@ -663,9 +666,9 @@ pub mod tests {
                 }
             }
         });
-        let n = sent(&desk, |event| parse_rex_notification("srv:0", event))
-            .expect("desktop notification");
-        assert_eq!(n.server_id, "srv:0");
+        let n =
+            sent(&desk, |event| parse_rex_notification(SRV, event)).expect("desktop notification");
+        assert_eq!(n.server_id, SRV);
         assert_eq!(n.session_id, "session:1");
         assert_eq!(n.block_id, "block:abc");
         assert_eq!(n.summary, "Build succeeded");
@@ -688,8 +691,7 @@ pub mod tests {
                 }
             }
         });
-        let n2 =
-            sent(&done, |event| parse_rex_notification("srv:0", event)).expect("blocked status");
+        let n2 = sent(&done, |event| parse_rex_notification(SRV, event)).expect("blocked status");
         assert_eq!(n2.summary, "Permission");
 
         let working = serde_json::json!({
@@ -710,7 +712,7 @@ pub mod tests {
                 }
             }
         });
-        assert!(sent(&working, |event| parse_rex_notification("srv:0", event)).is_none());
+        assert!(sent(&working, |event| parse_rex_notification(SRV, event)).is_none());
     }
 
     fn block_event(name: &str, payload: &Value) -> Value {
@@ -723,24 +725,19 @@ pub mod tests {
     fn size_changes_name_the_terminal() {
         let size = serde_json::json!({"columns": 132, "rows": 50, "owner": "client:1"});
         let change =
-            sent(&block_event("size_changed", &size), |event| parse_rex_size("srv:0", event))
-                .unwrap();
-        assert_eq!((change.server_id.as_str(), change.block_id.as_str()), ("srv:0", "block:def"));
+            sent(&block_event("size_changed", &size), |event| parse_rex_size(SRV, event)).unwrap();
+        assert_eq!((change.server_id, change.block_id.as_str()), (SRV, "block:def"));
         assert_eq!((change.cols, change.rows), (132, 50));
         assert_eq!(
-            sent(&block_event("title_changed", &size), |event| parse_rex_size("srv:0", event)),
+            sent(&block_event("title_changed", &size), |event| parse_rex_size(SRV, event)),
             None
         );
     }
 
     fn program_status_is_that_of_the_root_record() {
         let parse = |name: &str, payload: Value| {
-            let change =
-                sent(&block_event(name, &payload), |event| parse_rex_status("srv:0", event))?;
-            assert_eq!(
-                (change.server_id.as_str(), change.block_id.as_str()),
-                ("srv:0", "block:def")
-            );
+            let change = sent(&block_event(name, &payload), |event| parse_rex_status(SRV, event))?;
+            assert_eq!((change.server_id, change.block_id.as_str()), (SRV, "block:def"));
             Some(change.status)
         };
         let report =

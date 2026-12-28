@@ -20,7 +20,7 @@ use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 
 use pico_term_core::app::DataPoll;
-use pico_term_core::config::{RexServerProfile, ServerKind};
+use pico_term_core::config::{RexServerProfile, ServerId, ServerKind};
 use pico_term_core::events::{RexNotification, SizeChange, StatusChange};
 use pico_term_core::i18n::Text;
 use pico_term_core::inbox::{self, Inbox, Spare};
@@ -95,7 +95,8 @@ pub enum WorkerCmd {
 
 #[derive(Clone)]
 pub struct SlotStatus {
-    pub server_id: String,
+    /// `None` if the slot is free.
+    pub server_id: Option<ServerId>,
     pub label: String,
     pub conn_state: ServerConnState,
     pub has_event: bool,
@@ -111,7 +112,7 @@ pub struct SlotStatus {
 impl SlotStatus {
     const fn empty() -> Self {
         Self {
-            server_id: String::new(),
+            server_id: None,
             label: String::new(),
             conn_state: ServerConnState::Disconnected,
             has_event: false,
@@ -174,9 +175,12 @@ impl ServerSlot {
     pub fn record_control_event(&self, event: Json<'_>) {
         let mut st = self.status.borrow_mut();
         st.has_event = true;
-        let notif = parse_rex_notification(&st.server_id, event);
-        let status = parse_rex_status(&st.server_id, event);
-        let size = parse_rex_size(&st.server_id, event);
+        let Some(server_id) = st.server_id else {
+            return;
+        };
+        let notif = parse_rex_notification(server_id, event);
+        let status = parse_rex_status(server_id, event);
+        let size = parse_rex_size(server_id, event);
         drop(st);
         if let Some(status) = status {
             self.push_status(status);
@@ -307,8 +311,8 @@ impl ServerPool {
         *c
     }
 
-    pub fn find_slot_by_id(&self, server_id: &str) -> Option<usize> {
-        self.slots.iter().position(|s| s.status.borrow().server_id == server_id)
+    pub fn find_slot_by_id(&self, server_id: ServerId) -> Option<usize> {
+        self.slots.iter().position(|s| s.status.borrow().server_id == Some(server_id))
     }
 
     /// Starts (or ensures) connection to `profile` in a slot.
@@ -332,7 +336,7 @@ impl ServerPool {
         let connect = WorkerCmd::Connect { profile, ssh_key, sd_mounted };
 
         // 1. Reuse existing slot for the same endpoint if already present.
-        if let Some(idx) = self.find_slot_by_id(&sid) {
+        if let Some(idx) = self.find_slot_by_id(sid) {
             let slot = &self.slots[idx];
             let mut st = slot.status.borrow_mut();
             st.label = label;
@@ -350,7 +354,7 @@ impl ServerPool {
         let idx = self
             .slots
             .iter()
-            .position(|s| s.status.borrow().server_id.is_empty())
+            .position(|s| s.status.borrow().server_id.is_none())
             // These still say why they are not connected.
             .or_else(|| self.slots.iter().position(|s| can_connect(&s.status.borrow().conn_state)))
             .unwrap_or_else(|| {
@@ -362,7 +366,7 @@ impl ServerPool {
 
         let slot = &self.slots[idx];
         let mut st = slot.status.borrow_mut();
-        st.server_id = sid;
+        st.server_id = Some(sid);
         st.label = label;
         st.last_used = seq;
         drop(st);
@@ -371,7 +375,7 @@ impl ServerPool {
         idx
     }
 
-    pub fn update_label(&self, server_id: &str, new_label: String) {
+    pub fn update_label(&self, server_id: ServerId, new_label: String) {
         if let Some(idx) = self.find_slot_by_id(server_id) {
             let mut st = self.slots[idx].status.borrow_mut();
             if st.label != new_label {
@@ -386,7 +390,7 @@ impl ServerPool {
             return;
         };
         let mut st = slot.status.borrow_mut();
-        st.server_id.clear();
+        st.server_id = None;
         st.label.clear();
         drop(st);
         slot.set_state(ServerConnState::Disconnected);

@@ -59,7 +59,7 @@ use embassy_rp::pio::{InterruptHandler as PioInterruptHandler, Pio};
 use embassy_rp::{bind_interrupts, dma};
 use embassy_time::{Duration, Instant, Timer};
 use pico_term_core::app::PicoTermApp;
-use pico_term_core::config::{PicoConfig, RexServerProfile};
+use pico_term_core::config::{PicoConfig, RexServerProfile, ServerId};
 use pico_term_core::ime::{Ime, PrdbDict, PsramCachedDict, UserDb};
 use pico_term_core::text;
 use static_cell::StaticCell;
@@ -304,7 +304,8 @@ async fn main(spawner: Spawner) {
 
         // The one used last comes first.
         let servers = || hw.cfg.servers.iter().filter(|p| p.is_valid());
-        let mut to_connect: VecDeque<String> = servers().map(RexServerProfile::server_id).collect();
+        let mut to_connect: VecDeque<ServerId> =
+            servers().map(RexServerProfile::server_id).collect();
         if let Some(first) = hw.cfg.active_profile().map(RexServerProfile::server_id) {
             to_connect.retain(|id| *id != first);
             to_connect.push_front(first);

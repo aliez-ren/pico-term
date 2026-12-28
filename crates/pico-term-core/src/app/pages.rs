@@ -3,7 +3,7 @@
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
 
-use crate::config::{PicoConfig, RexServerProfile};
+use crate::config::{PicoConfig, RexServerProfile, ServerId};
 use crate::ime::DictSource;
 use crate::key::Key;
 use crate::pages::{
@@ -12,7 +12,7 @@ use crate::pages::{
 };
 use crate::tailscale::{TailscaleAction, TailscalePage};
 use crate::text;
-use crate::tree::{New, ServerNode};
+use crate::tree::{New, RowId, ServerNode};
 use crate::ui::{Hint, Tone, View, view_rows};
 
 use super::{AppMode, PicoTermApp, PlatformHal};
@@ -123,11 +123,11 @@ impl<D: DictSource> PicoTermApp<D> {
     }
 
     /// Leaves all pages for the list, with this server selected.
-    fn show_server<H: PlatformHal>(&mut self, hal: &mut H, server_id: &str) {
+    fn show_server<H: PlatformHal>(&mut self, hal: &mut H, server_id: ServerId) {
         self.mode = AppMode::Picker;
         self.shows_agents = false;
         self.sync_servers(hal);
-        self.tree.rebuild_rows(Some(server_id));
+        self.tree.rebuild_rows(Some(&RowId::of_server(server_id, "")));
         self.need_full_redraw = true;
     }
 
@@ -253,10 +253,10 @@ impl<D: DictSource> PicoTermApp<D> {
                 HostKeyAction::None => {}
                 HostKeyAction::Back => self.close_page(hal),
                 HostKeyAction::Trust => {
-                    let server_id = core::mem::take(&mut page.server_id);
+                    let server_id = page.server_id;
                     let fingerprint = core::mem::take(&mut page.fingerprint);
                     self.close_page(hal);
-                    self.trust_key(hal, &server_id, fingerprint).await;
+                    self.trust_key(hal, server_id, fingerprint).await;
                 }
             },
             Some(Page::Tailscale(page)) => {
@@ -353,10 +353,10 @@ impl<D: DictSource> PicoTermApp<D> {
             return;
         };
         self.sync_servers(hal);
-        if !self.is_connected(&server_id) {
+        if !self.is_connected(server_id) {
             self.connect(hal, idx).await;
         }
-        self.show_server(hal, &server_id);
+        self.show_server(hal, server_id);
     }
 
     fn tailscale_action<H: PlatformHal>(&mut self, hal: &mut H, action: TailscaleAction, on: bool) {

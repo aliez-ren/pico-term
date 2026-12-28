@@ -8,7 +8,7 @@ use pico_term_vt::{Rgb, Terminal};
 
 use crate::app::PlatformHal;
 use crate::backend;
-use crate::config::ThemeMode;
+use crate::config::{ServerId, ThemeMode};
 use crate::font::FontSize;
 use crate::json::{Array, Json, LongText, Object, Quoted, Reader};
 use crate::protocol::{
@@ -43,7 +43,7 @@ const PART: usize = 512;
 
 async fn rpc<'h, H: PlatformHal>(
     hal: &'h mut H,
-    server_id: &str,
+    server_id: ServerId,
     method: &'static str,
     payload: Object,
 ) -> Result<Answer<'h>, ()> {
@@ -67,18 +67,18 @@ async fn ask_pane<'h, H: PlatformHal>(
     args: Object,
 ) -> Result<Answer<'h>, ()> {
     let payload = block(&pane.session_id, &pane.block_id).with("args", args);
-    rpc(hal, &pane.server_id, method, payload).await
+    rpc(hal, pane.server_id, method, payload).await
 }
 
 /// Asks a server that just connected to report events.
-pub(crate) async fn bootstrap<H: PlatformHal>(hal: &mut H, server_id: &str) -> Result<(), ()> {
+pub(crate) async fn bootstrap<H: PlatformHal>(hal: &mut H, server_id: ServerId) -> Result<(), ()> {
     let payload = Object::new().text("event_scope", "session");
     rpc(hal, server_id, "session.bootstrap", payload).await.map(|_| ())
 }
 
 pub(crate) async fn fetch_sessions<H: PlatformHal>(
     hal: &mut H,
-    server_id: &str,
+    server_id: ServerId,
     known: &[SessionNode],
     mut max: usize,
 ) -> Result<(Vec<SessionNode>, usize), ()> {
@@ -105,7 +105,7 @@ pub(crate) async fn fetch_sessions<H: PlatformHal>(
 /// Agents that are not in `known` are also asked what they are doing.
 async fn enrich_session_titles<H: PlatformHal>(
     hal: &mut H,
-    server_id: &str,
+    server_id: ServerId,
     session: &mut SessionNode,
     known: &[SessionNode],
 ) {
@@ -143,7 +143,7 @@ async fn enrich_session_titles<H: PlatformHal>(
 /// Starts a shell in a new pane, tab or session.
 pub(crate) async fn create_shell_pane<H: PlatformHal>(
     hal: &mut H,
-    server_id: &str,
+    server_id: ServerId,
     new: &New,
 ) -> Result<PaneEntry, ()> {
     let created = match new {
@@ -195,13 +195,13 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
 /// Ends what runs in the pane, and the pane.
 pub(crate) async fn close_pane<H: PlatformHal>(hal: &mut H, pane: &PaneEntry) -> Result<(), ()> {
     let payload = block(&pane.session_id, &pane.block_id);
-    rpc(hal, &pane.server_id, "block.close", payload).await.map(|_| ())
+    rpc(hal, pane.server_id, "block.close", payload).await.map(|_| ())
 }
 
 /// Ends what runs in the session, and the session.
 pub(crate) async fn close_session<H: PlatformHal>(
     hal: &mut H,
-    server_id: &str,
+    server_id: ServerId,
     session_id: &str,
 ) -> Result<(), ()> {
     rpc(hal, server_id, "session.destroy", session(session_id)).await.map(|_| ())
@@ -221,7 +221,7 @@ pub(crate) async fn claim_pane<H: PlatformHal>(
 ) {
     // Claim ownership first so Rex applies our resize immediately on the PTY.
     let payload = own_payload(pane).text("mode", "take");
-    let _ = rpc(hal, &pane.server_id, "session.own_block", payload).await;
+    let _ = rpc(hal, pane.server_id, "session.own_block", payload).await;
     let args = Object::new()
         .with("columns", font.cols())
         .with("rows", font.rows())
@@ -229,12 +229,12 @@ pub(crate) async fn claim_pane<H: PlatformHal>(
         .with("cell_height_px", font.line_h());
     let _ = ask_pane(hal, pane, "com.superlogical.terminal.resize", args).await;
 
-    set_pane_theme(hal, &pane.server_id, &pane.session_id, &pane.block_id, theme).await;
+    set_pane_theme(hal, pane.server_id, &pane.session_id, &pane.block_id, theme).await;
 }
 
 /// Gives the pane back.
 pub(crate) async fn release_pane<H: PlatformHal>(hal: &mut H, pane: &PaneEntry) {
-    let _ = rpc(hal, &pane.server_id, "session.disown_block", own_payload(pane)).await;
+    let _ = rpc(hal, pane.server_id, "session.disown_block", own_payload(pane)).await;
 }
 
 /// Requests a one-time `/api/data` ticket and opens the binary stream.
@@ -242,9 +242,9 @@ pub(crate) async fn open_stream<H: PlatformHal>(hal: &mut H, pane: &PaneEntry) -
     let payload = block(&pane.session_id, &pane.block_id)
         .text("data_ref_id", TERMINAL_DATA_REF)
         .text("subprotocol", DATA_SUBPROTOCOL);
-    let answer = rpc(hal, &pane.server_id, "data.connect", payload).await?;
+    let answer = rpc(hal, pane.server_id, "data.connect", payload).await?;
     let ticket = answer.json().get("ticket").and_then(Json::as_str).ok_or(())?.to_string();
-    hal.open_data_stream(&pane.server_id, &ticket).await
+    hal.open_data_stream(pane.server_id, &ticket).await
 }
 
 /// Most screens fit.
@@ -360,7 +360,7 @@ pub(crate) async fn write_input<H: PlatformHal>(
 /// Switches the other apps connected to the server to `theme`. Returns how many did.
 pub(crate) async fn switch_app_themes<H: PlatformHal>(
     hal: &mut H,
-    server_id: &str,
+    server_id: ServerId,
     theme: ThemeMode,
 ) -> usize {
     let Ok(clients) = rpc(hal, server_id, "client.list", Object::new()).await else {
@@ -381,7 +381,7 @@ pub(crate) async fn switch_app_themes<H: PlatformHal>(
 /// Returns whether the pane took the colors of `theme`.
 pub(crate) async fn set_pane_theme<H: PlatformHal>(
     hal: &mut H,
-    server_id: &str,
+    server_id: ServerId,
     session_id: &str,
     block_id: &str,
     theme: ThemeMode,

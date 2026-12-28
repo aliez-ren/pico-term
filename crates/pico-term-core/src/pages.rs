@@ -7,7 +7,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::net::Ipv4Addr;
 
-use crate::config::{PicoConfig, RexServerProfile, ServerKind, WifiAp, WifiNetwork};
+use crate::config::{PicoConfig, RexServerProfile, ServerId, ServerKind, WifiAp, WifiNetwork};
 use crate::i18n::{self, Language, Text};
 use crate::ime::InputMethod;
 use crate::key::Key;
@@ -871,7 +871,7 @@ pub enum HostKeyAction {
 
 /// Asks whether a server that is new has the right SSH host key, before it gets the password.
 pub struct HostKeyPage {
-    pub server_id: String,
+    pub server_id: ServerId,
     pub fingerprint: String,
     label: String,
     pub top: usize,
@@ -879,7 +879,7 @@ pub struct HostKeyPage {
 
 impl HostKeyPage {
     #[must_use]
-    pub fn new(server_id: String, label: String, fingerprint: String) -> Self {
+    pub fn new(server_id: ServerId, label: String, fingerprint: String) -> Self {
         Self { server_id, fingerprint, label, top: 0 }
     }
 

@@ -11,6 +11,7 @@ use alloc::string::String;
 
 use crate::app::servers::REFRESH_PAUSE_US;
 use crate::app::{AppMode, PicoTermApp};
+use crate::config::ServerId;
 use crate::font::FontSize;
 use crate::ime::Ime;
 use crate::key::Key;
@@ -35,7 +36,7 @@ type TestApp = PicoTermApp<crate::ime::SliceDictSource>;
 
 fn test_pane() -> PaneEntry {
     PaneEntry {
-        server_id: String::new(),
+        server_id: ServerId::of(""),
         session_id: String::new(),
         session_label: String::new(),
         window_id: String::new(),
@@ -50,7 +51,7 @@ fn test_pane() -> PaneEntry {
 }
 
 fn herdr_pane() -> PaneEntry {
-    PaneEntry { server_id: String::from(HERDR), block_id: String::from("t7"), ..test_pane() }
+    PaneEntry { server_id: HERDR, block_id: String::from("t7"), ..test_pane() }
 }
 
 fn opened(app: &TestApp) -> &OpenPane {

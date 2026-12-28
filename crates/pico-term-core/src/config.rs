@@ -97,15 +97,47 @@ impl ServerKind {
             Self::HerdrCore => "herdr-core",
         }
     }
-
-    /// The kind of server that has this [`RexServerProfile::server_id`].
-    #[must_use]
-    pub fn of_server_id(server_id: &str) -> Self {
-        if server_id.starts_with(HERDR_CORE_ID_PREFIX) { Self::HerdrCore } else { Self::Rex }
-    }
 }
 
-const HERDR_CORE_ID_PREFIX: &str = "herdr-core|";
+/// Which server something is on, see [`RexServerProfile::server_id`]. It has a hash of what makes a
+/// server another one, so it can be copied and says nothing about the password.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerId {
+    kind: ServerKind,
+    hash: u64,
+}
+
+impl ServerId {
+    const HERDR_CORE_PREFIX: &str = "herdr-core|";
+
+    /// `text` is what the saved tags of panes call the server.
+    #[must_use]
+    pub fn of(text: &str) -> Self {
+        match text.strip_prefix(Self::HERDR_CORE_PREFIX) {
+            Some(rest) => Self::new(ServerKind::HerdrCore, rest),
+            None => Self::new(ServerKind::Rex, text),
+        }
+    }
+
+    pub(crate) const fn new(kind: ServerKind, text: &str) -> Self {
+        Self { kind, hash: 0xcbf2_9ce4_8422_2325 }.and(text)
+    }
+
+    /// With more text at the end. This is FNV-1a.
+    const fn and(mut self, text: &str) -> Self {
+        let mut rest = text.as_bytes();
+        while let [byte, after @ ..] = rest {
+            self.hash = (self.hash ^ *byte as u64).wrapping_mul(0x0100_0000_01b3);
+            rest = after;
+        }
+        self
+    }
+
+    #[must_use]
+    pub const fn kind(self) -> ServerKind {
+        self.kind
+    }
+}
 
 /// One saved Rex server connection profile with a user-defined alias.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -152,12 +184,21 @@ impl RexServerProfile {
 
     /// Stable key identifying a server endpoint (preserved across alias edits & list reorders).
     #[must_use]
-    pub fn server_id(&self) -> String {
+    pub fn server_id(&self) -> ServerId {
+        self.id_parts().into_iter().fold(ServerId::new(self.kind, ""), ServerId::and)
+    }
+
+    fn id_parts(&self) -> [&str; 5] {
+        [self.host.trim(), "|", self.user.trim(), "|", &self.pass]
+    }
+
+    /// What tags of its panes call it, see [`ServerId::of`].
+    fn id_text(&self) -> String {
         let prefix = match self.kind {
             ServerKind::Rex => "",
-            ServerKind::HerdrCore => HERDR_CORE_ID_PREFIX,
+            ServerKind::HerdrCore => ServerId::HERDR_CORE_PREFIX,
         };
-        format!("{prefix}{}|{}|{}", self.host.trim(), self.user.trim(), self.pass)
+        [prefix, &self.id_parts().concat()].concat()
     }
 
     #[must_use]
@@ -237,8 +278,7 @@ pub struct WifiNetwork {
 pub struct PaneTag {
     /// 6 to 10.
     pub key: u8,
-    /// [`RexServerProfile::server_id`].
-    pub server: String,
+    pub server: ServerId,
     pub block: String,
 }
 
@@ -365,7 +405,7 @@ impl PicoConfig {
                     let key = number_at(tag, "key")?;
                     Some(PaneTag {
                         key,
-                        server: string_at(tag, "server"),
+                        server: ServerId::of(&string_at(tag, "server")),
                         block: string_at(tag, "block"),
                     })
                 })
@@ -422,10 +462,11 @@ impl PicoConfig {
         line("key_light", &self.key_light);
         line("sound", &self.sound);
         let tag = |tag: &PaneTag| {
+            let server = self.servers.iter().find(|server| server.server_id() == tag.server)?;
             let written = Object::new().with("key", tag.key);
-            written.text("server", &tag.server).text("block", &tag.block)
+            Some(written.text("server", &server.id_text()).text("block", &tag.block))
         };
-        line("tags", &Array(self.tags.iter().map(tag)));
+        line("tags", &Array(self.tags.iter().filter_map(tag)));
         json += "\n}\n";
         json.into_bytes()
     }
@@ -483,7 +524,7 @@ impl PicoConfig {
     }
 
     /// Notes that this is the key of the server. Returns which one that is, if it is still there.
-    pub fn trust_key(&mut self, server_id: &str, fingerprint: String) -> Option<usize> {
+    pub fn trust_key(&mut self, server_id: ServerId, fingerprint: String) -> Option<usize> {
         let idx = self.servers.iter().position(|server| server.server_id() == server_id)?;
         self.servers[idx].host_key = fingerprint;
         Some(idx)
@@ -494,15 +535,15 @@ impl PicoConfig {
         let new_id = profile.server_id();
         let old_id = core::mem::replace(&mut self.servers[idx], profile).server_id();
         for tag in self.tags.iter_mut().filter(|tag| tag.server == old_id) {
-            tag.server.clone_from(&new_id);
+            tag.server = new_id;
         }
         self.active_server = idx;
     }
 
     /// Gives the pane this key, instead of the one that it had and of the pane that had the key. If
     /// that is what it has already, takes it away. Returns whether the pane has the key now.
-    pub fn toggle_tag(&mut self, key: u8, server_id: &str, block_id: &str) -> bool {
-        let tag = PaneTag { key, server: server_id.to_string(), block: block_id.to_string() };
+    pub fn toggle_tag(&mut self, key: u8, server_id: ServerId, block_id: &str) -> bool {
+        let tag = PaneTag { key, server: server_id, block: block_id.to_string() };
         let is_new = !self.tags.contains(&tag);
         self.tags.retain(|t| t.key != key && (t.server != tag.server || t.block != tag.block));
         if is_new {
@@ -571,7 +612,7 @@ pub mod tests {
         }
         for key in 6..=10 {
             let server_id = cfg.servers[0].server_id();
-            cfg.toggle_tag(key, &server_id, &format!("{key}{}", "x".repeat(2 * MAX_TEXT)));
+            cfg.toggle_tag(key, server_id, &format!("{key}{}", "x".repeat(2 * MAX_TEXT)));
         }
         assert_eq!((cfg.servers.len(), cfg.tags.len()), (MAX_SERVERS, 5));
         let json = cfg.to_json_bytes();
@@ -598,10 +639,13 @@ pub mod tests {
             kind: ServerKind::HerdrCore,
             host_key: String::new(),
         };
-        let rex_id = RexServerProfile { kind: ServerKind::Rex, ..profile.clone() }.server_id();
-        assert_ne!(profile.server_id(), rex_id);
-        for id in [&rex_id, &profile.server_id()] {
-            assert_eq!(ServerKind::of_server_id(id) == ServerKind::Rex, *id == rex_id);
+        // Tags are saved with the text, from before there was a hash.
+        assert_eq!(profile.id_text(), "herdr-core|192.168.1.50|user|");
+        let rex = RexServerProfile { kind: ServerKind::Rex, ..profile.clone() };
+        assert_ne!(profile.server_id(), rex.server_id());
+        for profile in [&rex, &profile] {
+            let id = profile.server_id();
+            assert_eq!((id, id.kind()), (ServerId::of(&profile.id_text()), profile.kind));
         }
         assert_eq!(cfg.upsert_server(None, profile), Some(0));
         assert_eq!(cfg.active_profile().unwrap().tree_label(), "MacBook · user@192.168.1.50 [hc]");
@@ -624,21 +668,21 @@ pub mod tests {
         };
         cfg.upsert_server(None, server("10.0.0.5"));
         cfg.upsert_server(None, server("10.0.0.6"));
-        let ids: Vec<String> = cfg.servers.iter().map(RexServerProfile::server_id).collect();
+        let ids: Vec<ServerId> = cfg.servers.iter().map(RexServerProfile::server_id).collect();
         let tags = |cfg: &PicoConfig| -> Vec<(u8, String)> {
             cfg.tags.iter().map(|tag| (tag.key, tag.block.clone())).collect()
         };
         let tag = |key, block: &str| (key, String::from(block));
 
-        assert!(cfg.toggle_tag(6, &ids[0], "a"));
-        assert!(cfg.toggle_tag(7, &ids[1], "a"));
+        assert!(cfg.toggle_tag(6, ids[0], "a"));
+        assert!(cfg.toggle_tag(7, ids[1], "a"));
         // The key goes to another pane, and the pane gets another key.
-        assert!(cfg.toggle_tag(6, &ids[0], "b"));
-        assert!(cfg.toggle_tag(8, &ids[0], "b"));
+        assert!(cfg.toggle_tag(6, ids[0], "b"));
+        assert!(cfg.toggle_tag(8, ids[0], "b"));
         assert_eq!(tags(&cfg), [tag(7, "a"), tag(8, "b")]);
         assert_eq!(PicoConfig::from_json_bytes(&cfg.to_json_bytes()), cfg);
         // Once more takes it away.
-        assert!(!cfg.toggle_tag(7, &ids[1], "a"));
+        assert!(!cfg.toggle_tag(7, ids[1], "a"));
         assert_eq!(tags(&cfg), [tag(8, "b")]);
 
         let changed = RexServerProfile { pass: String::from("new"), ..server("10.0.0.5") };
@@ -659,8 +703,8 @@ pub mod tests {
         cfg.upsert_server(None, server("10.0.0.5"));
         cfg.upsert_server(None, server("10.0.0.6"));
         let id = cfg.servers[1].server_id();
-        assert_eq!(cfg.trust_key(&id, String::from("SHA256:a")), Some(1));
-        assert_eq!(cfg.trust_key("gone", String::from("SHA256:b")), None);
+        assert_eq!(cfg.trust_key(id, String::from("SHA256:a")), Some(1));
+        assert_eq!(cfg.trust_key(ServerId::of("gone"), String::from("SHA256:b")), None);
         assert_eq!(PicoConfig::from_json_bytes(&cfg.to_json_bytes()), cfg);
         // Adding it once more is no way around the question.
         assert_eq!(cfg.upsert_server(None, server("10.0.0.6")), Some(1));

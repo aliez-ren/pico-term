@@ -10,7 +10,7 @@ use core::ops::Range;
 use serde_json::Value;
 
 use crate::app::{DataPoll, HalServerInfo, PlatformHal};
-use crate::config::PicoConfig;
+use crate::config::{PicoConfig, ServerId, ServerKind};
 use crate::events::{RexNotification, SizeChange, StatusChange};
 use crate::inbox::MAX_MESSAGE;
 use crate::key::Key;
@@ -170,7 +170,7 @@ pub(super) struct BlobHal {
 }
 
 /// Id of a Rex server.
-pub(super) const REX: &str = "10.0.0.6|me|";
+pub(super) const REX: ServerId = ServerId::new(ServerKind::Rex, "10.0.0.6|me|");
 
 /// Has the session `s`, with a pane in each tab, and the empty ones in `others`. Splits are in
 /// the tab of the block that they name.
@@ -212,7 +212,7 @@ impl FakeRex {
 }
 
 /// Id of a herdr-core server.
-pub(super) const HERDR: &str = "herdr-core|10.0.0.5|me|";
+pub(super) const HERDR: ServerId = ServerId::new(ServerKind::HerdrCore, "10.0.0.5|me|");
 
 /// Line `i` of what the program on a herdr-core server wrote.
 pub(super) fn herdr_line(i: usize) -> String {
@@ -460,7 +460,7 @@ impl PlatformHal for BlobHal {
     }
     async fn rpc(
         &mut self,
-        server_id: &str,
+        server_id: ServerId,
         method: &'static str,
         params: String,
     ) -> Result<Range<usize>, ()> {
@@ -469,7 +469,7 @@ impl PlatformHal for BlobHal {
         }
         self.peak = self.heap_peak();
         let params = serde_json::from_str(&params).unwrap();
-        let message = if server_id.starts_with("herdr-core|") {
+        let message = if server_id.kind() == ServerKind::HerdrCore {
             serde_json::json!({"id": 1, "result": self.herdr.answer(method, &params)?})
         } else {
             serde_json::json!({"type": "response", "id": "1", "payload": self.answer(method, &params)?})
@@ -493,10 +493,10 @@ impl PlatformHal for BlobHal {
         self.herdr.input.extend_from_slice(input);
         Ok(())
     }
-    async fn poll_control_events(&mut self) -> Vec<String> {
+    async fn poll_control_events(&mut self) -> Vec<ServerId> {
         Vec::new()
     }
-    async fn open_data_stream(&mut self, server_id: &str, request: &str) -> Result<(), ()> {
+    async fn open_data_stream(&mut self, server_id: ServerId, request: &str) -> Result<(), ()> {
         if self.unreachable {
             return Err(());
         }

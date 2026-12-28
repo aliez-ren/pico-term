@@ -3,7 +3,7 @@
 use alloc::format;
 use alloc::string::String;
 
-use crate::config::RexServerProfile;
+use crate::config::{RexServerProfile, ServerId};
 use crate::ime::DictSource;
 use crate::open_pane::OpenPane;
 use crate::pages::ServerForm;
@@ -24,11 +24,11 @@ impl<D: DictSource> PicoTermApp<D> {
         self.resume = None;
         self.tree.set_filter(None);
         self.tree.select_pane(&pane);
-        let (server_id, title) = (pane.server_id.clone(), pane.title.clone());
+        let (server_id, title) = (pane.server_id, pane.title.clone());
         if self.open_pane(hal, pane).await.is_err() {
             self.mode = AppMode::Picker;
             self.say(hal, text::could_not_open(&title), Tone::Warn);
-            self.mark_stale(&server_id);
+            self.mark_stale(server_id);
             self.next_refresh_us = 0;
         }
     }
@@ -42,7 +42,7 @@ impl<D: DictSource> PicoTermApp<D> {
         self.toast = None;
         self.draw_opening_bar(hal, &pane);
         backend::claim_pane(hal, &pane, self.theme, self.renderer.font()).await;
-        let id = Some((pane.server_id.clone(), pane.block_id.clone()));
+        let id = Some((pane.server_id, pane.block_id.clone()));
         self.release_terminal_resources();
         self.mode = AppMode::Terminal(OpenPane::new(pane, self.theme, self.renderer.font()));
         self.restart(hal).await?;
@@ -87,12 +87,12 @@ impl<D: DictSource> PicoTermApp<D> {
         self.ime.clear();
         self.ime_bar_dirty = false;
         self.toast = None;
-        if self.tree.find_pane(&pane.server_id, &pane.block_id).is_some() {
+        if self.tree.find_pane(pane.server_id, &pane.block_id).is_some() {
             self.tree.select_pane(&pane);
         }
         if self
             .tree
-            .find_pane(&pane.server_id, &pane.block_id)
+            .find_pane(pane.server_id, &pane.block_id)
             .is_some_and(|pane| pane.agent.is_some())
         {
             self.agents.select(&pane);
@@ -104,7 +104,7 @@ impl<D: DictSource> PicoTermApp<D> {
         self.draw_list(hal);
         hal.close_data_stream().await;
         backend::release_pane(hal, &pane).await;
-        self.mark_stale(&pane.server_id);
+        self.mark_stale(pane.server_id);
         self.next_refresh_us = 0;
     }
 
@@ -122,8 +122,11 @@ impl<D: DictSource> PicoTermApp<D> {
         backend::release_pane(hal, &pane).await;
     }
 
-    pub(super) fn pane_by_id(&self, (server_id, block_id): &(String, String)) -> Option<PaneEntry> {
-        self.tree.find_pane(server_id, block_id).cloned()
+    pub(super) fn pane_by_id(
+        &self,
+        (server_id, block_id): &(ServerId, String),
+    ) -> Option<PaneEntry> {
+        self.tree.find_pane(*server_id, block_id).cloned()
     }
 
     /// Goes back to the pane that was opened last.
@@ -142,7 +145,7 @@ impl<D: DictSource> PicoTermApp<D> {
         pane: &PaneEntry,
         after: bool,
     ) {
-        match self.tree.pane_beside(&pane.server_id, &pane.block_id, after).cloned() {
+        match self.tree.pane_beside(pane.server_id, &pane.block_id, after).cloned() {
             Some(pane) => self.enter_pane(hal, pane).await,
             None => self.say(hal, text::NO_OTHER_PANE, Tone::Dim),
         }
@@ -155,7 +158,7 @@ impl<D: DictSource> PicoTermApp<D> {
             return;
         };
         if let AppMode::Terminal(open) = &mut self.mode
-            && open.pane().is(&pane.server_id, &pane.block_id)
+            && open.pane().is(pane.server_id, &pane.block_id)
         {
             // Already there: back to the live screen.
             self.need_full_redraw |= open.leave_history();
@@ -172,10 +175,10 @@ impl<D: DictSource> PicoTermApp<D> {
             _ => None,
         };
         let pane = if let Some((notice, _)) = &self.notice {
-            let known = self.tree.find_pane(&notice.server_id, &notice.block_id).cloned();
+            let known = self.tree.find_pane(notice.server_id, &notice.block_id).cloned();
             // The list may not have it yet.
             Some(known.unwrap_or_else(|| PaneEntry {
-                server_id: notice.server_id.clone(),
+                server_id: notice.server_id,
                 session_id: notice.session_id.clone(),
                 session_label: String::new(),
                 window_id: String::new(),
@@ -203,7 +206,7 @@ impl<D: DictSource> PicoTermApp<D> {
     pub(super) async fn make<H: PlatformHal>(&mut self, hal: &mut H, new: New) {
         let (New::Session { server_id, .. }
         | New::Tab { server_id, .. }
-        | New::Pane { server_id, .. }) = &new
+        | New::Pane { server_id, .. }) = new
         else {
             self.open_page(Page::Server(ServerForm::new(None, RexServerProfile::default())));
             return;
@@ -233,8 +236,8 @@ impl<D: DictSource> PicoTermApp<D> {
 
     pub(super) async fn close<H: PlatformHal>(&mut self, hal: &mut H, closing: &Closing) {
         let (server_id, name) = match closing {
-            Closing::Pane(pane) => (&pane.server_id, &pane.title),
-            Closing::Session { server_id, label, .. } => (server_id, label),
+            Closing::Pane(pane) => (pane.server_id, &pane.title),
+            Closing::Session { server_id, label, .. } => (*server_id, label),
         };
         self.say_now(hal, text::closing(name));
         let closed = match closing {

@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::agent::Agent;
 use crate::app::{AppMode, HalServerInfo};
 use crate::backend;
-use crate::config::{RexServerProfile, ServerKind, ThemeMode};
+use crate::config::{RexServerProfile, ServerId, ServerKind, ThemeMode};
 use crate::events::{RexNotification, SizeChange};
 use crate::font::FontSize;
 use crate::ime::InputMethod;
@@ -45,7 +45,7 @@ fn herdr_hal(board: &Board) -> BlobHal {
     let mut hal = test_hal(blob(board, [""]));
     hal.saved.servers.push(RexServerProfile::default());
     hal.servers = alloc::vec![HalServerInfo {
-        server_id: String::from(HERDR),
+        server_id: HERDR,
         label: String::from("T"),
         config_idx: Some(0),
         state: ServerConnState::Connected,
@@ -237,7 +237,7 @@ fn herdr_core_sessions_are_made_and_closed_as_in_the_herdr_app(board: &Board) {
     assert_eq!(app.tree.rows[1].label, "away");
 
     // The folder of a pane may be gone.
-    let new = New::Tab { server_id: String::from(HERDR), session_id: String::from("/sp1") };
+    let new = New::Tab { server_id: HERDR, session_id: String::from("/sp1") };
     let made = backend::create_shell_pane(&mut hal, &new, Some("gone"), app.theme, FontSize::Px8);
     assert_eq!(block_on(made).unwrap().block_id, "t96");
     assert_eq!(hal.herdr.started[6]["cwd"], Value::Null);
@@ -281,7 +281,7 @@ fn herdr_core_pane_shows_output_and_takes_input(board: &Board) {
 
 /// It is the same on both kinds of servers.
 fn size_is_taken_back_with_a_key(board: &Board) {
-    for pane in [herdr_pane(), PaneEntry { server_id: String::from(REX), ..herdr_pane() }] {
+    for pane in [herdr_pane(), PaneEntry { server_id: REX, ..herdr_pane() }] {
         take_size_back(board, &pane);
     }
 }
@@ -296,7 +296,7 @@ fn take_size_back(board: &Board, pane: &PaneEntry) {
     hal.rex.snapshot = live.encode_snapshot(64 * 1024).unwrap();
     drop(live);
     // How often the output was opened, and the size taken.
-    let count = |hal: &BlobHal| match ServerKind::of_server_id(&pane.server_id) {
+    let count = |hal: &BlobHal| match pane.server_id.kind() {
         ServerKind::Rex => (hal.rex.opened, hal.rex.sizes.len()),
         // One does the other.
         ServerKind::HerdrCore => (hal.herdr.attached.len(), hal.herdr.attached.len()),
@@ -306,7 +306,7 @@ fn take_size_back(board: &Board, pane: &PaneEntry) {
             + &String::from_utf8(core::mem::take(&mut hal.herdr.input)).unwrap()
     };
     let resized = |block_id: &str, cols, rows| SizeChange {
-        server_id: pane.server_id.clone(),
+        server_id: pane.server_id,
         block_id: String::from(block_id),
         cols,
         rows,
@@ -401,15 +401,11 @@ fn first_line(app: &TestApp, hal: &mut BlobHal) -> String {
 
 /// Uses a pane in all ways that a user can. What differs between the servers is only what is
 /// named here.
-fn use_pane(board: &Board, server_id: &str) -> Vec<Noticed> {
+fn use_pane(board: &Board, server_id: ServerId) -> Vec<Noticed> {
     let mut noticed = Vec::new();
     let mut app = test_app();
     let mut hal = test_hal(blob(board, [""]));
-    let pane = PaneEntry {
-        server_id: String::from(server_id),
-        title: String::from("shell"),
-        ..herdr_pane()
-    };
+    let pane = PaneEntry { server_id, title: String::from("shell"), ..herdr_pane() };
     let mut look = |step, app: &mut TestApp, hal: &mut BlobHal, keys: &[Key]| {
         hal.keys.extend(keys.iter().copied());
         assert!(block_on(app.step(hal)));
@@ -482,7 +478,7 @@ fn use_pane(board: &Board, server_id: &str) -> Vec<Noticed> {
     look("leave that", &mut app, &mut hal, &[]);
 
     let news = |block_id: &str| RexNotification {
-        server_id: String::from(server_id),
+        server_id,
         session_id: String::new(),
         block_id: String::from(block_id),
         summary: String::from("done"),

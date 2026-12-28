@@ -284,7 +284,7 @@ fn nothing_is_drawn_in_standby_but_the_news_are_heard(board: &Board) {
     hal.standby = true;
     hal.output = (0..100).map(|i| format!("line {i}\r\n").into_bytes()).collect();
     hal.news.push(RexNotification {
-        server_id: String::from(REX),
+        server_id: REX,
         session_id: String::from("s"),
         block_id: String::from("other"),
         summary: String::from("Done"),

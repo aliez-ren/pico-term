@@ -5,6 +5,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::backend::machine_of;
+use crate::config::ServerId;
 use crate::events::ProgramStatus;
 use crate::i18n::Text;
 use crate::key::Key;
@@ -53,7 +54,7 @@ fn listed(panes: &[PaneEntry]) -> Vec<&PaneEntry> {
 
 /// Where the pane is: server, session and tab.
 fn place(tree: &TreePickerState, pane: &PaneEntry) -> String {
-    let machine = machine_of(&pane.server_id, &pane.session_id);
+    let machine = machine_of(pane.server_id, &pane.session_id);
     let server = tree.servers.iter().find(|server| server.server_id == pane.server_id);
     let server = server.and_then(|server| server.label.split(" · ").next()).unwrap_or_default();
     let mut place = String::from(if machine.is_empty() { server } else { machine });
@@ -70,7 +71,7 @@ fn place(tree: &TreePickerState, pane: &PaneEntry) -> String {
 #[derive(Default)]
 pub(crate) struct AgentList {
     /// Server and block.
-    selected: Option<(String, String)>,
+    selected: Option<(ServerId, String)>,
     /// Where it was, for when it is gone.
     at: usize,
     /// The first visible row.
@@ -93,7 +94,7 @@ impl AgentList {
     }
 
     pub(crate) fn select(&mut self, pane: &PaneEntry) {
-        self.selected = Some((pane.server_id.clone(), pane.block_id.clone()));
+        self.selected = Some((pane.server_id, pane.block_id.clone()));
     }
 
     fn select_at(&mut self, listed: &[&PaneEntry], at: usize) {
@@ -146,7 +147,7 @@ impl AgentList {
                 if selected.is_some_and(|selected| core::ptr::eq(selected, pane)) {
                     selected_row = Some(rows.len());
                 }
-                let key = tree.hotkey_for_pane(&pane.server_id, &pane.block_id);
+                let key = tree.hotkey_for_pane(pane.server_id, &pane.block_id);
                 let key = key.map_or_else(String::new, |key| format!("F{key}"));
                 let (name, folder) = pane.name_and_folder();
                 rows.push(Row {

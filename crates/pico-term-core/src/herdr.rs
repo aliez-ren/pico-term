@@ -13,7 +13,7 @@ use pico_term_vt::num::to_u32;
 use crate::agent::program_name;
 use crate::app::PlatformHal;
 use crate::backend;
-use crate::config::ThemeMode;
+use crate::config::{ServerId, ThemeMode};
 use crate::events::{ProgramStatus, RexNotification, SizeChange, StatusChange, status_summary};
 use crate::font::FontSize;
 use crate::json::{Array, Json, Object, Quoted, Reader, array_at, number_at, str_at, string_at};
@@ -183,7 +183,7 @@ pub struct Event {
 
 /// Parses a line of the stream that `events.subscribe` opens.
 #[must_use]
-pub fn parse_event(server_id: &str, line: Json<'_>) -> Event {
+pub fn parse_event(server_id: ServerId, line: Json<'_>) -> Event {
     let mut event = Event { refresh: Refresh::No, notification: None, status: None, size: None };
     let method = str_at(line, "method");
     if method.is_some_and(|method| method == "missed") {
@@ -201,7 +201,6 @@ pub fn parse_event(server_id: &str, line: Json<'_>) -> Event {
         "title" | "foreground" | "labels" | "doc" => event.refresh = Refresh::Soon,
         "size" => {
             if let (Some(cols), Some(rows)) = (number_at(data, "cols"), number_at(data, "rows")) {
-                let server_id = server_id.to_string();
                 event.size = Some(SizeChange { server_id, block_id, cols, rows });
             }
         }
@@ -210,13 +209,13 @@ pub fn parse_event(server_id: &str, line: Json<'_>) -> Event {
             let [state, kind, title, msg] =
                 ["state", "kind", "title", "msg"].map(|key| string_at(status, key));
             event.status = Some(StatusChange {
-                server_id: server_id.to_string(),
+                server_id,
                 block_id: block_id.clone(),
                 status: ProgramStatus::of(&state),
             });
             let summary = status_summary(&state, &kind, &title, &msg);
             event.notification = summary.map(|summary| RexNotification {
-                server_id: server_id.to_string(),
+                server_id,
                 session_id: spaces::session_id(spaces::machine(&block_id), ""),
                 block_id,
                 summary,
@@ -239,7 +238,7 @@ impl Answer<'_> {
 /// `params` is JSON.
 async fn call<'h, H: PlatformHal>(
     hal: &'h mut H,
-    server_id: &str,
+    server_id: ServerId,
     method: &'static str,
     params: String,
 ) -> Result<Answer<'h>, ()> {
@@ -248,10 +247,10 @@ async fn call<'h, H: PlatformHal>(
 }
 
 /// The terminals in the answer of `terminal.list`.
-async fn list_terminals<'h, H: PlatformHal>(
-    hal: &'h mut H,
-    server_id: &str,
-) -> Result<Answer<'h>, ()> {
+async fn list_terminals<H: PlatformHal>(
+    hal: &mut H,
+    server_id: ServerId,
+) -> Result<Answer<'_>, ()> {
     let list = call(hal, server_id, "terminal.list", String::from("{}")).await?;
     if list.json().get("terminals").is_some() { Ok(list) } else { Err(()) }
 }
@@ -317,7 +316,7 @@ fn read_machine(machine: Json<'_>) -> Option<MachineNode> {
 /// Also returns the machines but the server itself, and how many panes there are besides the `max` listed.
 pub(crate) async fn fetch_sessions<H: PlatformHal>(
     hal: &mut H,
-    server_id: &str,
+    server_id: ServerId,
     mut max: usize,
 ) -> Result<(Vec<SessionNode>, Vec<MachineNode>, usize), ()> {
     let list = list_terminals(hal, server_id).await?;
@@ -369,7 +368,7 @@ const NO_ANSWER_US: u64 = 5_000_000;
 /// `near`.
 pub(crate) async fn create_shell_pane<H: PlatformHal>(
     hal: &mut H,
-    server_id: &str,
+    server_id: ServerId,
     new: &New,
     near: Option<&str>,
     theme: ThemeMode,
@@ -439,7 +438,7 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
         }
     }
     Ok(PaneEntry {
-        server_id: server_id.to_string(),
+        server_id,
         session_id,
         session_label: String::from("shell"),
         window_id: tab.map_or_else(|| spaces::window_id(&address), Clone::clone),
@@ -456,7 +455,7 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
 /// Ends the program of a terminal. The Herdr app then drops its pane.
 pub(crate) async fn close_pane<H: PlatformHal>(
     hal: &mut H,
-    server_id: &str,
+    server_id: ServerId,
     address: &str,
 ) -> Result<(), ()> {
     let params = Object::new().text("terminal", address).end();
@@ -473,7 +472,7 @@ pub(crate) fn is_space(session_id: &str) -> bool {
 /// Ends all programs in a space. The Herdr app then drops it.
 pub(crate) async fn close_session<H: PlatformHal>(
     hal: &mut H,
-    server_id: &str,
+    server_id: ServerId,
     session_id: &str,
 ) -> Result<(), ()> {
     // There may be more in it than when it was listed.
@@ -515,7 +514,7 @@ pub(crate) async fn open_stream<H: PlatformHal>(
         .with("size_control", true)
         .with("history", history)
         .end();
-    hal.open_data_stream(&pane.server_id, &params).await?;
+    hal.open_data_stream(pane.server_id, &params).await?;
     let give_up_us = hal.now_us() + FirstPaint::GIVE_UP_US;
     Ok((term, FirstPaint { history, matched: Some(0), give_up_us, has_oldest: false }))
 }
@@ -596,7 +595,10 @@ impl FirstPaint {
 #[cfg(feature = "selftest")]
 pub mod tests {
     use super::*;
+    use crate::config::ServerKind;
     use pico_term_vt::{Test, test_list};
+
+    const SRV: ServerId = ServerId::new(ServerKind::HerdrCore, "srv");
 
     pub const TESTS: &[Test] = &test_list![
         hello_is_told_from_other_lines,
@@ -697,7 +699,7 @@ pub mod tests {
             let line = format!(
                 r#"{{"jsonrpc":"2.0","method":"event","params":{{"seq":4,"type":"{kind}","terminal":"rohan/t7","data":{data}}}}}"#
             );
-            parse_event("srv", json(line.as_bytes()))
+            parse_event(SRV, json(line.as_bytes()))
         };
         assert_eq!(
             event("created", r#"{"address":"rohan/t7","status":null}"#).refresh,
@@ -706,14 +708,10 @@ pub mod tests {
         assert_eq!(event("title", r#"{"title":"x"}"#).refresh, Refresh::Soon);
         assert_eq!(event("foreground", "null").refresh, Refresh::Soon);
         let doc = br#"{"jsonrpc":"2.0","method":"event","params":{"seq":43,"type":"doc","data":{"name":"herdr-app","version":2}}}"#;
-        assert_eq!(parse_event("srv", json(doc)).refresh, Refresh::Soon);
+        assert_eq!(parse_event(SRV, json(doc)).refresh, Refresh::Soon);
         let resized = event("size", r#"{"cols":120,"rows":40}"#);
-        let want = SizeChange {
-            server_id: String::from("srv"),
-            block_id: String::from("rohan/t7"),
-            cols: 120,
-            rows: 40,
-        };
+        let want =
+            SizeChange { server_id: SRV, block_id: String::from("rohan/t7"), cols: 120, rows: 40 };
         assert_eq!(resized.size, Some(want));
         assert_eq!(resized.refresh, Refresh::No);
 
@@ -721,17 +719,14 @@ pub mod tests {
             |status: &str| event("status", &format!(r#"{{"records":{{}},"status":{status}}}"#));
         let blocked = status(r#"{"state":"blocked","kind":"question","msg":"Go on?"}"#);
         let want = RexNotification {
-            server_id: String::from("srv"),
+            server_id: SRV,
             session_id: String::from("rohan/"),
             block_id: String::from("rohan/t7"),
             summary: String::from("Go on?"),
         };
         assert_eq!(blocked.notification, Some(want));
-        let want = |status| StatusChange {
-            server_id: String::from("srv"),
-            block_id: String::from("rohan/t7"),
-            status,
-        };
+        let want =
+            |status| StatusChange { server_id: SRV, block_id: String::from("rohan/t7"), status };
         assert_eq!(blocked.status, Some(want(ProgramStatus::Blocked)));
         let working = status(r#"{"state":"working"}"#);
         assert_eq!(
@@ -742,9 +737,9 @@ pub mod tests {
         assert_eq!((gone.notification, gone.status), (None, Some(want(ProgramStatus::Silent))));
 
         let heartbeat = br#"{"jsonrpc":"2.0","method":"heartbeat","params":{"seq":42}}"#;
-        assert_eq!(parse_event("srv", json(heartbeat)).refresh, Refresh::No);
+        assert_eq!(parse_event(SRV, json(heartbeat)).refresh, Refresh::No);
         let missed = br#"{"jsonrpc":"2.0","method":"missed","params":{"seq":57,"terminals":[{"address":"t1"}]}}"#;
-        assert_eq!(parse_event("srv", json(missed)).refresh, Refresh::Now);
+        assert_eq!(parse_event(SRV, json(missed)).refresh, Refresh::Now);
     }
 
     fn the_first_paint_ends_wherever_the_output_is_cut() {

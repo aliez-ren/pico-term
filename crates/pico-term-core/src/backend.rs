@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use pico_term_vt::{Rgb, Terminal};
 
 use crate::app::PlatformHal;
-use crate::config::{ServerKind, ThemeMode};
+use crate::config::{ServerId, ServerKind, ThemeMode};
 use crate::font::FontSize;
 use crate::herdr::FirstPaint;
 use crate::protocol::TerminalSetThemeArgs;
@@ -15,8 +15,8 @@ use crate::tree::{MachineNode, New, PaneEntry, SessionNode};
 use crate::{herdr, rex, spaces};
 
 /// Asks a server that just connected to report events.
-pub(crate) async fn bootstrap<H: PlatformHal>(hal: &mut H, server_id: &str) -> Result<(), ()> {
-    match ServerKind::of_server_id(server_id) {
+pub(crate) async fn bootstrap<H: PlatformHal>(hal: &mut H, server_id: ServerId) -> Result<(), ()> {
+    match server_id.kind() {
         ServerKind::Rex => rex::bootstrap(hal, server_id).await,
         // The connection does that by itself.
         ServerKind::HerdrCore => Ok(()),
@@ -28,11 +28,11 @@ pub(crate) async fn bootstrap<H: PlatformHal>(hal: &mut H, server_id: &str) -> R
 /// `max` panes, and returns how many more there are.
 pub(crate) async fn fetch_sessions<H: PlatformHal>(
     hal: &mut H,
-    server_id: &str,
+    server_id: ServerId,
     known: &[SessionNode],
     max: usize,
 ) -> Result<(Vec<SessionNode>, Vec<MachineNode>, usize), ()> {
-    match ServerKind::of_server_id(server_id) {
+    match server_id.kind() {
         ServerKind::Rex => {
             let (sessions, hidden) = rex::fetch_sessions(hal, server_id, known, max).await?;
             Ok((sessions, Vec::new(), hidden))
@@ -42,8 +42,8 @@ pub(crate) async fn fetch_sessions<H: PlatformHal>(
 }
 
 /// The other machine that the session is on, or nothing if that is the server itself.
-pub(crate) fn machine_of<'a>(server_id: &str, session_id: &'a str) -> &'a str {
-    match ServerKind::of_server_id(server_id) {
+pub(crate) fn machine_of(server_id: ServerId, session_id: &str) -> &str {
+    match server_id.kind() {
         ServerKind::Rex => "",
         ServerKind::HerdrCore => spaces::parse_session_id(session_id).0,
     }
@@ -64,11 +64,11 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
     font: FontSize,
 ) -> Result<PaneEntry, ()> {
     let (New::Session { server_id, .. } | New::Tab { server_id, .. } | New::Pane { server_id, .. }) =
-        new
+        *new
     else {
         return Err(());
     };
-    match ServerKind::of_server_id(server_id) {
+    match server_id.kind() {
         ServerKind::Rex => rex::create_shell_pane(hal, server_id, new).await,
         ServerKind::HerdrCore => {
             herdr::create_shell_pane(hal, server_id, new, near, theme, font).await
@@ -77,8 +77,8 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
 }
 
 /// Whether it is a session, and not what herdr-core has outside of them.
-pub(crate) fn is_session(server_id: &str, session_id: &str) -> bool {
-    match ServerKind::of_server_id(server_id) {
+pub(crate) fn is_session(server_id: ServerId, session_id: &str) -> bool {
+    match server_id.kind() {
         ServerKind::Rex => true,
         ServerKind::HerdrCore => herdr::is_space(session_id),
     }
@@ -86,19 +86,19 @@ pub(crate) fn is_session(server_id: &str, session_id: &str) -> bool {
 
 /// Ends what runs in the pane, and the pane.
 pub(crate) async fn close_pane<H: PlatformHal>(hal: &mut H, pane: &PaneEntry) -> Result<(), ()> {
-    match ServerKind::of_server_id(&pane.server_id) {
+    match pane.server_id.kind() {
         ServerKind::Rex => rex::close_pane(hal, pane).await,
-        ServerKind::HerdrCore => herdr::close_pane(hal, &pane.server_id, &pane.block_id).await,
+        ServerKind::HerdrCore => herdr::close_pane(hal, pane.server_id, &pane.block_id).await,
     }
 }
 
 /// Ends what runs in all panes of the session, and the session.
 pub(crate) async fn close_session<H: PlatformHal>(
     hal: &mut H,
-    server_id: &str,
+    server_id: ServerId,
     session_id: &str,
 ) -> Result<(), ()> {
-    match ServerKind::of_server_id(server_id) {
+    match server_id.kind() {
         ServerKind::Rex => rex::close_session(hal, server_id, session_id).await,
         ServerKind::HerdrCore => herdr::close_session(hal, server_id, session_id).await,
     }
@@ -111,7 +111,7 @@ pub(crate) async fn claim_pane<H: PlatformHal>(
     theme: ThemeMode,
     font: FontSize,
 ) {
-    match ServerKind::of_server_id(&pane.server_id) {
+    match pane.server_id.kind() {
         ServerKind::Rex => rex::claim_pane(hal, pane, theme, font).await,
         // Opening the stream does.
         ServerKind::HerdrCore => {}
@@ -120,7 +120,7 @@ pub(crate) async fn claim_pane<H: PlatformHal>(
 
 /// Gives the pane back.
 pub(crate) async fn release_pane<H: PlatformHal>(hal: &mut H, pane: &PaneEntry) {
-    match ServerKind::of_server_id(&pane.server_id) {
+    match pane.server_id.kind() {
         ServerKind::Rex => rex::release_pane(hal, pane).await,
         // Closing the stream did.
         ServerKind::HerdrCore => {}
@@ -137,7 +137,7 @@ pub(crate) async fn open_stream<H: PlatformHal>(
     font: FontSize,
     history: usize,
 ) -> Result<Option<(Terminal, FirstPaint)>, ()> {
-    match ServerKind::of_server_id(&pane.server_id) {
+    match pane.server_id.kind() {
         ServerKind::Rex => rex::open_stream(hal, pane).await.map(|()| None),
         ServerKind::HerdrCore => {
             herdr::open_stream(hal, pane, theme, font, history).await.map(Some)
@@ -179,7 +179,7 @@ pub(crate) async fn read_screen<H: PlatformHal>(
     font: FontSize,
     screen: &mut Option<Terminal>,
 ) -> Result<bool, ()> {
-    match ServerKind::of_server_id(&pane.server_id) {
+    match pane.server_id.kind() {
         ServerKind::Rex => rex::read_screen(hal, pane, theme, font, screen).await,
         ServerKind::HerdrCore => Ok(false),
     }
@@ -190,7 +190,7 @@ pub(crate) async fn write_input<H: PlatformHal>(
     pane: &PaneEntry,
     input: &str,
 ) -> Result<(), ()> {
-    match ServerKind::of_server_id(&pane.server_id) {
+    match pane.server_id.kind() {
         ServerKind::Rex => rex::write_input(hal, pane, input).await,
         ServerKind::HerdrCore => hal.write_data_stream(input.as_bytes()).await,
     }
@@ -199,10 +199,10 @@ pub(crate) async fn write_input<H: PlatformHal>(
 /// Switches the other apps connected to the server to `theme`. Returns how many did.
 pub(crate) async fn switch_app_themes<H: PlatformHal>(
     hal: &mut H,
-    server_id: &str,
+    server_id: ServerId,
     theme: ThemeMode,
 ) -> usize {
-    match ServerKind::of_server_id(server_id) {
+    match server_id.kind() {
         ServerKind::Rex => rex::switch_app_themes(hal, server_id, theme).await,
         ServerKind::HerdrCore => 0,
     }
@@ -211,12 +211,12 @@ pub(crate) async fn switch_app_themes<H: PlatformHal>(
 /// Returns whether the pane took the colors of `theme`.
 pub(crate) async fn set_pane_theme<H: PlatformHal>(
     hal: &mut H,
-    server_id: &str,
+    server_id: ServerId,
     session_id: &str,
     block_id: &str,
     theme: ThemeMode,
 ) -> bool {
-    match ServerKind::of_server_id(server_id) {
+    match server_id.kind() {
         ServerKind::Rex => rex::set_pane_theme(hal, server_id, session_id, block_id, theme).await,
         // It takes them from whoever opens it.
         ServerKind::HerdrCore => false,
@@ -232,7 +232,7 @@ pub(crate) async fn open_scrollback<H: PlatformHal>(
     default_colors: (Rgb, Rgb),
     font: FontSize,
 ) -> Result<Option<PsramScrollback>, ()> {
-    match ServerKind::of_server_id(&pane.server_id) {
+    match pane.server_id.kind() {
         ServerKind::Rex => rex::open_scrollback(hal, pane, default_colors, font).await,
         // The terminal keeps it.
         ServerKind::HerdrCore => Ok(None),
@@ -245,7 +245,7 @@ pub(crate) async fn load_older_scrollback<H: PlatformHal>(
     pane: &PaneEntry,
     sb: &mut PsramScrollback,
 ) -> Result<(), ()> {
-    match ServerKind::of_server_id(&pane.server_id) {
+    match pane.server_id.kind() {
         ServerKind::Rex => rex::load_older_scrollback(hal, pane, sb).await,
         ServerKind::HerdrCore => Err(()),
     }

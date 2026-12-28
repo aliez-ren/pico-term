@@ -11,7 +11,7 @@ use embassy_futures::select::{Either, select};
 use embassy_net::Stack;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use pico_term_core::app::{DataPoll, HalServerInfo, PlatformHal};
-use pico_term_core::config::{PicoConfig, RexServerProfile, WifiAp};
+use pico_term_core::config::{PicoConfig, RexServerProfile, ServerId, WifiAp};
 use pico_term_core::events::{RexNotification, SizeChange, StatusChange};
 use pico_term_core::i18n::Text;
 use pico_term_core::key::Key;
@@ -49,7 +49,7 @@ const LIVE_QUEUE_MIN_FREE: usize = 8 * 1024;
 pub(crate) struct MultiServerHal<'a> {
     pub(crate) hw: &'a mut HwCtx,
     /// Ids of the servers to connect once those before them are done.
-    pub(crate) to_connect: VecDeque<String>,
+    pub(crate) to_connect: VecDeque<ServerId>,
     pub(crate) last_connect: Instant,
     pub(crate) stack: Stack<'static>,
     pub(crate) pool: &'static ServerPool,
@@ -68,7 +68,7 @@ impl<'a> MultiServerHal<'a> {
         hw: &'a mut HwCtx,
         stack: Stack<'static>,
         pool: &'static ServerPool,
-        to_connect: VecDeque<String>,
+        to_connect: VecDeque<ServerId>,
     ) -> Self {
         Self {
             hw,
@@ -97,7 +97,7 @@ impl<'a> MultiServerHal<'a> {
             return;
         };
         // The user may have connected it meanwhile, or taken all the places.
-        let is_free = self.pool.find_slot_by_id(&id).is_none()
+        let is_free = self.pool.find_slot_by_id(id).is_none()
             && self.pool.slots.iter().any(|slot| is_in(slot, ServerConnState::Disconnected));
         let profile = self.hw.cfg.servers.iter().find(|p| p.is_valid() && p.server_id() == id);
         if let (true, Some(profile)) = (is_free, profile.cloned()) {
@@ -114,12 +114,11 @@ impl<'a> MultiServerHal<'a> {
     fn sync_pool_with_config(&self, cfg: &PicoConfig) {
         // Disconnect any slot whose profile was removed from `cfg.servers`, and update aliases in-place.
         for idx in 0..MAX_CONCURRENT_SERVERS {
-            let sid = self.pool.slots[idx].status.borrow().server_id.clone();
-            if sid.is_empty() {
+            let Some(sid) = self.pool.slots[idx].status.borrow().server_id else {
                 continue;
-            }
+            };
             if let Some(prof) = cfg.servers.iter().find(|p| p.is_valid() && p.server_id() == sid) {
-                self.pool.update_label(&sid, prof.tree_label());
+                self.pool.update_label(sid, prof.tree_label());
             } else {
                 self.pool.disconnect_slot(idx);
             }
@@ -129,7 +128,7 @@ impl<'a> MultiServerHal<'a> {
     /// Has the worker of `server_id` make a call. Returns where the answer is.
     async fn call(
         &mut self,
-        server_id: &str,
+        server_id: ServerId,
         method: &'static str,
         params: String,
     ) -> Result<Range<usize>, ()> {
@@ -263,7 +262,7 @@ impl PlatformHal for MultiServerHal<'_> {
                 continue;
             }
             let sid = prof.server_id();
-            let state = match self.pool.find_slot_by_id(&sid) {
+            let state = match self.pool.find_slot_by_id(sid) {
                 Some(idx) => self.pool.slots[idx].status.borrow().conn_state.clone(),
                 None => ServerConnState::Disconnected,
             };
@@ -316,22 +315,19 @@ impl PlatformHal for MultiServerHal<'_> {
 
     async fn rpc(
         &mut self,
-        server_id: &str,
+        server_id: ServerId,
         method: &'static str,
         params: String,
     ) -> Result<Range<usize>, ()> {
         self.call(server_id, method, params).await
     }
 
-    async fn poll_control_events(&mut self) -> Vec<String> {
+    async fn poll_control_events(&mut self) -> Vec<ServerId> {
         let collect = || {
             let mut out = Vec::new();
             for slot in &self.pool.slots {
                 if slot.take_event_flag() {
-                    let sid = slot.status.borrow().server_id.clone();
-                    if !sid.is_empty() {
-                        out.push(sid);
-                    }
+                    out.extend(slot.status.borrow().server_id);
                 }
             }
             out
@@ -368,7 +364,7 @@ impl PlatformHal for MultiServerHal<'_> {
         self.pool.slots.iter().flat_map(ServerSlot::take_sizes).collect()
     }
 
-    async fn open_data_stream(&mut self, server_id: &str, request: &str) -> Result<(), ()> {
+    async fn open_data_stream(&mut self, server_id: ServerId, request: &str) -> Result<(), ()> {
         self.hw.mark_active().await;
         self.close_data_stream().await;
         let idx = self.pool.find_slot_by_id(server_id).ok_or(())?;

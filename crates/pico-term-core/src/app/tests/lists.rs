@@ -8,7 +8,7 @@ use pico_term_vt::{Test, test_list};
 
 use crate::agents::pane_tone;
 use crate::app::{AppMode, HalServerInfo, NOTICE_US};
-use crate::config::RexServerProfile;
+use crate::config::{RexServerProfile, ServerId};
 use crate::events::{ProgramStatus, RexNotification, StatusChange};
 use crate::font::FontSize;
 use crate::ime::InputMethod;
@@ -37,12 +37,12 @@ pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
 fn only_so_many_panes_are_listed(board: &Board) {
     let mut app = test_app();
     let mut hal = test_hal(blob(board, [""]));
-    let other = format!("{REX}2");
+    let other = ServerId::of("10.0.0.7|me|");
     hal.saved.servers.push(RexServerProfile::default());
     hal.rex.tabs = (0..40).map(|tab| format!("t{tab}")).collect();
-    hal.servers = [REX, &other]
+    hal.servers = [REX, other]
         .map(|id| HalServerInfo {
-            server_id: String::from(id),
+            server_id: id,
             label: String::from("Mac"),
             config_idx: Some(0),
             state: ServerConnState::Connected,
@@ -81,7 +81,7 @@ fn function_keys_tag_and_switch_panes(board: &Board) {
     hal.saved.servers.push(RexServerProfile::default());
     hal.rex.tabs = alloc::vec![String::from("one"), String::from("two"), String::from("three")];
     hal.servers = alloc::vec![HalServerInfo {
-        server_id: String::from(REX),
+        server_id: REX,
         label: String::from("Mac"),
         config_idx: Some(0),
         state: ServerConnState::Connected,
@@ -152,7 +152,7 @@ fn panes_are_opened_closed_and_found(board: &Board) {
     hal.saved.servers.push(RexServerProfile::default());
     hal.rex.tabs = alloc::vec![String::from("one"), String::from("two"), String::from("three")];
     hal.servers = alloc::vec![HalServerInfo {
-        server_id: String::from(REX),
+        server_id: REX,
         label: String::from("Mac"),
         config_idx: Some(0),
         state: ServerConnState::Connecting,
@@ -177,7 +177,7 @@ fn panes_are_opened_closed_and_found(board: &Board) {
         assert_eq!(open_block(&app), Some(block));
     }
     let news = |block: &str| RexNotification {
-        server_id: String::from(REX),
+        server_id: REX,
         session_id: String::from("s"),
         block_id: String::from(block),
         summary: String::from("Done"),
@@ -287,7 +287,7 @@ fn sessions_are_closed_after_a_question(board: &Board) {
     hal.rex.tabs = alloc::vec![String::from("one"), String::from("two")];
     hal.rex.others = alloc::vec!["empty", "last"];
     hal.servers = alloc::vec![HalServerInfo {
-        server_id: String::from(REX),
+        server_id: REX,
         label: String::from("Mac"),
         config_idx: Some(0),
         state: ServerConnState::Connected,
@@ -343,7 +343,7 @@ fn panes_show_what_programs_do(board: &Board) {
     hal.rex.tabs = ["one", "two", "three"].map(String::from).into();
     hal.rex.agents = alloc::vec![("one", "blocked"), ("two", "working")];
     hal.servers = alloc::vec![HalServerInfo {
-        server_id: String::from(REX),
+        server_id: REX,
         label: String::from("Mac"),
         config_idx: Some(0),
         state: ServerConnState::Connected,
@@ -356,7 +356,7 @@ fn panes_show_what_programs_do(board: &Board) {
 
     // Events keep it up to date, also in the rows and when the list is read again.
     let change = |block: &str, status| StatusChange {
-        server_id: String::from(REX),
+        server_id: REX,
         block_id: String::from(block),
         status,
     };
@@ -430,7 +430,7 @@ fn agents_are_listed_by_what_they_do(board: &Board) {
     hal.saved.servers.push(RexServerProfile::default());
     hal.rex.tabs = ["one", "two", "three", "four"].map(String::from).into();
     hal.servers = alloc::vec![HalServerInfo {
-        server_id: String::from(REX),
+        server_id: REX,
         label: String::from("Mac · 10.0.0.6"),
         config_idx: Some(0),
         state: ServerConnState::Connected,
@@ -446,7 +446,7 @@ fn agents_are_listed_by_what_they_do(board: &Board) {
     assert_eq!(app.toast.as_ref().unwrap().0, text::SELECT_TO_TAG.get());
 
     let change = |block: &str, status| StatusChange {
-        server_id: String::from(REX),
+        server_id: REX,
         block_id: String::from(block),
         status,
     };

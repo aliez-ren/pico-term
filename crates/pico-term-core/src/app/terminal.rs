@@ -4,6 +4,7 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 
+use crate::config::ServerId;
 use crate::ime::{DictSource, ImeAction, InputMethod};
 use crate::key::Key;
 use crate::open_pane::Older;
@@ -181,7 +182,7 @@ impl<D: DictSource> PicoTermApp<D> {
                 }
                 Ok(DataPoll::Closed) | Err(()) => {
                     close_reason = Some(text::CLOSED.into());
-                    self.tree.remove_pane(&pane.server_id, &pane.block_id);
+                    self.tree.remove_pane(pane.server_id, &pane.block_id);
                     break;
                 }
                 Ok(DataPoll::Chunk(bytes)) => bytes,
@@ -373,13 +374,13 @@ impl<D: DictSource> PicoTermApp<D> {
     }
 
     /// The key of the pane, if it has one.
-    fn pane_chip(&self, server_id: &str, block_id: &str) -> String {
+    fn pane_chip(&self, server_id: ServerId, block_id: &str) -> String {
         let hotkey = self.tree.hotkey_for_pane(server_id, block_id);
         hotkey.map_or_else(String::new, |f| format!("F{f}"))
     }
 
     pub(super) fn draw_opening_bar<H: PlatformHal>(&mut self, hal: &mut H, pane: &PaneEntry) {
-        let chip = self.pane_chip(&pane.server_id, &pane.block_id);
+        let chip = self.pane_chip(pane.server_id, &pane.block_id);
         let text = text::opening(&pane.title);
         let bar = Bar { chip: &chip, chip_tone: Tone::Session, text: &text, right: &[] };
         self.renderer.draw_bar(hal.display_mut(), &bar);
@@ -410,10 +411,10 @@ impl<D: DictSource> PicoTermApp<D> {
             ((None, wifi.as_str(), Tone::Dim), (None, battery.as_str(), battery_tone));
         let caps_lock = (None, if self.caps_lock { "⇪" } else { "" }, Tone::Dim);
         let input = (None, self.ime.method().map_or("", InputMethod::mark), Tone::Dim);
-        let own_chip = self.pane_chip(&pane.server_id, &pane.block_id);
+        let own_chip = self.pane_chip(pane.server_id, &pane.block_id);
         if let Some((notice, _)) = &self.notice {
             let bar = Bar {
-                chip: &format!("!{}", self.pane_chip(&notice.server_id, &notice.block_id)),
+                chip: &format!("!{}", self.pane_chip(notice.server_id, &notice.block_id)),
                 chip_tone: Tone::Warn,
                 text: &notice_text(&self.tree, notice),
                 right: &[(None, text::BAR_GO.get(), Tone::Dim), caps_lock, input],
@@ -433,8 +434,8 @@ impl<D: DictSource> PicoTermApp<D> {
         }
         // Another pane waits for the user.
         let waiting = self.tree.next_waiting(Some(pane));
-        let key = waiting
-            .map_or_else(String::new, |pane| self.pane_chip(&pane.server_id, &pane.block_id));
+        let key =
+            waiting.map_or_else(String::new, |pane| self.pane_chip(pane.server_id, &pane.block_id));
         let waiting = (waiting.map(|pane| Logo::of_pane(pane.agent)), key.as_str(), Tone::Warn);
         let bar = Bar {
             chip: &own_chip,

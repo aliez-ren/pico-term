@@ -329,8 +329,11 @@ impl<C: Read + Write> Connection<'_, C> {
             self.refresh();
             return;
         };
+        let Some(server_id) = self.slot.status.borrow().server_id else {
+            return;
+        };
         let line = self.events.lines.read(line);
-        let event = parse_event(&self.slot.status.borrow().server_id, line.json());
+        let event = parse_event(server_id, line.json());
         match event.refresh {
             Refresh::No => {}
             Refresh::Now => self.refresh(),

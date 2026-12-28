@@ -2,6 +2,7 @@
 
 use alloc::string::{String, ToString};
 
+use crate::config::ServerId;
 use crate::text;
 use crate::tree::PaneEntry;
 
@@ -36,7 +37,7 @@ impl ProgramStatus {
 /// A pane whose program says that it is doing something else now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusChange {
-    pub server_id: String,
+    pub server_id: ServerId,
     pub block_id: String,
     pub status: ProgramStatus,
 }
@@ -44,7 +45,7 @@ pub struct StatusChange {
 /// A terminal that got another size, from us or from another client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SizeChange {
-    pub server_id: String,
+    pub server_id: ServerId,
     pub block_id: String,
     pub cols: u16,
     pub rows: u16,
@@ -54,7 +55,7 @@ pub struct SizeChange {
 /// or `program_status_changed` via OSC 7501 reaching `done` / `blocked` / `error`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RexNotification {
-    pub server_id: String,
+    pub server_id: ServerId,
     pub session_id: String,
     pub block_id: String,
     pub summary: String,
@@ -63,7 +64,7 @@ pub struct RexNotification {
 impl RexNotification {
     #[must_use]
     pub fn is_about(&self, pane: &PaneEntry) -> bool {
-        pane.is(&self.server_id, &self.block_id)
+        pane.is(self.server_id, &self.block_id)
     }
 }
 

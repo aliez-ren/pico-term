@@ -7,7 +7,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::agents::{AgentList, pane_tone};
-use crate::config::ServerKind;
+use crate::config::ServerId;
 use crate::events::RexNotification;
 use crate::ime::{DictSource, ImeAction};
 use crate::key::Key;
@@ -26,7 +26,7 @@ const REFRESH_IDLE_US: u64 = 400_000;
 /// What to close if this is confirmed.
 pub(super) enum Closing {
     Pane(PaneEntry),
-    Session { server_id: String, session_id: String, label: String },
+    Session { server_id: ServerId, session_id: String, label: String },
 }
 
 /// What the list of panes shows.
@@ -35,7 +35,7 @@ pub(super) struct Picker<'a> {
     /// Shown instead of the tree, if any.
     agents: Option<&'a AgentList>,
     /// Servers whose sessions were read.
-    known: &'a [String],
+    known: &'a [ServerId],
     notice: Option<&'a RexNotification>,
     closing: Option<&'a Closing>,
     toast: Option<&'a (String, Tone, u64)>,
@@ -54,9 +54,9 @@ impl<'a> Picker<'a> {
         match &row.kind {
             PickerRowKind::Server { state, .. } => {
                 let (_, tone) = server_look(state);
-                out.logo = Some(Logo::Server(ServerKind::of_server_id(&row.server_id), tone));
+                out.logo = Some(Logo::Server(row.id.server.kind(), tone));
                 let is_connected = *state == ServerConnState::Connected;
-                let is_known = self.known.contains(&row.server_id);
+                let is_known = self.known.contains(&row.id.server);
                 let badge =
                     if is_connected && !is_known { text::LOADING.get() } else { &row.badge };
                 out.tone(Tone::Group).badge(badge, if is_connected { Tone::Dim } else { tone })
@@ -91,7 +91,7 @@ impl<'a> Picker<'a> {
             return MORE.to_vec();
         };
         let is_session = |id: &String| {
-            row.kind == PickerRowKind::Session && backend::is_session(&row.server_id, id)
+            row.kind == PickerRowKind::Session && backend::is_session(row.id.server, id)
         };
         let can_close = matches!(row.kind, PickerRowKind::Pane(_))
             || row.session_id.as_ref().is_some_and(is_session);
@@ -188,11 +188,11 @@ impl<D: DictSource> PicoTermApp<D> {
             }
         }
         for server_id in hal.poll_control_events().await {
-            self.mark_stale(&server_id);
+            self.mark_stale(server_id);
         }
         self.need_full_redraw |= self.sync_servers(hal);
         if let Some(server_id) = self.new_key.take()
-            && self.ask_about_key(&server_id)
+            && self.ask_about_key(server_id)
         {
             return;
         }
@@ -390,8 +390,8 @@ impl<D: DictSource> PicoTermApp<D> {
                 self.connect(hal, idx).await;
             }
             PickerRowKind::Server { state: ServerConnState::NewKey(_), .. } => {
-                let server_id = row.server_id.clone();
-                self.ask_about_key(&server_id);
+                let server_id = row.id.server;
+                self.ask_about_key(server_id);
             }
             PickerRowKind::AddServer => self.make(hal, New::Server).await,
             _ => self.need_full_redraw |= self.tree.toggle_selected_fold(),
@@ -407,12 +407,12 @@ impl<D: DictSource> PicoTermApp<D> {
             _ if self.shows_agents => return,
             Some((_, PickerRowKind::Pane(pane), _)) => Closing::Pane(pane.clone()),
             Some((row, PickerRowKind::Session, Some(session_id))) => {
-                if !backend::is_session(&row.server_id, session_id) {
+                if !backend::is_session(row.id.server, session_id) {
                     self.say(hal, text::CLOSE_ONE_BY_ONE, Tone::Dim);
                     return;
                 }
                 Closing::Session {
-                    server_id: row.server_id.clone(),
+                    server_id: row.id.server,
                     session_id: session_id.clone(),
                     label: row.label.clone(),
                 }
@@ -438,7 +438,7 @@ impl<D: DictSource> PicoTermApp<D> {
             return;
         };
         let mut cfg = hal.load_config();
-        let is_tagged = cfg.toggle_tag(key, &pane.server_id, &pane.block_id);
+        let is_tagged = cfg.toggle_tag(key, pane.server_id, &pane.block_id);
         let text = if is_tagged { text::tagged(key, &pane.title) } else { text::untagged(key) };
         let _ = hal.save_config(&cfg);
         self.tree.set_tags(cfg.tags);

@@ -180,8 +180,16 @@ impl PicoCalcDisplay {
         }
         compiler_fence(Ordering::Acquire);
         self.set_word_bits(CR0_DSS_8BIT);
-        self.cs.set_high();
+        self.deselect();
         self.sending = false;
+    }
+
+    /// Ends a transfer. The ST7365P needs 40 ns, or 6 cycles, before the next one, and loses it
+    /// otherwise. How long the code around this takes depends on how it is compiled.
+    #[inline]
+    fn deselect(&mut self) {
+        self.cs.set_high();
+        cortex_m::asm::delay(10);
     }
 
     #[inline]
@@ -189,7 +197,7 @@ impl PicoCalcDisplay {
         self.dc.set_low();
         self.cs.set_low();
         self.write_bytes_fifo(&[cmd]);
-        self.cs.set_high();
+        self.deselect();
     }
 
     #[inline]
@@ -197,7 +205,7 @@ impl PicoCalcDisplay {
         self.dc.set_high();
         self.cs.set_low();
         self.write_bytes_fifo(data);
-        self.cs.set_high();
+        self.deselect();
     }
 
     #[inline]

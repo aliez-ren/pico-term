@@ -137,6 +137,11 @@ impl ServerId {
     pub const fn kind(self) -> ServerKind {
         self.kind
     }
+
+    /// A hash for something on the server. Those of different kinds can be on the same computer.
+    pub(crate) const fn hash_of(self, inside: &str) -> u64 {
+        self.and("|").and(self.kind.key()).and("|").and(inside).hash
+    }
 }
 
 /// One saved Rex server connection profile with a user-defined alias.

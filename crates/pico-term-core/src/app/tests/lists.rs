@@ -15,7 +15,7 @@ use crate::ime::InputMethod;
 use crate::key::Key;
 use crate::selftest::Board;
 use crate::text;
-use crate::tree::{MAX_PANES, PaneEntry, PickerRowKind, ServerConnState};
+use crate::tree::{MAX_PANES, PaneRef, PickerRowKind, ServerConnState};
 use crate::ui::{Row, Tone};
 
 use super::fakes::{REX, blob, herdr_line, test_hal};
@@ -50,28 +50,26 @@ fn only_so_many_panes_are_listed(board: &Board) {
         .to_vec();
     app.init(&mut hal);
     settle(&mut app, &mut hal);
-    let listed = |app: &TestApp| {
-        app.tree.servers.iter().map(|srv| (srv.sessions.len(), srv.hidden)).collect::<Vec<_>>()
-    };
+    let hidden = |app: &TestApp| app.tree.servers.iter().map(|srv| srv.hidden).collect::<Vec<_>>();
     let badges = |app: &TestApp| {
-        let rows = app.tree.rows.iter().filter(|row| row.depth == 0);
-        rows.map(|row| row.badge.clone()).collect::<Vec<_>>()
+        let rows = app.tree.rows().filter(|row| row.depth == 0);
+        rows.map(|row| String::from(row.badge)).collect::<Vec<_>>()
     };
-    assert_eq!(app.tree.ordered_panes.len(), MAX_PANES);
-    assert_eq!(listed(&app).iter().map(|srv| srv.1).sum::<usize>(), 80 - MAX_PANES);
+    assert_eq!(app.tree.panes().count(), MAX_PANES);
+    assert_eq!(hidden(&app).iter().sum::<usize>(), 80 - MAX_PANES);
     assert!(badges(&app).contains(&text::not_shown(80 - MAX_PANES)));
 
     // A pane that is made now is one more.
-    let mut pane = app.tree.ordered_panes[0].clone();
+    let mut pane = app.tree.panes().next().unwrap().entry();
     pane.block_id = String::from("new");
     app.tree.insert_pane(&pane);
-    assert_eq!(app.tree.ordered_panes.len(), MAX_PANES);
-    assert_eq!(listed(&app).iter().map(|srv| srv.1).sum::<usize>(), 81 - MAX_PANES);
+    assert_eq!(app.tree.panes().count(), MAX_PANES);
+    assert_eq!(hidden(&app).iter().sum::<usize>(), 81 - MAX_PANES);
 
     // When a server is gone, the other one has all of its own.
     hal.servers[0].state = ServerConnState::Disconnected;
     settle(&mut app, &mut hal);
-    assert_eq!((app.tree.ordered_panes.len(), listed(&app)[1].1), (40, 0));
+    assert_eq!((app.tree.panes().count(), hidden(&app)[1]), (40, 0));
     assert_eq!(badges(&app)[1], "");
 }
 
@@ -89,13 +87,13 @@ fn function_keys_tag_and_switch_panes(board: &Board) {
     app.init(&mut hal);
     settle(&mut app, &mut hal);
     let toast = |app: &TestApp| app.toast.as_ref().unwrap().0.clone();
-    let badge = |app: &TestApp| app.tree.selected_row().unwrap().badge.clone();
+    let badge = |app: &TestApp| app.tree.selected_row().unwrap().badge.into_owned();
 
     // In the list, they only tag, and only panes.
     press(&mut app, &mut hal, [Key::Home, Key::F(6)]);
     assert_eq!((toast(&app), hal.saved.tags.len()), (text::SELECT_TO_TAG.into(), 0));
     for (block, key) in [("three", 6), ("one", 10)] {
-        let pane = app.tree.find_pane(REX, block).unwrap().clone();
+        let pane = app.tree.find_pane(REX, block).unwrap().entry();
         app.tree.select_pane(&pane);
         press(&mut app, &mut hal, [Key::F(key)]);
         assert_eq!(
@@ -129,8 +127,8 @@ fn function_keys_tag_and_switch_panes(board: &Board) {
     app = test_app();
     app.init(&mut hal);
     settle(&mut app, &mut hal);
-    assert_eq!(app.tree.pane_for_hotkey(6).unwrap().block_id, "three");
-    let pane = app.tree.find_pane(REX, "one").unwrap().clone();
+    assert_eq!(app.tree.pane_for_hotkey(6).unwrap().block_id(), "three");
+    let pane = app.tree.find_pane(REX, "one").unwrap().entry();
     app.tree.select_pane(&pane);
     press(&mut app, &mut hal, [Key::F(10)]);
     assert_eq!((toast(&app).as_str(), badge(&app).as_str()), ("F10 is free again", ""));
@@ -159,10 +157,10 @@ fn panes_are_opened_closed_and_found(board: &Board) {
     }];
     app.init(&mut hal);
     settle(&mut app, &mut hal);
-    assert_eq!(app.tree.rows.len(), 1);
+    assert_eq!(app.tree.row_count(), 1);
     hal.servers[0].state = ServerConnState::Connected;
     settle(&mut app, &mut hal);
-    assert_eq!(app.tree.ordered_panes.len(), 3);
+    assert_eq!(app.tree.panes().count(), 3);
 
     // `F1` goes back and forth between the list and the last pane.
     open_from_list(&mut app, &mut hal, "two");
@@ -198,7 +196,7 @@ fn panes_are_opened_closed_and_found(board: &Board) {
     // Finding shows only what matches, and the keys are letters.
     press(&mut app, &mut hal, [Key::F(1)]);
     press(&mut app, &mut hal, "/ThR".chars().map(Key::Char));
-    assert_eq!(app.tree.rows.len(), 1);
+    assert_eq!(app.tree.row_count(), 1);
     press(&mut app, &mut hal, [Key::Enter]);
     assert_eq!((open_block(&app), &app.tree.filter), (Some("three"), &None));
 
@@ -212,9 +210,9 @@ fn panes_are_opened_closed_and_found(board: &Board) {
         press(&mut app, &mut hal, [key]);
         assert_eq!(hal.display.strips - before, 1);
     }
-    assert_eq!((app.tree.filter.as_deref(), app.tree.rows.len()), (Some(""), 3));
+    assert_eq!((app.tree.filter.as_deref(), app.tree.row_count()), (Some(""), 3));
     press(&mut app, &mut hal, [Key::Enter]);
-    assert_eq!((app.tree.filter.as_deref(), app.tree.rows.len()), (Some("猫"), 0));
+    assert_eq!((app.tree.filter.as_deref(), app.tree.row_count()), (Some("猫"), 0));
     // `Esc` drops what is being written first, then what to find.
     press(&mut app, &mut hal, [Key::Char('a'), Key::Esc]);
     assert_eq!((app.tree.filter.as_deref(), app.ime.is_composing()), (Some("猫"), false));
@@ -240,7 +238,7 @@ fn panes_are_opened_closed_and_found(board: &Board) {
     assert_eq!(open_block(&app), Some("split"));
     press(&mut app, &mut hal, [Key::F(1)]);
     for _ in 0..2 {
-        assert_eq!(app.tree.find_pane(REX, "split").unwrap().window_id, "w-two");
+        assert_eq!(app.tree.find_pane(REX, "split").unwrap().window_id(), "w-two");
         assert_eq!(app.tree.selected_row().unwrap().label, "split");
         settle(&mut app, &mut hal);
     }
@@ -249,12 +247,12 @@ fn panes_are_opened_closed_and_found(board: &Board) {
 
     // A new tab comes into the session of the selected one.
     press(&mut app, &mut hal, [Key::Left]);
-    assert_eq!(app.tree.selected_row().unwrap().kind, PickerRowKind::Session);
+    assert!(app.tree.selected_row().unwrap().is_real_session());
     press(&mut app, &mut hal, [Key::Char('n')]);
     assert_eq!(open_block(&app), Some("new"));
     press(&mut app, &mut hal, [Key::F(1)]);
     settle(&mut app, &mut hal);
-    assert_eq!(app.tree.ordered_panes.len(), 3);
+    assert_eq!(app.tree.panes().count(), 3);
 
     // A pane comes back by itself after the network does.
     open_from_list(&mut app, &mut hal, "one");
@@ -269,7 +267,7 @@ fn panes_are_opened_closed_and_found(board: &Board) {
     hal.servers[0].state = ServerConnState::Error(String::from("refused"));
     press(&mut app, &mut hal, [Key::F(1)]);
     assert_eq!(app.toast.as_ref().unwrap().0, "Mac: refused");
-    assert_eq!(app.tree.rows.len(), 1);
+    assert_eq!(app.tree.row_count(), 1);
 
     // Nothing new can be made on it, and `C` does nothing.
     press(&mut app, &mut hal, [Key::Home, Key::Char('c')]);
@@ -294,7 +292,7 @@ fn sessions_are_closed_after_a_question(board: &Board) {
     }];
     app.init(&mut hal);
     settle(&mut app, &mut hal);
-    let selected = |app: &TestApp| app.tree.selected_row().unwrap().label.clone();
+    let selected = |app: &TestApp| app.tree.selected_row().unwrap().label.into_owned();
 
     // A server is nothing to close.
     press(&mut app, &mut hal, [Key::Home, Key::Char('x')]);
@@ -304,7 +302,7 @@ fn sessions_are_closed_after_a_question(board: &Board) {
     assert_eq!(hal.rex.closed, [""; 0]);
     press(&mut app, &mut hal, [Key::Char('x'), Key::Enter]);
     assert_eq!(hal.rex.closed, ["s"]);
-    assert_eq!(app.tree.ordered_panes.len(), 0);
+    assert_eq!(app.tree.panes().count(), 0);
     // The next one takes its place, then the one above, then the server.
     assert_eq!(selected(&app), "empty");
     press(&mut app, &mut hal, [Key::End, Key::Char('x'), Key::Enter]);
@@ -318,7 +316,7 @@ fn sessions_are_closed_after_a_question(board: &Board) {
     press(&mut app, &mut hal, [Key::Char('n')]);
     assert_eq!(app.toast.as_ref().unwrap().0, "Could not start a new session");
     settle(&mut app, &mut hal);
-    assert_eq!((app.tree.rows.len(), app.tree.rows[0].badge.as_str()), (1, "No sessions"));
+    assert_eq!((app.tree.row_count(), &*app.tree.row(0).unwrap().badge), (1, "No sessions"));
 }
 
 /// Whether there is an agent, and the color of the title.
@@ -326,12 +324,12 @@ type Look = (bool, Tone);
 
 pub(super) const SHELL: Look = (false, Tone::Group);
 
-pub(super) fn look(pane: &PaneEntry) -> Look {
-    (pane.agent.is_some(), pane_tone(pane))
+pub(super) fn look(pane: PaneRef<'_>) -> Look {
+    (pane.agent().is_some(), pane_tone(pane))
 }
 
 pub(super) fn looks(app: &TestApp) -> Vec<Look> {
-    app.tree.ordered_panes.iter().map(look).collect()
+    app.tree.panes().map(look).collect()
 }
 
 fn panes_show_what_programs_do(board: &Board) {
@@ -371,7 +369,7 @@ fn panes_show_what_programs_do(board: &Board) {
     press(&mut app, &mut hal, []);
     let want = [(true, Tone::Bad), (true, Tone::Session), (false, Tone::Good)];
     assert_eq!(looks(&app), want);
-    let in_rows = app.tree.rows.iter().filter_map(|row| match &row.kind {
+    let in_rows = app.tree.rows().filter_map(|row| match row.kind {
         PickerRowKind::Pane(pane) => Some(look(pane)),
         _ => None,
     });
@@ -484,7 +482,7 @@ fn agents_are_listed_by_what_they_do(board: &Board) {
         row(Tone::Group, "two", ""),
     ];
     assert_eq!(agent_rows(&app), (want, Some(3)));
-    assert_eq!(app.tree.pane_for_hotkey(8).unwrap().block_id, "one");
+    assert_eq!(app.tree.pane_for_hotkey(8).unwrap().block_id(), "one");
 
     // The first one comes after the last. `F2` goes back and forth, as `F1` does.
     press(&mut app, &mut hal, [Key::Down, Key::Down, Key::Enter]);

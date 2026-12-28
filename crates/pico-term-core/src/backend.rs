@@ -1,7 +1,6 @@
 //! What the app asks of a server, whichever kind it is.
 
 use alloc::string::String;
-use alloc::vec::Vec;
 
 use pico_term_vt::{Rgb, Terminal};
 
@@ -9,9 +8,10 @@ use crate::app::PlatformHal;
 use crate::config::{ServerId, ServerKind, ThemeMode};
 use crate::font::FontSize;
 use crate::herdr::FirstPaint;
+use crate::panes::Panes;
 use crate::protocol::TerminalSetThemeArgs;
 use crate::scrollback::PsramScrollback;
-use crate::tree::{MachineNode, New, PaneEntry, SessionNode};
+use crate::tree::{New, PaneEntry};
 use crate::{herdr, rex, spaces};
 
 /// Asks a server that just connected to report events.
@@ -23,21 +23,18 @@ pub(crate) async fn bootstrap<H: PlatformHal>(hal: &mut H, server_id: ServerId) 
     }
 }
 
-/// Lists the server's sessions, down to their panes, and the other machines that some of them
-/// are on. `known` is what was read before, whose status events have kept up to date. Lists at most
-/// `max` panes, and returns how many more there are.
+/// Reads the server's sessions, down to their panes, and the other machines that some of them are on into
+/// `panes`, in place of what it had. That stays as it was if this fails. `is_known` is whether events have
+/// kept what the panes are doing up to date. Returns how many panes there was no room for.
 pub(crate) async fn fetch_sessions<H: PlatformHal>(
     hal: &mut H,
     server_id: ServerId,
-    known: &[SessionNode],
-    max: usize,
-) -> Result<(Vec<SessionNode>, Vec<MachineNode>, usize), ()> {
+    panes: &mut Panes,
+    is_known: bool,
+) -> Result<usize, ()> {
     match server_id.kind() {
-        ServerKind::Rex => {
-            let (sessions, hidden) = rex::fetch_sessions(hal, server_id, known, max).await?;
-            Ok((sessions, Vec::new(), hidden))
-        }
-        ServerKind::HerdrCore => herdr::fetch_sessions(hal, server_id, max).await,
+        ServerKind::Rex => rex::fetch_sessions(hal, server_id, panes, is_known).await,
+        ServerKind::HerdrCore => herdr::fetch_sessions(hal, server_id, panes).await,
     }
 }
 
@@ -92,15 +89,16 @@ pub(crate) async fn close_pane<H: PlatformHal>(hal: &mut H, pane: &PaneEntry) ->
     }
 }
 
-/// Ends what runs in all panes of the session, and the session.
+/// Ends what runs in all panes of the session, and the session. `panes` may be read again for that.
 pub(crate) async fn close_session<H: PlatformHal>(
     hal: &mut H,
     server_id: ServerId,
     session_id: &str,
+    panes: &mut Panes,
 ) -> Result<(), ()> {
     match server_id.kind() {
         ServerKind::Rex => rex::close_session(hal, server_id, session_id).await,
-        ServerKind::HerdrCore => herdr::close_session(hal, server_id, session_id).await,
+        ServerKind::HerdrCore => herdr::close_session(hal, server_id, session_id, panes).await,
     }
 }
 

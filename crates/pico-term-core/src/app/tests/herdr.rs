@@ -1,5 +1,6 @@
 //! What is different with herdr-core, and that the rest is not.
 
+use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -19,7 +20,7 @@ use crate::ime::InputMethod;
 use crate::key::Key;
 use crate::scrollback::Scrollback;
 use crate::selftest::Board;
-use crate::tree::{New, PaneEntry, ServerConnState};
+use crate::tree::{New, PaneEntry, PaneRef, ServerConnState};
 use crate::ui::Tone;
 
 use super::fakes::{BlobHal, HERDR, REX, blob, herdr_line, test_hal};
@@ -77,11 +78,12 @@ fn herdr_hal(board: &Board) -> BlobHal {
     hal
 }
 
-/// Depth, label, detail and badge of each row but the first, which is the server.
-fn rows_below_server(app: &TestApp) -> Vec<(usize, &str, &str, &str)> {
-    let rows = app.tree.rows[1..].iter();
-    rows.map(|row| (row.depth, row.label.as_str(), row.detail.as_str(), row.badge.as_str()))
-        .collect()
+/// Depth, label, detail and badge.
+type ShownRow<'a> = (u8, Cow<'a, str>, Cow<'a, str>, Cow<'a, str>);
+
+/// Each row but the first, which is the server.
+fn rows_below_server(app: &TestApp) -> Vec<ShownRow<'_>> {
+    app.tree.rows().skip(1).map(|row| (row.depth, row.label, row.detail, row.badge)).collect()
 }
 
 fn herdr_core_terminals_are_listed_as_in_the_herdr_app(board: &Board) {
@@ -106,28 +108,33 @@ fn herdr_core_terminals_are_listed_as_in_the_herdr_app(board: &Board) {
             (1, "docs", "", ""),
             (2, "serve", "", ""),
         ]
+        .map(|(depth, label, detail, badge): (_, &str, &str, &str)| {
+            (depth, label.into(), detail.into(), badge.into())
+        })
     );
-    let tabs = app.tree.rows.iter().filter_map(|row| row.tab.as_ref());
-    let tabs: Vec<_> = tabs.map(|tab| (tab.label.as_str(), tab.goes_on)).collect();
+    let tabs = app.tree.rows().filter_map(|row| row.tab);
+    let tabs: Vec<_> = tabs.map(|tab| (tab.label, tab.goes_on)).collect();
     assert_eq!(tabs, [("", true), ("", false), ("", false), ("fix", false), ("site", false)]);
-    let agents = app.tree.ordered_panes.iter().map(|pane| pane.agent);
+    let agents = app.tree.panes().map(PaneRef::agent);
     assert!(agents.eq([None, None, None, None, Some(Agent::Claude), None]));
     assert_eq!(looks(&app)[3..5], [SHELL, (true, Tone::Warn)]);
     press(&mut app, &mut hal, "/rohan".chars().map(Key::Char));
-    assert_eq!(app.tree.rows.len(), 2);
+    assert_eq!(app.tree.row_count(), 2);
     press(&mut app, &mut hal, [Key::Esc]);
     press(&mut app, &mut hal, "/src".chars().map(Key::Char));
-    let found: Vec<_> =
-        app.tree.rows.iter().map(|row| (row.label.as_str(), row.detail.as_str())).collect();
-    assert_eq!(found, [("zsh", "~/src  api")]);
+    let found: Vec<_> = app.tree.rows().map(|row| (row.label, row.detail)).collect();
+    assert_eq!(found, [("zsh".into(), "~/src  api".into())]);
 
     // Without the documents, the labels still have the spaces.
     hal.herdr.documents.clear();
     press(&mut app, &mut hal, [Key::Esc, Key::Char('r')]);
     settle(&mut app, &mut hal);
-    let sessions = app.tree.servers[0].sessions.iter();
-    let sessions: Vec<_> =
-        sessions.map(|s| (s.session_id.as_str(), s.label.as_str(), s.pane_count())).collect();
+    let all = app.tree.all();
+    let on = |machine| all.sessions_on(HERDR, machine);
+    let sessions = on("").chain(on("rohan"));
+    let sessions: Vec<_> = sessions
+        .map(|at| (all.session_id(at), all.session_label(at), all.panes_in(at).count()))
+        .collect();
     let want = [
         ("/sp1", "api", 3),
         ("/", "No session", 1),
@@ -143,8 +150,10 @@ fn herdr_core_sessions_are_made_and_closed_as_in_the_herdr_app(board: &Board) {
     app.init(&mut hal);
     settle(&mut app, &mut hal);
     let select = |app: &mut TestApp, label: &str, detail: &str| {
-        let mut rows = app.tree.rows.iter();
-        app.tree.selected = rows.position(|r| r.label == label && r.detail == detail).unwrap();
+        let mut rows = app.tree.rows();
+        let at = rows.position(|r| r.label == label && r.detail == detail);
+        drop(rows);
+        app.tree.selected = at.unwrap();
     };
 
     // A new tab on the machine of the session, in the folder of the one next to it.
@@ -156,7 +165,7 @@ fn herdr_core_sessions_are_made_and_closed_as_in_the_herdr_app(board: &Board) {
     assert_eq!(started["labels"], serde_json::json!({"herdr.space": "sp2", "herdr.seen": "0"}));
     let place = |app: &TestApp, block: &str| {
         let pane = app.tree.find_pane(HERDR, block).unwrap();
-        (pane.session_id.clone(), pane.window_id.clone())
+        (String::from(pane.session_id()), String::from(pane.window_id()))
     };
     let before = place(&app, "rohan/t90");
     press(&mut app, &mut hal, [Key::F(1)]);
@@ -192,14 +201,14 @@ fn herdr_core_sessions_are_made_and_closed_as_in_the_herdr_app(board: &Board) {
     select(&mut app, "rohan", "via T");
     press(&mut app, &mut hal, [Key::Enter]);
     assert_eq!(app.tree.selected_row().unwrap().badge, "3 sessions");
-    assert_eq!(app.tree.selected + 1, app.tree.rows.len());
-    let pane = app.tree.find_pane(HERDR, "rohan/t1").unwrap().clone();
+    assert_eq!(app.tree.selected + 1, app.tree.row_count());
+    let pane = app.tree.find_pane(HERDR, "rohan/t1").unwrap().entry();
     app.tree.select_pane(&pane);
     assert_eq!(app.tree.selected_row().unwrap().label, "claude · Fix it");
 
     // A new pane in a tab of the app, and in one that the app does not know yet.
     for (near, made, tab) in [("t1", "t94", "tb1"), ("rohan/t90", "rohan/t95", "adopt:tb:t90")] {
-        let pane = app.tree.find_pane(HERDR, near).unwrap().clone();
+        let pane = app.tree.find_pane(HERDR, near).unwrap().entry();
         app.tree.select_pane(&pane);
         press(&mut app, &mut hal, [Key::Char('n')]);
         assert_eq!(open_block(&app), Some(made));
@@ -222,19 +231,19 @@ fn herdr_core_sessions_are_made_and_closed_as_in_the_herdr_app(board: &Board) {
     press(&mut app, &mut hal, [Key::Char('x'), Key::Enter]);
     assert_eq!(hal.herdr.killed, ["t1", "rohan/t2", "rohan/t90", "rohan/t95"]);
     settle(&mut app, &mut hal);
-    assert!(!app.tree.rows.iter().any(|row| row.label == "docs"));
+    assert!(!app.tree.rows().any(|row| row.label == "docs"));
     select(&mut app, "No session", "");
     press(&mut app, &mut hal, [Key::Char('x'), Key::Enter]);
     assert_eq!(hal.herdr.killed.len(), 4);
 
     // Without sessions, the machine itself is next, not the one below.
     for session in ["/sp1", "/", "/sp:t91", "/sp:t93"] {
-        let is_it = |row: &crate::tree::PickerRow| row.session_id.as_deref() == Some(session);
-        app.tree.selected = app.tree.rows.iter().position(is_it).unwrap();
+        let selected = app.tree.rows().position(|row| row.session_id.as_deref() == Some(session));
+        app.tree.selected = selected.unwrap();
         app.tree.remove_session(HERDR, session);
     }
     assert_eq!(app.tree.selected, 0);
-    assert_eq!(app.tree.rows[1].label, "away");
+    assert_eq!(app.tree.row(1).unwrap().label, "away");
 
     // The folder of a pane may be gone.
     let new = New::Tab { server_id: HERDR, session_id: String::from("/sp1") };
@@ -382,7 +391,9 @@ type Noticed = (&'static str, u64, String, usize);
 fn set_lines(hal: &mut BlobHal, lines: usize) {
     hal.herdr.lines = lines;
     let mut live = backend::new_terminal(ThemeMode::Dark, FontSize::Px8).unwrap();
-    live.vt_write(hal.herdr.paint(0).as_bytes());
+    for chunk in hal.herdr.paint(0) {
+        live.vt_write(&chunk);
+    }
     hal.rex.snapshot = live.encode_snapshot(64 * 1024).unwrap();
     hal.blob.len = 0;
     for i in 0..lines {

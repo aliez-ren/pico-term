@@ -16,7 +16,8 @@ pub const LIVE_DATA_PSRAM_AREA: Range<usize> = 0..512 * KIB;
 pub const MESSAGES_PSRAM_AREA: Range<usize> = 512 * KIB..1024 * KIB;
 /// The screen of the terminal that is not visible.
 pub const PARKED_PSRAM_AREA: Range<usize> = 1024 * KIB..1280 * KIB;
-/// The snapshot of a Rex pane's screen while the pane opens.
+/// The snapshot of a Rex pane's screen while the pane opens. While no pane is open, the terminals that
+/// herdr-core lists, until they are in their places.
 pub const SNAPSHOT_PSRAM_AREA: Range<usize> = 1280 * KIB..3072 * KIB;
 /// The history of a Rex pane, as text: see [`crate::scrollback::PsramScrollback`].
 pub const SCROLLBACK_PSRAM_AREA: Range<usize> = 3072 * KIB..4096 * KIB;

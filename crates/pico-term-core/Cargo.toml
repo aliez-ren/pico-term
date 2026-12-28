@@ -12,6 +12,7 @@ selftest = ["pico-term-vt/selftest", "dep:serde_json"]
 [dependencies]
 pico-term-vt = { path = "../pico-term-vt" }
 qrcodegen-no-heap = "1.8"
+heapless = "0.9"
 base64 = { version = "0.22", default-features = false, features = ["alloc"] }
 # For the tests, which check our JSON with it.
 serde_json = { version = "1", default-features = false, features = ["alloc"], optional = true }

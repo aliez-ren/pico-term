@@ -1,7 +1,6 @@
 //! Rex control (`rex.control.v1`) and terminal data (`rex.data.terminal.v1`)
 //! wire protocol codecs, `#![no_std]` + `alloc`.
 
-use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -14,9 +13,11 @@ use crate::config::{ServerId, ThemeMode};
 use crate::events::{
     ProgramStatus, RexNotification, SizeChange, StatusChange, status_summary, truncate_summary,
 };
+use crate::fixed::{cut, whole};
 use crate::json::{Array, Json, Object, Quoted, Str, array_at, number_at, str_at, string_at};
+use crate::panes::{MAX_ID, MAX_TITLE, NewBlock, Panes, Title};
 use crate::text;
-use crate::tree::{BlockNode, LayerNode, LayoutTree, SessionNode, WindowNode};
+use crate::tree::PaneEntry;
 
 pub const CONTROL_PATH: &str = "/api/control";
 pub const CONTROL_SUBPROTOCOL: &str = "rex.control.v1";
@@ -418,59 +419,143 @@ pub fn is_alternate_screen(modes: Json<'_>) -> bool {
     str_at(modes, "screen").is_some_and(|s| s == "alternate")
 }
 
-/// `depth` is how many splits may be in each other.
-fn parse_layout_tree(value: Json<'_>, depth: usize) -> Option<LayoutTree> {
-    if let Some(block_id) = str_at(value, "block_id") {
-        return Some(LayoutTree::Leaf { block_id: block_id.to_string() });
+/// How many splits may be in each other.
+const MAX_SPLITS: usize = 32;
+
+/// Calls `found` with the ID of each block of a layout, from left to right and top to bottom.
+fn walk_layout<'a>(node: Json<'a>, depth: usize, found: &mut dyn FnMut(Str<'a>)) {
+    if let Some(block_id) = str_at(node, "block_id") {
+        found(block_id);
+    } else if let (Some(split), Some(depth)) = (node.get("split"), depth.checked_sub(1)) {
+        for side in ["before", "after"].into_iter().filter_map(|side| split.get(side)) {
+            walk_layout(side, depth, found);
+        }
     }
-    let split = value.get("split")?;
-    let side = |key| Some(Box::new(parse_layout_tree(split.get(key)?, depth.checked_sub(1)?)?));
-    Some(LayoutTree::Split { before: side("before")?, after: side("after")? })
 }
 
-/// Reads what `session.attach` answers: a session with its windows, layers, splits and blocks.
-#[must_use]
-pub fn parse_session_view(answer: Json<'_>) -> Option<SessionNode> {
-    let view = answer.get("view").unwrap_or(answer);
-    let session_id = str_at(view, "session_id")?.to_string();
+/// Calls `found` with each block of a window as they are arranged in it, then with those that are not in
+/// the arrangement. With each comes its ID.
+fn for_each_block<'a>(win: Json<'a>, found: &mut dyn FnMut(Json<'a>, &str)) {
+    for layer in array_at(win, "layers") {
+        let layout = layer.get("layout").unwrap_or(Json::NULL);
+        let blocks = || {
+            let id = |block| Some((block, whole::<MAX_ID>(str_at(block, "block_id")?)?));
+            array_at(layer, "blocks").filter_map(id)
+        };
+        walk_layout(layout, MAX_SPLITS, &mut |arranged| {
+            if let Some((block, id)) = blocks().find(|(_, id)| arranged == id.as_str()) {
+                found(block, &id);
+            }
+        });
+        for (block, id) in blocks() {
+            let mut is_arranged = false;
+            walk_layout(layout, MAX_SPLITS, &mut |other| is_arranged |= other == id.as_str());
+            if !is_arranged {
+                found(block, &id);
+            }
+        }
+    }
+}
+
+/// Calls `found` with each window of what `session.attach` answers, with its ID and its label.
+fn for_each_window<'a>(view: Json<'a>, found: &mut dyn FnMut(Json<'a>, &str, &str)) {
+    for win in array_at(view, "windows") {
+        let Some(id) = str_at(win, "window_id").and_then(whole::<MAX_ID>) else {
+            continue;
+        };
+        let label = str_at(win, "label").filter(|label| !label.is_empty());
+        let label: Title = label.map_or_else(|| cut(&id), cut);
+        found(win, &id, &label);
+    }
+}
+
+/// The session in what `session.attach` answers.
+fn session_view(answer: Json<'_>) -> Json<'_> {
+    answer.get("view").unwrap_or(answer)
+}
+
+/// What a block is called before its terminal is asked: like the window if it has no name.
+fn first_title(block: Json<'_>, window_label: &str) -> Title {
+    block_title(block).map_or_else(|| cut(window_label), cut)
+}
+
+/// Adds what `session.attach` answers to `session`: its name, its windows and their blocks. Returns how
+/// many blocks there was no room for, or `None` if it is no session.
+pub(crate) fn read_session_view(
+    answer: Json<'_>,
+    panes: &mut Panes,
+    session: usize,
+) -> Option<usize> {
+    let view = session_view(answer);
+    let id = str_at(view, "session_id")?;
     let label = str_at(view, "label").filter(|label| !label.is_empty());
-    let label = label.map_or_else(|| session_id.clone(), |label| label.to_string());
-    let windows = array_at(view, "windows").filter_map(parse_window).collect();
-    Some(SessionNode { session_id, label, windows })
-}
-
-fn parse_window(win: Json<'_>) -> Option<WindowNode> {
-    let window_id = str_at(win, "window_id")?.to_string();
-    let label = str_at(win, "label").filter(|label| !label.is_empty());
-    let label = label.map_or_else(|| window_id.clone(), |label| label.to_string());
-    let focused = str_at(win, "focused_block_id").map(|id| id.to_string());
-    let parse_block = |block: Json<'_>| {
-        let block_id = str_at(block, "block_id")?.to_string();
-        let creator_name = string_at(block, "creator_name");
-        Some(BlockNode {
-            title: block_title(block).map_or_else(|| label.clone(), |title| title.to_string()),
-            folder_len: 0,
-            agent: None,
-            status: None,
-            focused: focused.as_ref() == Some(&block_id),
-            is_terminal: creator_name == TERMINAL_CREATOR,
-            block_id,
-            creator_name,
-        })
-    };
-    let layers = array_at(win, "layers").map(|layer| LayerNode {
-        layout: layer.get("layout").and_then(|layout| parse_layout_tree(layout, 32)),
-        blocks: array_at(layer, "blocks").filter_map(parse_block).collect(),
+    panes.set_session_label(session, &cut::<MAX_TITLE>(label.unwrap_or(id)));
+    let mut hidden = 0;
+    for_each_window(view, &mut |win, window_id, label| {
+        let focused = str_at(win, "focused_block_id");
+        let mut tab = None;
+        for_each_block(win, &mut |block, id| {
+            let module: Title = cut(string_at(block, "creator_name"));
+            let title = first_title(block, label);
+            let new = NewBlock {
+                id,
+                title: &title,
+                module: (module != TERMINAL_CREATOR).then_some(&module),
+                focused: focused.is_some_and(|focused| focused == id),
+                ..NewBlock::default()
+            };
+            // Without a block, the window is not there.
+            tab = tab.or_else(|| panes.add_tab(session, window_id, &window_name(window_id, label)));
+            if tab.and_then(|tab| panes.add_block(tab, &new)).is_none() {
+                hidden += 1;
+            }
+        });
+        if let Some(tab) = tab.filter(|&tab| panes.first_block(tab).is_none()) {
+            panes.remove_tab(tab);
+        }
     });
-    let layers = layers.collect();
-    Some(WindowNode { label: window_name(&window_id, &label), window_id, layers })
+    Some(hidden)
 }
 
-/// Reads the IDs of the sessions that `session.list` answers.
-#[must_use]
-pub fn parse_session_list(answer: Json<'_>) -> Vec<String> {
-    let id = |session| Some(str_at(session, "session_id")?.to_string());
-    array_at(answer, "sessions").filter_map(id).collect()
+/// The first terminal in what `session.attach` answers, of those in the window and with the ID, if there
+/// are any to look for.
+pub(crate) fn find_in_session_view(
+    server_id: ServerId,
+    answer: Json<'_>,
+    window: Option<&str>,
+    block: Option<&str>,
+) -> Option<PaneEntry> {
+    let view = session_view(answer);
+    let session_id = str_at(view, "session_id")?.to_string();
+    let label = Some(string_at(view, "label")).filter(|label| !label.is_empty());
+    let session_label = label.unwrap_or_else(|| session_id.clone());
+    let mut pane = None;
+    for_each_window(view, &mut |win, window_id, label| {
+        if window.is_some_and(|window| window != window_id) {
+            return;
+        }
+        for_each_block(win, &mut |found, id| {
+            let is_terminal =
+                str_at(found, "creator_name").is_some_and(|creator| creator == TERMINAL_CREATOR);
+            if pane.is_some() || !is_terminal || block.is_some_and(|block| block != id) {
+                return;
+            }
+            pane = Some(PaneEntry {
+                server_id,
+                session_id: session_id.clone(),
+                session_label: session_label.clone(),
+                window_id: window_id.to_string(),
+                window_label: window_name(window_id, label),
+                block_id: id.to_string(),
+                title: first_title(found, label).as_str().to_string(),
+                folder_len: 0,
+                agent: None,
+                status: None,
+                focused: str_at(win, "focused_block_id").is_some_and(|focused| focused == id),
+            });
+        });
+    });
+    pane
 }
 
 /// Binary WELCOME decoded from `/api/data` (`rex.data.terminal.v1`).

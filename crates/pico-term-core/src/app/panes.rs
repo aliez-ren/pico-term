@@ -3,11 +3,11 @@
 use alloc::format;
 use alloc::string::String;
 
-use crate::config::{RexServerProfile, ServerId};
+use crate::config::RexServerProfile;
 use crate::ime::DictSource;
 use crate::open_pane::OpenPane;
 use crate::pages::ServerForm;
-use crate::tree::{New, PaneEntry, PickerRow, PickerRowKind};
+use crate::tree::{New, PaneEntry, PaneRef, PickerRow, PickerRowKind, RowId};
 use crate::ui::Tone;
 use crate::{backend, text};
 
@@ -42,7 +42,7 @@ impl<D: DictSource> PicoTermApp<D> {
         self.toast = None;
         self.draw_opening_bar(hal, &pane);
         backend::claim_pane(hal, &pane, self.theme, self.renderer.font()).await;
-        let id = Some((pane.server_id, pane.block_id.clone()));
+        let id = Some(pane.id());
         self.release_terminal_resources();
         self.mode = AppMode::Terminal(OpenPane::new(pane, self.theme, self.renderer.font()));
         self.restart(hal).await?;
@@ -90,12 +90,8 @@ impl<D: DictSource> PicoTermApp<D> {
         if self.tree.find_pane(pane.server_id, &pane.block_id).is_some() {
             self.tree.select_pane(&pane);
         }
-        if self
-            .tree
-            .find_pane(pane.server_id, &pane.block_id)
-            .is_some_and(|pane| pane.agent.is_some())
-        {
-            self.agents.select(&pane);
+        if self.tree.pane_by_id(pane.id()).is_some_and(|pane| pane.agent().is_some()) {
+            self.agents.select(pane.id());
         }
         if let Some(problem) = problem {
             self.say(hal, format!("{}: {problem}", pane.title), Tone::Warn);
@@ -122,16 +118,13 @@ impl<D: DictSource> PicoTermApp<D> {
         backend::release_pane(hal, &pane).await;
     }
 
-    pub(super) fn pane_by_id(
-        &self,
-        (server_id, block_id): &(ServerId, String),
-    ) -> Option<PaneEntry> {
-        self.tree.find_pane(*server_id, block_id).cloned()
+    pub(super) fn pane_by_id(&self, id: RowId) -> Option<PaneEntry> {
+        self.tree.pane_by_id(id).map(PaneRef::entry)
     }
 
     /// Goes back to the pane that was opened last.
     pub(super) async fn open_last<H: PlatformHal>(&mut self, hal: &mut H) {
-        match self.last_pane.as_ref().and_then(|id| self.pane_by_id(id)) {
+        match self.last_pane.and_then(|id| self.pane_by_id(id)) {
             Some(pane) => self.enter_pane(hal, pane).await,
             None => self.say(hal, text::NO_PANE_YET, Tone::Dim),
         }
@@ -145,7 +138,7 @@ impl<D: DictSource> PicoTermApp<D> {
         pane: &PaneEntry,
         after: bool,
     ) {
-        match self.tree.pane_beside(pane.server_id, &pane.block_id, after).cloned() {
+        match self.tree.pane_beside(pane.id(), after).map(PaneRef::entry) {
             Some(pane) => self.enter_pane(hal, pane).await,
             None => self.say(hal, text::NO_OTHER_PANE, Tone::Dim),
         }
@@ -153,7 +146,7 @@ impl<D: DictSource> PicoTermApp<D> {
 
     /// Opens the pane that has the key `F6` to `F10`.
     pub(super) async fn open_hotkey<H: PlatformHal>(&mut self, hal: &mut H, key: u8) {
-        let Some(pane) = self.tree.pane_for_hotkey(key).cloned() else {
+        let Some(pane) = self.tree.pane_for_hotkey(key).map(PaneRef::entry) else {
             self.say(hal, text::no_pane_for(key), Tone::Dim);
             return;
         };
@@ -171,12 +164,13 @@ impl<D: DictSource> PicoTermApp<D> {
     /// back and forth between the last two.
     pub(super) async fn open_next<H: PlatformHal>(&mut self, hal: &mut H) {
         let open = match &self.mode {
-            AppMode::Terminal(open) => Some(open.pane()),
+            AppMode::Terminal(open) => Some(open.pane().id()),
             _ => None,
         };
         let pane = if let Some((notice, _)) = &self.notice {
-            let known = self.tree.find_pane(notice.server_id, &notice.block_id).cloned();
+            let known = self.tree.find_pane(notice.server_id, &notice.block_id);
             // The list may not have it yet.
+            let known = known.map(PaneRef::entry);
             Some(known.unwrap_or_else(|| PaneEntry {
                 server_id: notice.server_id,
                 session_id: notice.session_id.clone(),
@@ -191,10 +185,10 @@ impl<D: DictSource> PicoTermApp<D> {
                 focused: true,
             }))
         } else if let Some(waiting) = self.tree.next_waiting(open) {
-            Some(waiting.clone())
+            Some(waiting.entry())
         } else {
-            let id = if open.is_some() { &self.previous_pane } else { &self.last_pane };
-            id.as_ref().and_then(|id| self.pane_by_id(id))
+            let id = if open.is_some() { self.previous_pane } else { self.last_pane };
+            id.and_then(|id| self.pane_by_id(id))
         };
         match pane {
             Some(pane) => self.enter_pane(hal, pane).await,
@@ -213,14 +207,14 @@ impl<D: DictSource> PicoTermApp<D> {
         };
         // A session has a folder of its own.
         let is_new_session = matches!(new, New::Session { .. });
-        let has_folder = |row: &&PickerRow| match row.kind {
+        let has_folder = |row: &PickerRow<'_>| match row.kind {
             PickerRowKind::Server { .. } => false,
             PickerRowKind::Session => !is_new_session,
             _ => true,
         };
         let near =
             self.tree.selected_row().filter(has_folder).and_then(|_| self.tree.selected_pane());
-        let near = near.map(|pane| pane.block_id.clone());
+        let near = near.map(|pane| String::from(pane.block_id()));
         let what = new.name();
         self.say_now(hal, text::starting(what));
         let font = self.renderer.font();
@@ -243,7 +237,7 @@ impl<D: DictSource> PicoTermApp<D> {
         let closed = match closing {
             Closing::Pane(pane) => backend::close_pane(hal, pane).await,
             Closing::Session { session_id, .. } => {
-                backend::close_session(hal, server_id, session_id).await
+                backend::close_session(hal, server_id, session_id, self.tree.all_mut()).await
             }
         };
         if closed.is_ok() {
@@ -255,6 +249,7 @@ impl<D: DictSource> PicoTermApp<D> {
             }
             self.say(hal, text::closed(name), Tone::Dim);
         } else {
+            self.tree.rebuild_rows(None);
             self.say(hal, text::could_not_close(name), Tone::Warn);
         }
         self.mark_stale(server_id);

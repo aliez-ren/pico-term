@@ -433,10 +433,10 @@ impl<D: DictSource> PicoTermApp<D> {
             return;
         }
         // Another pane waits for the user.
-        let waiting = self.tree.next_waiting(Some(pane));
-        let key =
-            waiting.map_or_else(String::new, |pane| self.pane_chip(pane.server_id, &pane.block_id));
-        let waiting = (waiting.map(|pane| Logo::of_pane(pane.agent)), key.as_str(), Tone::Warn);
+        let waiting = self.tree.next_waiting(Some(pane.id()));
+        let key = waiting
+            .map_or_else(String::new, |pane| self.pane_chip(pane.server_id(), pane.block_id()));
+        let waiting = (waiting.map(|pane| Logo::of_pane(pane.agent())), key.as_str(), Tone::Warn);
         let bar = Bar {
             chip: &own_chip,
             chip_tone: Tone::Session,

@@ -127,7 +127,7 @@ impl<D: DictSource> PicoTermApp<D> {
         self.mode = AppMode::Picker;
         self.shows_agents = false;
         self.sync_servers(hal);
-        self.tree.rebuild_rows(Some(&RowId::of_server(server_id, "")));
+        self.tree.rebuild_rows(Some(RowId::of_server(server_id, "")));
         self.need_full_redraw = true;
     }
 

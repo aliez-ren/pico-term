@@ -219,6 +219,9 @@ pub(super) fn herdr_line(i: usize) -> String {
     format!("\x1b[38;5;{}mline {i}\x1b[0m", i % 256)
 }
 
+/// Bytes that herdr-core sends at a time.
+const CHUNK: usize = 1000;
+
 #[derive(Default)]
 pub(super) struct FakeHerdr {
     pub(super) terminals: &'static str,
@@ -236,10 +239,11 @@ pub(super) struct FakeHerdr {
 }
 
 impl FakeHerdr {
-    /// What herdr-core sends first.
-    pub(super) fn paint(&self, history: usize) -> String {
+    /// What herdr-core sends first, in chunks. All of it in one piece is too long for the heap.
+    pub(super) fn paint(&self, history: usize) -> VecDeque<Vec<u8>> {
         let screen = self.lines.saturating_sub(ROWS);
         let first = screen.saturating_sub(history);
+        let mut chunks = VecDeque::new();
         let mut paint = String::from("\x18\x1b[!p\x1b[H\x1b[2J");
         for i in first..self.lines {
             if i == screen && first < screen {
@@ -250,8 +254,13 @@ impl FakeHerdr {
                 paint += "\r\n";
             }
             paint += &herdr_line(i);
+            while paint.len() >= CHUNK {
+                chunks.push_back(paint.drain(..CHUNK).collect::<String>().into_bytes());
+            }
         }
-        paint + "\x1b[39;9H\x1b[?9001l"
+        paint += "\x1b[39;9H\x1b[?9001l";
+        chunks.extend(paint.as_bytes().chunks(CHUNK).map(<[u8]>::to_vec));
+        chunks
     }
 
     fn answer(&mut self, method: &str, params: &Value) -> Result<Value, ()> {
@@ -504,8 +513,7 @@ impl PlatformHal for BlobHal {
             let request: Value = serde_json::from_str(request).unwrap();
             self.output.clear();
             if self.herdr.lines > 0 {
-                let paint = self.herdr.paint(to_usize(request["history"].as_u64().unwrap()));
-                self.output.extend(paint.as_bytes().chunks(1000).map(<[u8]>::to_vec));
+                self.output = self.herdr.paint(to_usize(request["history"].as_u64().unwrap()));
             }
             self.herdr.attached.push(request);
             return Ok(());

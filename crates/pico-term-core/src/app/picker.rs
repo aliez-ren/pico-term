@@ -12,9 +12,11 @@ use crate::events::RexNotification;
 use crate::ime::{DictSource, ImeAction};
 use crate::key::Key;
 use crate::pages::{HelpPage, SettingsPage, WifiPage, server_look};
-use crate::tree::{New, PaneEntry, PickerRow, PickerRowKind, ServerConnState, TreePickerState};
+use crate::text;
+use crate::tree::{
+    New, PaneEntry, PaneRef, PickerRow, PickerRowKind, ServerConnState, TreePickerState,
+};
 use crate::ui::{Battery, Hint, Logo, Row, Tone, View, view_rows};
-use crate::{backend, text};
 
 use super::pages::Page;
 use super::{AppMode, PicoTermApp, PlatformHal, notice_text};
@@ -42,32 +44,32 @@ pub(super) struct Picker<'a> {
 }
 
 impl<'a> Picker<'a> {
-    pub(super) fn row(&self, row: &'a PickerRow) -> Row<'a> {
-        let mut out = Row::new(row.label.as_str()).detail(row.detail.as_str());
-        out.tree = (row.depth > 0).then_some((row.ancestor_cont.as_slice(), row.is_last));
-        out.goes_on =
-            (row.kind == PickerRowKind::Session).then_some(row.has_children && !row.collapsed);
+    pub(super) fn row(&self, row: PickerRow<'a>) -> Row<'a> {
+        let mut out = Row::new(row.label).detail(row.detail);
+        out.tree = (row.depth > 0).then_some((row.above, row.is_last));
+        out.goes_on = matches!(row.kind, PickerRowKind::Session)
+            .then_some(row.has_children && !row.collapsed);
         if let Some(tab) = &row.tab {
             out.goes_on = Some(tab.goes_on);
-            out.note = tab.label.as_str().into();
+            out.note = tab.label.into();
         }
         match &row.kind {
             PickerRowKind::Server { state, .. } => {
                 let (_, tone) = server_look(state);
-                out.logo = Some(Logo::Server(row.id.server.kind(), tone));
+                out.logo = row.server_id.map(|id| Logo::Server(id.kind(), tone));
                 let is_connected = *state == ServerConnState::Connected;
-                let is_known = self.known.contains(&row.id.server);
+                let is_known = row.server_id.is_some_and(|id| self.known.contains(&id));
                 let badge =
-                    if is_connected && !is_known { text::LOADING.get() } else { &row.badge };
+                    if is_connected && !is_known { text::LOADING.get().into() } else { row.badge };
                 out.tone(Tone::Group).badge(badge, if is_connected { Tone::Dim } else { tone })
             }
-            PickerRowKind::Session => out.tone(Tone::Group).badge(row.badge.as_str(), Tone::Dim),
+            PickerRowKind::Session => out.tone(Tone::Group).badge(row.badge, Tone::Dim),
             PickerRowKind::Pane(pane) => {
-                out.logo = Some(Logo::of_pane(pane.agent));
-                out.tone(pane_tone(pane)).badge(row.badge.as_str(), Tone::Good)
+                out.logo = Some(Logo::of_pane(pane.agent()));
+                out.tone(pane_tone(*pane)).badge(row.badge, Tone::Good)
             }
             PickerRowKind::AddServer => out.icon('＋', Tone::Good).tone(Tone::Good),
-            PickerRowKind::Block(_) => out.tone(Tone::Dim).badge(row.badge.as_str(), Tone::Dim),
+            PickerRowKind::Block(_) => out.tone(Tone::Dim).badge(row.badge, Tone::Dim),
         }
     }
 
@@ -78,7 +80,7 @@ impl<'a> Picker<'a> {
         }
         if let Some(agents) = self.agents {
             let mut hints = Vec::with_capacity(4);
-            if agents.selected(&self.tree.ordered_panes).is_some() {
+            if agents.selected(self.tree).is_some() {
                 hints.extend([("↲", text::OPEN), ("X", text::CLOSE)]);
             }
             hints.extend([("S", text::SETTINGS), ("?", text::HELP)]);
@@ -90,11 +92,7 @@ impl<'a> Picker<'a> {
         let Some(row) = self.tree.selected_row() else {
             return MORE.to_vec();
         };
-        let is_session = |id: &String| {
-            row.kind == PickerRowKind::Session && backend::is_session(row.id.server, id)
-        };
-        let can_close = matches!(row.kind, PickerRowKind::Pane(_))
-            || row.session_id.as_ref().is_some_and(is_session);
+        let can_close = matches!(row.kind, PickerRowKind::Pane(_)) || row.is_real_session();
         let enter = match &row.kind {
             PickerRowKind::Pane(_) => Some(text::OPEN),
             // The server connects to its machines by itself.
@@ -111,7 +109,7 @@ impl<'a> Picker<'a> {
         };
         let mut hints = Vec::with_capacity(6);
         hints.extend(enter.map(|does| ("↲", does)));
-        if row.kind != PickerRowKind::AddServer {
+        if !matches!(row.kind, PickerRowKind::AddServer) {
             hints.extend(self.tree.new_here().map(|new| ("N", new.label())));
         }
         hints.extend(can_close.then_some(("X", text::CLOSE)));
@@ -134,9 +132,9 @@ impl<'a> Picker<'a> {
             return (Cow::Borrowed(text), *tone);
         }
         if let Some(PickerRowKind::Server { state: ServerConnState::Error(error), .. }) =
-            self.tree.selected_row().filter(|_| self.agents.is_none()).map(|row| &row.kind)
+            self.tree.selected_row().filter(|_| self.agents.is_none()).map(|row| row.kind)
         {
-            return (Cow::Borrowed(error), Tone::Warn);
+            return (Cow::Owned(error), Tone::Warn);
         }
         if let Some(notice) = self.notice {
             let text = notice_text(self.tree, notice);
@@ -154,11 +152,11 @@ impl<'a> Picker<'a> {
         let tree = self.tree;
         let (title, (rows, selected)) = if let Some(agents) = self.agents {
             (text::AGENTS.into(), agents.rows(tree))
-        } else if tree.rows.is_empty() {
+        } else if tree.row_count() == 0 {
             let nothing = Row::new(text::NO_PANE_FOUND).tone(Tone::Dim);
             (text::PANES.into(), (alloc::vec![nothing], None))
         } else {
-            let rows = tree.rows.iter().map(|row| self.row(row)).collect();
+            let rows = tree.rows().map(|row| self.row(row)).collect();
             (text::PANES.into(), (rows, Some(tree.selected)))
         };
         let (info, info_tone) = self.info();
@@ -205,7 +203,7 @@ impl<D: DictSource> PicoTermApp<D> {
         if hal.now_us() >= self.next_refresh_us.max(self.last_key_us + REFRESH_IDLE_US) {
             Box::pin(self.refresh_one_server(hal)).await;
         }
-        if let Some(pane) = self.resume.as_ref().and_then(|id| self.pane_by_id(id)) {
+        if let Some(pane) = self.resume.and_then(|id| self.pane_by_id(id)) {
             Box::pin(self.enter_pane(hal, pane)).await;
         }
     }
@@ -285,7 +283,7 @@ impl<D: DictSource> PicoTermApp<D> {
         let visible = view_rows(self.renderer.font());
         match key {
             Key::Enter => {
-                if let Some(pane) = self.agents.selected(&self.tree.ordered_panes).cloned() {
+                if let Some(pane) = self.agents.selected(&self.tree).map(PaneRef::entry) {
                     self.enter_pane(hal, pane).await;
                 }
             }
@@ -300,7 +298,7 @@ impl<D: DictSource> PicoTermApp<D> {
             Key::Char('/' | 'n' | 'N') => {}
             Key::Char(c) => self.picker_command(hal, c.to_ascii_lowercase()).await,
             _ => {
-                let moved = self.agents.handle_key(key, &self.tree.ordered_panes, visible);
+                let moved = self.agents.handle_key(key, &self.tree, visible);
                 self.need_full_redraw |= moved;
             }
         }
@@ -376,7 +374,7 @@ impl<D: DictSource> PicoTermApp<D> {
         };
         match &row.kind {
             PickerRowKind::Pane(pane) => {
-                let pane = pane.clone();
+                let pane = pane.entry();
                 self.enter_pane(hal, pane).await;
             }
             PickerRowKind::Server { state: ServerConnState::Connecting, .. } => {
@@ -390,8 +388,9 @@ impl<D: DictSource> PicoTermApp<D> {
                 self.connect(hal, idx).await;
             }
             PickerRowKind::Server { state: ServerConnState::NewKey(_), .. } => {
-                let server_id = row.id.server;
-                self.ask_about_key(server_id);
+                if let Some(server_id) = row.server_id {
+                    self.ask_about_key(server_id);
+                }
             }
             PickerRowKind::AddServer => self.make(hal, New::Server).await,
             _ => self.need_full_redraw |= self.tree.toggle_selected_fold(),
@@ -401,20 +400,23 @@ impl<D: DictSource> PicoTermApp<D> {
     /// Asks whether to close the selected pane or session.
     fn ask_to_close<H: PlatformHal>(&mut self, hal: &mut H) {
         let row = self.tree.selected_row();
-        let agent = self.agents.selected(&self.tree.ordered_panes).filter(|_| self.shows_agents);
-        let closing = match row.map(|row| (row, &row.kind, &row.session_id)) {
-            _ if let Some(pane) = agent => Closing::Pane(pane.clone()),
+        let agent = self.agents.selected(&self.tree).filter(|_| self.shows_agents);
+        let closing = match row {
+            _ if let Some(pane) = agent => Closing::Pane(pane.entry()),
             _ if self.shows_agents => return,
-            Some((_, PickerRowKind::Pane(pane), _)) => Closing::Pane(pane.clone()),
-            Some((row, PickerRowKind::Session, Some(session_id))) => {
-                if !backend::is_session(row.id.server, session_id) {
+            Some(PickerRow { kind: PickerRowKind::Pane(pane), .. }) => Closing::Pane(pane.entry()),
+            Some(row) if matches!(row.kind, PickerRowKind::Session) => {
+                let is_real = row.is_real_session();
+                let (Some(server_id), Some(session_id), true) =
+                    (row.server_id, row.session_id, is_real)
+                else {
                     self.say(hal, text::CLOSE_ONE_BY_ONE, Tone::Dim);
                     return;
-                }
+                };
                 Closing::Session {
-                    server_id: row.id.server,
-                    session_id: session_id.clone(),
-                    label: row.label.clone(),
+                    server_id,
+                    session_id: session_id.into_owned(),
+                    label: row.label.into_owned(),
                 }
             }
             _ => {
@@ -428,8 +430,8 @@ impl<D: DictSource> PicoTermApp<D> {
 
     /// Gives the selected pane the key `F6` to `F10`, or takes it away if the pane has it.
     fn tag_selected<H: PlatformHal>(&mut self, hal: &mut H, key: u8) {
-        let pane = match self.tree.selected_row().map(|row| &row.kind) {
-            _ if self.shows_agents => self.agents.selected(&self.tree.ordered_panes),
+        let pane = match self.tree.selected_row().map(|row| row.kind) {
+            _ if self.shows_agents => self.agents.selected(&self.tree),
             Some(PickerRowKind::Pane(pane)) => Some(pane),
             _ => None,
         };
@@ -438,8 +440,8 @@ impl<D: DictSource> PicoTermApp<D> {
             return;
         };
         let mut cfg = hal.load_config();
-        let is_tagged = cfg.toggle_tag(key, pane.server_id, &pane.block_id);
-        let text = if is_tagged { text::tagged(key, &pane.title) } else { text::untagged(key) };
+        let is_tagged = cfg.toggle_tag(key, pane.server_id(), pane.block_id());
+        let text = if is_tagged { text::tagged(key, pane.title()) } else { text::untagged(key) };
         let _ = hal.save_config(&cfg);
         self.tree.set_tags(cfg.tags);
         self.say(hal, text, Tone::Dim);
@@ -453,7 +455,7 @@ impl<D: DictSource> PicoTermApp<D> {
         if let Some(method) = self.ime.method().filter(|_| self.is_finding()) {
             status = format!("{}  {status}", method.mark());
         }
-        self.agents.settle(&self.tree.ordered_panes);
+        self.agents.settle(&self.tree);
         let picker = Picker {
             tree: &self.tree,
             agents: self.shows_agents.then_some(&self.agents),

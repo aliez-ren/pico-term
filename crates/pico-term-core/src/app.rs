@@ -30,7 +30,7 @@ use crate::pages::{LanguagePage, ServerForm, WifiPage};
 use crate::prediction::Prediction;
 use crate::renderer::{DisplaySink, StripRenderer};
 use crate::tailscale::TailscalePage;
-use crate::tree::TreePickerState;
+use crate::tree::{RowId, TreePickerState};
 use crate::ui::{Battery, Tone, wifi_icon};
 use crate::{backend, i18n, text};
 
@@ -55,8 +55,8 @@ enum AppMode {
 /// What a notice says, and about which pane.
 fn notice_text(tree: &TreePickerState, notice: &RexNotification) -> String {
     match tree.find_pane(notice.server_id, &notice.block_id) {
-        Some(pane) if notice.summary.is_empty() => pane.title.clone(),
-        Some(pane) => format!("{}: {}", pane.title, notice.summary),
+        Some(pane) if notice.summary.is_empty() => String::from(pane.title()),
+        Some(pane) => format!("{}: {}", pane.title(), notice.summary),
         None => notice.summary.clone(),
     }
 }
@@ -73,13 +73,13 @@ pub struct PicoTermApp<D: DictSource> {
     /// What the app did, and until when to say so.
     toast: Option<(String, Tone, u64)>,
     closing: Option<Box<Closing>>,
-    /// Server and block of the pane that was opened last, and of the one before.
-    last_pane: Option<(ServerId, String)>,
-    previous_pane: Option<(ServerId, String)>,
+    /// The pane that was opened last, and of the one before.
+    last_pane: Option<RowId>,
+    previous_pane: Option<RowId>,
     /// A server that was just found to have a new key.
     new_key: Option<ServerId>,
     /// The pane that a lost network closed.
-    resume: Option<(ServerId, String)>,
+    resume: Option<RowId>,
     /// Servers whose sessions changed since they were read.
     stale_servers: Vec<ServerId>,
     next_refresh_us: u64,
@@ -325,8 +325,7 @@ impl<D: DictSource> PicoTermApp<D> {
         cfg.theme = next;
         let _ = hal.save_config(&cfg);
 
-        let panes = self.tree.ordered_panes.clone();
-        if panes.is_empty() {
+        if self.tree.panes().next().is_none() {
             self.say(hal, text::theme(next.label()), Tone::Dim);
             return;
         }
@@ -336,8 +335,8 @@ impl<D: DictSource> PicoTermApp<D> {
             apps += backend::switch_app_themes(hal, server_id, next).await;
         }
         let mut synced = 0;
-        for pane in &panes {
-            let (server, session, block) = (pane.server_id, &pane.session_id, &pane.block_id);
+        for pane in self.tree.panes() {
+            let (server, session, block) = (pane.server_id(), pane.session_id(), pane.block_id());
             synced += usize::from(backend::set_pane_theme(hal, server, session, block, next).await);
         }
         let text = match (synced, apps) {
@@ -362,7 +361,7 @@ impl<D: DictSource> PicoTermApp<D> {
     pub async fn step<H: PlatformHal>(&mut self, hal: &mut H) -> bool {
         if !matches!(self.mode, AppMode::Pages(_)) && hal.is_network_lost() {
             if let AppMode::Terminal(open) = &self.mode {
-                self.resume = Some((open.pane().server_id, open.pane().block_id.clone()));
+                self.resume = Some(open.pane().id());
             }
             return false;
         }

@@ -94,7 +94,7 @@ fn open_block(app: &TestApp) -> Option<&str> {
 }
 
 fn open_from_list(app: &mut TestApp, hal: &mut BlobHal, block: &str) {
-    let pane = app.tree.find_pane(REX, block).unwrap().clone();
+    let pane = app.tree.find_pane(REX, block).unwrap().entry();
     app.tree.select_pane(&pane);
     press(app, hal, [Key::Enter]);
     assert_eq!(open_block(app), Some(block));

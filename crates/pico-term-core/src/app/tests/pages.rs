@@ -128,7 +128,7 @@ fn rows_change_with_the_language(board: &Board) {
     let mut app = test_app();
     let mut hal = test_hal(blob(board, [""]));
     app.mode = AppMode::Picker;
-    assert_eq!(app.tree.rows[0].label, "Add server");
+    assert_eq!(app.tree.row(0).unwrap().label, "Add server");
     press(&mut app, &mut hal, [Key::Char('s'), Key::Down, Key::Down]);
     for (key, language, label) in [
         (Key::Right, Language::ZhHans, "添加服务器"),
@@ -137,12 +137,12 @@ fn rows_change_with_the_language(board: &Board) {
         (Key::Enter, Language::En, "Add server"),
     ] {
         press(&mut app, &mut hal, [key]);
-        assert_eq!((hal.saved.language, app.tree.rows[0].label.as_str()), (Some(language), label));
+        assert_eq!((hal.saved.language, &*app.tree.row(0).unwrap().label), (Some(language), label));
     }
     // It is there from the start, too.
     hal.saved.language = Some(Language::Ja);
     app.init(&mut hal);
-    assert_eq!(app.tree.rows[0].label, "サーバーを追加");
+    assert_eq!(app.tree.row(0).unwrap().label, "サーバーを追加");
     i18n::set_language(Language::En);
 }
 

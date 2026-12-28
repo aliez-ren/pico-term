@@ -15,15 +15,14 @@ use crate::app::PlatformHal;
 use crate::backend;
 use crate::config::{ServerId, ThemeMode};
 use crate::events::{ProgramStatus, RexNotification, SizeChange, StatusChange, status_summary};
+use crate::fixed::{cut, whole};
 use crate::font::FontSize;
 use crate::json::{Array, Json, Object, Quoted, Reader, array_at, number_at, str_at, string_at};
+use crate::panes::{Id, MAX_ID, MachineState, NewBlock, Panes, Title};
 use crate::protocol::{TerminalBlockMeta, TerminalSetThemeArgs, format_pane_display_title};
-use crate::psram::{HISTORY_PSRAM_AREA, PsramStore};
-use crate::spaces::{self, Labels};
-use crate::text;
-use crate::tree::{
-    BlockNode, MachineNode, New, PaneEntry, ServerConnState, SessionNode, collect_ordered_panes,
-};
+use crate::psram::{HISTORY_PSRAM_AREA, PsramStore, SNAPSHOT_PSRAM_AREA};
+use crate::spaces;
+use crate::tree::{New, PaneEntry};
 
 /// The first line to send. Frames follow the line that answers it.
 pub const HELLO: &str = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"hello\",\"params\":{\"framed\":true,\"generation\":1}}\n";
@@ -255,28 +254,28 @@ async fn list_terminals<H: PlatformHal>(
     if list.json().get("terminals").is_some() { Ok(list) } else { Err(()) }
 }
 
-/// `/home/me/src` as `~/src`. Other users' folders look the same, but they are rare.
-fn shorten_home(path: &str) -> String {
-    let below_home = ["/home/", "/Users/"].into_iter().find_map(|homes| {
-        let user = path.strip_prefix(homes)?;
-        Some(user.find('/').map_or("", |end| &user[end..]))
-    });
-    below_home.map_or_else(|| path.to_string(), |rest| format!("~{rest}"))
-}
-
-/// Reads one of the terminals that the server lists.
-fn read_terminal(info: Json<'_>) -> Option<spaces::Terminal> {
-    let address = str_at(info, "address")?.to_string();
-    // What runs in it, as far as the server knows.
-    let foreground = info.get("foreground").filter(|program| !program.is_null());
-    let program = string_at(foreground.unwrap_or(Json::NULL), "name");
+/// Adds one of the terminals that the server lists, without its place. Returns `false` if there is no
+/// room.
+fn add_terminal(panes: &mut Panes, server_id: ServerId, info: Json<'_>) -> bool {
+    let Some(address) = str_at(info, "address").and_then(whole::<MAX_ID>) else {
+        return false;
+    };
+    // The list does not have those of others.
+    let machine = spaces::machine(&address);
+    let is_known = |at| panes.machine_name(at) == machine;
+    if !machine.is_empty() && !panes.machines_of(server_id).any(is_known) {
+        return false;
+    }
+    let terminal = spaces::Terminal(info);
+    let foreground = terminal.foreground();
+    let program = string_at(foreground, "name");
     let mut meta = TerminalBlockMeta {
         osc_title: string_at(info, "title"),
-        cwd: shorten_home(&string_at(foreground.unwrap_or(info), "cwd")),
+        cwd: terminal.folder(),
         ..Default::default()
     };
-    let mut argv = array_at(foreground.unwrap_or(Json::NULL), "argv")
-        .map(|arg| arg.as_str().map_or_default(|arg| arg.to_string()));
+    let mut argv =
+        array_at(foreground, "argv").map(|arg| arg.as_str().map_or_default(|arg| arg.to_string()));
     let (command, script) = (argv.next(), argv.next());
     // What an interpreter runs is its first argument.
     let name = program_name(&program);
@@ -285,70 +284,72 @@ fn read_terminal(info: Json<'_>) -> Option<spaces::Terminal> {
     meta.set_program([script.as_deref(), command.as_deref(), Some(&program)]);
     let (title, folder_len) = format_pane_display_title(&string_at(info, "name"), &meta);
     let status = info.get("status").map_or_default(|status| string_at(status, "state"));
-    Some(spaces::Terminal {
-        block: BlockNode {
-            block_id: address,
-            title,
-            folder_len,
-            creator_name: String::new(),
-            agent: meta.agent,
-            status: Some(ProgramStatus::of(&status)),
-            focused: false,
-            is_terminal: true,
-        },
-        labels: Labels::read(info.get("labels").unwrap_or(Json::NULL)),
-        folder: meta.cwd,
-    })
-}
-
-fn read_machine(machine: Json<'_>) -> Option<MachineNode> {
-    let name = str_at(machine, "name")?.to_string();
-    let state = match string_at(machine, "state").as_str() {
-        "connected" => ServerConnState::Connected,
-        "connecting" => ServerConnState::Connecting,
-        "needs_login" => ServerConnState::Error(text::machine_login(&name)),
-        _ => ServerConnState::Disconnected,
+    let short: Title = cut(&title);
+    let new = NewBlock {
+        id: &address,
+        title: &short,
+        folder_len: folder_len.saturating_sub(title.len() - short.len()),
+        agent: meta.agent,
+        status: Some(ProgramStatus::of(&status)),
+        listed_at: info.place(),
+        ..NewBlock::default()
     };
-    Some(MachineNode { name, state })
+    spaces::add_unplaced(panes, server_id, &new)
 }
 
-/// Lists the spaces of the Herdr app on each machine, and the terminals there that are in none.
-/// Also returns the machines but the server itself, and how many panes there are besides the `max` listed.
+fn add_machine(panes: &mut Panes, server_id: ServerId, machine: Json<'_>) -> Option<()> {
+    let name = whole::<MAX_ID>(str_at(machine, "name")?)?;
+    let state = match string_at(machine, "state").as_str() {
+        "connected" => MachineState::Connected,
+        "connecting" => MachineState::Connecting,
+        "needs_login" => MachineState::NeedsLogin,
+        _ => MachineState::Disconnected,
+    };
+    panes.add_machine(server_id, &name, state)
+}
+
+/// Reads the spaces of the Herdr app on each machine, and the terminals there that are in none, into
+/// `panes`, see [`crate::backend::fetch_sessions`].
 pub(crate) async fn fetch_sessions<H: PlatformHal>(
     hal: &mut H,
     server_id: ServerId,
-    mut max: usize,
-) -> Result<(Vec<SessionNode>, Vec<MachineNode>, usize), ()> {
+    panes: &mut Panes,
+) -> Result<usize, ()> {
     let list = list_terminals(hal, server_id).await?;
-    let mut machines: Vec<_> = array_at(list.json(), "machines").filter_map(read_machine).collect();
-    machines.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-    let mut all = array_at(list.json(), "terminals").filter_map(read_terminal);
-    let mut terminals: Vec<_> = all.by_ref().take(max).collect();
-    let mut hidden = all.count();
-    let mut sessions = Vec::new();
-    // Only machines that are connected have terminals in the list.
-    for machine in core::iter::once("").chain(machines.iter().map(|machine| machine.name.as_str()))
+    // The documents say where they are, but come later.
+    let list = list.0.keep(SNAPSHOT_PSRAM_AREA).ok_or(())?;
+    panes.clear(server_id);
+    let mut hidden = 0;
     {
-        let is_here = |t: &mut spaces::Terminal| spaces::machine(&t.block.block_id) == machine;
-        let here: Vec<_> = terminals.extract_if(.., is_here).collect();
-        if here.is_empty() {
-            continue;
+        let list = Answer(Reader::new(hal.psram_mut(), list.clone()));
+        for machine in array_at(list.json(), "machines") {
+            add_machine(panes, server_id, machine);
         }
-        let on = (!machine.is_empty()).then_some(machine);
-        let params = Object::new().text("name", spaces::DOCUMENT).with("on", Quoted(on)).end();
-        // Without it, the labels still tell most.
-        let stored = call(hal, server_id, "doc.get", params).await;
-        let document = stored.as_ref().ok().and_then(|stored| stored.json().get("value"));
-        let (spaces, others) = spaces::arrange(machine, document.unwrap_or(Json::NULL), here);
-        sessions.extend(spaces);
-        sessions.extend(others);
+        panes.sort_machines();
+        for terminal in array_at(list.json(), "terminals") {
+            hidden += usize::from(!add_terminal(panes, server_id, terminal));
+        }
     }
-    // The app has panes of its own, too.
-    sessions.retain_mut(|session| {
-        hidden += session.cut(&mut max);
-        !session.windows.is_empty()
-    });
-    Ok((sessions, machines, hidden))
+    let mut next = Some(Id::new());
+    let mut done = 0;
+    while let Some(machine) = next {
+        // Only machines that are connected have terminals in the list.
+        if panes.sessions_on(server_id, &machine).next().is_some() {
+            let on = (!machine.is_empty()).then_some(machine.as_str());
+            let params = Object::new().text("name", spaces::DOCUMENT).with("on", Quoted(on)).end();
+            // Without it, the labels still tell most.
+            let stored = call(hal, server_id, "doc.get", params).await;
+            let document = stored.as_ref().ok().and_then(|stored| stored.json().get("value"));
+            // The app has panes of its own, too.
+            hidden += spaces::place(panes, server_id, &machine, document.unwrap_or(Json::NULL));
+            drop(stored);
+            let list = Reader::new(hal.psram_mut(), list.clone());
+            spaces::finish(panes, server_id, &machine, &list);
+        }
+        next = panes.machines_of(server_id).nth(done).and_then(|at| whole(panes.machine_name(at)));
+        done += 1;
+    }
+    Ok(hidden)
 }
 
 /// Our colors and cell size as JSON, which answer the queries of programs.
@@ -469,27 +470,35 @@ pub(crate) fn is_space(session_id: &str) -> bool {
     !spaces::parse_session_id(session_id).1.is_empty()
 }
 
+/// How often a space is read again to end what is left in it.
+const MAX_ROUNDS: usize = 8;
+
 /// Ends all programs in a space. The Herdr app then drops it.
 pub(crate) async fn close_session<H: PlatformHal>(
     hal: &mut H,
     server_id: ServerId,
     session_id: &str,
+    panes: &mut Panes,
 ) -> Result<(), ()> {
-    // There may be more in it than when it was listed.
-    let (mut sessions, ..) = fetch_sessions(hal, server_id, usize::MAX).await?;
-    sessions.retain(|session| is_space(session_id) && session.session_id == session_id);
-    let panes = collect_ordered_panes(server_id, &sessions);
-    for pane in &panes {
-        // Some may have ended with the one that started them.
-        let _ = close_pane(hal, server_id, &pane.block_id).await;
+    if !is_space(session_id) {
+        return Err(());
     }
-    let left = list_terminals(hal, server_id).await?;
-    let is_left = |pane: &PaneEntry| {
-        let mut addresses =
-            array_at(left.json(), "terminals").filter_map(|info| str_at(info, "address"));
-        addresses.any(|address| address == pane.block_id.as_str())
-    };
-    if panes.iter().any(is_left) { Err(()) } else { Ok(()) }
+    // There may be more in it than when it was listed, or than there was room for.
+    for _ in 0..MAX_ROUNDS {
+        fetch_sessions(hal, server_id, panes).await?;
+        let Some(session) = panes.find_session(server_id, session_id) else {
+            return Ok(());
+        };
+        let mut closed = 0;
+        for pane in panes.panes_in(session) {
+            // Some may have ended with the one that started them.
+            closed += usize::from(close_pane(hal, server_id, pane.block_id()).await.is_ok());
+        }
+        if closed == 0 {
+            break;
+        }
+    }
+    Err(())
 }
 
 /// Attaches to a terminal, which takes our size. Returns the terminal to write the stream to, which

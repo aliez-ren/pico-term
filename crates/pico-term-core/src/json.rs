@@ -104,6 +104,28 @@ impl<'a> Reader<'a> {
         Json::whole(span).unwrap_or(Json::NULL)
     }
 
+    /// The value that starts at a place that [`Json::place`] gave.
+    #[must_use]
+    pub(crate) fn json_at(&self, place: usize) -> Json<'_> {
+        let span = Span { source: Source::Stored(self), start: place, end: self.range.len() };
+        span.value_end(place).map_or(Json::NULL, |end| Json(Span { end, ..span }))
+    }
+
+    /// Copies the message to `area`, for when the next one comes. Returns where it is there, or `None`
+    /// if it is too long.
+    pub(crate) fn keep(self, area: Range<usize>) -> Option<Range<usize>> {
+        let Window { psram, mut bytes, .. } = self.window.into_inner();
+        let kept = area.start..area.start + self.range.len();
+        for at in self.range.clone().step_by(WINDOW) {
+            let part = &mut bytes[..WINDOW.min(self.range.end - at)];
+            let to = area.start + (at - self.range.start);
+            if kept.end > area.end || !psram.read(at, part) || !psram.write(to, part) {
+                return None;
+            }
+        }
+        Some(kept)
+    }
+
     /// The string that `find` finds in the message.
     pub fn into_text(self, find: impl FnOnce(Json<'_>) -> Option<Str<'_>>) -> Option<LongText<'a>> {
         let Span { start, end, .. } = find(self.json())?.0;
@@ -204,6 +226,11 @@ impl<'a> Json<'a> {
     #[must_use]
     pub fn is_null(self) -> bool {
         self.0.is("null")
+    }
+
+    /// Where it is in the message, for [`Reader::json_at`].
+    pub(crate) const fn place(self) -> usize {
+        self.0.start
     }
 
     /// The member `key` of an object.

@@ -23,12 +23,12 @@ done
 
 # Memory budgets in bytes. The linker only fails once nothing is left, not even for the stack.
 FLASH_MAX=$((4096 * 1024)) # all of it; the linker also limits the code and the assets, see memory.x
-STATIC_MAX=$((64 * 1024)) # SRAM besides the heap, the terminals, the connections, the room and the Core 0 stack
+STATIC_MAX=$((64 * 1024)) # SRAM besides all else in check_memory
 STACK_MIN=$((42 * 1024)) # Core 0; the deepest calls can take 38 KiB, see also scripts/test-tailscale/run.sh
 
 # The stack has the SRAM below .data (see flip-link), and overflowing it is a fault.
 check_memory() {
-  local flash heap terminals connections room stack static size failed=0
+  local flash heap terminals connections room lists stack static size failed=0
   flash=$(llvm-size -A "$1" | awk '$3 >= 268435456 && $3 < 536870912 { n += $2 } END { print n + 0 }')
   heap=$((16#$(llvm-nm -S "$1" | awk '$4 ~ /4heap6MEMORY$/ { print $2 }')))
   terminals=0
@@ -37,13 +37,14 @@ check_memory() {
   done
   ((terminals)) || { echo "Where is the memory of the terminals?" >&2; return 1; }
   room=$((16#$(llvm-nm -S "$1" | awk '$4 ~ /4room4ROOM$/ { print $2 }')))
+  lists=$((16#$(llvm-nm -S "$1" | awk '$4 ~ /4tree5LISTS$/ { print $2 }')))
   connections=0
   for size in $(llvm-nm -S "$1" | awk '$4 ~ /4room7BUFFERS$|server_worker_task4POOL$|9tailscale3TCP$/ { print $2 }'); do
     connections=$((connections + 16#$size))
   done
   stack=$(($(llvm-size -A "$1" | awk '$1 == ".data" { print $3 }') - 0x20000000))
-  static=$((512 * 1024 - heap - terminals - connections - room - stack))
-  echo "Memory: flash $flash (max $FLASH_MAX), heap $heap, terminals $terminals, connections $connections, room $room, static $static (max $STATIC_MAX), stack $stack (min $STACK_MIN)"
+  static=$((512 * 1024 - heap - terminals - connections - room - lists - stack))
+  echo "Memory: flash $flash (max $FLASH_MAX), heap $heap, terminals $terminals, connections $connections, room $room, lists $lists, static $static (max $STATIC_MAX), stack $stack (min $STACK_MIN)"
   if ((flash > FLASH_MAX)); then echo "Over the flash budget" >&2; failed=1; fi
   if ((static > STATIC_MAX)); then echo "Over the static memory budget" >&2; failed=1; fi
   if ((stack < STACK_MIN)); then echo "Too little stack left" >&2; failed=1; fi

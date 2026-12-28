@@ -2,27 +2,28 @@
 //! that starts with a snapshot of the pane.
 
 use alloc::string::ToString;
-use alloc::vec::Vec;
 
 use pico_term_vt::{Rgb, Terminal};
 
 use crate::app::PlatformHal;
 use crate::backend;
 use crate::config::{ServerId, ThemeMode};
+use crate::fixed::whole;
 use crate::font::FontSize;
-use crate::json::{Array, Json, LongText, Object, Quoted, Reader};
+use crate::json::{Array, Json, LongText, Object, Quoted, Reader, array_at, str_at};
+use crate::panes::{MAX_ID, MAX_PANES, PaneRef, Panes, Statuses};
 use crate::protocol::{
     DATA_SUBPROTOCOL, TERMINAL_DATA_REF, TerminalBlockMeta, TerminalSetThemeArgs,
-    format_pane_display_title, is_alternate_screen, parse_other_app_client_ids,
-    parse_program_status_resp, parse_session_list, parse_session_view, parse_terminal_process_resp,
-    parse_terminal_title_resp, response_payload, shell_layout,
+    find_in_session_view, format_pane_display_title, is_alternate_screen,
+    parse_other_app_client_ids, parse_program_status_resp, parse_terminal_process_resp,
+    parse_terminal_title_resp, read_session_view, response_payload, shell_layout,
 };
 use crate::psram::PsramStore;
 use crate::scrollback::{
     PsramScrollback, SCROLLBACK_CONTEXT_LINES, SCROLLBACK_INDEX_BYTES, SCROLLBACK_MAX_RESPONSE,
     SCROLLBACK_PSRAM_BASE, SCROLLBACK_PSRAM_CAP, SCROLLBACK_SEGMENT_BYTES,
 };
-use crate::tree::{New, PaneEntry, SessionNode, collect_ordered_panes, status_of};
+use crate::tree::{New, PaneEntry};
 
 /// The message that answers a call.
 struct Answer<'h>(Reader<'h>);
@@ -76,67 +77,77 @@ pub(crate) async fn bootstrap<H: PlatformHal>(hal: &mut H, server_id: ServerId) 
     rpc(hal, server_id, "session.bootstrap", payload).await.map(|_| ())
 }
 
+/// Reads all sessions into `panes`, see [`crate::backend::fetch_sessions`].
 pub(crate) async fn fetch_sessions<H: PlatformHal>(
     hal: &mut H,
     server_id: ServerId,
-    known: &[SessionNode],
-    mut max: usize,
-) -> Result<(Vec<SessionNode>, usize), ()> {
-    let ids = parse_session_list(rpc(hal, server_id, "session.list", Object::new()).await?.json());
-    let (mut nodes, mut hidden) = (Vec::new(), 0);
-    for session_id in &ids {
-        if let Ok(view) = rpc(hal, server_id, "session.attach", session(session_id)).await
-            && let Some(mut node) = parse_session_view(view.json())
-        {
-            let cut = node.cut(&mut max);
-            hidden += cut;
-            if cut > 0 && node.windows.is_empty() {
-                continue;
-            }
-            enrich_session_titles(hal, server_id, &mut node, known).await;
-            nodes.push(node);
+    panes: &mut Panes,
+    is_known: bool,
+) -> Result<usize, ()> {
+    let list = rpc(hal, server_id, "session.list", Object::new()).await?;
+    let mut known = panes.clear(server_id);
+    if !is_known {
+        known.clear();
+    }
+    let mut at = panes.session_count();
+    for id in array_at(list.json(), "sessions").filter_map(|it| str_at(it, "session_id")) {
+        if let Some(id) = whole::<MAX_ID>(id) {
+            panes.add_session(server_id, &id, "");
         }
     }
-    Ok((nodes, hidden))
+    let mut hidden = 0;
+    // They are the last ones.
+    while at < panes.session_count() {
+        let id = session(panes.session_id(at));
+        let view = rpc(hal, server_id, "session.attach", id).await;
+        let cut = view.ok().and_then(|view| read_session_view(view.json(), panes, at));
+        hidden += cut.unwrap_or(0);
+        // Those that are empty on the server are listed, too.
+        if cut.is_none_or(|cut| cut > 0) && panes.first_tab(at).is_none() {
+            panes.remove_session(at);
+            continue;
+        }
+        ask_about_panes(hal, server_id, panes, at, &known).await;
+        at += 1;
+    }
+    Ok(hidden)
 }
 
 /// Queries `com.superlogical.terminal.title` and `com.superlogical.terminal.process`
-/// for each terminal block so Window/Tab and Pane rows display real titles (matching desktop Rex).
-/// Agents that are not in `known` are also asked what they are doing.
-async fn enrich_session_titles<H: PlatformHal>(
+/// for each terminal of a session, so that rows display real titles (matching desktop Rex).
+/// Those that are not in `known` are also asked what they are doing.
+async fn ask_about_panes<H: PlatformHal>(
     hal: &mut H,
     server_id: ServerId,
-    session: &mut SessionNode,
-    known: &[SessionNode],
+    panes: &mut Panes,
+    session: usize,
+    known: &Statuses,
 ) {
-    let sid = session.session_id.clone();
-    for win in &mut session.windows {
-        for layer in &mut win.layers {
-            for block in &mut layer.blocks {
-                if !block.is_terminal {
-                    continue;
-                }
-                let ask = || self::block(&sid, &block.block_id).with("args", Object::new());
-                let mut meta = TerminalBlockMeta::default();
-                let method = "com.superlogical.terminal.title";
-                if let Ok(answer) = rpc(hal, server_id, method, ask()).await {
-                    parse_terminal_title_resp(answer.json(), &mut meta);
-                }
-                let method = "com.superlogical.terminal.process";
-                if let Ok(answer) = rpc(hal, server_id, method, ask()).await {
-                    parse_terminal_process_resp(answer.json(), &mut meta);
-                }
-                (block.title, block.folder_len) = format_pane_display_title(&block.title, &meta);
-                block.agent = meta.agent;
-                block.status = status_of(known, &block.block_id);
-                if block.status.is_none() {
-                    let method = "com.superlogical.terminal.program_status";
-                    let ask = self::block(&sid, &block.block_id).with("args", Object::new());
-                    let answer = rpc(hal, server_id, method, ask).await;
-                    block.status = answer.ok().map(|val| parse_program_status_resp(val.json()));
-                }
-            }
+    let all: heapless::Vec<usize, MAX_PANES> = panes.panes_in(session).map(PaneRef::at).collect();
+    for at in all {
+        let pane = panes.pane(at);
+        let ask = |pane: PaneRef<'_>| {
+            block(pane.session_id(), pane.block_id()).with("args", Object::new())
+        };
+        let mut meta = TerminalBlockMeta::default();
+        let method = "com.superlogical.terminal.title";
+        if let Ok(answer) = rpc(hal, server_id, method, ask(pane)).await {
+            parse_terminal_title_resp(answer.json(), &mut meta);
         }
+        let method = "com.superlogical.terminal.process";
+        if let Ok(answer) = rpc(hal, server_id, method, ask(pane)).await {
+            parse_terminal_process_resp(answer.json(), &mut meta);
+        }
+        let mut status = known.iter().find(|(id, _)| *id == pane.id()).map(|(_, status)| *status);
+        if status.is_none() {
+            let method = "com.superlogical.terminal.program_status";
+            let answer = rpc(hal, server_id, method, ask(pane)).await;
+            status = answer.ok().map(|val| parse_program_status_resp(val.json()));
+        }
+        let (title, folder_len) = format_pane_display_title(pane.title(), &meta);
+        panes.set_title(at, &title, folder_len);
+        panes.set_agent(at, meta.agent);
+        panes.set_status(at, status);
     }
 }
 
@@ -182,13 +193,7 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
         _ => None,
     };
     let view = rpc(hal, server_id, "session.attach", session(session_id)).await?;
-    let node = parse_session_view(view.json()).ok_or(())?;
-    collect_ordered_panes(server_id, &[node])
-        .into_iter()
-        .find(|pane| {
-            window_id.as_ref().is_none_or(|id| pane.window_id == *id)
-                && block_id.as_ref().is_none_or(|id| pane.block_id == *id)
-        })
+    find_in_session_view(server_id, view.json(), window_id.as_deref(), block_id.as_deref())
         .ok_or(())
 }
 
@@ -506,7 +511,7 @@ pub mod tests {
     fn the_other_screen_is_left_out_wherever_the_text_is_cut() {
         let text = b"\x1b[?1049h1\x1b[?10\x1b[?1049h2\x1b\x1b[?1049l3\x1b[?1049h\x1b[?1049h4";
         for size in 1..=text.len() {
-            let (mut shown, mut out) = (WithoutAlternate::default(), Vec::new());
+            let (mut shown, mut out) = (WithoutAlternate::default(), alloc::vec::Vec::new());
             for part in text.chunks(size) {
                 shown.pass(part, |bytes| out.extend_from_slice(bytes));
             }

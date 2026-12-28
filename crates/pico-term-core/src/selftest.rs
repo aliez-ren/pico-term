@@ -22,6 +22,7 @@ pub const TESTS: &[&[Test]] = &[
     crate::ime::zhuyin::tests::TESTS,
     crate::key::tests::TESTS,
     crate::pages::tests::TESTS,
+    crate::panes::tests::TESTS,
     crate::prediction::tests::TESTS,
     crate::json::tests::TESTS,
     crate::protocol::tests::TESTS,

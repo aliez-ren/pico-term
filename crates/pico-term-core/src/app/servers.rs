@@ -119,7 +119,7 @@ impl<D: DictSource> PicoTermApp<D> {
 
     /// Has servers read again whose panes were too many, once there is room for more.
     fn read_hidden(&mut self) {
-        if self.tree.room_for(None) == 0 {
+        if self.tree.all().room() == 0 {
             return;
         }
         let hiding = self.tree.servers.iter().filter(|srv| srv.hidden > 0);
@@ -132,16 +132,11 @@ impl<D: DictSource> PicoTermApp<D> {
         self.stale_servers.retain(|id| *id != server_id);
         // What came before the server connected again may be out of date.
         let is_known = self.bootstrapped_servers.contains(&server_id);
-        let server = self.tree.servers.iter().find(|s| is_known && s.server_id == server_id);
-        let known = server.map_or(&[][..], |s| &s.sessions);
-        let max = self.tree.room_for(Some(server_id));
-        let Ok((sessions, machines, hidden)) =
-            backend::fetch_sessions(hal, server_id, known, max).await
-        else {
+        let panes = self.tree.all_mut();
+        let Ok(hidden) = backend::fetch_sessions(hal, server_id, panes, is_known).await else {
             return false;
         };
-        self.tree.set_server_machines(server_id, machines, hidden);
-        self.tree.set_server_sessions(server_id, sessions, None);
+        self.tree.set_loaded(server_id, hidden);
         self.read_hidden();
         self.need_full_redraw = true;
         true
@@ -159,11 +154,11 @@ impl<D: DictSource> PicoTermApp<D> {
     pub(super) fn ask_about_key(&mut self, server_id: ServerId) -> bool {
         let is_busy = self.shows_agents || self.closing.is_some() || self.tree.filter.is_some();
         let page = match self.tree.selected_row() {
-            Some(row) if !is_busy && row.id.server == server_id => match &row.kind {
+            Some(row) if !is_busy && row.server_id == Some(server_id) => match row.kind {
                 PickerRowKind::Server {
                     state: ServerConnState::NewKey(fingerprint),
                     config_idx: Some(_),
-                } => HostKeyPage::new(server_id, row.label.clone(), fingerprint.clone()),
+                } => HostKeyPage::new(server_id, row.label.into_owned(), fingerprint),
                 _ => return false,
             },
             _ => return false,

@@ -6,7 +6,7 @@
 //! or any plain HTTP listener on the host.
 
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use core::cell::{Cell, RefCell};
 
 use embassy_futures::select::{Either3, select3};
@@ -24,6 +24,9 @@ use crate::ws_client::NetError;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SshFailReason {
     MissingUser,
+    /// The user has not seen this fingerprint yet.
+    NewHostKey(String),
+    HostKeyChanged,
     TcpTimeout,
     TcpRefused,
     KeyParseFailed,
@@ -43,6 +46,8 @@ impl SshFailReason {
     pub fn message(&self) -> String {
         match self {
             Self::MissingUser => text::SSH_NEEDS_USER.into(),
+            Self::NewHostKey(_) => text::CHECK_KEY.into(),
+            Self::HostKeyChanged => text::KEY_CHANGED.into(),
             Self::TcpTimeout => text::TCP_TIMEOUT.into(),
             Self::TcpRefused => text::TCP_REFUSED.into(),
             Self::KeyParseFailed => text::KEY_UNREADABLE.into(),
@@ -98,6 +103,8 @@ pub struct SshConfig<'a> {
     pub user: &'a str,
     pub pass: &'a str,
     pub key: &'a str,
+    /// The fingerprint of the server's key, or empty if it is not known yet.
+    pub host_key: &'a str,
     pub sd_mounted: bool,
     pub cmd: &'a str,
 }
@@ -217,6 +224,23 @@ where
             match client.progress(&mut ph).await {
                 Ok(CliEvent::Hostkey(r)) => {
                     stage.set("Hostkey");
+                    let fingerprint = match r.hostkey().and_then(|key| key.fingerprint()) {
+                        Ok(fingerprint) => fingerprint.to_string(),
+                        Err(e) => {
+                            set_fail(SshFailReason::Detail(format_sunset_err("Hostkey", &e)));
+                            return;
+                        }
+                    };
+                    // This comes before the login, so nobody else gets the password.
+                    if fingerprint != cfg.host_key {
+                        set_fail(if cfg.host_key.is_empty() {
+                            SshFailReason::NewHostKey(fingerprint)
+                        } else {
+                            SshFailReason::HostKeyChanged
+                        });
+                        let _ = r.reject();
+                        return;
+                    }
                     if let Err(e) = r.accept() {
                         set_fail(SshFailReason::Detail(format_sunset_err("Hostkey", &e)));
                         return;

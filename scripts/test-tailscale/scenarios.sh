@@ -60,6 +60,8 @@ case "$KIND" in
     say "type $(id -un)" 'wait 300' 'screenshot form.png'
     # Over the password, the name and what the server runs, to the button.
     key down down down down enter
+    # It asks about the key once it has reached the server. Before that, this does nothing.
+    for _ in $(seq 60); do (($(logins) > 0)) && break; shot key; say 'type y'; sleep 1; done
     connected "new server" 1 60
     sleep 3; shot tree
     key enter; sleep 3; shot shell
@@ -177,6 +179,22 @@ case "$KIND" in
     [[ $(logins) == 5 ]] && ok "still the same connections" || bad "connected again meanwhile"
     typing "typing after 290 s" 10
     memory "idle"
+    stop
+    ;;
+  changed-key)
+    ssh-keygen -q -t ed25519 -N '' -C test -f "$TMP/before"
+    host_key="$(ssh-keygen -lf "$TMP/before.pub" | cut -d' ' -f2)"
+    card "$(server 0 "10.0.2.2:$ssh")" false
+    start sd.img
+    for _ in $(seq 60); do grep -q '^Connection .* by .* port' sshd.log && break; sleep 0.5; done
+    sleep 3; shot refused
+    # Nothing but a trusted server hears of the user.
+    if ! grep -q '^Connection .* by .* port' sshd.log; then bad "it did not connect"
+    elif grep -qE "Accepted|Failed|user $(id -un)" sshd.log; then bad "it tried to log in"
+    else ok "refused before the login"; fi
+    # Trying again is no way around it, and nor is the answer to the question about a new one.
+    key enter; sleep 5; say 'type y'; sleep 3; shot refused-again
+    (($(logins) == 0)) && ok "refused again" || bad "logged in"
     stop
     ;;
   wifi)

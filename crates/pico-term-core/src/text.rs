@@ -57,6 +57,7 @@ texts! {
     CHANGE: "Change", "更改", "變更", "変更";
     CHOOSE: "Choose", "选择", "選擇", "選択";
     CLEAR: "Clear", "清空", "清除", "消去";
+    CHECK_KEY: "Check key", "核对密钥", "核對金鑰", "鍵を確認";
     CLOSE: "Close", "关闭", "關閉", "閉じる";
     CLOSE_IT: "Close it", "确认关闭", "確定關閉", "閉じる";
     CONNECT: "Connect", "连接", "連線", "接続";
@@ -79,6 +80,7 @@ texts! {
     SCAN: "Scan", "扫描", "掃描", "スキャン";
     SCROLL: "Scroll", "滚动", "捲動", "スクロール";
     SHOW_ALL: "Show all", "显示全部", "顯示全部", "すべて表示";
+    TRUST: "Trust it", "信任", "信任", "信頼する";
     TURN_OFF: "Turn off", "关闭", "關閉", "オフにする";
     TURN_ON: "Turn on", "开启", "開啟", "オンにする";
     UNFOLD: "Unfold", "展开", "展開", "展開";
@@ -254,6 +256,11 @@ texts! {
     SERVER_NO_ADDRESS: "This server has no address", "此服务器没有地址", "此伺服器沒有位址", "このサーバーにはアドレスがありません";
     TCP_TIMEOUT: "No answer. Is it on, and is this its address?", "没有响应。它开机了吗？地址对吗？", "沒有回應。它開機了嗎？位址對嗎？", "応答なし。電源とアドレスを確認してください";
     TCP_REFUSED: "It does not take SSH connections", "它不接受 SSH 连接", "它不接受 SSH 連線", "SSH 接続を受け付けていません";
+    IS_IT_YOURS: "Is this your server?", "这是您的服务器吗？", "這是您的伺服器嗎？", "このサーバーで間違いありませんか？";
+    KEY_IS: "It is new here, and shows this key:", "首次连接，它出示的密钥是：", "首次連線，它出示的金鑰是：", "初めての接続です。提示された鍵：";
+    KEY_COMPARE: "On the server, this command shows the right one:", "在服务器上运行此命令可查看正确的密钥：", "在伺服器上執行此命令可查看正確的金鑰：", "正しい鍵はサーバーで次のコマンドを実行すると表示されます：";
+    KEY_DIFFERS: "If they differ, somebody else answers in its place", "如果两者不同，说明有人在冒充它", "如果兩者不同，表示有人在冒充它", "異なる場合は、別の誰かがなりすましています";
+    KEY_CHANGED: "Not the key it had! If that is right, delete and add it again", "密钥与之前不同！若确属正常，请删除后重新添加", "金鑰與之前不同！若確屬正常，請刪除後重新新增", "鍵が以前と違います！正当な変更なら削除して追加し直してください";
     KEY_UNREADABLE: "SSH.KEY on the SD card is not an OpenSSH key", "SD 卡上的 SSH.KEY 不是 OpenSSH 密钥", "SD 卡上的 SSH.KEY 不是 OpenSSH 金鑰", "SD カードの SSH.KEY は OpenSSH の鍵ではありません";
     NO_CREDENTIALS: "Needs a password, or SSH.KEY on the SD card", "需要密码，或 SD 卡上的 SSH.KEY", "需要密碼，或 SD 卡上的 SSH.KEY", "パスワードか SD カードの SSH.KEY が必要です";
     NO_CREDENTIALS_NO_CARD: "Needs a password: there is no SD card with a key", "需要密码：没有存有密钥的 SD 卡", "需要密碼：沒有存有金鑰的 SD 卡", "パスワードが必要です（鍵の入った SD カードなし）";

@@ -946,6 +946,8 @@ pub enum ServerConnState {
     Connected,
     Connecting,
     Disconnected,
+    /// The user has to say first whether this is the fingerprint of its host key.
+    NewKey(String),
     Error(String),
 }
 
@@ -1375,6 +1377,7 @@ pub fn build_picker_rows(servers: &[ServerNode], collapsed_ids: &[String]) -> Ve
                 ServerConnState::Connected => String::new(),
                 ServerConnState::Connecting => text::CONNECTING.into(),
                 ServerConnState::Disconnected => text::OFFLINE.into(),
+                ServerConnState::NewKey(_) => text::CHECK_KEY.into(),
                 ServerConnState::Error(_) => text::FAILED.into(),
             },
             kind: PickerRowKind::Server {

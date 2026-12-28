@@ -21,6 +21,7 @@ Without a login on the SD card:
 
 Without Tailscale:
   wifi            five servers, with a long history and much output
+  changed-key     a server that has another key than before
 
 With a login and saved servers, over a direct path or, with -relay, never over one:
   five[-relay]       five servers, with a long history and much output
@@ -57,7 +58,7 @@ unset RELAY
 [[ "$SCENARIO" == "$KIND" ]] || export RELAY=1
 case "$KIND" in
   login | forgotten) fakes=12 ;;
-  late | damaged | wifi | five | ws | restart | idle) ;;
+  late | damaged | wifi | changed-key | five | ws | restart | idle) ;;
   # Without direct paths the firmware does not measure, and takes the first region.
   elsewhere) [[ -n "${RELAY:-}" ]] || force=998 ;;
   *) echo "Unknown scenario '$SCENARIO'" >&2; usage >&2; exit 1 ;;
@@ -307,7 +308,9 @@ card() { # SERVERS TAILSCALE
   "$MKCARD" sd.img -s 64 files >/dev/null
   rm files/PICOTERM/SSH.KEY
 }
-server() { echo '{"alias":"T'"$1"'","host":"'"$2"'","user":"'"$(id -un)"'"}'; }
+# With the key that the device would ask about.
+host_key="$(ssh-keygen -lf "$TMP/host.pub" | cut -d' ' -f2)"
+server() { echo '{"alias":"T'"$1"'","host":"'"$2"'","user":"'"$(id -un)"'","host_key":"'"$host_key"'"}'; }
 # From the list. In the settings, Keys and Update are below Tailscale.
 tailscale_page() { say 'type s' 'wait 300'; key end up up enter; say 'wait 500'; }
 # From the first start, which asks for a server.

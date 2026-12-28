@@ -610,6 +610,7 @@ pub const fn server_look(state: &ServerConnState) -> (Text, Tone) {
         ServerConnState::Connected => (text::CONNECTED, Tone::Good),
         ServerConnState::Connecting => (text::CONNECTING, Tone::Session),
         ServerConnState::Disconnected => (text::OFFLINE, Tone::Dim),
+        ServerConnState::NewKey(_) => (text::CHECK_KEY, Tone::Warn),
         ServerConnState::Error(_) => (text::FAILED, Tone::Warn),
     }
 }
@@ -684,6 +685,12 @@ impl ServerForm {
             user: text(Self::USER),
             pass: text(Self::PASS),
             kind: self.kind,
+            // Another address is another server.
+            host_key: if self.inputs[Self::HOST].text().trim() == self.original.host.trim() {
+                self.original.host_key.clone()
+            } else {
+                String::new()
+            },
         }
     }
 
@@ -841,6 +848,62 @@ const KEYS: &[(&str, Text)] = &[
     ("ON/OFF", text::KEYS_STANDBY),
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostKeyAction {
+    None,
+    Back,
+    Trust,
+}
+
+/// Asks whether a server that is new has the right SSH host key, before it gets the password.
+pub struct HostKeyPage {
+    pub server_id: String,
+    pub fingerprint: String,
+    label: String,
+    pub top: usize,
+}
+
+impl HostKeyPage {
+    #[must_use]
+    pub fn new(server_id: String, label: String, fingerprint: String) -> Self {
+        Self { server_id, fingerprint, label, top: 0 }
+    }
+
+    /// Not `Enter`: the page comes by itself, and the user may be about to press that.
+    #[must_use]
+    pub const fn handle_key(&self, key: Key) -> HostKeyAction {
+        match key {
+            Key::Char('y' | 'Y') => HostKeyAction::Trust,
+            Key::Esc | Key::F(1) => HostKeyAction::Back,
+            _ => HostKeyAction::None,
+        }
+    }
+
+    #[must_use]
+    pub fn view(&self) -> View<'_> {
+        // The only kind of key that we take from servers.
+        const COMMAND: &str = "ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub";
+        View {
+            title: text::IS_IT_YOURS.into(),
+            status: Cow::Borrowed(""),
+            status_tone: Tone::Dim,
+            battery: None,
+            rows: alloc::vec![
+                Row::heading(self.label.as_str()),
+                Row::new(text::KEY_IS),
+                Row::new(self.fingerprint.as_str()).tone(Tone::Good),
+                Row::new(""),
+                Row::new(text::KEY_COMPARE),
+                Row::new(COMMAND).tone(Tone::Good),
+            ],
+            selected: None,
+            info: text::KEY_DIFFERS.into(),
+            info_tone: Tone::Warn,
+            hints: &[("Y", text::TRUST), ("Esc", text::BACK)],
+        }
+    }
+}
+
 pub struct HelpPage {
     pub top: usize,
 }
@@ -989,6 +1052,14 @@ pub mod tests {
             panic!("not saved");
         };
         assert_eq!(profile.endpoint_label(), "me@192.168.1.50:2222 [hc]");
+
+        // Its key is only for the address that it was seen at.
+        let known = RexServerProfile { host_key: String::from("SHA256:a"), ..profile };
+        let mut edited = ServerForm::new(Some(0), known);
+        assert_eq!(edited.profile().host_key, "SHA256:a");
+        edited.selection.at = ServerForm::HOST;
+        edited.handle_key(Key::Backspace);
+        assert_eq!(edited.profile().host_key, "");
 
         // What was typed is not lost by accident.
         assert_eq!(form.handle_key(Key::Esc), FormAction::Redraw);

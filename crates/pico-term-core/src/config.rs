@@ -102,6 +102,10 @@ pub struct RexServerProfile {
     pub pass: String,
     #[serde(default)]
     pub kind: ServerKind,
+    /// The fingerprint of its SSH host key, as `ssh-keygen -l` shows it, once the user said that it is
+    /// the right one. Another key is refused.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host_key: String,
 }
 
 impl RexServerProfile {
@@ -310,6 +314,7 @@ impl PicoConfig {
                     user: self.ssh_user.trim().to_string(),
                     pass: self.ssh_pass.clone(),
                     kind: ServerKind::Rex,
+                    host_key: String::new(),
                 });
                 self.active_server = 0;
             } else if !self.ws_server.trim().is_empty() {
@@ -322,6 +327,7 @@ impl PicoConfig {
                     user: String::new(),
                     pass: String::new(),
                     kind: ServerKind::Rex,
+                    host_key: String::new(),
                 });
                 self.active_server = 0;
             }
@@ -370,6 +376,9 @@ impl PicoConfig {
         if let Some(existing) = self.servers.iter().position(|s| {
             s.host == profile.host && s.user == profile.user && s.kind == profile.kind
         }) {
+            if profile.host_key.is_empty() {
+                profile.host_key.clone_from(&self.servers[existing].host_key);
+            }
             self.replace_server(existing, profile);
             return existing;
         }
@@ -377,6 +386,13 @@ impl PicoConfig {
         let idx = self.servers.len() - 1;
         self.active_server = idx;
         idx
+    }
+
+    /// Notes that this is the key of the server. Returns which one that is, if it is still there.
+    pub fn trust_key(&mut self, server_id: &str, fingerprint: String) -> Option<usize> {
+        let idx = self.servers.iter().position(|server| server.server_id() == server_id)?;
+        self.servers[idx].host_key = fingerprint;
+        Some(idx)
     }
 
     /// Its panes keep their tags, also if the address or the password is another one now.
@@ -434,6 +450,7 @@ pub mod tests {
         config_survives_the_card,
         old_configs_still_work,
         tags_belong_to_one_pane_and_follow_its_server,
+        host_keys_stay_with_their_server,
     ];
 
     fn config_survives_the_card() {
@@ -451,6 +468,7 @@ pub mod tests {
             user: String::from("user"),
             pass: String::new(),
             kind: ServerKind::HerdrCore,
+            host_key: String::new(),
         };
         let rex_id = RexServerProfile { kind: ServerKind::Rex, ..profile.clone() }.server_id();
         assert_ne!(profile.server_id(), rex_id);
@@ -501,6 +519,23 @@ pub mod tests {
         assert_eq!(cfg.tags.len(), 1);
         cfg.remove_server(0);
         assert_eq!(cfg.tags.len(), 0);
+    }
+
+    fn host_keys_stay_with_their_server() {
+        let mut cfg = PicoConfig::default();
+        let server = |host: &str| RexServerProfile {
+            host: String::from(host),
+            ..RexServerProfile::default()
+        };
+        cfg.upsert_server(None, server("10.0.0.5"));
+        cfg.upsert_server(None, server("10.0.0.6"));
+        let id = cfg.servers[1].server_id();
+        assert_eq!(cfg.trust_key(&id, String::from("SHA256:a")), Some(1));
+        assert_eq!(cfg.trust_key("gone", String::from("SHA256:b")), None);
+        assert_eq!(PicoConfig::from_json_bytes(&cfg.to_json_bytes()), cfg);
+        // Adding it once more is no way around the question.
+        assert_eq!(cfg.upsert_server(None, server("10.0.0.6")), 1);
+        assert_eq!([0, 1].map(|at| cfg.servers[at].host_key.as_str()), ["", "SHA256:a"]);
     }
 
     fn old_configs_still_work() {

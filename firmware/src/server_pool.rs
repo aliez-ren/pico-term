@@ -253,7 +253,7 @@ impl ServerPool {
                 let mut st = self.slots[idx].status.borrow_mut();
                 st.label = label;
                 st.last_used = seq;
-                matches!(st.conn_state, ServerConnState::Disconnected | ServerConnState::Error(_))
+                can_connect(&st.conn_state)
             };
             if need_connect {
                 let mut st = self.slots[idx].status.borrow_mut();
@@ -276,14 +276,7 @@ impl ServerPool {
             .iter()
             .position(|s| s.status.borrow().server_id.is_empty())
             // These still say why they are not connected.
-            .or_else(|| {
-                self.slots.iter().position(|s| {
-                    matches!(
-                        s.status.borrow().conn_state,
-                        ServerConnState::Disconnected | ServerConnState::Error(_)
-                    )
-                })
-            })
+            .or_else(|| self.slots.iter().position(|s| can_connect(&s.status.borrow().conn_state)))
             .unwrap_or_else(|| {
                 (0..MAX_CONCURRENT_SERVERS)
                     .filter(|&i| !self.slots[i].status.borrow().data_open)
@@ -862,6 +855,7 @@ async fn run_server(
                             user: profile.user.trim(),
                             pass: &profile.pass,
                             key: &ssh_key,
+                            host_key: &profile.host_key,
                             sd_mounted,
                             cmd: if herdr_core { HC_CONNECT_CMD } else { DEFAULT_DIAL_STDIO_CMD },
                         };
@@ -907,6 +901,14 @@ async fn run_server(
         }
     };
     (run_res, next_cmd_slot)
+}
+
+/// Whether nothing goes on in a slot with this state.
+const fn can_connect(state: &ServerConnState) -> bool {
+    matches!(
+        state,
+        ServerConnState::Disconnected | ServerConnState::NewKey(_) | ServerConnState::Error(_)
+    )
 }
 
 /// Long-lived Embassy worker task (pool of [`MAX_CONCURRENT_SERVERS`] instances)
@@ -974,7 +976,10 @@ pub async fn server_worker_task(pool: &'static ServerPool, slot_idx: usize, dial
                 let msg = reason.message();
                 let mut st = slot.status.borrow_mut();
                 st.last_error = Some(msg.clone());
-                st.conn_state = ServerConnState::Error(msg);
+                st.conn_state = match reason {
+                    SshFailReason::NewHostKey(fingerprint) => ServerConnState::NewKey(fingerprint),
+                    _ => ServerConnState::Error(msg),
+                };
                 st.data_open = false;
                 st.has_event = true;
             }

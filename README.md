@@ -158,6 +158,8 @@ Or take `pico-term.uf2` from the [releases](https://github.com/aliez-ren/pico-te
   - `Address`: `192.168.1.50` or `192.168.1.50:2222` for SSH, or `ws://192.168.1.50:7297` for Rex on the local network without it
   - `User` and `Password`: for SSH. Leave the password empty to use the key on the SD card
   - `Name`: what the list shows
+  - The first connection over SSH shows the fingerprint of the server's key and asks whether it is the right one: `Y` trusts it. On the server, `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` shows the same. Until then the server gets neither the user nor the password. Servers from versions that did not ask do so once
+  - A server that shows another key later is refused. If you know why it has a new one, delete the server and add it again
   - `Runs`: `Rex` or `herdr-core`. The lists show the dinosaur of Rex or the ram of Herdr in front of the server: green while it is connected, blue while it connects, yellow after an error, and gray otherwise
 - **Settings (`S`)**: theme, text size, language, light of the screen and the keys, sound, input methods, and the way to all other pages.
 - **Update (`S`, then *Update*)**: gets the newest [release](https://github.com/aliez-ren/pico-term/releases) from GitHub over HTTPS, and installs it. It needs no server. It takes `pico-term.uf2.gz`, which is a third of the size of `pico-term.uf2`. If the newest release is what runs, nothing is downloaded.

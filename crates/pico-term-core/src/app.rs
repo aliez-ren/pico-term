@@ -24,8 +24,8 @@ use crate::i18n::{self, Language, Text};
 use crate::ime::{DictSource, Ime, ImeAction, InputMethod};
 use crate::key::Key;
 use crate::pages::{
-    FormAction, HelpPage, LanguageAction, LanguagePage, ServerForm, ServersAction, ServersPage,
-    SettingsAction, SettingsPage, WifiAction, WifiPage, server_look,
+    FormAction, HelpPage, HostKeyAction, HostKeyPage, LanguageAction, LanguagePage, ServerForm,
+    ServersAction, ServersPage, SettingsAction, SettingsPage, WifiAction, WifiPage, server_look,
 };
 use crate::prediction::Prediction;
 use crate::protocol::{
@@ -286,6 +286,7 @@ enum Page {
     Servers(ServersPage),
     Server(ServerForm),
     Tailscale(TailscalePage),
+    HostKey(HostKeyPage),
     Help(HelpPage),
 }
 
@@ -299,6 +300,7 @@ impl Page {
             Self::Servers(page) => &mut page.selection.top,
             Self::Server(page) => &mut page.selection.top,
             Self::Tailscale(page) => &mut page.selection.top,
+            Self::HostKey(page) => &mut page.top,
             Self::Help(page) => &mut page.top,
         }
     }
@@ -483,6 +485,9 @@ impl<'a> Picker<'a> {
                 state: ServerConnState::Disconnected | ServerConnState::Error(_),
                 config_idx: Some(_),
             } => Some(text::CONNECT),
+            PickerRowKind::Server { state: ServerConnState::NewKey(_), config_idx: Some(_) } => {
+                Some(text::CHECK_KEY)
+            }
             _ if row.has_children => Some(if row.collapsed { text::UNFOLD } else { text::FOLD }),
             PickerRowKind::AddServer => Some(text::NEW_SERVER),
             _ => None,
@@ -564,6 +569,8 @@ pub struct PicoTermApp<D: DictSource> {
     /// Server and block of the pane that was opened last, and of the one before.
     last_pane: Option<(String, String)>,
     previous_pane: Option<(String, String)>,
+    /// A server that was just found to have a new key.
+    new_key: Option<String>,
     /// The pane that a lost network closed.
     resume: Option<(String, String)>,
     /// Servers whose sessions changed since they were read.
@@ -608,6 +615,7 @@ impl<D: DictSource> PicoTermApp<D> {
             closing: None,
             last_pane: None,
             previous_pane: None,
+            new_key: None,
             resume: None,
             stale_servers: Vec::new(),
             next_refresh_us: 0,
@@ -786,15 +794,21 @@ impl<D: DictSource> PicoTermApp<D> {
         // Those that connect again are read again.
         self.bootstrapped_servers.retain(is_connected);
         self.stale_servers.retain(is_connected);
-        let failed = infos.iter().find_map(|new| match &new.state {
-            ServerConnState::Error(error) => {
-                let old = self.tree.servers.iter().find(|old| old.server_id == new.server_id);
-                let is_news = old.is_some_and(|old| old.state != new.state);
-                let name = new.label.split(" · ").next().unwrap_or_default();
-                is_news.then(|| format!("{name}: {error}"))
+        let mut failed = None;
+        for new in &infos {
+            let old = self.tree.servers.iter().find(|old| old.server_id == new.server_id);
+            if old.is_none_or(|old| old.state == new.state) {
+                continue;
             }
-            _ => None,
-        });
+            match &new.state {
+                ServerConnState::Error(error) if failed.is_none() => {
+                    let name = new.label.split(" · ").next().unwrap_or_default();
+                    failed = Some(format!("{name}: {error}"));
+                }
+                ServerConnState::NewKey(_) => self.new_key = Some(new.server_id.clone()),
+                _ => {}
+            }
+        }
         let specs = infos.into_iter().map(|i| (i.server_id, i.label, i.config_idx, i.state));
         self.tree.sync_servers(specs.collect(), None);
         if let Some(failed) = failed {
@@ -1192,6 +1206,7 @@ impl<D: DictSource> PicoTermApp<D> {
             Page::Servers(page) => page.view(state),
             Page::Server(page) => page.view(),
             Page::Tailscale(page) => page.view(),
+            Page::HostKey(page) => page.view(),
             Page::Help(page) => page.view(),
         };
         // Questions and mistakes are more important.
@@ -1449,6 +1464,11 @@ impl<D: DictSource> PicoTermApp<D> {
             self.mark_stale(&server_id);
         }
         self.need_full_redraw |= self.sync_servers(hal);
+        if let Some(server_id) = self.new_key.take()
+            && self.ask_about_key(&server_id)
+        {
+            return;
+        }
         let bar_dirty = core::mem::take(&mut self.ime_bar_dirty);
         if self.need_full_redraw && !self.standby {
             self.draw_list(hal);
@@ -1678,8 +1698,52 @@ impl<D: DictSource> PicoTermApp<D> {
                 let idx = *idx;
                 self.connect(hal, idx).await;
             }
+            PickerRowKind::Server { state: ServerConnState::NewKey(_), .. } => {
+                let server_id = row.server_id.clone();
+                self.ask_about_key(&server_id);
+            }
             PickerRowKind::AddServer => self.make(hal, New::Server).await,
             _ => self.need_full_redraw |= self.tree.toggle_selected_fold(),
+        }
+    }
+
+    /// Asks whether the server has the right key, if it is the selected one. Returns whether it does.
+    /// The row of any other one says that there is something to do.
+    fn ask_about_key(&mut self, server_id: &str) -> bool {
+        let is_busy = self.shows_agents || self.closing.is_some() || self.tree.filter.is_some();
+        let page = match self.tree.selected_row() {
+            Some(row) if !is_busy && row.server_id == server_id => match &row.kind {
+                PickerRowKind::Server {
+                    state: ServerConnState::NewKey(fingerprint),
+                    config_idx: Some(_),
+                } => HostKeyPage::new(
+                    String::from(server_id),
+                    row.label.clone(),
+                    fingerprint.clone(),
+                ),
+                _ => return false,
+            },
+            _ => return false,
+        };
+        self.open_page(Page::HostKey(page));
+        true
+    }
+
+    /// Connects to the server again, which has to have this key from now on.
+    async fn trust_key<H: PlatformHal>(
+        &mut self,
+        hal: &mut H,
+        server_id: &str,
+        fingerprint: String,
+    ) {
+        let mut cfg = hal.load_config();
+        let Some(idx) = cfg.trust_key(server_id, fingerprint) else {
+            return;
+        };
+        let saved = hal.save_config(&cfg);
+        self.connect(hal, idx).await;
+        if !saved {
+            self.say(hal, text::LOST_WITHOUT_CARD, Tone::Warn);
         }
     }
 
@@ -1844,6 +1908,16 @@ impl<D: DictSource> PicoTermApp<D> {
                     if !saved {
                         self.say(hal, text::LOST_WITHOUT_CARD, Tone::Warn);
                     }
+                }
+            },
+            Some(Page::HostKey(page)) => match page.handle_key(key) {
+                HostKeyAction::None => {}
+                HostKeyAction::Back => self.close_page(hal),
+                HostKeyAction::Trust => {
+                    let server_id = core::mem::take(&mut page.server_id);
+                    let fingerprint = core::mem::take(&mut page.fingerprint);
+                    self.close_page(hal);
+                    self.trust_key(hal, &server_id, fingerprint).await;
                 }
             },
             Some(Page::Tailscale(page)) => {
@@ -2606,6 +2680,7 @@ pub mod tests {
         panes_are_opened_closed_and_found,
         function_keys_tag_and_switch_panes,
         sessions_are_closed_after_a_question,
+        new_host_keys_are_asked_about,
         panes_show_what_programs_do,
         agents_are_listed_by_what_they_do,
         herdr_core_terminals_are_listed_as_in_the_herdr_app,
@@ -3991,6 +4066,49 @@ pub mod tests {
         assert!(matches!(app.mode, AppMode::Picker));
         assert_eq!(app.toast.as_ref().unwrap().0, "Not connected");
         assert_eq!(app.tree.selected, 0);
+    }
+
+    fn new_host_keys_are_asked_about(board: &Board) {
+        let mut app = test_app();
+        let mut hal = test_hal(blob(board, [""]));
+        for host in ["10.0.0.5", "10.0.0.6"] {
+            let host = String::from(host);
+            hal.saved.servers.push(RexServerProfile { host, ..RexServerProfile::default() });
+        }
+        let servers = hal.saved.servers.iter().enumerate();
+        let info = |(idx, server): (usize, &RexServerProfile)| HalServerInfo {
+            server_id: server.server_id(),
+            label: server.tree_label(),
+            config_idx: Some(idx),
+            state: ServerConnState::Connecting,
+        };
+        hal.servers = servers.map(info).collect();
+        app.init(&mut hal);
+        settle(&mut app, &mut hal);
+        let asks = |app: &TestApp| matches!(&app.mode, AppMode::Pages(pages) if matches!(pages[..], [Page::HostKey(_)]));
+        let keys = |hal: &BlobHal| [0, 1].map(|at| hal.saved.servers[at].host_key.clone());
+
+        // It comes by itself for the selected server, and only once.
+        press(&mut app, &mut hal, [Key::Home]);
+        hal.servers[0].state = ServerConnState::NewKey(String::from("SHA256:a"));
+        settle(&mut app, &mut hal);
+        assert!(asks(&app));
+        press(&mut app, &mut hal, [Key::Enter]);
+        assert!(asks(&app), "Enter is no answer");
+        press(&mut app, &mut hal, [Key::Esc]);
+        settle(&mut app, &mut hal);
+        assert!(!asks(&app));
+        assert_eq!(keys(&hal), ["", ""]);
+
+        // The others wait until they are selected.
+        hal.servers[1].state = ServerConnState::NewKey(String::from("SHA256:b"));
+        settle(&mut app, &mut hal);
+        assert!(!asks(&app));
+        press(&mut app, &mut hal, [Key::Down, Key::Enter]);
+        assert!(asks(&app));
+        press(&mut app, &mut hal, [Key::Char('y')]);
+        assert!(!asks(&app));
+        assert_eq!(keys(&hal), ["", "SHA256:b"]);
     }
 
     fn sessions_are_closed_after_a_question(board: &Board) {

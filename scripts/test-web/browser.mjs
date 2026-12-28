@@ -100,6 +100,19 @@ async function wait(what, limit, done) {
   }
   ok(`${what}: ${seconds(since)}`);
 }
+// The PicoCalc asks whether the key of a new server is the right one, once it has reached it.
+async function trust(page, what, limit, done) {
+  const since = performance.now();
+  while (!done()) {
+    if (performance.now() - since > limit * 1000) throw new Error(`${what}: not after ${limit} s`);
+    await page.settled(20);
+    await page.shot(`${kind}-key`);
+    // Does nothing anywhere else.
+    await page.key("KeyY");
+    await sleep(500);
+  }
+  ok(`${what}, after the question about its key: ${seconds(since)}`);
+}
 // The shell makes a file, so what is typed gets there.
 async function typed(page) {
   const file = `${TMP}/typed-${kind}`;
@@ -142,7 +155,7 @@ async function choose(page) {
   await page.settled(20);
   await page.shot(`${kind}-filled`);
   await page.key("Enter");
-  await wait("SSH login", 40, () => logins() > before);
+  await trust(page, "SSH login", 60, () => logins() > before);
   await page.settled(20);
   await page.shot(`${kind}-panes`);
   await page.key("Enter");
@@ -245,7 +258,7 @@ const scenarios = {
     // Longer than the 10 s after which the firmware gives up, if time went by for it.
     await sleep(12000);
     await signIn(page, false);
-    await wait("the same connection goes on", 15, () => readFileSync(`${OUT}/sshd.log`, "utf8").includes("nosuchuser"));
+    await trust(page, "the same connection goes on", 30, () => readFileSync(`${OUT}/sshd.log`, "utf8").includes("nosuchuser"));
     if (await page.eval(visible("dialog"))) bad("the dialog is still there");
     await page.settled(20);
     await page.shot("typed-refused");

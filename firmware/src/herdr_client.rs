@@ -114,13 +114,6 @@ pub async fn serve_herdr_slot<C: Read + Write>(
     let mut decoder = FrameDecoder::default();
     conn.receive(&mut decoder, &rest).await?;
     drop(rest);
-    {
-        let mut st = slot.status.borrow_mut();
-        st.conn_state = ServerConnState::Connected;
-        st.last_error = None;
-        st.has_event = true;
-        st.data_open = false;
-    }
 
     loop {
         flush_pending_data(slot, &mut conn.pending_data);
@@ -268,7 +261,15 @@ impl<C: Read + Write> Connection<'_, C> {
                 self.slot.rpc_resp.signal(Ok(RpcReply::Json(message)));
                 return Ok(());
             }
-            Call::Subscribe if head.channel().is_some() => self.events.channel = head.channel(),
+            Call::Subscribe if head.channel().is_some() => {
+                self.events.channel = head.channel();
+                // Not before: the app makes calls at once, and the first would take the place of this.
+                let mut st = self.slot.status.borrow_mut();
+                st.conn_state = ServerConnState::Connected;
+                st.last_error = None;
+                st.has_event = true;
+                st.data_open = false;
+            }
             Call::OpenData { terminal, size } if head.channel().is_some() => {
                 self.live = head.channel().map(|channel| Live {
                     channel,

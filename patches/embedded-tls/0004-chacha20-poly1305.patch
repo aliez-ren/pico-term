@@ -1,0 +1,47 @@
+Offer ChaCha20-Poly1305
+
+Without AES in hardware it is several times as fast as AES-128-GCM.
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 2e26cd6..a82b4d0 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -26,6 +26,7 @@ hkdf = "0.12.3"
+ hmac = "0.12.1"
+ sha2 = { version = "0.10.2", default-features = false }
+ aes-gcm = { version = "0.10.1", default-features = false, features = ["aes"] }
++chacha20poly1305 = { version = "0.10", default-features = false }
+ digest = { version = "0.10.3", default-features = false, features = [ "core-api" ] }
+ typenum = { version = "1.15.0", default-features = false }
+ heapless = { version = "0.9", default-features = false }
+diff --git a/src/config.rs b/src/config.rs
+index 9ca2d31..10855d9 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -7,6 +7,7 @@ use crate::extensions::extension_data::supported_groups::NamedGroup;
+ pub use crate::handshake::certificate::{CertificateEntryRef, CertificateRef};
+ pub use crate::handshake::certificate_verify::CertificateVerifyRef;
+ use aes_gcm::{AeadInPlace, Aes128Gcm, Aes256Gcm, KeyInit};
++use chacha20poly1305::ChaCha20Poly1305;
+ use digest::core_api::BlockSizeUser;
+ use digest::{Digest, FixedOutput, OutputSizeUser, Reset};
+ use ecdsa::elliptic_curve::SecretKey;
+@@ -51,6 +52,18 @@ impl TlsCipherSuite for Aes128GcmSha256 {
+     type LabelBufferSize = LabelBuffer<Self>;
+ }
+ 
++/// Much faster without AES in hardware.
++pub struct ChaCha20Poly1305Sha256;
++impl TlsCipherSuite for ChaCha20Poly1305Sha256 {
++    const CODE_POINT: u16 = CipherSuite::TlsChacha20Poly1305Sha256 as u16;
++    type Cipher = ChaCha20Poly1305;
++    type KeyLen = U32;
++    type IvLen = U12;
++
++    type Hash = Sha256;
++    type LabelBufferSize = LabelBuffer<Self>;
++}
++
+ pub struct Aes256GcmSha384;
+ impl TlsCipherSuite for Aes256GcmSha384 {
+     const CODE_POINT: u16 = CipherSuite::TlsAes256GcmSha384 as u16;

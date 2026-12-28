@@ -1,0 +1,28 @@
+Use ChaCha20-Poly1305 for TLS
+
+The code is there already for WireGuard.
+
+diff --git a/crates/tailfeather/src/control/tls.rs b/crates/tailfeather/src/control/tls.rs
+index bcb28d8..313f58e 100644
+--- a/crates/tailfeather/src/control/tls.rs
++++ b/crates/tailfeather/src/control/tls.rs
+@@ -10,7 +10,7 @@ use core::marker::PhantomData;
+ pub use p256::elliptic_curve::rand_core::{CryptoRng, Error as RandError, RngCore};
+ 
+ use embedded_tls::{
+-    Aes128GcmSha256, CertificateRef, CertificateVerifyRef, CryptoProvider, CryptoRngCore,
++    ChaCha20Poly1305Sha256, CertificateRef, CertificateVerifyRef, CryptoProvider, CryptoRngCore,
+     SignatureScheme, TlsClock, TlsError, TlsVerifier,
+ };
+ use heapless::String;
+@@ -44,8 +44,8 @@ pub const MAX_CHAIN_CERTIFICATES: usize = 8;
+ /// Largest individual DER certificate accepted by embedded-tls.
+ pub const MAX_CERTIFICATE_SIZE: usize = 4 * 1024;
+ 
+-/// TLS 1.3's mandatory AES-128-GCM/SHA-256 suite.
+-pub type Suite = Aes128GcmSha256;
++/// Every server that we use has it, and without AES in hardware it is the fastest one.
++pub type Suite = ChaCha20Poly1305Sha256;
+ 
+ static ISRG_ROOT_X2_BYTES: [u8; 543] = [
+     0x30, 0x82, 0x02, 0x1b, 0x30, 0x82, 0x01, 0xa1, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x10, 0x41,

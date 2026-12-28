@@ -416,18 +416,19 @@ fn config() -> Config<'static> {
 }
 
 struct UdpBuffers {
-    rx: [u8; 2 * DATAGRAM],
+    /// Packets come in bursts, and what does not fit is lost.
+    rx: [u8; 8 * DATAGRAM],
     tx: [u8; DATAGRAM],
-    rx_meta: [PacketMetadata; 4],
+    rx_meta: [PacketMetadata; 8],
     tx_meta: [PacketMetadata; 2],
 }
 
 impl UdpBuffers {
     const fn new() -> Self {
         Self {
-            rx: [0; 2 * DATAGRAM],
+            rx: [0; 8 * DATAGRAM],
             tx: [0; DATAGRAM],
-            rx_meta: [PacketMetadata::EMPTY; 4],
+            rx_meta: [PacketMetadata::EMPTY; 8],
             tx_meta: [PacketMetadata::EMPTY; 2],
         }
     }

@@ -4,14 +4,12 @@ use embassy_time::Timer;
 use pico_term_core::config::PicoConfig;
 use pico_term_core::psram::RECEIVE_PSRAM_AREA;
 use pico_term_core::room::{Held, Room, Space};
-use tailfeather_reactor::tcp::{FarBuffer, FarMemory, Lender, Lent, MTU};
+use tailfeather_reactor::tcp::{FarBuffer, FarMemory, Lender, Lent};
 
 use crate::server_pool::MAX_CONCURRENT_SERVERS;
 
 /// What a server may send before it is read, so this much per round trip.
 const RECEIVE: usize = 64 * 1024;
-/// The same through Tailscale: four full packets, as more of them would not fit into its queue.
-const TAILNET_RECEIVE: usize = 4 * (MTU - 40);
 const SEND: usize = 1024;
 /// One connection per server, and one more for the terminal of a `ws://` server.
 const CONNECTIONS: usize = MAX_CONCURRENT_SERVERS + 1;
@@ -74,7 +72,7 @@ pub fn lender(far: &'static dyn FarMemory) -> Lender {
         far,
         lend: |far| {
             lend(&BUFFERS, |part| {
-                FarBuffer::new(far, RECEIVE_PSRAM_AREA.start + part * RECEIVE, TAILNET_RECEIVE)
+                FarBuffer::new(far, RECEIVE_PSRAM_AREA.start + part * RECEIVE, RECEIVE)
             })
         },
         // SAFETY: the library does this when the connection with the buffers is gone.
@@ -121,8 +119,8 @@ fn lend<const SEND: usize, const PARTS: usize>(
     Some(Lent { receive: receive(which).into(), send, which })
 }
 
-/// What Tailscale keeps while it is on, 54.4 KiB. It is off during an update.
-const ALONE_BYTES: usize = 109 * 512;
+/// What Tailscale keeps while it is on, 62 KiB. It is off during an update.
+const ALONE_BYTES: usize = 124 * 512;
 pub static ALONE: Room<ALONE_BYTES, 1> = Room::new();
 
 /// Waits until nobody else has it.

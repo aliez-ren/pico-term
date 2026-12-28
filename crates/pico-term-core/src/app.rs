@@ -89,8 +89,8 @@ pub struct PicoTermApp<D: DictSource> {
     bootstraps: usize,
     last_key_us: u64,
     ime: Ime<D>,
-    /// Whether the app stopped for a dictionary, and goes on with the page of the input methods.
-    returns_to_inputs: bool,
+    /// If the app stopped for a dictionary, it goes on at this place of the page of the input methods.
+    returns_to_inputs: Option<usize>,
     tree: TreePickerState,
     agents: AgentList,
     /// Whether [`AppMode::Picker`] has the list of agents instead of that of all panes.
@@ -132,7 +132,7 @@ impl<D: DictSource> PicoTermApp<D> {
             bootstraps: 0,
             last_key_us: 0,
             ime,
-            returns_to_inputs: false,
+            returns_to_inputs: None,
             tree: TreePickerState::new(),
             agents: AgentList::default(),
             shows_agents: false,
@@ -246,9 +246,9 @@ impl<D: DictSource> PicoTermApp<D> {
         self.sync_servers(hal);
         // There may be a new one.
         self.ime.look_for_dictionaries();
-        if core::mem::take(&mut self.returns_to_inputs) {
+        if let Some(at) = self.returns_to_inputs.take() {
             self.open_page(Page::Settings(SettingsPage::for_inputs(hal.about())));
-            self.open_inputs(hal);
+            self.open_inputs(hal, at);
         }
         self.need_full_redraw = true;
     }

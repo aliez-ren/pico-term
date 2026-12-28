@@ -15,16 +15,20 @@ use super::table::{Key, next_key};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DictFile {
     Pinyin,
+    Wubi,
+    Cangjie,
 }
 
 impl DictFile {
-    pub const ALL: [Self; 1] = [Self::Pinyin];
+    pub const ALL: [Self; 3] = [Self::Pinyin, Self::Wubi, Self::Cangjie];
 
     /// Of the file.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Pinyin => "PINYIN.DIC",
+            Self::Wubi => "WUBI.DIC",
+            Self::Cangjie => "CANGJIE.DIC",
         }
     }
 
@@ -32,6 +36,8 @@ impl DictFile {
     const fn kind(self) -> u8 {
         match self {
             Self::Pinyin => 1,
+            Self::Wubi => 2,
+            Self::Cangjie => 3,
         }
     }
 }
@@ -39,6 +45,8 @@ impl DictFile {
 /// The trees of [`DictFile::Pinyin`]: by the full Pinyin, and by its initials.
 pub const FULL: usize = 0;
 pub const INITIALS: usize = 1;
+/// The only one of the others.
+pub const CODES: usize = 0;
 const MAX_TREES: usize = 4;
 
 /// The magic and the version.
@@ -574,7 +582,11 @@ pub mod tests {
 
     /// A small dictionary.
     pub static PINYIN: &[u8] = asset!("selftest/PINYIN.DIC");
-    pub static FILES: &[(DictFile, &[u8])] = &[(DictFile::Pinyin, PINYIN)];
+    pub static FILES: &[(DictFile, &[u8])] = &[
+        (DictFile::Pinyin, PINYIN),
+        (DictFile::Wubi, asset!("selftest/WUBI.DIC")),
+        (DictFile::Cangjie, asset!("selftest/CANGJIE.DIC")),
+    ];
 
     fn plain_dict() -> Dict<SliceDictSource> {
         let mut dict = Dict::new(SliceDictSource::new(FILES));

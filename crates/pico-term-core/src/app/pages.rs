@@ -316,7 +316,7 @@ impl<D: DictSource> PicoTermApp<D> {
                     page.about = hal.about();
                 }
             }
-            SettingsAction::Inputs => self.open_inputs(hal),
+            SettingsAction::Inputs => self.open_inputs(hal, 0),
             SettingsAction::Wifi => {
                 self.open_page(Page::Wifi(WifiPage::new(hal.config(), "", false)));
             }
@@ -341,20 +341,22 @@ impl<D: DictSource> PicoTermApp<D> {
                 self.ime.set_methods(hal.config().input_methods());
                 self.need_full_redraw = true;
             }
-            InputsAction::Download(file) => {
+            InputsAction::Download(file, at) => {
                 hal.save_config();
                 hal.download_dictionary(file);
-                self.returns_to_inputs = true;
+                self.returns_to_inputs = Some(at);
                 return false;
             }
         }
         true
     }
 
-    pub(super) fn open_inputs<H: PlatformHal>(&mut self, hal: &H) {
+    pub(super) fn open_inputs<H: PlatformHal>(&mut self, hal: &H, at: usize) {
         self.ime.clear();
         let states = self.ime.look_for_dictionaries();
-        self.open_page(Page::Inputs(InputsPage::new(states, hal.has_card())));
+        let mut page = InputsPage::new(states, hal.has_card());
+        page.selection.at = at;
+        self.open_page(Page::Inputs(page));
     }
 
     async fn servers_action<H: PlatformHal>(&mut self, hal: &mut H, action: ServersAction) {

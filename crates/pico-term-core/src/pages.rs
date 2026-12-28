@@ -217,8 +217,8 @@ pub enum InputsAction {
     Back,
     /// The configuration has other ones.
     Changed,
-    /// The one that is on now needs it.
-    Download(DictFile),
+    /// The one that is on now, at that place, needs it.
+    Download(DictFile, usize),
 }
 
 pub type DictStates = [DictState; DictFile::ALL.len()];
@@ -260,7 +260,7 @@ impl InputsPage {
                 if !cfg.has_input(method) {
                     cfg.toggle_input(method);
                 }
-                InputsAction::Download(file)
+                InputsAction::Download(file, self.selection.at)
             }
             (Key::Enter | Key::Left | Key::Right, _) if self.state(method) == DictState::Ready => {
                 cfg.toggle_input(method);
@@ -1270,7 +1270,7 @@ pub mod tests {
             let mut page = InputsPage::new(states, true);
             page.selection.at = at(InputMethod::Zhuyin);
             assert_eq!(page.handle_key(Key::Right, &mut cfg), InputsAction::None);
-            let download = InputsAction::Download(DictFile::Pinyin);
+            let download = InputsAction::Download(DictFile::Pinyin, page.selection.at);
             assert_eq!(page.handle_key(Key::Enter, &mut cfg), download);
             assert_eq!(cfg.input_methods(), [InputMethod::Pinyin, InputMethod::Zhuyin]);
             // It stays on if that did not work the first time.

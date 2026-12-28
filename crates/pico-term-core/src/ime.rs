@@ -5,11 +5,13 @@
 //!   Japanese is still in the firmware ([`table`])
 //! - Chinese by syllables, their beginning, or initials (简拼), and sentences of several words. All
 //!   methods for it share one dictionary, see [`shuangpin`] and [`zhuyin`]
+//! - Chinese by the shape of its characters (`codes`): Wubi (五笔) and Cangjie (倉頡)
 //! - Japanese sentences ([`kana`])
 //! - Words that were chosen before come first (`PRUD` file)
 //! - Punctuation (`，。？！：；（）“”‘’《》、……——`)
 //! - Pages of candidates that fit into the status bar
 
+mod codes;
 pub mod dict;
 pub mod kana;
 mod pinyin;
@@ -137,8 +139,12 @@ pub enum InputMethod {
     PinyinHant,
     /// Simplified Chinese.
     Shuangpin(Scheme),
+    /// Simplified Chinese.
+    Wubi,
     /// Traditional Chinese.
     Zhuyin,
+    /// Traditional Chinese.
+    Cangjie,
     Japanese,
 }
 
@@ -152,18 +158,22 @@ impl InputMethod {
             Self::Shuangpin(Scheme::Flypy) => "shuangpin-flypy",
             Self::Shuangpin(Scheme::Ziranma) => "shuangpin-ziranma",
             Self::Shuangpin(Scheme::Microsoft) => "shuangpin-microsoft",
+            Self::Wubi => "wubi",
             Self::Zhuyin => "zhuyin",
+            Self::Cangjie => "cangjie",
             Self::Japanese => "japanese",
         }
     }
 
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Pinyin,
         Self::Shuangpin(Scheme::Flypy),
         Self::Shuangpin(Scheme::Ziranma),
         Self::Shuangpin(Scheme::Microsoft),
+        Self::Wubi,
         Self::PinyinHant,
         Self::Zhuyin,
+        Self::Cangjie,
         Self::Japanese,
     ];
 
@@ -186,7 +196,9 @@ impl InputMethod {
             Self::Shuangpin(Scheme::Flypy) => "双拼（小鹤）",
             Self::Shuangpin(Scheme::Ziranma) => "双拼（自然码）",
             Self::Shuangpin(Scheme::Microsoft) => "双拼（微软）",
+            Self::Wubi => "五笔（86）",
             Self::Zhuyin => "注音",
+            Self::Cangjie => "倉頡（五代）",
             Self::Japanese => "日本語（ローマ字）",
         })
     }
@@ -198,7 +210,9 @@ impl InputMethod {
             Self::Pinyin => "简",
             Self::PinyinHant => "繁",
             Self::Shuangpin(_) => "双",
+            Self::Wubi => "五",
             Self::Zhuyin => "注",
+            Self::Cangjie => "倉",
             Self::Japanese => "あ",
         }
     }
@@ -210,12 +224,19 @@ impl InputMethod {
             Self::Pinyin | Self::PinyinHant | Self::Shuangpin(_) | Self::Zhuyin => {
                 Some(DictFile::Pinyin)
             }
+            Self::Wubi => Some(DictFile::Wubi),
+            Self::Cangjie => Some(DictFile::Cangjie),
             Self::Japanese => None,
         }
     }
 
+    /// Whether each word has a code.
+    const fn has_codes(self) -> bool {
+        matches!(self, Self::Wubi | Self::Cangjie)
+    }
+
     const fn is_traditional(self) -> bool {
-        matches!(self, Self::PinyinHant | Self::Zhuyin)
+        matches!(self, Self::PinyinHant | Self::Zhuyin | Self::Cangjie)
     }
 }
 
@@ -237,7 +258,7 @@ pub struct Ime<S: DictSource> {
     committed_key: Line,
     /// What the next word has to go with, in Japanese.
     committed_class: u8,
-    /// What is being typed: Pinyin (`a-z` and `'`), the keys of Shuangpin, Zhuyin, or Hiragana with letters at the end.
+    /// What is being typed: Pinyin (`a-z` and `'`), the keys of Shuangpin, a code, Zhuyin, or Hiragana with letters at the end.
     preedit: Line,
     /// All ranked candidates for current `preedit`.
     candidates: Held<'static, (), Candidates>,
@@ -491,7 +512,8 @@ impl<S: DictSource> Ime<S> {
             InputMethod::Japanese if self.preedit.ends_with("nn") => {
                 add(&kana::finished(&self.preedit));
             }
-            InputMethod::Zhuyin | InputMethod::Japanese => add(&self.preedit),
+            InputMethod::Cangjie => self.preedit.chars().map(codes::cangjie_part).for_each(add),
+            InputMethod::Wubi | InputMethod::Zhuyin | InputMethod::Japanese => add(&self.preedit),
         }
         if self.font.text_cells(&out) <= max_cells {
             return out;
@@ -575,6 +597,7 @@ impl<S: DictSource> Ime<S> {
         match self.method {
             _ if self.preedit.is_empty() => {}
             InputMethod::Japanese => self.japanese_candidates(),
+            InputMethod::Wubi | InputMethod::Cangjie => self.code_candidates(),
             _ => self.chinese_candidates(),
         }
         self.compute_pages();
@@ -744,7 +767,8 @@ impl<S: DictSource> Ime<S> {
         let consumed = usize::from(chosen.consumed);
         // Japanese sentences that were right at once would fill it in no time.
         let is_news = self.method != InputMethod::Japanese || self.current_page > 0 || slot > 0;
-        if is_news || self.has_user_word(&key) {
+        // Those who type codes know which one a word is.
+        if !self.method.has_codes() && (is_news || self.has_user_word(&key)) {
             self.record(&key, &text);
         }
 
@@ -881,6 +905,7 @@ impl<S: DictSource> Ime<S> {
                     let _ = self.preedit.push(c);
                 }
             }
+            InputMethod::Wubi | InputMethod::Cangjie => return self.type_code(c),
             InputMethod::Shuangpin(scheme) => {
                 if !scheme.has_key(&self.preedit, c) {
                     return None;
@@ -948,6 +973,12 @@ impl<S: DictSource> Ime<S> {
 
     fn handle_composing_key(&mut self, key: Key) -> ImeAction {
         let is_japanese = self.method == InputMethod::Japanese;
+        if self.method.has_codes()
+            && let Key::Char(c) = key
+            && let Some(done) = self.finish_code(c)
+        {
+            return done;
+        }
         match key {
             // Back from the candidates.
             Key::Backspace | Key::Esc if is_japanese && self.choosing => {

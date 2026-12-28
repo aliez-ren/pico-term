@@ -8,6 +8,8 @@ RP2350 boot ROM, in the emulator    BSD-3-Clause, https://github.com/raspberrypi
 CYW43439 firmware, in the firmware  Permissive Binary License 1.0, below
 rime-ice, the Pinyin dictionary     GPL-3.0, https://github.com/iDvel/rime-ice,
                                     converted by scripts/build-ime-dicts.py
+rime-wubi86-jidian, for Wubi        MIT, https://github.com/KyleBing/rime-wubi86-jidian, converted
+Cangjie5, for Cangjie               MIT, https://github.com/Jackchows/Cangjie5, converted
 Fusion Pixel Font, in the firmware  OFL-1.1, https://github.com/TakWolf/fusion-pixel-font,
                                     converted by scripts/build-fonts.py, below with its sources
 Liberation Sans, on the keys        OFL-1.1, https://github.com/liberationfonts/liberation-fonts

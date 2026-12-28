@@ -212,7 +212,8 @@ fn dictionaries_are_downloaded_on_request(board: &Board) {
     block_on(app.shutdown(&mut hal));
     app.init(&mut hal);
     let AppMode::Pages(pages) = &app.mode else { panic!("no page") };
-    assert!(matches!(pages.as_slice(), [Page::Settings(_), Page::Inputs(_)]));
+    let [Page::Settings(_), Page::Inputs(page)] = pages.as_slice() else { panic!("another page") };
+    assert_eq!(page.selection.at, 1);
     app.init(&mut hal);
     assert!(matches!(app.mode, AppMode::Picker));
 }

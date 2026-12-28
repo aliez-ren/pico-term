@@ -2,10 +2,12 @@
 """Makes the dictionaries of the input methods. The full ones go to `poc/dicts/`, compressed, too, and are
 for the folder `/PICOTERM/` of the SD card:
   - `PINYIN.DIC`: Chinese by Pinyin, from Rime `rime-ice` (GPL-3.0) and OpenCC (Apache-2.0)
+  - `WUBI.DIC`: Simplified Chinese by Wubi 86, from 极点五笔 as in `rime-wubi86-jidian` (MIT)
+  - `CANGJIE.DIC`: Chinese characters by Cangjie 5, from `Cangjie5` (MIT)
 With `--firmware`, those that the firmware still has and what its tests need go to
 `crates/pico-term-core/assets/`:
   - `ime_ja.bin`, `ime_ja_joins.bin`: Japanese, from Mozc (BSD-3-Clause)
-  - `selftest/PINYIN.DIC`: the most frequent words of that dictionary
+  - `selftest/*.DIC`: the most frequent words of these dictionaries
 
 Japanese needs numpy.
 
@@ -40,7 +42,8 @@ some B+ trees of such pages, whose keys are sorted by their bytes:
     for each child but the first, a key as in a leaf, without candidates: not after any key of the child,
     and after all keys of the one before
   The rest of a page is zero, which no key starts with. The leaves of a tree follow each other.
-The trees of `PINYIN.DIC` are by the full Pinyin and by its initials.
+The trees of `PINYIN.DIC` are by the full Pinyin and by its initials. The others have one, by the code. Below
+what has a code are the most frequent of those whose code starts like that, so one lookup finds all.
 
 A table of the firmware has the same keys:
   blocks:  u32
@@ -62,6 +65,7 @@ import argparse
 import gzip
 import math
 import os
+import re
 import struct
 import sys
 import urllib.request
@@ -73,6 +77,10 @@ OPENCC_BASE = (
     "https://raw.githubusercontent.com/BYVoid/OpenCC/a5180266ceec7881fa10e487d4c49f513ba80d9f/data/dictionary"
 )
 OPENCC_FILES = ["STCharacters.txt", "STPhrases.txt", "TWVariants.txt"]
+WUBI_BASE = "https://raw.githubusercontent.com/KyleBing/rime-wubi86-jidian/4d08110b8080f6577dad733ada7e5ae5c5e878fd"
+WUBI_FILE = "wubi86_jidian.dict.yaml"
+CANGJIE_BASE = "https://raw.githubusercontent.com/Jackchows/Cangjie5/7c9662407709050ba4e403a9f689793c5d16b299"
+CANGJIE_FILE = "Cangjie5_TC.txt"
 MOZC_BASE = (
     "https://raw.githubusercontent.com/google/mozc/83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb"
     "/src/data/dictionary_oss"
@@ -80,7 +88,7 @@ MOZC_BASE = (
 MOZC_FILES = [f"dictionary{i:02}.txt" for i in range(10)] + ["id.def", "connection_single_column.txt"]
 
 PAGE = 1024  # Of a dictionary
-KINDS = {"PINYIN.DIC": 1}
+KINDS = {"PINYIN.DIC": 1, "WUBI.DIC": 2, "CANGJIE.DIC": 3}
 
 
 def load_font_codepoints(font_bin_path: str) -> set[int]:
@@ -446,6 +454,52 @@ def compile_pinyin(paths: dict[str, str], traditional, out_dir: str, most_words:
     build_dictionary("PINYIN.DIC", trees, out_dir, compress=not most_words)
 
 
+def word_weights(paths: dict[str, str]) -> dict[str, int]:
+    """How frequent the words of `rime-ice` are."""
+    weights: dict[str, int] = {}
+    for name in RIME_FILES:
+        for word, _, weight in parse_rime_dict_yaml(paths[name]):
+            weights[word] = max(quantize_weight(weight), weights.get(word, 0))
+    return weights
+
+
+def compile_codes(name: str, rows: list[tuple[str, str]], weights: dict[str, int], out_dir: str, most_words: int = 0):
+    """All words with their codes, the best ones for a code first, or only so many, the most frequent ones."""
+    if most_words:
+        frequent = set(sorted({word for word, _ in rows}, key=lambda word: (-weights.get(word, 0), word))[:most_words])
+        rows = [row for row in rows if row[0] in frequent]
+    exact: dict[str, list[str]] = defaultdict(list)
+    longer: dict[str, set[str]] = defaultdict(set)
+    for word, code in rows:
+        if word not in exact[code]:
+            exact[code].append(word)
+        for end in range(1, len(code)):
+            longer[code[:end]].add(word)
+    words: dict[str, list[tuple[str, int]]] = {}
+    for code in exact.keys() | longer.keys():
+        found = exact.get(code, [])
+        more = sorted(longer.get(code, set()) - set(found), key=lambda word: (-weights.get(word, 0), word))
+        # Their order is all that counts.
+        words[code] = [(word, 999 - at) for at, word in enumerate(found[:48] + more[:10])]
+    build_dictionary(name, [tree_entries(words, 64)], out_dir, compress=not most_words)
+
+
+def read_wubi(path: str, font_cps: set[int]) -> list[tuple[str, str]]:
+    with open(path, encoding="utf-8") as f:
+        rows = [line.rstrip("\n").split("\t") for line in f.read().split("\n...\n", 1)[1].splitlines()]
+    rows = [row for row in rows if len(row) >= 2 and re.fullmatch("[a-y]{1,4}", row[1])]
+    rows = [row for row in rows if len(row[0]) <= 16 and all(ord(ch) in font_cps for ch in row[0])]
+    # The heaviest first, and otherwise as they are.
+    rows.sort(key=lambda row: -int(row[2]) if len(row) > 2 else 0)
+    return [(row[0], row[1]) for row in rows]
+
+
+def read_cangjie(path: str, font_cps: set[int]) -> list[tuple[str, str]]:
+    with open(path, encoding="utf-8") as f:
+        rows = [line.rstrip("\n").split("\t") for line in f if "\t" in line]
+    return [(row[0], row[1]) for row in rows if re.fullmatch("[a-y]{1,5}", row[1]) and ord(row[0]) in font_cps]
+
+
 def main():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     poc = os.path.join(root, "poc")
@@ -463,11 +517,23 @@ def main():
         return ensure_files(os.path.join(poc, name), base, names)
 
     font_cps = load_font_codepoints(os.path.join(assets, "fusion_8px.bin"))
+    # A character that the other font lacks would be a box there.
+    both_fonts = font_cps & load_font_codepoints(os.path.join(assets, "fusion_10px.bin"))
     out_dir = os.path.join(assets, "selftest") if args.firmware else args.out_dir
+    rime = files("rime-ice", RIME_ICE_BASE, RIME_FILES)
+    traditional = traditional_forms(files("opencc", OPENCC_BASE, OPENCC_FILES), font_cps)
     if "PINYIN.DIC" in names:
-        traditional = traditional_forms(files("opencc", OPENCC_BASE, OPENCC_FILES), font_cps)
-        most_words = 12000 if args.firmware else 0
-        compile_pinyin(files("rime-ice", RIME_ICE_BASE, RIME_FILES), traditional, out_dir, most_words)
+        compile_pinyin(rime, traditional, out_dir, 12000 if args.firmware else 0)
+    if "WUBI.DIC" in names:
+        rows = read_wubi(files("wubi", WUBI_BASE, [WUBI_FILE])[WUBI_FILE], both_fonts)
+        compile_codes("WUBI.DIC", rows, word_weights(rime), out_dir, 1000 if args.firmware else 0)
+    if "CANGJIE.DIC" in names:
+        rows = read_cangjie(files("cangjie", CANGJIE_BASE, [CANGJIE_FILE])[CANGJIE_FILE], both_fonts)
+        weights: dict[str, int] = {}
+        for word, weight in word_weights(rime).items():
+            for way in traditional(word) if len(word) == 1 else []:
+                weights[way] = max(weight, weights.get(way, 0))
+        compile_codes("CANGJIE.DIC", rows, weights, out_dir, 1000 if args.firmware else 0)
     if args.firmware and not args.names:
         compile_ja(files("mozc", MOZC_BASE, MOZC_FILES), font_cps, assets)
 

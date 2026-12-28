@@ -15,7 +15,7 @@ use super::dict::{SliceDictSource, tests::FILES};
 use super::pinyin::segment_pinyin;
 use super::shuangpin::Scheme;
 use super::userdb::UserDb;
-use super::{DictState, Ime, ImeAction, InputMethod, MAX_PREEDIT};
+use super::{DictFile, DictState, Ime, ImeAction, InputMethod, MAX_PREEDIT};
 
 pub const TESTS: &[Test] = &test_list![
     segment_pinyin_handles_common_phrases_and_apostrophe,
@@ -27,6 +27,8 @@ pub const TESTS: &[Test] = &test_list![
     methods_take_turns,
     methods_need_their_dictionary,
     shuangpin_finds_the_words_of_pinyin,
+    wubi_goes_on_by_itself,
+    cangjie_waits_for_the_blank,
 ];
 
 fn segment_pinyin_handles_common_phrases_and_apostrophe() {
@@ -284,12 +286,12 @@ fn methods_need_their_dictionary() {
         assert_eq!(ime.handle_key(Key::Ctrl(' ')), ImeAction::Consumed);
         assert_eq!(ime.method(), method);
     }
-    assert_eq!(ime.look_for_dictionaries(), [DictState::Missing]);
+    assert_eq!(ime.look_for_dictionaries(), [DictState::Missing; DictFile::ALL.len()]);
     assert_eq!(ime.method(), Some(InputMethod::Japanese));
 
     let mut ime = new_ime();
     ime.handle_key(Key::Ctrl(' '));
-    assert_eq!(ime.look_for_dictionaries(), [DictState::Ready]);
+    assert_eq!(ime.look_for_dictionaries(), [DictState::Ready; DictFile::ALL.len()]);
     assert_eq!(type_keys(&mut ime, "nihao "), "你好");
 }
 
@@ -326,4 +328,47 @@ fn shuangpin_finds_the_words_of_pinyin() {
     ime.handle_key(Key::Ctrl(' '));
     type_keys(&mut ime, "ui");
     assert_eq!(page(&ime)[0], second);
+}
+
+fn wubi_goes_on_by_itself() {
+    let mut ime = ime(InputMethod::Wubi);
+    // The best one, by a blank or a mark.
+    assert_eq!(type_keys(&mut ime, "k "), "中");
+    assert_eq!(type_keys(&mut ime, "q,"), "我，");
+    // Also those with a longer code, after those with this one.
+    type_keys(&mut ime, "khk");
+    assert_eq!(page(&ime)[0], "中");
+    type_keys(&mut ime, "\u{8}");
+    assert!(found(&ime)[0] == "中" && found(&ime).contains(&"中心"));
+    type_keys(&mut ime, "\x1baaw");
+    assert!(found(&ime).contains(&"工作"));
+    // Four letters are a word if it is the only one, and otherwise the fifth goes on.
+    assert_eq!(type_keys(&mut ime, "t"), "工作");
+    assert!(!ime.is_composing());
+    assert_eq!(type_keys(&mut ime, "wwwu"), "");
+    assert_eq!(page(&ime), ["人们", "众"]);
+    assert_eq!(type_keys(&mut ime, "k"), "人们");
+    assert_eq!(ime.bar_view().unwrap().preedit_display, "k");
+    // Nothing has such a code.
+    assert_eq!(type_keys(&mut ime, "\x1bxxxv "), "");
+    assert!(!ime.is_composing());
+    assert_eq!(type_keys(&mut ime, "xxxvk "), "中");
+    assert_eq!(type_keys(&mut ime, "xx\n"), "xx");
+    // What was chosen does not change the order, nor is it known elsewhere.
+    assert_eq!(type_keys(&mut ime, "wwwu2"), "众");
+    type_keys(&mut ime, "wwwu");
+    assert_eq!(page(&ime)[0], "人们");
+    assert!(ime.userdb().is_empty());
+}
+
+fn cangjie_waits_for_the_blank() {
+    let mut ime = ime(InputMethod::Cangjie);
+    type_keys(&mut ime, "ab");
+    assert_eq!(ime.bar_view().unwrap().preedit_display, "日月");
+    assert_eq!(type_keys(&mut ime, " "), "明");
+    // No code is longer than five letters.
+    assert_eq!(type_keys(&mut ime, "bvvw"), "");
+    assert_eq!(type_keys(&mut ime, "."), "腦。");
+    assert_eq!(type_keys(&mut ime, "bvvwaaa"), "");
+    assert_eq!(ime.bar_view().unwrap().preedit_display, "月女女田日");
 }

@@ -77,7 +77,6 @@ jobs:
         run: |
           rm -rf ~/ci-shell
           ./scripts/link-tailfeather.sh
-          ./scripts/fetch-cyw43-firmware.sh
           git ls-files -z firmware/vendor | xargs -0 touch -h -d @1
       # Without our own version, or no release would find them.
       - id: dependencies

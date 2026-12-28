@@ -11,8 +11,7 @@ if [[ $# -gt 0 ]]; then
   exit
 fi
 
-# The firmware needs both to build. The build scripts update them.
-[[ -f "$ROOT_DIR/poc/cyw43-firmware/nvram_rp2040.txt" ]] || "$ROOT_DIR/scripts/fetch-cyw43-firmware.sh"
+# The firmware needs it to build. The build scripts update it.
 [[ -e "$ROOT_DIR/firmware/vendor/tailfeather" ]] || "$ROOT_DIR/scripts/link-tailfeather.sh"
 
 # `-D warnings` is only for our own crates. This is for those in firmware/vendor too, which

@@ -34,11 +34,10 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
 
 ## Quick Start
 
-### 1. Enter Nix DevShell & Fetch Dependencies
+### 1. Enter Nix DevShell
 
 ```sh
 nix develop   # the first time, this also builds libghostty-vt for the RP2350
-./scripts/fetch-cyw43-firmware.sh
 ```
 
 `flake.nix` pins libghostty-vt and applies `patches/libghostty-vt/`. See [Changing the patches](#7-changing-the-patches).
@@ -251,4 +250,4 @@ The workflow builds in a devShell of its own, `ci`, with only what the firmware 
 
 ## License
 
-GPL-3.0-only (`LICENSE`), as the built-in Pinyin dictionary is made from [rime-ice](https://github.com/iDvel/rime-ice), which is GPL-3.0. The licenses of Mozc and OpenCC, which the other dictionaries are made from, are in `crates/pico-term-core/assets/ime-licenses/`. The files in `firmware/vendor/`, the fonts in `crates/pico-term-core/assets/` and the CYW43439 firmware have licenses of their own; `web/licenses.txt` lists what the web page is made of.
+GPL-3.0-only (`LICENSE`), as the built-in Pinyin dictionary is made from [rime-ice](https://github.com/iDvel/rime-ice), which is GPL-3.0. The licenses of Mozc and OpenCC, which the other dictionaries are made from, are in `crates/pico-term-core/assets/ime-licenses/`. The files in `firmware/vendor/`, among them the CYW43439 firmware, and the fonts in `crates/pico-term-core/assets/` have licenses of their own; `web/licenses.txt` lists what the web page is made of.

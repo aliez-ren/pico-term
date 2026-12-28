@@ -55,7 +55,6 @@ check_update() {
   done
 }
 
-"$ROOT_DIR/scripts/fetch-cyw43-firmware.sh"
 "$ROOT_DIR/scripts/link-tailfeather.sh"
 
 (

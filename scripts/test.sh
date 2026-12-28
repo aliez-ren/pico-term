@@ -17,7 +17,6 @@ else
   SIM="$(nix build "$ROOT_DIR#picocalc-sim" --no-link --print-out-paths)/bin/picocalc-sim"
 fi
 
-"$ROOT_DIR/scripts/fetch-cyw43-firmware.sh"
 "$ROOT_DIR/scripts/link-tailfeather.sh"
 
 out="$(mktemp -d)"

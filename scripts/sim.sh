@@ -44,6 +44,7 @@ if [[ $BUILD == 1 ]]; then
 fi
 
 if [[ ! -f "$CARD" ]]; then
+  mkdir -p "$ROOT_DIR/poc"
   files="$(mktemp -d)"
   trap 'rm -rf "$files"' EXIT
   mkdir "$files/PICOTERM"

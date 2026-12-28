@@ -1143,7 +1143,7 @@ async fn main(spawner: Spawner) {
 
     // 4. Initialize CYW43439 Wi-Fi on PIO0
     let fw = wifi_firmware::unpack();
-    let clm = aligned_bytes!("../../poc/cyw43-firmware/43439A0_clm.bin");
+    let clm = aligned_bytes!("../vendor/cyw43-firmware/43439A0_clm.bin");
     let nvram = aligned_bytes!(concat!(env!("OUT_DIR"), "/nvram_rp2040.bin"));
 
     let pwr = Output::new(p.PIN_23, Level::Low);

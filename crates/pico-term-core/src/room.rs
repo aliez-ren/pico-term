@@ -9,32 +9,32 @@ use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut};
 use core::pin::Pin;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU8, Ordering::AcqRel, Ordering::Acquire};
+use core::sync::atomic::{AtomicU16, Ordering::AcqRel, Ordering::Acquire};
 
 const ALIGN: usize = 16;
 
 #[repr(C, align(16))]
 struct Memory<const PART: usize, const PARTS: usize>(UnsafeCell<MaybeUninit<[[u8; PART]; PARTS]>>);
 
-/// Up to eight parts of `PART` bytes, for one each or for one that needs all of them.
+/// Up to sixteen parts of `PART` bytes, for one each or for one that needs all of them.
 pub struct Room<const PART: usize, const PARTS: usize> {
     memory: Memory<PART, PARTS>,
     /// A bit for each part.
-    taken: AtomicU8,
+    taken: AtomicU16,
 }
 
 // SAFETY: `taken` says who may use a part.
 unsafe impl<const PART: usize, const PARTS: usize> Sync for Room<PART, PARTS> {}
 
 impl<const PART: usize, const PARTS: usize> Room<PART, PARTS> {
-    const ALL: u8 = {
-        assert!(PARTS > 0 && PARTS <= 8 && PART.is_multiple_of(ALIGN));
-        u8::MAX >> (8 - PARTS)
+    const ALL: u16 = {
+        assert!(PARTS > 0 && PARTS <= 16 && PART.is_multiple_of(ALIGN));
+        u16::MAX >> (16 - PARTS)
     };
 
     #[must_use]
     pub const fn new() -> Self {
-        Self { memory: Memory(UnsafeCell::new(MaybeUninit::uninit())), taken: AtomicU8::new(0) }
+        Self { memory: Memory(UnsafeCell::new(MaybeUninit::uninit())), taken: AtomicU16::new(0) }
     }
 
     /// One of the parts, unless someone has it.
@@ -65,7 +65,7 @@ impl<const PART: usize, const PARTS: usize> Room<PART, PARTS> {
     }
 
     /// The callers see to it that `LEN` bytes from `start` are those of the `bits`.
-    fn take<const LEN: usize>(&self, bits: u8, start: usize) -> Option<Space<'_, LEN>> {
+    fn take<const LEN: usize>(&self, bits: u16, start: usize) -> Option<Space<'_, LEN>> {
         let free = |taken| (taken & bits == 0).then_some(taken | bits);
         self.taken.try_update(AcqRel, Acquire, free).ok()?;
         // SAFETY: both are within the memory, which is there.
@@ -89,8 +89,8 @@ pub struct Space<'r, const LEN: usize> {
 
 /// The parts that a [`Space`] has.
 struct Share<'r> {
-    taken: &'r AtomicU8,
-    bits: u8,
+    taken: &'r AtomicU16,
+    bits: u16,
     /// How many things are there. One that is forgotten without a drop keeps its place for ever.
     there: Cell<usize>,
 }

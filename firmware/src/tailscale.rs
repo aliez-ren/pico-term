@@ -45,6 +45,7 @@ use crate::net::{KEEP_ALIVE, TIMEOUT};
 use crate::random::Rng;
 use crate::room;
 use crate::sdcard::SdCardStorage;
+use crate::server_pool::MAX_CONCURRENT_SERVERS;
 use crate::stage::SharedStage;
 
 /// Devices that can be reached: those of the saved servers, and some more while there is room.
@@ -52,7 +53,7 @@ const PEERS: usize = 8;
 /// Actions and packets that wait for their turn.
 const QUEUE: usize = 4;
 /// One per server, and one more for the terminal of a `ws://` server.
-const SOCKETS: usize = 8;
+const SOCKETS: usize = MAX_CONCURRENT_SERVERS + 1;
 const DATAGRAM: usize = tailfeather::tunnel::MAX_DATAGRAM_LEN;
 
 const CONTROL_URL: &str = match option_env!("CONTROL") {

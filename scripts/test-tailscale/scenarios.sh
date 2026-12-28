@@ -2,10 +2,10 @@
 
 all_servers() { # ADDRESS
   local list="" n
-  for n in 0 1 2 3; do list="$list${list:+,}$(server "$n" "$1:$((ssh + n))")"; done
+  for n in {0..7}; do list="$list${list:+,}$(server "$n" "$1:$((ssh + n))")"; done
   echo "$list"
 }
-# COLORS: on both screens. With 9999 next to Tailscale and four servers, live output lacks the memory
+# COLORS: on both screens. With 9999 next to Tailscale and eight servers, live output lacks the memory
 # for some of the colors.
 use_shell() { # COLORS
   memory "with the servers"
@@ -148,7 +148,7 @@ case "$KIND" in
   restart)
     log_in "$(all_servers "$peer_ip")"
     start sd.img
-    connected "all servers" 4 90
+    connected "all servers" 8 90
     sleep 3; key enter; sleep 3
     typing "typing" 10
     kill "$peer_pid"; wait "$peer_pid" 2>/dev/null || true
@@ -165,18 +165,18 @@ case "$KIND" in
   elsewhere)
     log_in "$(all_servers "$peer_ip")"
     start sd.img
-    connected "all servers" 4 90
+    connected "all servers" 8 90
     use_shell 32
     stop
     ;;
   idle)
     log_in "$(all_servers "$peer_ip")"
     start sd.img
-    connected "all servers" 4 90
+    connected "all servers" 8 90
     sleep 3; key enter; sleep 3
     typing "typing" 10
     sleep 290
-    [[ $(logins) == 4 ]] && ok "still the same connections" || bad "connected again meanwhile"
+    [[ $(logins) == 8 ]] && ok "still the same connections" || bad "connected again meanwhile"
     typing "typing after 290 s" 10
     memory "idle"
     stop
@@ -200,16 +200,16 @@ case "$KIND" in
   wifi)
     card "$(all_servers 10.0.2.2)" false
     start sd.img
-    connected "all servers" 4 60
+    connected "all servers" 8 60
     sleep 3; shot tree
     use_shell 9999
     stop
     ;;
-  four)
+  eight)
     log_in "$(all_servers "$peer_ip")"
     start sd.img
     connected "first server" 1 60
-    connected "all servers" 4 90
+    connected "all servers" 8 90
     sleep 3; shot tree
     use_shell 32
     stop

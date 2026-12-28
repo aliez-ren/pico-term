@@ -13,7 +13,7 @@ pub const MAX_MESSAGE: usize = 96 * 1024;
 pub const MAX_LINE: usize = 8 * 1024;
 
 /// Servers that can be connected at once.
-pub const SERVERS: usize = 4;
+pub const SERVERS: usize = 8;
 
 /// One for each server, and the one that the app reads.
 const MESSAGES: usize = SERVERS + 1;

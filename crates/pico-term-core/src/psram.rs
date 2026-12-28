@@ -11,21 +11,21 @@ const KIB: usize = 1024;
 /// [`crate::app::PlatformHal`]'s queue.
 pub const LIVE_DATA_PSRAM_AREA: Range<usize> = 0..512 * KIB;
 /// Messages from the servers, see [`crate::inbox`].
-pub const MESSAGES_PSRAM_AREA: Range<usize> = 512 * KIB..1024 * KIB;
+pub const MESSAGES_PSRAM_AREA: Range<usize> = 512 * KIB..1440 * KIB;
 /// The screen of the terminal that is not visible.
-pub const PARKED_PSRAM_AREA: Range<usize> = 1024 * KIB..1280 * KIB;
+pub const PARKED_PSRAM_AREA: Range<usize> = 1440 * KIB..1696 * KIB;
 /// The snapshot of a Rex pane's screen while the pane opens. While no pane is open, the terminals that
 /// herdr-core lists, until they are in their places.
-pub const SNAPSHOT_PSRAM_AREA: Range<usize> = 1280 * KIB..3072 * KIB;
+pub const SNAPSHOT_PSRAM_AREA: Range<usize> = 1696 * KIB..3488 * KIB;
 /// The history of a Rex pane, as text: see [`crate::scrollback::PsramScrollback`].
-pub const SCROLLBACK_PSRAM_AREA: Range<usize> = 3072 * KIB..4096 * KIB;
+pub const SCROLLBACK_PSRAM_AREA: Range<usize> = 3488 * KIB..4512 * KIB;
 /// What scrolled out of a herdr-core pane, which needs neither of the two before.
 pub const HISTORY_PSRAM_AREA: Range<usize> = SNAPSHOT_PSRAM_AREA.start..SCROLLBACK_PSRAM_AREA.end;
 /// The tasks that are not in the memory, see [`crate::stage`]. An update takes all that is before, while
 /// some of them may still be there.
-pub const STAGE_PSRAM_AREA: Range<usize> = 4096 * KIB..4416 * KIB;
+pub const STAGE_PSRAM_AREA: Range<usize> = 4512 * KIB..4864 * KIB;
 /// What arrived over TCP and nobody has read yet, also during an update.
-pub const RECEIVE_PSRAM_AREA: Range<usize> = 4416 * KIB..5184 * KIB;
+pub const RECEIVE_PSRAM_AREA: Range<usize> = 4864 * KIB..5632 * KIB;
 /// Pages of the Rime dictionary from the SD card, see [`crate::ime::PsramCachedDict`].
 pub const DICTIONARY_PSRAM_AREA: Range<usize> = RECEIVE_PSRAM_AREA.end..PICOCALC_PSRAM_BYTES;
 const _: () = assert!(STAGE_PSRAM_AREA.start >= crate::update::FLASH_BYTES);

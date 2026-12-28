@@ -121,8 +121,8 @@ fn init_cyw43_state() -> &'static mut cyw43::State {
 /// Sockets: DNS, DHCP, one per server and one more for the terminal of a `ws://` server; for
 /// Tailscale also a UDP socket, its server and two relays.
 #[inline(never)]
-fn init_net_resources() -> &'static mut StackResources<12> {
-    static NET_RES: StaticCell<StackResources<12>> = StaticCell::new();
+fn init_net_resources() -> &'static mut StackResources<16> {
+    static NET_RES: StaticCell<StackResources<16>> = StaticCell::new();
     NET_RES.init(StackResources::new())
 }
 
@@ -159,8 +159,8 @@ fn init_ime_and_app(
 
     let userdb = sd.map_or_else(|| UserDb::new(USERDB_ENTRIES), |sd| sd.borrow_mut().load_userdb());
 
-    // A cache of 4 KiB pages in the PSRAM (752 slots, 1.5 KiB of SRAM for their tags).
-    // With half the slots, familiar words need about twice as many SD card reads.
+    // A cache in the PSRAM, of 2560 pages with 1 KiB each. It reads the SD card about 1.5 times per key.
+    // With half the memory it would be 2.4 times.
     let dict = sd.and_then(|sd| {
         let source = SdRimeSource::new(sd)?;
         PrdbDict::open(PsramCachedDict::new(source, psram, DICTIONARY_PSRAM_AREA.start))

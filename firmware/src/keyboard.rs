@@ -84,6 +84,8 @@ pub async fn kbd_task(mut kbd: PicoCalcKeyboard<'static>) -> ! {
     let mut caps_stale = true;
     // Code and key that is held down, since when, and when it was sent last.
     let mut held: Option<(u8, Key, Instant, Instant)> = None;
+    // Code of the key that was pressed last, until it is let go.
+    let mut down = None;
 
     loop {
         if let Some((state, code)) = kbd.poll_event().await {
@@ -97,18 +99,27 @@ pub async fn kbd_task(mut kbd: PicoCalcKeyboard<'static>) -> ! {
             }
             // Also in standby, to know which of Shift, Ctrl and Alt are down after it.
             let key = kbd.key(state, code);
+            // The keyboard says every 120 ms that a key is still down: of letters, digits and arrows that
+            // they were pressed, and of the others that they are held.
+            let is_again = state == STATE_HOLD || (state == STATE_PRESSED && down == Some(code));
+            if state == STATE_PRESSED && key.is_some() {
+                down = Some(code);
+            } else if state == STATE_RELEASED && down == Some(code) {
+                down = None;
+            }
             if is_standby() {
                 continue;
             }
             match key {
-                // The keyboard says so once.
-                Some(key) if state == STATE_HOLD => {
-                    if key.repeats() {
-                        let _ = KEY_CH.try_send(key);
-                        let now = Instant::now();
-                        held = Some((code, key, now, now));
-                    }
+                // It is pressed again below, and faster than that.
+                Some(_) if is_again && held.is_some_and(|held| held.0 == code) => {}
+                Some(key) if is_again && key.repeats() => {
+                    let _ = KEY_CH.try_send(key);
+                    let now = Instant::now();
+                    held = Some((code, key, now, now));
                 }
+                // Those that do not repeat, and Shift, Ctrl and Alt.
+                _ if state == STATE_HOLD => {}
                 Some(key) => {
                     let _ = KEY_CH.try_send(key);
                     held = None;

@@ -4,10 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#1b1e20">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src data:; connect-src 'self' https: wss:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self' https: wss:; manifest-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>pico-term</title>
-<link rel="icon" href="data:,">
+<link rel="icon" href="icon.svg">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="manifest" href="manifest.webmanifest">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -19,7 +21,7 @@
   <form id="join">
     <p>This page reaches your computers as a device of its own in your Tailscale network, encrypted all the way. The PicoCalc waits until you are signed in.</p>
     <label><input type="checkbox" id="remember"> Stay signed in, and keep servers and passwords in this browser, unencrypted</label>
-    <p id="login" hidden>Sign in on the page that opened, or <a id="login-link" target="_blank" rel="noopener noreferrer">open it here</a>. This goes on by itself.</p>
+    <p id="login" hidden>Sign in on the page that opened. If there is none, <a id="login-link" target="_blank" rel="noopener noreferrer">open it here</a>. This goes on by itself.</p>
     <p id="network" role="status"></p>
     <div class="buttons"><button type="button" id="not-now" class="cancel">Not now</button><button id="join-button">Sign in with Tailscale</button></div>
   </form>

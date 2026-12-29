@@ -4,7 +4,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 
-const { PAGE, TMP, CONFIG, OUT } = process.env;
+const { PAGE, OFFLINE_PORT, TMP, CONFIG, OUT } = process.env;
 const kind = process.argv[2]; // The scenario, and except for "typed" what the server runs
 const started = performance.now();
 const seconds = (since = started) => `${((performance.now() - since) / 1000).toFixed(1)} s`;
@@ -121,8 +121,8 @@ async function typed(page) {
   await wait("shell", 10, () => existsSync(file));
 }
 // The PicoCalc is on, and nothing is asked before it wants to connect.
-async function open() {
-  const page = await Page.open(PAGE);
+async function open(url = PAGE) {
+  const page = await Page.open(url);
   await page.until("page", "document.body?.dataset.ready");
   await page.until("PicoCalc on", `/%/.test(document.getElementById("status").textContent)`);
   await wait("joined the Wi-Fi by itself", 20, () => log.some((line) => line.includes("wifi: joined")));
@@ -279,6 +279,39 @@ const scenarios = {
     await keys(page, ...Array(6).fill("ArrowDown"), "Enter");
     await page.shot("dictionary-there");
     if (await page.eval(visible("dialog"))) bad("asks for Tailscale");
+  },
+  // The browser may install the page, which then starts without its server, and with a dictionary that it
+  // got before.
+  async offline() {
+    const server = spawn("python3", ["-I", "-m", "http.server", "-b", "127.0.0.1", "-d", `${OUT}/site`, OFFLINE_PORT], { stdio: "ignore" });
+    try {
+      const url = `http://127.0.0.1:${OFFLINE_PORT}/`;
+      for (let i = 0; i < 100 && !await fetch(url).catch(() => null); i++) await sleep(100);
+      const page = await open(url);
+      const { errors, data } = await page.call("Page.getAppManifest");
+      const { installabilityErrors } = await page.call("Page.getInstallabilityErrors");
+      if (data && !errors.length && !installabilityErrors.length) ok("can be installed");
+      else bad(`cannot be installed: ${JSON.stringify([errors, installabilityErrors])}`);
+      await page.until("service worker", "navigator.serviceWorker.ready.then(() => !!navigator.serviceWorker.controller)");
+      const dictionary = `fetch("dictionaries/PINYIN.DIC.gz").then((r) => r.arrayBuffer()).then((b) => b.byteLength)`;
+      const size = await page.eval(dictionary);
+      await page.until("dictionary kept", `caches.open("pico-term").then((c) => c.match("dictionaries/PINYIN.DIC.gz")).then((r) => !!r)`);
+      server.kill();
+      await new Promise((r) => server.once("exit", r));
+      if (await fetch(url).catch(() => null)) bad("the server is still there");
+      // Not from the cache that every page has.
+      await page.call("Network.setCacheDisabled", { cacheDisabled: true });
+      log.length = 0;
+      await page.eval("delete document.body.dataset.ready");
+      await page.call("Page.reload");
+      await page.until("page without its server", "document.body?.dataset.ready");
+      await page.until("PicoCalc on without its server", `/%/.test(document.getElementById("status").textContent)`);
+      await page.settled(20);
+      await page.shot("offline-start");
+      if (await page.eval(dictionary) === size) ok("the dictionary is there"); else bad("another dictionary");
+    } finally {
+      server.kill();
+    }
   },
   // Tailscale is turned on on the PicoCalc, which then lists the devices.
   async rex() {

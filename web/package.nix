@@ -1,6 +1,6 @@
 # The web page: static files only, for any web server. The firmware is not in it.
 { lib, stdenv, runCommand, emscripten, cmake, ninja, liberation_ttf, wasm-bindgen-cli_0_2_128, rustPlatform
-, libghostty-vt, picocalc-sim, tailfeather-src, tailfeatherPatches }:
+, libghostty-vt, picocalc-sim, resvg, tailfeather-src, tailfeatherPatches }:
 
 let
   # The emulator, for a Web Worker (frontend/web.c in patches/picocalc-sim).
@@ -59,7 +59,7 @@ let
     dontFixup = true;
   };
 in
-runCommand "pico-term-web" { passthru = { inherit sim tailnet chassis; }; } ''
+runCommand "pico-term-web" { nativeBuildInputs = [ resvg ]; passthru = { inherit sim tailnet chassis; }; } ''
   mkdir -p $out/tailnet
   cp ${./index.html} $out/index.html
   cp ${./style.css} $out/style.css
@@ -67,6 +67,13 @@ runCommand "pico-term-web" { passthru = { inherit sim tailnet chassis; }; } ''
   cp ${./device.js} $out/device.js
   cp ${./tailnet.js} $out/tailnet.js
   cp ${./sim-worker.js} $out/sim-worker.js
+  cp ${./service-worker.js} $out/service-worker.js
+  cp ${./manifest.webmanifest} $out/manifest.webmanifest
+  cp ${./icon.svg} $out/icon.svg
+  # iOS and Android take no SVG for the Home Screen.
+  for size in 180 192 512; do
+    resvg -w $size ${./icon.svg} $out/icon-$size.png
+  done
   cp ${sim}/* ${chassis}/* $out/
   cp ${tailnet}/* $out/tailnet/
 

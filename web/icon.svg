@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- Systems cut it to a circle or another shape. So the PicoCalc is within 205 of the middle. -->
+  <linearGradient id="desk" x2="0" y2="1"><stop stop-color="#a3c4ff"/><stop offset="1" stop-color="#6c97ea"/></linearGradient>
+  <linearGradient id="body" x2="0" y2="1"><stop stop-color="#43484a"/><stop offset="1" stop-color="#2b3032"/></linearGradient>
+  <rect width="512" height="512" fill="url(#desk)"/>
+  <rect x="142" y="91" width="228" height="330" rx="24" fill="url(#body)"/>
+  <rect x="160" y="110" width="192" height="164" rx="10" fill="#07090c"/>
+  <path d="M188 158l34 32-34 32M240 224h52" fill="none" stroke="#8cb4ff" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M174 305h164M174 338h164M174 371h164" fill="none" stroke="#c9d1dc" stroke-width="20" stroke-linecap="round" stroke-dasharray="0 32.79"/>
+  <path d="M216 399h80" fill="none" stroke="#c9d1dc" stroke-width="14" stroke-linecap="round"/>
+</svg>

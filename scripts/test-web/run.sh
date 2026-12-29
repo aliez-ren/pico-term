@@ -33,7 +33,7 @@ cleanup() {
 trap cleanup EXIT
 background() { "$@" & pids+=($!); }
 wait_for() { for _ in $(seq 100); do [[ -S "$1" ]] && return; sleep 0.1; done; echo "No $1" >&2; exit 1; }
-control=$base http=$((base + 1)) stun=$((base + 2)) ssh=$((base + 3)) page=$((base + 4))
+control=$base http=$((base + 1)) stun=$((base + 2)) ssh=$((base + 3)) page=$((base + 4)) offline=$((base + 5))
 
 # The page, with the address of this Headscale in place of Tailscale's.
 # shellcheck disable=SC2016
@@ -120,12 +120,12 @@ wait_for "$TMP/rex.sock"
 "$REX" -S "unix://$TMP/rex.sock" --autostart=false new test --json -- /usr/bin/env ENV= HISTFILE=/dev/null INPUTRC=/dev/null PS1='$ ' /bin/sh -i >new.json
 
 (cd "$TMP/home" && hc run --bg /bin/sh) >hc.json
-export TMP PAGE="http://127.0.0.1:$page/" CONFIG="$DIR/config.yaml" OUT="$DIR"
+export TMP OFFLINE_PORT="$offline" PAGE="http://127.0.0.1:$page/" CONFIG="$DIR/config.yaml" OUT="$DIR"
 touch "$TMP/logins"
 result=0 runs=()
-for scenario in loading typed dictionary rex herdr-core; do
+for scenario in loading typed dictionary offline rex herdr-core; do
   timeout 100 node "$HERE/browser.mjs" "$scenario" >"test-$scenario.log" 2>&1 & runs+=($!)
 done
 for run in "${runs[@]}"; do wait "$run" || result=1; done
-cat test-{loading,typed,dictionary,rex,herdr-core}.log
+cat test-{loading,typed,dictionary,offline,rex,herdr-core}.log
 exit $result

@@ -30,7 +30,7 @@ function save() {
   } catch (e) { console.log(`cannot save: ${e.message}`); }
 }
 
-// What the input methods need. They are large, but the browser has them in its cache.
+// What the input methods need. They are large, but service-worker.js keeps them.
 const DICTIONARIES = "pico-term.dictionaries"; // In localStorage: their names
 const dictionaries = {};
 
@@ -239,8 +239,9 @@ $("join").addEventListener("submit", (e) => {
   saveDictionaries();
   $("join-button").disabled = true;
   $("network").textContent = "Connecting to Tailscale";
-  // Browsers let a page open a tab only right after a click, and the address comes later.
-  const tab = open("", "_blank");
+  // Browsers let a page open a tab only right after a click, and the address comes later. From the Home
+  // Screen of iOS there are no tabs, so the link in the dialog opens it.
+  const tab = navigator.standalone ? null : open("", "_blank");
   if (tab) tab.opener = null;
   join(tab);
 });
@@ -279,5 +280,7 @@ navigator.locks.request("pico-term", { ifAvailable: true }, async (lock) => {
   }
   boot();
   document.body.dataset.ready = "true";
+  // Only now, as it gets all files again. Without it, the page needs a network to start.
+  navigator.serviceWorker?.register("service-worker.js").catch((e) => console.log(`no service worker: ${e.message}`));
   await new Promise(() => {});
 });

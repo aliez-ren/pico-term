@@ -131,7 +131,9 @@ addEventListener("pointerup", (e) => {
   page.classList.toggle("zoomed");
 });
 
-// Safari zooms with two fingers whatever the viewport says.
+// iOS zooms the page on a double tap and with two fingers, whatever style.css and the viewport say, and then
+// there is no way back. Pointer events come all the same, but no clicks, which only links and buttons need.
+addEventListener("touchstart", (e) => { if (!e.target.closest?.("a, button, dialog")) e.preventDefault(); }, { passive: false });
 addEventListener("gesturestart", (e) => e.preventDefault(), { passive: false });
 
 const held = new Map();

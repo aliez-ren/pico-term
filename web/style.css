@@ -3,7 +3,7 @@
         --top: env(safe-area-inset-top, 0px); --bottom: env(safe-area-inset-bottom, 0px);
         --left: env(safe-area-inset-left, 0px); --right: env(safe-area-inset-right, 0px);
         --width: calc(100vw - var(--left) - var(--right)); --height: calc(100dvh - var(--top) - var(--bottom)); }
-/* The page fits, so two fingers or taps do not zoom it. device.js has more for Safari. */
+/* The page fits, so two fingers or taps do not zoom it. device.js has more for iOS. */
 html { background: #1b1e20; touch-action: pan-x pan-y; }
 /* The colour around the shell: COL_DESK in crates/picocalc-chassis. */
 body { box-sizing: border-box; min-height: 100dvh; margin: 0; padding: var(--top) var(--right) var(--bottom) var(--left);

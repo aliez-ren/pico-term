@@ -244,6 +244,10 @@ const scenarios = {
     }
     await page.call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
     await page.call("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 2 });
+    // What iOS would zoom on a double tap, and Chromium does not.
+    const taken = await page.eval(`["html", "#lcd", "#shell", "#below a", "#join-button"].filter((what) =>
+      !document.querySelector(what).dispatchEvent(new TouchEvent("touchstart", { bubbles: true, cancelable: true }))).join()`);
+    if (taken === "html,#lcd,#shell") ok("the browser gets no taps but for links and buttons"); else bad(`the browser does not get taps on ${taken}`);
     // Not Input.synthesizePinchGesture, which touches nothing.
     for (const [where, y] of [["on the PicoCalc", 300], ["below it", 740]]) {
       const fingers = (apart) => [195 - apart, 195 + apart].map((x, id) => ({ x, y, id }));

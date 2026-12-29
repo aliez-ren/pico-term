@@ -107,7 +107,8 @@ fn row_continues_with(term: &Terminal, x: u16, y: u16, text: &[u8]) -> bool {
 #[cfg(feature = "selftest")]
 pub mod tests {
     use super::*;
-    use crate::renderer::{DisplaySink, StripRenderer};
+    use crate::renderer::{DisplaySink, Frame, StripRenderer};
+    use alloc::boxed::Box;
     use alloc::vec::Vec;
     use pico_term_vt::{Test, test_list};
 
@@ -166,9 +167,11 @@ pub mod tests {
     }
 
     fn shown_text_looks_like_its_echo() {
-        struct Row0(Vec<u16>);
+        /// And how many rows were drawn.
+        struct Row0(Vec<u16>, usize);
         impl DisplaySink for Row0 {
             fn push_strip(&mut self, y: u16, _: u16, rgb565: &[u16]) {
+                self.1 += 1;
                 if y == 0 {
                     self.0 = rgb565.to_vec();
                 }
@@ -178,18 +181,21 @@ pub mod tests {
         let mut p = Prediction::default();
         type_with_echo(&mut p, &mut term, "ls");
         let mut renderer = StripRenderer::new();
-        let mut row = Row0(Vec::new());
-        renderer.draw_terminal(&mut row, &term, &p, true).unwrap();
+        let mut row = Row0(Vec::new(), 0);
+        let mut frame = Box::new(Frame::new());
+        renderer.draw_terminal(&mut row, &mut frame, &term, &p, true).unwrap();
         let before = row.0.clone();
         for ch in " -a".chars() {
             p.type_char(&term, COLS, ch, 0);
         }
-        assert_eq!(renderer.draw_terminal(&mut row, &term, &p, false), Ok(1));
+        row.1 = 0;
+        assert_eq!(renderer.draw_terminal(&mut row, &mut frame, &term, &p, false), Ok(true));
+        assert_eq!(row.1, 1);
         let shown = row.0.clone();
         assert_ne!(shown, before);
         term.vt_write(b" -a");
         p.check(&term, 0);
-        renderer.draw_terminal(&mut row, &term, &p, true).unwrap();
+        renderer.draw_terminal(&mut row, &mut frame, &term, &p, true).unwrap();
         assert_eq!(row.0, shown);
     }
 

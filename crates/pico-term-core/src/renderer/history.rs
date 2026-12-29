@@ -5,7 +5,7 @@ use core::ops::Range;
 use pico_term_vt::num::{to_u8, to_u16};
 use pico_term_vt::{CursorShape, Rgb, char_width, grapheme_width};
 
-use super::terminal::{MAX_ROW_CELLS, RowCell};
+use super::terminal::{MAX_ROW_CELLS, RowCell, ink};
 use super::{DisplaySink, StripRenderer, is_light_rgb};
 
 /// Adds blank cells from `col` up to `to_col` or the end of the longest row.
@@ -17,6 +17,7 @@ fn push_blanks(
     fg: Rgb,
     bg: Rgb,
 ) {
+    let (fg, bg) = (fg.to_rgb565(), bg.to_rgb565());
     while *col < to_col.min(MAX_ROW_CELLS) && *n_cells < MAX_ROW_CELLS {
         cells[*n_cells] = RowCell { col: to_u16(*col), fg, bg, ..RowCell::BLANK };
         *n_cells += 1;
@@ -305,22 +306,14 @@ impl StripRenderer {
                 core::mem::swap(&mut fg_rgb, &mut bg_rgb);
             }
             let wide = width == 2;
-            row_cells[n_cells] = RowCell {
-                col: to_u16(col),
-                ch,
-                fg: fg_rgb,
-                bg: bg_rgb,
-                bold: style.bold,
-                faint: style.faint,
-                underline: style.underline,
-                invisible: false,
-                wide,
-                is_cursor: false,
-            };
+            let (fg, bg) = ink(fg_rgb, bg_rgb, style.bold, style.faint, false);
+            let underline = style.underline;
+            row_cells[n_cells] =
+                RowCell { col: to_u16(col), ch, fg, bg, underline, wide, is_cursor: false };
             n_cells += 1;
             col += if wide { 2 } else { 1 };
         }
 
-        self.render_row(&row_cells[..n_cells], default_bg, CursorShape::Block, 0);
+        self.render_row(&row_cells[..n_cells], default_bg.to_rgb565(), CursorShape::Block, 0);
     }
 }

@@ -75,6 +75,11 @@ pub fn is_working() -> bool {
     JOB.state.load(Ordering::Acquire) == POSTED
 }
 
+/// Whether [`run`] starts at once, if it is called before anything else runs on this core.
+pub fn is_free() -> bool {
+    TURN.try_lock().is_ok()
+}
+
 /// Resets Core 1, which then waits in the boot ROM. No [`run`] may follow.
 pub fn stop() {
     let force_off = pac::PSM.frce_off();

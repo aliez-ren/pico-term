@@ -1,19 +1,24 @@
 //! The open pane: its keys, its output, and its screen.
 
+use pico_term_vt::{Terminal, VtError};
+
 use crate::config::ServerId;
 use crate::fixed::{LINE, Line, Short, cut};
 use crate::ime::{DictSource, ImeAction, InputMethod};
 use crate::key::Key;
 use crate::open_pane::Older;
+use crate::prediction::Prediction;
+use crate::psram::{PARKED_PSRAM_AREA, PsramStore};
+use crate::renderer::FrameWriter;
 use crate::scrollback::Scroll;
 use crate::tree::PaneEntry;
 use crate::ui::{Bar, Battery, Logo, Tone};
 use crate::{backend, text, words};
 
-use super::{AppMode, DataPoll, PicoTermApp, PlatformHal, notice_text};
+use super::{AppMode, DataPoll, InputPath, LiveFrame, PicoTermApp, PlatformHal, notice_text};
 
-/// Longest pause between two frames of the live screen (usually as long as drawing took).
-pub(super) const LIVE_DRAW_PAUSE_MAX_US: u64 = 100_000;
+/// From one frame of the live screen to the next. The display takes 21 ms for all of the terminal.
+pub(super) const FRAME_US: u64 = 25_000;
 
 /// How long to wait for the end of a frame ([`Terminal::is_mid_frame`]) without any output, in case
 /// the program does not get there.
@@ -26,8 +31,130 @@ pub(super) const FRAME_MAX_US: u64 = 10_000_000;
 /// The most output to take at a time.
 const MAX_CHUNK: usize = 2048;
 
+/// The same while the terminal is drawn. That takes it 2 ms, and the next frame may be due.
+const LIVE_CHUNK: usize = 256;
+
 /// What was typed since the last request, which has room for some keys.
-type Input = heapless::String<{ 4 * LINE }>;
+pub(super) type Input = heapless::String<{ 4 * LINE }>;
+
+/// The live terminal while a frame of it is drawn.
+struct Drawing<'a> {
+    term: &'a mut Terminal,
+    prediction: &'a mut Prediction,
+    /// Until all rows are in the frame.
+    writer: Option<FrameWriter<'a>>,
+    problem: Option<VtError>,
+    /// The terminal takes output now.
+    follows: bool,
+    bell_rang: &'a mut bool,
+    last_output_us: &'a mut u64,
+    keys: Keys<'a>,
+}
+
+/// What [`Drawing`] needs to send keys.
+struct Keys<'a> {
+    pane: &'a PaneEntry,
+    /// The program gets them as they are.
+    pass_through: bool,
+    cols: u16,
+    typed: &'a mut Input,
+    last_key_us: &'a mut u64,
+    lost: &'a mut bool,
+}
+
+/// The most bytes that [`Key::to_vt_string`] returns.
+const MAX_KEY: usize = 8;
+
+impl Drawing<'_> {
+    /// Reads the terminal up to the end of the `rows`th row that changed. Returns whether there is
+    /// more.
+    fn prepare_rows(&mut self, rows: usize) -> bool {
+        let Some(writer) = &mut self.writer else {
+            return false;
+        };
+        let screen = self.term.screen();
+        for _ in 0..rows {
+            match writer.write_row(&screen, self.prediction) {
+                Ok(true) if writer.has_room() => {}
+                Ok(true) => return true,
+                Ok(false) => return false,
+                Err(problem) => {
+                    self.problem = Some(problem);
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+impl<P: PsramStore> LiveFrame<P> for Drawing<'_> {
+    fn prepare(&mut self) -> bool {
+        // They take less than a millisecond.
+        let is_more = self.prepare_rows(8);
+        if !is_more {
+            self.writer = None;
+        }
+        is_more
+    }
+
+    fn takes_output(&self) -> bool {
+        self.follows
+    }
+
+    fn take(&mut self, psram: &mut P, output: &[u8], now_us: u64) {
+        let was_mid_frame = self.term.is_mid_frame();
+        self.term.vt_write_with(psram, PARKED_PSRAM_AREA, output);
+        *self.bell_rang |= self.term.take_bell();
+        *self.last_output_us = now_us;
+        // A frame of the program that is complete is drawn before the next one begins.
+        self.follows = !was_mid_frame || self.term.is_mid_frame();
+    }
+
+    async fn send_keys(&mut self, path: &mut impl InputPath, now_us: u64) {
+        let Keys { pane, pass_through, cols, typed, last_key_us, lost } = &mut self.keys;
+        if !*pass_through || **lost {
+            return;
+        }
+        // The app does something else with the others.
+        let is_input = |key| !matches!(key, Key::F(_) | Key::PageUp | Key::Ctrl(' ' | '`'));
+        while typed.capacity() - typed.len() >= MAX_KEY
+            && let Some(key) = path.take_key(is_input)
+        {
+            **last_key_us = now_us;
+            if let Some(text) = pass_key(key, self.term, self.prediction, *cols, now_us) {
+                let is_added = typed.push_str(&text).is_ok();
+                debug_assert!(is_added);
+            }
+        }
+        if typed.is_empty() {
+            return;
+        }
+        **lost = match path.posted() {
+            None => return,
+            Some(Ok(())) => {
+                backend::write_input(path, pane, &core::mem::take(*typed)).await.is_err()
+            }
+            Some(Err(())) => true,
+        };
+    }
+}
+
+/// What the program gets for a key that is not for the input method.
+fn pass_key(
+    key: Key,
+    term: &Terminal,
+    prediction: &mut Prediction,
+    cols: u16,
+    now_us: u64,
+) -> Option<heapless::String<MAX_KEY>> {
+    if let Key::Char(ch) = key {
+        prediction.type_char(term, cols, ch, now_us);
+    } else {
+        prediction.reset();
+    }
+    key.to_vt_string(term.app_cursor_keys())
+}
 
 impl<D: DictSource> PicoTermApp<D> {
     pub(super) async fn step_terminal<H: PlatformHal>(&mut self, hal: &mut H) {
@@ -49,12 +176,9 @@ impl<D: DictSource> PicoTermApp<D> {
     async fn terminal_keys<H: PlatformHal>(&mut self, hal: &mut H, pane: &PaneEntry) -> bool {
         let has_foreign_size =
             matches!(&self.mode, AppMode::Terminal(open) if open.has_foreign_size());
-        let mut typed = Input::new();
         while let Some(key) = hal.poll_key().await {
             self.last_key_us = hal.now_us();
-            if matches!(key, Key::F(_) | Key::PageUp)
-                && !self.send_typed(hal, pane, &mut typed).await
-            {
+            if matches!(key, Key::F(_) | Key::PageUp) && !self.send_typed(hal, pane, true).await {
                 return false;
             }
             match key {
@@ -82,7 +206,7 @@ impl<D: DictSource> PicoTermApp<D> {
             }
 
             // The program does not get the key, as nobody can tell from this screen what it would do.
-            if has_foreign_size && typed.is_empty() && !self.ime.is_composing() {
+            if has_foreign_size && self.typed.is_empty() && !self.ime.is_composing() {
                 self.take_size(hal, pane.clone()).await;
                 return false;
             }
@@ -98,17 +222,17 @@ impl<D: DictSource> PicoTermApp<D> {
                 }
             }
             if let Some(text) = self.text_of_key(hal, key) {
-                if typed.capacity() - typed.len() < text.len()
-                    && !self.send_typed(hal, pane, &mut typed).await
+                if self.typed.capacity() - self.typed.len() < text.len()
+                    && !self.send_typed(hal, pane, true).await
                 {
                     return false;
                 }
-                let is_added = typed.push_str(&text).is_ok();
+                let is_added = self.typed.push_str(&text).is_ok();
                 debug_assert!(is_added);
             }
         }
-        let was_composed = has_foreign_size && !typed.is_empty();
-        if !self.send_typed(hal, pane, &mut typed).await {
+        let was_composed = has_foreign_size && !self.typed.is_empty();
+        if !self.send_typed(hal, pane, was_composed).await {
             return false;
         }
         if was_composed {
@@ -146,19 +270,15 @@ impl<D: DictSource> PicoTermApp<D> {
     fn text_of_key<H: PlatformHal>(&mut self, hal: &mut H, key: Key) -> Option<Line> {
         match self.ime.handle_key(key) {
             ImeAction::PassThrough => {
-                let mut app_cursor = false;
-                if let AppMode::Terminal(open) = &self.mode
+                let text = if let AppMode::Terminal(open) = &self.mode
                     && let Some(term) = open.term()
                 {
-                    app_cursor = term.app_cursor_keys();
-                    if let Key::Char(ch) = key {
-                        let cols = self.renderer.font().cols();
-                        self.prediction.type_char(term, cols, ch, hal.now_us());
-                    } else {
-                        self.prediction.reset();
-                    }
-                }
-                key.to_vt_string(app_cursor).map(cut)
+                    let cols = self.renderer.font().cols();
+                    pass_key(key, term, &mut self.prediction, cols, hal.now_us())
+                } else {
+                    key.to_vt_string(false)
+                };
+                text.map(cut)
             }
             ImeAction::Consumed => {
                 self.ime_bar_dirty = true;
@@ -185,12 +305,26 @@ impl<D: DictSource> PicoTermApp<D> {
         };
         let mut close_reason: Option<Line> = None;
         let mut got_chunk = false;
-        let mut bell_rang = false;
+        let mut bell_rang = core::mem::take(&mut self.bell_rang);
         let mut lost = open.is_outdated();
-        let max_chunks = if open.is_loading() { 64 } else { 32 };
+        let follows = open.following().is_some() && !self.standby;
+        let (max_chunks, max_chunk) = match follows {
+            true => (256, LIVE_CHUNK),
+            false if open.is_loading() => (64, MAX_CHUNK),
+            false => (32, MAX_CHUNK),
+        };
         let mut chunk = [0; MAX_CHUNK];
+        // Whether there is something that is surely drawn then, for which this does not wait.
+        let draws = if open.is_browsing() {
+            self.need_full_redraw && !self.standby
+        } else {
+            follows
+                && hal.now_us() >= self.next_live_draw_us
+                && open.term().is_some_and(|term| term.has_changed() && !term.is_mid_frame())
+        };
         for chunk_idx in 0..max_chunks {
-            let bytes = match hal.poll_data_chunk(chunk_idx == 0, &mut chunk).await {
+            let waits = !draws && chunk_idx == 0;
+            let bytes = match hal.poll_data_chunk(waits, &mut chunk[..max_chunk]).await {
                 Ok(DataPoll::None) => break,
                 Ok(DataPoll::Lost) => {
                     lost = true;
@@ -209,7 +343,12 @@ impl<D: DictSource> PicoTermApp<D> {
                     self.need_full_redraw |= news.redraw;
                     self.ime_bar_dirty |= news.redraw_bar;
                     bell_rang |= news.bell;
-                    if news.frame_ended {
+                    // It is time to draw what came. While the history arrives, there is nothing new.
+                    let is_due = !self.standby
+                        && !open.is_loading()
+                        && hal.now_us() >= self.next_live_draw_us
+                        && open.live().is_some_and(|(_, is_mid_frame)| !is_mid_frame);
+                    if news.frame_ended || is_due {
                         break;
                     }
                 }
@@ -294,8 +433,6 @@ impl<D: DictSource> PicoTermApp<D> {
         if let Some(term) = open.term() {
             self.prediction.check(term, hal.now_us());
         }
-        // Output waits while a frame is drawn, so after each one leave as much time to it: otherwise
-        // a burst of output is drawn a few KiB at a time.
         let mut redrew = false;
         let draw_start = hal.now_us();
         if let Some((term, is_mid_frame)) = open.live() {
@@ -304,17 +441,13 @@ impl<D: DictSource> PicoTermApp<D> {
             let waits = self.frame_since_us.is_some_and(|since| {
                 draw_start < (since + FRAME_MAX_US).min(self.last_output_us + FRAME_SILENCE_US)
             });
-            if full
-                || (!waits
-                    && draw_start >= self.next_live_draw_us
-                    && (term.take_changed() | self.prediction.take_changed()))
-            {
-                let (renderer, prediction) = (&mut self.renderer, &self.prediction);
-                let rows = hal
-                    .draw(move |display| renderer.draw_terminal(display, term, prediction, full))
-                    .await
-                    .map_err(|e| text::cannot_show(&words!("{e:?}")))?;
-                redrew = full || rows > 0;
+            let is_due = full || (!waits && draw_start >= self.next_live_draw_us);
+            if is_due && (term.take_changed() | self.prediction.take_changed() | full) {
+                // One that is late does not delay the others.
+                let next = self.next_live_draw_us + FRAME_US;
+                self.next_live_draw_us =
+                    if next > draw_start { next } else { draw_start + FRAME_US };
+                redrew = self.draw_frame(hal, pane, full).await?;
             }
         }
         if redrew || self.ime_bar_dirty {
@@ -323,39 +456,85 @@ impl<D: DictSource> PicoTermApp<D> {
         }
         if redrew {
             self.need_full_redraw = false;
-            let now = hal.now_us();
-            self.next_live_draw_us = now + (now - draw_start).min(LIVE_DRAW_PAUSE_MAX_US);
         }
         Ok(())
     }
 
+    /// Draws the rows of the live terminal that changed, or all of them, and has it take the output
+    /// that comes meanwhile. Returns whether there were any.
+    async fn draw_frame<H: PlatformHal>(
+        &mut self,
+        hal: &mut H,
+        pane: &PaneEntry,
+        full: bool,
+    ) -> Result<bool, Line> {
+        let pass_through = self.ime.method().is_none() && !self.ime.is_composing();
+        let Self { mode, renderer, frame, prediction, bell_rang, last_output_us, .. } = self;
+        let AppMode::Terminal(open) = mode else {
+            return Ok(false);
+        };
+        let follows = open.following().is_some();
+        let keys = Keys {
+            pane,
+            pass_through: pass_through && follows && !open.has_foreign_size(),
+            cols: renderer.font().cols(),
+            typed: &mut self.typed,
+            last_key_us: &mut self.last_key_us,
+            lost: &mut self.lost_keys,
+        };
+        let Some((term, _)) = open.live() else {
+            return Ok(false);
+        };
+        let (writer, mut reader) = frame.start(renderer.font(), term, prediction, full);
+        let mut drawing = Drawing {
+            term,
+            prediction,
+            writer: Some(writer),
+            problem: None,
+            follows,
+            bell_rang,
+            last_output_us,
+            keys,
+        };
+        // Up to the first row that changed.
+        drawing.prepare_rows(1);
+        let is_any = drawing.writer.as_ref().is_some_and(FrameWriter::has_written);
+        if is_any || full {
+            let draw = |display: &mut H::Display, waits| {
+                renderer.draw_frame(display, &mut reader, waits);
+            };
+            hal.draw_while(draw, &mut drawing).await;
+        }
+        match drawing.problem {
+            Some(problem) => Err(text::cannot_show(&words!("{problem:?}"))),
+            None => Ok(is_any || full),
+        }
+    }
+
     /// Sends what was typed, and leaves the pane and returns false if that fails. All of it is one
-    /// request, and the next one waits for the answer: Rex does not keep the order of several.
+    /// request, and the next one waits for the answer: Rex does not keep the order of several. So
+    /// this leaves it for later, unless it is sent `at_once`.
     async fn send_typed<H: PlatformHal>(
         &mut self,
         hal: &mut H,
         pane: &PaneEntry,
-        typed: &mut Input,
+        at_once: bool,
     ) -> bool {
-        if typed.is_empty() {
-            return true;
+        let mut sent = match hal.posted() {
+            _ if core::mem::take(&mut self.lost_keys) => Err(()),
+            Some(sent) => sent,
+            None if at_once => Ok(()),
+            None => return true,
+        };
+        let is_empty = self.typed.is_empty();
+        if sent.is_ok() && !is_empty {
+            sent = backend::write_input(hal, pane, &core::mem::take(&mut self.typed)).await;
         }
-        if !self.need_full_redraw
-            && self.prediction.take_changed()
-            && let AppMode::Terminal(open) = &mut self.mode
-            && let Some((term, _)) = open.live()
-        {
-            let (renderer, prediction) = (&mut self.renderer, &self.prediction);
-            // The next frame tells if this fails.
-            let _ = hal
-                .draw(move |display| renderer.draw_terminal(display, term, prediction, false))
-                .await;
-        }
-        if backend::write_input(hal, pane, &core::mem::take(typed)).await.is_err() {
+        if sent.is_err() {
             self.leave_pane(hal, pane.clone(), Some(text::LOST_CONNECTION.get())).await;
             return false;
         }
-        if let AppMode::Terminal(open) = &mut self.mode {
+        if !is_empty && let AppMode::Terminal(open) = &mut self.mode {
             open.expect_echo(hal.now_us());
         }
         true

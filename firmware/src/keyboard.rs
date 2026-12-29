@@ -29,11 +29,11 @@ static STANDBY: AtomicBool = AtomicBool::new(false);
 
 /// How often a key that is held down is pressed again, and for how long at most: if the keyboard
 /// loses the event that ends it, it should not go on forever.
-const REPEAT_EVERY: Duration = Duration::from_millis(50);
+const REPEAT_EVERY: Duration = Duration::from_millis(25);
 const REPEAT_MAX: Duration = Duration::from_secs(15);
 
-/// How often the keyboard is asked for keys, and how often in standby.
-const POLL_EVERY: Duration = Duration::from_millis(16);
+/// The pause before the keyboard is asked for keys again, which takes 5 ms, and that in standby.
+const POLL_EVERY: Duration = Duration::from_millis(5);
 const STANDBY_POLL_EVERY: Duration = Duration::from_millis(100);
 
 /// Sets the brightness in percent.
@@ -46,6 +46,12 @@ pub fn set_lights(screen: u8, keys: u8) {
 /// Instant non-blocking key dequeue (0 us vs ~5 ms for a 10 kHz I2C poll).
 #[inline]
 pub fn try_poll_key() -> Option<Key> {
+    KEY_CH.try_receive().ok()
+}
+
+/// The next key, if it is `wanted`. Otherwise it stays the next one.
+pub fn take_key(wanted: impl FnOnce(Key) -> bool) -> Option<Key> {
+    KEY_CH.try_peek().ok().filter(|&key| wanted(key))?;
     KEY_CH.try_receive().ok()
 }
 
@@ -143,7 +149,8 @@ pub async fn kbd_task(mut kbd: PicoCalcKeyboard<'static>) -> ! {
             } else if sent.elapsed() >= REPEAT_EVERY && KEY_CH.is_empty() {
                 // Only as fast as the app keeps up, so that it stops when the key does.
                 let _ = KEY_CH.try_send(*key);
-                *sent = Instant::now();
+                // Asking for keys takes a part of that time, which does not add up.
+                *sent = (*sent + REPEAT_EVERY).max(Instant::now() - REPEAT_EVERY);
             }
         }
         for (at, light) in lights.iter_mut().enumerate() {

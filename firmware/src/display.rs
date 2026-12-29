@@ -142,6 +142,23 @@ impl PicoCalcDisplay {
         });
     }
 
+    /// Replaces the pixels in `strip`, each as soon as the DMA is done with it: the display would wait
+    /// if that came after [`Self::finish`].
+    fn copy_behind_dma(&mut self, pixels: &[u16]) {
+        const PIECE: usize = 160;
+        // What the DMA read may still be on its way.
+        const MARGIN: usize = 16;
+
+        let dma = pac::DMA.ch(DMA_CHANNEL);
+        let mut end = to_u32(self.strip.as_ptr().addr() + MARGIN);
+        for (to, from) in self.strip.chunks_mut(PIECE).zip(pixels.chunks(PIECE)) {
+            end += to_u32(size_of_val(to));
+            while self.sending && dma.ctrl_trig().read().busy() && dma.read_addr().read() < end {}
+            compiler_fence(Ordering::Acquire);
+            to.copy_from_slice(from);
+        }
+    }
+
     /// Waits until everything is on the screen.
     pub fn finish(&mut self) {
         if !self.sending {
@@ -315,8 +332,8 @@ impl DisplaySink for PicoCalcDisplay {
             self.valid = 0;
         }
 
+        self.copy_behind_dma(pixels);
         self.finish();
-        self.strip[..px_count].copy_from_slice(pixels);
         self.set_window(0, y, to_u16(SCREEN_W - 1), y + height - 1);
         self.write_cmd(0x2C);
         self.send_strip(px_count);

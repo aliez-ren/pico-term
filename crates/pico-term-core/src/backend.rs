@@ -2,7 +2,7 @@
 
 use pico_term_vt::{Rgb, Terminal};
 
-use crate::app::PlatformHal;
+use crate::app::{InputPath, PlatformHal};
 use crate::config::{ServerId, ServerKind, ThemeMode};
 use crate::font::FontSize;
 use crate::herdr::FirstPaint;
@@ -181,14 +181,15 @@ pub(crate) async fn read_screen<H: PlatformHal>(
     }
 }
 
-pub(crate) async fn write_input<H: PlatformHal>(
-    hal: &mut H,
+/// Sends input to the pane. [`InputPath::posted`] says when the next may follow.
+pub(crate) async fn write_input(
+    path: &mut impl InputPath,
     pane: &PaneEntry,
     input: &str,
 ) -> Result<(), ()> {
     match pane.server_id.kind() {
-        ServerKind::Rex => rex::write_input(hal, pane, input).await,
-        ServerKind::HerdrCore => hal.write_data_stream(input.as_bytes()).await,
+        ServerKind::Rex => rex::write_input(path, pane, input).await,
+        ServerKind::HerdrCore => path.write_data_stream(input.as_bytes()).await,
     }
 }
 

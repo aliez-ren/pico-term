@@ -5,10 +5,13 @@ use core::ops::Range;
 use core::pin::pin;
 
 use embassy_futures::select::{Either, select};
+use embassy_futures::yield_now;
 use embassy_net::Stack;
-use embassy_time::{Duration, Instant, Timer, with_timeout};
+use embassy_time::{Duration, Instant, Timer, with_deadline, with_timeout};
 use heapless::{Deque, Vec};
-use pico_term_core::app::{DataPoll, HalServerInfo, MAX_SCANNED, PlatformHal};
+use pico_term_core::app::{
+    DataPoll, HalServerInfo, InputPath, LiveFrame, MAX_SCANNED, PlatformHal,
+};
 use pico_term_core::config::{MAX_SERVERS, PicoConfig, ServerId, Typed, WifiAp};
 use pico_term_core::events::{RexNotification, SizeChange, StatusChange};
 use pico_term_core::fixed::cut;
@@ -41,8 +44,18 @@ fn pause(active: Duration) -> Duration {
     if keyboard::is_standby() { STANDBY_PAUSE } else { active }
 }
 
+/// How much output the terminal takes at a time while it is drawn, which should not delay the next
+/// frame.
+const LIVE_CHUNK: usize = 256;
+
+/// How long keys may wait while the terminal is drawn.
+const KEY_PAUSE: Duration = Duration::from_millis(1);
+
 /// How much output moves to the PSRAM at a time.
 const STORE: usize = 512;
+
+/// How long a server has to answer a call.
+const ANSWER_WITHIN: Duration = Duration::from_secs(14);
 
 /// To connect, in this order.
 pub(crate) type ToConnect = Deque<ServerId, MAX_SERVERS>;
@@ -63,6 +76,8 @@ pub(crate) struct MultiServerHal<'a> {
     /// What `dropped_history` returned last.
     pub(crate) dropped_history: usize,
     pub(crate) link_down_since: Option<Instant>,
+    /// The slot whose answer to a [`PlatformHal::post`] did not come yet, and since when.
+    posted: Option<(usize, Instant)>,
 }
 
 impl<'a> MultiServerHal<'a> {
@@ -82,6 +97,7 @@ impl<'a> MultiServerHal<'a> {
             live_queue: PsramQueue::new(LIVE_DATA_PSRAM_AREA),
             dropped_history: 0,
             link_down_since: None,
+            posted: None,
         }
     }
 
@@ -136,18 +152,22 @@ impl<'a> MultiServerHal<'a> {
         params: &dyn Display,
         cmd: impl FnOnce(u32) -> WorkerCmd,
     ) -> Result<usize, ()> {
+        // There is room for one call. The app hears of this one if the next fails, too.
+        let _ = self.finish_post().await;
         self.hw.mark_active().await;
-        let pool = self.pool;
-        let idx = pool.find_slot_by_id(server_id).ok_or(())?;
-        pool.touch_slot(idx);
-        let slot = &pool.slots[idx];
-        if slot.status.borrow().conn_state != ServerConnState::Connected {
-            return Err(());
-        }
-        pool.write_request(params)?;
-        let cmd = cmd(slot.ask(pool));
-        with_timeout(Duration::from_secs(2), slot.cmd_ch.send(cmd)).await.map_err(|_| ())?;
-        Ok(idx)
+        ask(self.pool, server_id, params, cmd).await
+    }
+
+    /// Waits for the answer to the last [`InputPath::post`].
+    async fn finish_post(&mut self) -> Result<(), ()> {
+        let Some((idx, since)) = self.posted.take() else {
+            return Ok(());
+        };
+        let slot = &self.pool.slots[idx];
+        let answer = self.store_output_until(slot.rpc_resp.wait());
+        let answer = with_deadline(since + ANSWER_WITHIN, answer).await;
+        slot.stop_asking();
+        answer.map_err(|_| ())?.map(|_| ())
     }
 
     /// Waits for `done` and keeps the terminal's output flowing meanwhile: over SSH it shares the
@@ -218,6 +238,119 @@ impl<'a> MultiServerHal<'a> {
     }
 }
 
+/// Has the worker of `server_id` do what `cmd` makes of the number of the call, with `params`. Returns
+/// the number of its slot, which must not have another call.
+async fn ask(
+    pool: &ServerPool,
+    server_id: ServerId,
+    params: &dyn Display,
+    cmd: impl FnOnce(u32) -> WorkerCmd,
+) -> Result<usize, ()> {
+    let idx = pool.find_slot_by_id(server_id).ok_or(())?;
+    pool.touch_slot(idx);
+    let slot = &pool.slots[idx];
+    if slot.status.borrow().conn_state != ServerConnState::Connected {
+        return Err(());
+    }
+    pool.write_request(params)?;
+    let cmd = cmd(slot.ask(pool));
+    with_timeout(Duration::from_secs(2), slot.cmd_ch.send(cmd)).await.map_err(|_| ())?;
+    Ok(idx)
+}
+
+/// What of the HAL is not in use while the display and the terminal are.
+struct OpenPath<'a> {
+    pool: &'static ServerPool,
+    posted: &'a mut Option<(usize, Instant)>,
+    data_slot: Option<usize>,
+    /// The Wi-Fi does not have to wake up first.
+    is_awake: bool,
+}
+
+impl InputPath for OpenPath<'_> {
+    async fn post(
+        &mut self,
+        server_id: ServerId,
+        method: &'static str,
+        params: &dyn Display,
+    ) -> Result<(), ()> {
+        if self.posted.is_some() {
+            return Err(());
+        }
+        let idx = ask(self.pool, server_id, params, |call| WorkerCmd::Rpc { call, method }).await?;
+        *self.posted = Some((idx, Instant::now()));
+        Ok(())
+    }
+
+    fn posted(&mut self) -> Option<Result<(), ()>> {
+        let Some((idx, since)) = *self.posted else {
+            return Some(Ok(()));
+        };
+        let slot = &self.pool.slots[idx];
+        let is_connected = slot.status.borrow().conn_state == ServerConnState::Connected;
+        let answer = match slot.rpc_resp.try_take() {
+            Some(answer) => answer.map(|_| ()),
+            None if is_connected && since.elapsed() < ANSWER_WITHIN => return None,
+            None => Err(()),
+        };
+        slot.stop_asking();
+        *self.posted = None;
+        Some(answer)
+    }
+
+    async fn write_data_stream(&mut self, input: &[u8]) -> Result<(), ()> {
+        let slot = &self.pool.slots[self.data_slot.ok_or(())?];
+        let send = async {
+            for part in input.chunks(STORE) {
+                self.pool.live.input.write_all(part).await;
+                slot.cmd_ch.send(WorkerCmd::Write).await;
+            }
+        };
+        with_timeout(Duration::from_secs(2), send).await.map_err(|_| ())
+    }
+
+    fn take_key(&mut self, wanted: impl FnOnce(Key) -> bool) -> Option<Key> {
+        if self.is_awake { keyboard::take_key(wanted) } else { None }
+    }
+}
+
+impl MultiServerHal<'_> {
+    fn open_path(&mut self) -> OpenPath<'_> {
+        OpenPath {
+            pool: self.pool,
+            posted: &mut self.posted,
+            data_slot: self.active_data_slot,
+            is_awake: !self.hw.wifi_power_save,
+        }
+    }
+}
+
+impl InputPath for MultiServerHal<'_> {
+    async fn post(
+        &mut self,
+        server_id: ServerId,
+        method: &'static str,
+        params: &dyn Display,
+    ) -> Result<(), ()> {
+        self.finish_post().await?;
+        self.hw.mark_active().await;
+        self.open_path().post(server_id, method, params).await
+    }
+
+    fn posted(&mut self) -> Option<Result<(), ()>> {
+        self.open_path().posted()
+    }
+
+    async fn write_data_stream(&mut self, input: &[u8]) -> Result<(), ()> {
+        self.hw.mark_active().await;
+        self.open_path().write_data_stream(input).await
+    }
+
+    fn take_key(&mut self, wanted: impl FnOnce(Key) -> bool) -> Option<Key> {
+        self.open_path().take_key(wanted)
+    }
+}
+
 #[expect(clippy::unused_async_trait_impl, reason = "the trait is async for those that do wait")]
 impl PlatformHal for MultiServerHal<'_> {
     type Display = PicoCalcDisplay;
@@ -233,6 +366,79 @@ impl PlatformHal for MultiServerHal<'_> {
         // Certificates take Core 1 longer than this takes here.
         // SAFETY: the app only awaits this, and nobody forgets the app's futures.
         unsafe { core1::run_or_do(move || work(display)) }.await
+    }
+
+    #[expect(unsafe_code, reason = "Core 1 borrows what the future does")]
+    async fn draw_while(
+        &mut self,
+        mut draw: impl FnMut(&mut PicoCalcDisplay, bool) + Send,
+        frame: &mut impl LiveFrame<SharedPsram>,
+    ) {
+        /// Has Core 1 get all that it waits for, also if this is dropped halfway.
+        struct Prepared<'a, F: LiveFrame<SharedPsram>>(&'a mut F);
+
+        impl<F: LiveFrame<SharedPsram>> Drop for Prepared<'_, F> {
+            fn drop(&mut self) {
+                while self.0.prepare() {}
+            }
+        }
+
+        let HwCtx { display, psram, last_activity, wifi_power_save, .. } = &mut *self.hw;
+        if !core1::is_free() {
+            loop {
+                let is_more = frame.prepare();
+                draw(display, false);
+                if !is_more {
+                    return;
+                }
+            }
+        }
+        let (live, queue) = (&self.pool.live, &mut self.live_queue);
+        let mut path = OpenPath {
+            pool: self.pool,
+            posted: &mut self.posted,
+            data_slot: self.active_data_slot,
+            is_awake: !*wifi_power_save,
+        };
+        // SAFETY: the app only awaits this, and nobody forgets the app's futures.
+        let mut work = pin!(unsafe { core1::run(move || draw(display, true)) });
+        let frame = Prepared(frame);
+        let mut buf = [0; LIVE_CHUNK];
+        let mut is_more = true;
+        loop {
+            let output = async {
+                if is_more {
+                    yield_now().await;
+                    return 0;
+                }
+                if path.data_slot.is_none() || !frame.0.takes_output() || live.is_lost() {
+                    Timer::after(KEY_PAUSE).await;
+                    return 0;
+                }
+                // The network needs this core, too.
+                yield_now().await;
+                match queue.pop(psram, &mut buf) {
+                    0 => with_timeout(KEY_PAUSE, live.read(&mut buf)).await.unwrap_or(0),
+                    len => len,
+                }
+            };
+            // This starts the work first.
+            let Either::Second(len) = select(work.as_mut(), output).await else {
+                break;
+            };
+            if is_more {
+                is_more = frame.0.prepare();
+                continue;
+            }
+            let now = Instant::now();
+            if len > 0 {
+                *last_activity = now;
+                live.consume(len);
+                frame.0.take(psram, &buf[..len], now.as_micros());
+            }
+            // Not at the same time as `work`, whose end would cancel it.
+            frame.0.send_keys(&mut path, now.as_micros()).await;
+        }
     }
 
     fn psram_mut(&mut self) -> &mut Self::Psram {
@@ -297,7 +503,7 @@ impl PlatformHal for MultiServerHal<'_> {
         let idx = self.ask(server_id, params, |call| WorkerCmd::Rpc { call, method }).await?;
         let slot = &self.pool.slots[idx];
         let answer = self.store_output_until(slot.rpc_resp.wait());
-        let answer = with_timeout(Duration::from_secs(14), answer).await;
+        let answer = with_timeout(ANSWER_WITHIN, answer).await;
         slot.stop_asking();
         answer.map_err(|_| ())?
     }
@@ -375,18 +581,6 @@ impl PlatformHal for MultiServerHal<'_> {
             self.hw.last_activity = Instant::now();
         }
         dropped
-    }
-
-    async fn write_data_stream(&mut self, input: &[u8]) -> Result<(), ()> {
-        self.hw.mark_active().await;
-        let slot = &self.pool.slots[self.active_data_slot.ok_or(())?];
-        let send = async {
-            for part in input.chunks(STORE) {
-                self.pool.live.input.write_all(part).await;
-                slot.cmd_ch.send(WorkerCmd::Write).await;
-            }
-        };
-        with_timeout(Duration::from_secs(2), send).await.map_err(|_| ())
     }
 
     async fn poll_data_chunk(&mut self, wait: bool, out: &mut [u8]) -> Result<DataPoll, ()> {

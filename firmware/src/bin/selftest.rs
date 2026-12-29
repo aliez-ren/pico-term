@@ -21,6 +21,7 @@ use core::fmt::Write;
 use core::pin::pin;
 
 use cortex_m_rt::entry;
+use embassy_futures::join::join;
 use embassy_rp::block::ImageDef;
 use embassy_rp::multicore::{CoreId, current_core};
 use embassy_rp::pac;
@@ -31,7 +32,7 @@ use embassy_time::Instant;
 use pico_term_core::font::FontSize;
 use pico_term_core::prediction::Prediction;
 use pico_term_core::psram::PsramStore;
-use pico_term_core::renderer::{DisplaySink, StripRenderer, TextHistory};
+use pico_term_core::renderer::{DisplaySink, Frame, StripRenderer, TextHistory};
 use pico_term_core::selftest::{BOARD_TESTS, Board, TESTS};
 use pico_term_vt::num::to_u8;
 use pico_term_vt::{Rgb, Terminal};
@@ -254,6 +255,7 @@ fn core_1_takes_turns() {
 }
 
 /// Also shows `scripts/test.sh` how much stack that takes.
+#[expect(unsafe_code, reason = "Core 1 borrows what the future does")]
 fn core_1_draws_like_core_0() {
     const OUTPUT: &str = "\x1b[1;4;38;2;1;2;3;48;5;77mbold\x1b[0;2;7;9mfaint\x1b[8mhidden\x1b[m \
         \x1b]8;;https://example.com/\x1b\\link\x1b]8;;\x1b\\ \u{4E2D}\u{6587} e\u{301} \u{2764}\u{FE0F} \
@@ -264,6 +266,7 @@ fn core_1_draws_like_core_0() {
         let mut renderer = StripRenderer::new();
         renderer.set_font(font);
         let prediction = Prediction::default();
+        let mut frame = alloc::boxed::Box::new(Frame::new());
         for shape in 1..=6 {
             term.vt_write(alloc::format!("\x1b[{shape} q").as_bytes());
             for color in 0..50 {
@@ -271,14 +274,31 @@ fn core_1_draws_like_core_0() {
                 term.vt_write(OUTPUT.as_bytes());
             }
             term.vt_write(b"\x1b[5;5H");
-            let mut draw = |term: &mut Terminal| {
-                let mut pixels = Pixels(0);
-                renderer.draw_terminal(&mut pixels, term, &prediction, true).unwrap();
-                pixels.0
+            let mut pixels = Pixels(0);
+            renderer.draw_terminal(&mut pixels, &mut frame, &term, &prediction, true).unwrap();
+            // Core 1 draws what Core 0 still writes, which waits for room, and drops the rest.
+            let (writer, mut reader) = frame.start(font, &term, &prediction, true);
+            let mut writer = Some(writer);
+            let renderer = &mut renderer;
+            let work = async {
+                // SAFETY: `block_on` keeps the future until it is done.
+                unsafe {
+                    core1::run(move || {
+                        let mut pixels = Pixels(0);
+                        renderer.draw_frame(&mut pixels, &mut reader, true);
+                        pixels.0
+                    })
+                }
+                .await
             };
-            let expected = draw(&mut term);
-            let term = &mut term;
-            assert_eq!(on_core_1(move || draw(term)), expected);
+            let write = async {
+                while writer.as_mut().unwrap().write_row(&term.screen(), &prediction).unwrap() {
+                    embassy_futures::yield_now().await;
+                }
+                writer = None;
+            };
+            let (drawn, ()) = embassy_futures::block_on(join(work, write));
+            assert_eq!(drawn, pixels.0);
         }
         let mut draw = || {
             let mut pixels = Pixels(0);

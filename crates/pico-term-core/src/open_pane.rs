@@ -223,6 +223,15 @@ impl OpenPane {
         }
     }
 
+    /// Like [`Self::live`], if all output goes straight to that terminal.
+    pub(crate) fn following(&mut self) -> Option<&mut Terminal> {
+        let follows = match &self.source {
+            Source::Snapshot(loading) => loading.is_none(),
+            Source::Paint(paint) => !paint.is_arriving(),
+        };
+        self.term.as_mut().filter(|_| follows)
+    }
+
     /// Takes some output. Fails with the reason if the pane cannot be shown.
     pub(crate) fn take_output<H: PlatformHal>(
         &mut self,

@@ -24,6 +24,7 @@ use crate::splash;
 use crate::ui::fit;
 
 pub(crate) use terminal::scroll_thumb;
+pub use terminal::{Frame, FrameReader, FrameWriter};
 
 pub const SCREEN_W: usize = 320;
 pub const SCREEN_H: usize = 320;
@@ -160,8 +161,6 @@ pub struct StripRenderer {
     buf: [u16; SCREEN_W * MAX_LINE_H],
     theme: ThemeMode,
     font: FontSize,
-    /// What each terminal row on the display was drawn from (see `Screen::row_hash`).
-    row_hashes: [u64; FontSize::Px8.rows() as usize],
 }
 
 impl Default for StripRenderer {
@@ -173,12 +172,7 @@ impl Default for StripRenderer {
 impl StripRenderer {
     #[must_use]
     pub const fn new() -> Self {
-        Self {
-            buf: [0u16; SCREEN_W * MAX_LINE_H],
-            theme: ThemeMode::Dark,
-            font: FontSize::Px8,
-            row_hashes: [0; FontSize::Px8.rows() as usize],
-        }
+        Self { buf: [0u16; SCREEN_W * MAX_LINE_H], theme: ThemeMode::Dark, font: FontSize::Px8 }
     }
 
     pub fn set_theme(&mut self, theme: ThemeMode) {
@@ -278,7 +272,7 @@ impl StripRenderer {
         }
     }
 
-    /// Blits `width` pixels (`1..=16`) of a glyph at `px`.
+    /// Draws `width` pixels of a glyph at `px`.
     #[inline]
     fn draw_bitmap(
         &mut self,
@@ -293,27 +287,24 @@ impl StripRenderer {
         if max_w == 0 {
             return;
         }
-        let bit_w = max_w.min(16);
         let line_h = self.font.line_h();
-        for (row, &bits) in glyph[..line_h].iter().enumerate() {
-            let base = row * SCREEN_W + px;
-            if underline && row == line_h - 1 {
-                self.buf[base..base + max_w].fill(fg);
-                continue;
+        let rows = self.buf.as_chunks_mut::<SCREEN_W>().0.iter_mut().zip(&glyph[..line_h]);
+        // Two pixels at a time, by the bits of both.
+        let pairs = [[bg, bg], [bg, fg], [fg, bg], [fg, fg]];
+        for (line, &bits) in rows {
+            let mut bits = bits;
+            let (dst, rest) = line[px..px + max_w].as_chunks_mut::<2>();
+            for pair in dst {
+                *pair = pairs[usize::from(bits >> 14)];
+                bits <<= 2;
             }
-            if bits == 0 {
-                self.buf[base..base + max_w].fill(bg);
-                continue;
+            if let [last] = rest {
+                *last = pairs[usize::from(bits >> 14)][0];
             }
-            let dst = &mut self.buf[base..base + max_w];
-            let mut mask = 0x8000u16;
-            for px_out in &mut dst[..bit_w] {
-                *px_out = if (bits & mask) != 0 { fg } else { bg };
-                mask >>= 1;
-            }
-            if max_w > bit_w {
-                dst[bit_w..].fill(bg);
-            }
+        }
+        if underline {
+            let base = (line_h - 1) * SCREEN_W + px;
+            self.buf[base..base + max_w].fill(fg);
         }
     }
 

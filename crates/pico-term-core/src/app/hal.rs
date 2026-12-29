@@ -39,9 +39,48 @@ pub struct HalServerInfo {
 /// The most Wi-Fi networks that a scan finds.
 pub const MAX_SCANNED: usize = 32;
 
+/// The way from the keyboard to the server, which stays open while a frame is drawn.
+#[expect(async_fn_in_trait, reason = "nothing here asks for `Send` futures")]
+pub trait InputPath {
+    /// Like [`PlatformHal::rpc`], but does not wait for the answer, which nobody reads:
+    /// [`Self::posted`] says whether it came. Any other call waits for it first.
+    async fn post(
+        &mut self,
+        server_id: ServerId,
+        method: &'static str,
+        params: &dyn Display,
+    ) -> Result<(), ()>;
+
+    /// Whether the server did what the last [`Self::post`] asked for. `None` as long as it did not
+    /// answer. Says so once, and that all is well if there was none.
+    fn posted(&mut self) -> Option<Result<(), ()>>;
+
+    /// Sends input to the program on the terminal stream (herdr-core only).
+    async fn write_data_stream(&mut self, input: &[u8]) -> Result<(), ()>;
+
+    /// The next key, if there is one and it is `wanted`. Otherwise it stays the next one.
+    fn take_key(&mut self, wanted: impl FnOnce(Key) -> bool) -> Option<Key>;
+}
+
+/// The terminal while a frame of it is drawn.
+#[expect(async_fn_in_trait, reason = "nothing here asks for `Send` futures")]
+pub trait LiveFrame<P> {
+    /// Prepares some of what is to be drawn, as far as there is room. Returns whether there is more.
+    fn prepare(&mut self) -> bool;
+
+    /// Whether to [`Self::take`] output, once all is prepared.
+    fn takes_output(&self) -> bool;
+
+    /// Takes output of the program that came at this time.
+    fn take(&mut self, psram: &mut P, output: &[u8], now_us: u64);
+
+    /// Sends the keys that the program gets as they are, once all is prepared. The others wait.
+    async fn send_keys(&mut self, path: &mut impl InputPath, now_us: u64);
+}
+
 /// Platform Hardware Abstraction Layer (implemented by the RP2350 Embassy HAL and by the tests).
 #[expect(async_fn_in_trait, reason = "nothing here asks for `Send` futures")]
-pub trait PlatformHal {
+pub trait PlatformHal: InputPath {
     type Display: DisplaySink;
     type Psram: PsramStore;
 
@@ -53,6 +92,23 @@ pub trait PlatformHal {
     /// needs far more.
     async fn draw<R: Send>(&mut self, work: impl FnOnce(&mut Self::Display) -> R + Send) -> R {
         work(self.display_mut())
+    }
+
+    /// Has `draw` draw what `frame` prepares, and gives that the keys and the output of the terminal
+    /// stream which arrive meanwhile. [`Self::poll_data_chunk`] has the rest, and says if the stream
+    /// ended. `draw` is told whether to wait for the end of what is prepared, or else called again.
+    async fn draw_while(
+        &mut self,
+        mut draw: impl FnMut(&mut Self::Display, bool) + Send,
+        frame: &mut impl LiveFrame<Self::Psram>,
+    ) {
+        loop {
+            let is_more = frame.prepare();
+            self.draw(|display| draw(display, false)).await;
+            if !is_more {
+                break;
+            }
+        }
     }
 
     /// Ordered list of all managed / saved Rex servers and their live connection states.
@@ -134,11 +190,6 @@ pub trait PlatformHal {
     /// Bytes of history in the terminal stream that were dropped without giving them to the app.
     fn dropped_history(&mut self) -> usize {
         0
-    }
-
-    /// Sends input to the program on the terminal stream (herdr-core only).
-    async fn write_data_stream(&mut self, _input: &[u8]) -> Result<(), ()> {
-        Err(())
     }
 
     /// Immediately closes the active `/api/data` stream (WS Close + socket/channel teardown).

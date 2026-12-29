@@ -10,7 +10,7 @@ use pico_term_vt::num::{to_u16, to_u32};
 use pico_term_vt::{Terminal, Test, test_list};
 
 use crate::app::PlatformHal;
-use crate::app::terminal::{FRAME_MAX_US, FRAME_SILENCE_US, LIVE_DRAW_PAUSE_MAX_US};
+use crate::app::terminal::{FRAME_MAX_US, FRAME_SILENCE_US, FRAME_US};
 use crate::app::{AppMode, NOTICE_US};
 use crate::backend;
 use crate::events::RexNotification;
@@ -32,6 +32,7 @@ use super::{ROWS, TestApp, block_on, opened, row_text, test_app, test_pane};
 pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
     output_bursts_are_drawn_in_few_frames_and_up_to_the_end,
     frames_are_drawn_when_they_are_complete,
+    keys_are_sent_together_while_the_server_does_not_answer,
     nothing_is_drawn_in_standby_but_the_news_are_heard,
     lost_output_is_replaced_by_a_snapshot,
     screen_stays_current_while_history_arrives,
@@ -216,7 +217,7 @@ fn frames_are_drawn_when_they_are_complete(board: &Board) {
     assert!((1..=ROWS + 1).contains(&strips), "{strips} strips");
 
     // One frame right after another does not keep the first one from being drawn.
-    hal.display.clock_us += LIVE_DRAW_PAUSE_MAX_US;
+    hal.display.clock_us += FRAME_US;
     assert!(run(&mut hal, &["\x1b[?2026h", "\r\none\x1b[?2026l", "\x1b[?2026h\r\ntwo"]) > 0);
     // A program that stops in the middle of one does not hide what it said for long.
     hal.display.clock_us += FRAME_SILENCE_US;
@@ -225,6 +226,32 @@ fn frames_are_drawn_when_they_are_complete(board: &Board) {
     assert_eq!(run(&mut hal, &["\r\nthree"]), 0);
     hal.display.clock_us += FRAME_MAX_US;
     assert!(run(&mut hal, &["\r\nfour"]) > 0);
+}
+
+fn keys_are_sent_together_while_the_server_does_not_answer(board: &Board) {
+    let mut app = test_app();
+    let term = Terminal::new(FontSize::Px8.cols(), FontSize::Px8.rows()).unwrap();
+    app.mode = AppMode::Terminal(OpenPane::showing(term, test_pane(), None));
+    let mut hal = test_hal(blob(board, [""]));
+    assert!(block_on(app.step(&mut hal)));
+    // The app asks twice in each step, as it does so while it draws, too.
+    hal.answers_late = 3;
+    let mut sent = Vec::new();
+    for ch in "abcdefgh".chars() {
+        hal.keys.push_back(Key::Char(ch));
+        // The screen goes on meanwhile.
+        hal.display.clock_us += FRAME_US;
+        hal.output.push_back(b"x".to_vec());
+        let before = hal.display.strips;
+        assert!(block_on(app.step(&mut hal)));
+        assert!(hal.display.strips > before);
+        sent.push(hal.typed.len());
+    }
+    assert_eq!(sent, [1, 1, 3, 3, 5, 5, 7, 7]);
+    for _ in 0..4 {
+        assert!(block_on(app.step(&mut hal)));
+    }
+    assert_eq!(hal.typed, "abcdefgh");
 }
 
 fn output_bursts_are_drawn_in_few_frames_and_up_to_the_end(board: &Board) {
@@ -241,7 +268,7 @@ fn output_bursts_are_drawn_in_few_frames_and_up_to_the_end(board: &Board) {
     let frame = step(&mut hal, true);
     assert_eq!(frame, ROWS + 1);
 
-    // 1000 chunks in 1000 ms, half of which goes to frames of one strip per ms.
+    // 1000 chunks in 1000 ms, and a strip per ms, which is slower than the display.
     hal.output = (0..1000).map(|i| format!("line {i}\r\n").into_bytes()).collect();
     let mut strips = 0;
     while !hal.output.is_empty() {

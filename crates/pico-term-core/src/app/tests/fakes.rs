@@ -10,7 +10,7 @@ use core::ops::Range;
 
 use serde_json::Value;
 
-use crate::app::{DataPoll, HalServerInfo, PlatformHal};
+use crate::app::{DataPoll, HalServerInfo, InputPath, LiveFrame, PlatformHal};
 use crate::config::{MAX_SERVERS, PicoConfig, ServerId, ServerKind};
 use crate::events::{RexNotification, SizeChange, StatusChange};
 use crate::ime::{DictFile, UserDb};
@@ -164,6 +164,9 @@ pub(super) struct BlobHal {
     pub(super) ended: bool,
     /// No request is answered.
     pub(super) unreachable: bool,
+    /// How often the app has to ask for the answer to a post, and how often it still has to.
+    pub(super) answers_late: usize,
+    posted: Option<usize>,
     /// What the app stopped for.
     pub(super) wanted: Option<DictFile>,
 }
@@ -416,6 +419,40 @@ impl BlobHal {
 }
 
 #[expect(clippy::unused_async_trait_impl, reason = "the trait is async for those that do wait")]
+impl InputPath for BlobHal {
+    /// The answer comes as soon as `answers_late` lets it.
+    async fn post(
+        &mut self,
+        server_id: ServerId,
+        method: &'static str,
+        params: &dyn Display,
+    ) -> Result<(), ()> {
+        assert!(self.posted.is_none_or(|left| left == 0), "one at a time");
+        self.posted = Some(self.answers_late);
+        self.rpc(server_id, method, params).await.map(|_| ())
+    }
+    fn posted(&mut self) -> Option<Result<(), ()>> {
+        if let Some(left @ 1..) = &mut self.posted {
+            *left -= 1;
+            return None;
+        }
+        self.posted = None;
+        Some(Ok(()))
+    }
+    async fn write_data_stream(&mut self, input: &[u8]) -> Result<(), ()> {
+        if self.unreachable {
+            return Err(());
+        }
+        self.herdr.input.extend_from_slice(input);
+        Ok(())
+    }
+    fn take_key(&mut self, wanted: impl FnOnce(Key) -> bool) -> Option<Key> {
+        self.keys.front().copied().filter(|&key| wanted(key))?;
+        self.keys.pop_front()
+    }
+}
+
+#[expect(clippy::unused_async_trait_impl, reason = "the trait is async for those that do wait")]
 impl PlatformHal for BlobHal {
     fn has_card(&self) -> bool {
         true
@@ -502,15 +539,33 @@ impl PlatformHal for BlobHal {
         let range = start..start + message.len();
         Ok(range)
     }
+    async fn draw_while(
+        &mut self,
+        mut draw: impl FnMut(&mut TestDisplay, bool) + Send,
+        frame: &mut impl LiveFrame<BoardPsram>,
+    ) {
+        let start = self.display.clock_us;
+        loop {
+            let is_more = frame.prepare();
+            draw(&mut self.display, false);
+            if !is_more {
+                break;
+            }
+        }
+        frame.send_keys(self, start).await;
+        // As above, a chunk arrives per millisecond.
+        for now in (start..self.display.clock_us).step_by(1000) {
+            if !frame.takes_output() {
+                break;
+            }
+            let Some(output) = self.output.pop_front() else {
+                break;
+            };
+            frame.take(&mut self.psram, &output, now);
+        }
+    }
     fn next_size(&mut self) -> Option<SizeChange> {
         self.sizes.pop_front()
-    }
-    async fn write_data_stream(&mut self, input: &[u8]) -> Result<(), ()> {
-        if self.unreachable {
-            return Err(());
-        }
-        self.herdr.input.extend_from_slice(input);
-        Ok(())
     }
     async fn poll_control_events(&mut self) -> heapless::Vec<ServerId, MAX_SERVERS> {
         heapless::Vec::new()
@@ -600,6 +655,8 @@ pub(super) fn test_hal(blob: Blob) -> BlobHal {
         loses_output: false,
         ended: false,
         unreachable: false,
+        answers_late: 0,
+        posted: None,
         wanted: None,
     }
 }

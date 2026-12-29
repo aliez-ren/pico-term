@@ -392,6 +392,8 @@ fn set_lines(hal: &mut BlobHal, lines: usize) {
     for chunk in hal.herdr.paint(0) {
         live.vt_write(&chunk);
     }
+    // There is no room for the last one, too.
+    hal.rex.snapshot = Vec::new();
     hal.rex.snapshot = live.encode_snapshot(64 * 1024).unwrap();
     hal.blob.len = 0;
     for i in 0..lines {

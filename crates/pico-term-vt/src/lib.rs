@@ -17,7 +17,9 @@ use core::cell::RefCell;
 use core::ops::Range;
 
 use num::to_u32;
-use raw::{Row, cell_get};
+#[cfg(feature = "selftest")]
+use raw::cell_get;
+use raw::{Cell, Row};
 use store::{Context, History};
 pub use store::{HistoryPage, PsramStore};
 
@@ -155,11 +157,15 @@ impl Terminal {
         let mut context = Context::new(psram, parked, None);
         let store = context.as_page_store();
         let mut source = |buffer: &mut [u8]| read(*psram.borrow_mut(), buffer);
-        // With a store, this leaves no scrollback.
+        // With a store, this leaves the scrollback out.
         let mut decoder = raw::Decoder::from_source(&mut source, &store)?;
         // Disable Kitty image storage on embedded targets.
         decoder.set(ffi::GHOSTTY_SNAPSHOT_DECODER_OPT_KITTY_IMAGE_STORAGE_LIMIT, &0);
-        Ok(Self::from_raw(decoder.ready()?))
+        let mut term = Self::from_raw(decoder.ready()?);
+        // Without any, each line that scrolls moves all rows of the screen instead of starting a new
+        // one.
+        term.set_scrollback_limit(1)?;
+        Ok(term)
     }
 
     /// Limits how much scrollback the terminal keeps. Rex server allows ~64 MiB.
@@ -300,6 +306,12 @@ impl Terminal {
             Some(history) if line < history.rows().end => history.load(psram, line).map(Some),
             _ => Ok(None),
         }
+    }
+
+    /// What [`Self::take_changed`] will say.
+    #[must_use]
+    pub const fn has_changed(&self) -> bool {
+        self.changed
     }
 
     /// Returns whether the screen may have changed since the last call.
@@ -454,7 +466,7 @@ impl<'a> Screen<'a> {
     }
 
     fn cells<'b>(&'b self, row: Row<'b>) -> RowCells<'b> {
-        RowCells { screen: self, row, x: 0, last: None, last_style: None }
+        RowCells { screen: self, row, x: 0, last: None, last_style: None, looks_like_last: false }
     }
 
     /// Hashes what row `y` shows, together with `seed`. Reads far less than [`Self::row`] does.
@@ -472,7 +484,7 @@ impl<'a> Screen<'a> {
                 continue;
             }
             // A style's number may come to mean another style.
-            let style_id = cell_get(raw, ffi::GHOSTTY_CELL_DATA_STYLE_ID, 0u16);
+            let style_id = Cell(raw).style_id();
             if last_style.replace(style_id) != Some(style_id) {
                 let style = row.row.style(x);
                 for color in [style.fg_color, style.bg_color] {
@@ -500,18 +512,32 @@ pub struct RowCells<'a> {
     /// The previous cell and its style: most cells look like the one before them.
     last: Option<(ffi::GhosttyCell, CellInfo)>,
     last_style: Option<(u16, ffi::GhosttyStyle)>,
+    looks_like_last: bool,
 }
 
 impl RowCells<'_> {
     pub fn next_cell(&mut self) -> Option<CellInfo> {
         let raw = *self.row.cells.get(self.x)?;
+        self.looks_like_last = true;
         let info = match self.last {
             Some((last, info)) if last == raw => info,
-            _ => self.read_cell(raw),
+            Some((last, info)) if Cell(raw).looks_like(Cell(last)) => {
+                CellInfo { ch: character(Cell(raw)), width: width(Cell(raw)), ..info }
+            }
+            _ => {
+                self.looks_like_last = false;
+                self.read_cell(Cell(raw))
+            }
         };
         self.last = Some((raw, info));
         self.x += 1;
         Some(info)
+    }
+
+    /// Whether the last cell surely has the colors and attributes of the one before it.
+    #[must_use]
+    pub const fn looks_like_last(&self) -> bool {
+        self.looks_like_last
     }
 
     /// The style of the next cell, which is number `style_id`.
@@ -526,8 +552,8 @@ impl RowCells<'_> {
         }
     }
 
-    fn read_cell(&mut self, raw: ffi::GhosttyCell) -> CellInfo {
-        let style = self.style(cell_get(raw, ffi::GHOSTTY_CELL_DATA_STYLE_ID, 0u16));
+    fn read_cell(&mut self, cell: Cell) -> CellInfo {
+        let style = self.style(cell.style_id());
 
         let palette = &self.screen.palette;
         let resolve = |color: ffi::GhosttyStyleColor, default: Rgb| match color.tag {
@@ -540,34 +566,22 @@ impl RowCells<'_> {
         };
         let fg = resolve(style.fg_color, self.screen.default_fg);
         // An erased cell holds its background color in place of text.
-        let bg = match cell_get(raw, ffi::GHOSTTY_CELL_DATA_CONTENT_TAG, 0) {
+        let bg = match cell.content_tag() {
             ffi::GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE => {
-                let index = cell_get(raw, ffi::GHOSTTY_CELL_DATA_COLOR_PALETTE, 0u8);
-                palette[index as usize].into()
+                palette[usize::from(cell.palette_index())].into()
             }
             ffi::GHOSTTY_CELL_CONTENT_BG_COLOR_RGB => {
-                let none = ffi::GhosttyColorRgb::default();
-                cell_get(raw, ffi::GHOSTTY_CELL_DATA_COLOR_RGB, none).into()
+                let [r, g, b] = cell.rgb();
+                Rgb { r, g, b }
             }
             _ => resolve(style.bg_color, self.screen.default_bg),
-        };
-        let ch = match cell_get(raw, ffi::GHOSTTY_CELL_DATA_CODEPOINT, 0u32) {
-            0 => ' ',
-            code => char::from_u32(code).unwrap_or(' '),
-        };
-
-        let narrow = ffi::GHOSTTY_CELL_WIDE_NARROW;
-        let width = match cell_get(raw, ffi::GHOSTTY_CELL_DATA_WIDE, narrow) {
-            ffi::GHOSTTY_CELL_WIDE_WIDE => 2,
-            ffi::GHOSTTY_CELL_WIDE_SPACER_TAIL => 0,
-            _ => 1,
         };
 
         let inverse = (style.flags & ffi::GHOSTTY_STYLE_FLAG_INVERSE) != 0;
         let (fg, bg) = if inverse { (bg, fg) } else { (fg, bg) };
         CellInfo {
-            ch,
-            width,
+            ch: character(cell),
+            width: width(cell),
             fg,
             bg,
             bold: (style.flags & ffi::GHOSTTY_STYLE_FLAG_BOLD) != 0,
@@ -576,6 +590,21 @@ impl RowCells<'_> {
             faint: (style.flags & ffi::GHOSTTY_STYLE_FLAG_FAINT) != 0,
             invisible: (style.flags & ffi::GHOSTTY_STYLE_FLAG_INVISIBLE) != 0,
         }
+    }
+}
+
+fn character(cell: Cell) -> char {
+    match cell.code_point() {
+        0 => ' ',
+        code => char::from_u32(code).unwrap_or(' '),
+    }
+}
+
+fn width(cell: Cell) -> u8 {
+    match cell.wide() {
+        ffi::GHOSTTY_CELL_WIDE_WIDE => 2,
+        ffi::GHOSTTY_CELL_WIDE_SPACER_TAIL => 0,
+        _ => 1,
     }
 }
 
@@ -638,9 +667,10 @@ pub mod tests {
         pages_have_the_length_of_the_library,
         terminal_write_and_render,
         terminal_bell_triggers_on_bel_and_ignores_osc_terminator,
-        viewport_only_snapshot_keeps_no_scrollback_for_live_output,
+        viewport_only_snapshot_keeps_little_scrollback_for_live_output,
         cut_snapshots_are_rejected,
         screen_resolves_colors_and_cursor,
+        cells_are_read_as_the_library_does,
         cells_know_their_width,
         row_hash_changes_with_what_the_row_shows,
         repeats_and_many_styles_show,
@@ -845,7 +875,7 @@ pub mod tests {
         core::iter::from_fn(|| cells.next_cell()).map(|cell| cell.ch).collect()
     }
 
-    fn viewport_only_snapshot_keeps_no_scrollback_for_live_output() {
+    fn viewport_only_snapshot_keeps_little_scrollback_for_live_output() {
         // Like Rex server: the source terminal advertises a huge scrollback limit.
         let mut server = Terminal::new(80, 39).expect("create terminal");
         server.set_scrollback_limit(64 * 1024 * 1024).expect("set limit");
@@ -857,7 +887,8 @@ pub mod tests {
         for i in 0..5000 {
             term.vt_write(alloc::format!("live output {i}\r\n").as_bytes());
         }
-        assert_eq!(scrollback_rows(&term), 0, "live output must not accumulate history");
+        let kept = scrollback_rows(&term);
+        assert!(kept < 40, "live output must not accumulate history: {kept} rows");
 
         // The visible screen still tracks the newest output.
         let line = row_text(&term, 37);
@@ -988,6 +1019,40 @@ pub mod tests {
             }
         }
         assert!(exact > 39 * 80 / 6, "{exact} cells have their own color");
+    }
+
+    fn cells_are_read_as_the_library_does() {
+        let mut term = Terminal::new(20, 6).expect("create terminal");
+        term.vt_write("a中⏱⚪①e\u{301}😀\u{10FFFD}\r\n".as_bytes());
+        term.vt_write(b"\x1b[31mred\x1b[48;2;1;2;3;1mrgb\x1b[48;5;200mpalette\r\n");
+        // These cells have a color in place of a character.
+        term.vt_write(b"\x1b[48;2;250;130;7m\x1b[K\r\n\x1b[48;5;200m\x1b[K\r\n");
+        term.vt_write(b"\x1b[m\x1b]8;;https://example.com/\x1b\\link\x1b]8;;\x1b\\\x1b[1\"qkeep");
+        let screen = term.screen();
+        let mut tags = [0; 4];
+        for y in 0..6 {
+            for &raw in screen.row(y).expect("read row").row.cells {
+                let cell = Cell(raw);
+                let tag = cell_get(raw, ffi::GHOSTTY_CELL_DATA_CONTENT_TAG, 0);
+                assert_eq!(cell.content_tag(), tag);
+                tags[(raw & 0b11) as usize] += 1;
+                let code_point = cell_get(raw, ffi::GHOSTTY_CELL_DATA_CODEPOINT, 0u32);
+                assert_eq!(cell.code_point(), code_point);
+                assert_eq!(cell.style_id(), cell_get(raw, ffi::GHOSTTY_CELL_DATA_STYLE_ID, 0u16));
+                let narrow = ffi::GHOSTTY_CELL_WIDE_NARROW;
+                assert_eq!(cell.wide(), cell_get(raw, ffi::GHOSTTY_CELL_DATA_WIDE, narrow));
+                if tag == ffi::GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE {
+                    let index = cell_get(raw, ffi::GHOSTTY_CELL_DATA_COLOR_PALETTE, 0u8);
+                    assert_eq!(cell.palette_index(), index);
+                }
+                if tag == ffi::GHOSTTY_CELL_CONTENT_BG_COLOR_RGB {
+                    let none = ffi::GhosttyColorRgb::default();
+                    let rgb = cell_get(raw, ffi::GHOSTTY_CELL_DATA_COLOR_RGB, none);
+                    assert_eq!(cell.rgb(), [rgb.r, rgb.g, rgb.b]);
+                }
+            }
+        }
+        assert!(tags.iter().all(|&count| count > 0), "{tags:?}");
     }
 
     fn cells_know_their_width() {

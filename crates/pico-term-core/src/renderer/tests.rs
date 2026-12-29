@@ -15,7 +15,7 @@ use crate::ui::{Bar, BarItem, Battery, Field, Hint, Logo, Row, Tone, View, view_
 use crate::words;
 
 use super::history::escape_sequence;
-use super::{DisplaySink, SCREEN_H, SCREEN_W, StripRenderer, TextHistory, take_line};
+use super::{DisplaySink, Frame, SCREEN_H, SCREEN_W, StripRenderer, TextHistory, take_line};
 
 pub const TESTS: &[Test] = &test_list![
     no_black_gap_after_narrow_text_in_colored_bar,
@@ -82,7 +82,9 @@ fn draw_line(font: FontSize, output: &str) -> (alloc::vec::Vec<u16>, u16) {
     term.vt_write(b"\x1b[?25l");
     term.vt_write(output.as_bytes());
     let mut sink = CaptureSink::new();
-    renderer(font).draw_terminal(&mut sink, &term, &Prediction::default(), true).unwrap();
+    let mut frame = alloc::boxed::Box::new(Frame::new());
+    let prediction = Prediction::default();
+    renderer(font).draw_terminal(&mut sink, &mut frame, &term, &prediction, true).unwrap();
     (sink.row0, term.default_colors().1.to_rgb565())
 }
 

@@ -3,7 +3,7 @@
 
 use pico_term_vt::{Rgb, Terminal};
 
-use crate::app::PlatformHal;
+use crate::app::{InputPath, PlatformHal};
 use crate::backend;
 use crate::config::{ServerId, ThemeMode};
 use crate::fixed::whole;
@@ -350,13 +350,15 @@ pub(crate) async fn read_screen<H: PlatformHal>(
     Ok(true)
 }
 
-pub(crate) async fn write_input<H: PlatformHal>(
-    hal: &mut H,
+/// Does not wait until the server has it, see [`InputPath::posted`].
+pub(crate) async fn write_input(
+    path: &mut impl InputPath,
     pane: &PaneEntry,
     input: &str,
 ) -> Result<(), ()> {
     let args = Object::new().text("data", input);
-    ask_pane(hal, pane, "com.superlogical.terminal.write", args).await.map(|_| ())
+    let payload = block(&pane.session_id, &pane.block_id).with("args", args);
+    path.post(pane.server_id, "com.superlogical.terminal.write", &payload).await
 }
 
 /// Switches the other apps connected to the server to `theme`. Returns how many did.

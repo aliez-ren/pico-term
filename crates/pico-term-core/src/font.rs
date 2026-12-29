@@ -177,10 +177,16 @@ pub struct CharGlyph {
     pub spread: Option<Glyph>,
 }
 
+/// What [`glyph`] has for printable ASCII, without copying it.
+#[must_use]
+pub fn ascii_glyph(ch: char, size: FontSize) -> Option<&'static Glyph> {
+    ASCII_GLYPHS[size as usize].get((ch as usize).wrapping_sub(ASCII_FIRST))
+}
+
 /// The character for a terminal, which gives it two cells if it `is_wide`, and one otherwise.
 #[must_use]
 pub fn glyph(ch: char, is_wide: bool, size: FontSize) -> CharGlyph {
-    if let Some(&rows) = ASCII_GLYPHS[size as usize].get((ch as usize).wrapping_sub(ASCII_FIRST)) {
+    if let Some(&rows) = ascii_glyph(ch, size) {
         return CharGlyph { rows, spread: None };
     }
     let font = font_glyph(ch, size);

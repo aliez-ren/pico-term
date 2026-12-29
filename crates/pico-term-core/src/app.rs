@@ -24,7 +24,7 @@ use crate::ime::{DictSource, Ime};
 use crate::open_pane::OpenPane;
 use crate::pages::{InputsNews, LanguagePage, ServerForm, SettingsPage, WifiPage};
 use crate::prediction::Prediction;
-use crate::renderer::{DisplaySink, StripRenderer};
+use crate::renderer::{DisplaySink, Frame, StripRenderer};
 use crate::tailscale::TailscalePage;
 use crate::tree::{RowId, TreePickerState};
 use crate::ui::{Battery, Tone, wifi_icon};
@@ -33,7 +33,7 @@ use crate::{backend, i18n, text, words};
 use pages::{Page, PageStack};
 use picker::Closing;
 
-pub use hal::{DataPoll, HalServerInfo, MAX_SCANNED, PlatformHal};
+pub use hal::{DataPoll, HalServerInfo, InputPath, LiveFrame, MAX_SCANNED, PlatformHal};
 
 /// How long the app says what it did, and what is new in another pane.
 const TOAST_US: u64 = 4_000_000;
@@ -101,6 +101,14 @@ pub struct PicoTermApp<D: DictSource> {
     mode: AppMode,
     need_full_redraw: bool,
     prediction: Prediction,
+    /// What of the terminal is being drawn.
+    frame: Frame,
+    /// What was typed and not sent yet.
+    typed: terminal::Input,
+    /// The program rang the bell while a frame was drawn.
+    bell_rang: bool,
+    /// Keys were lost while a frame was drawn, with the connection.
+    lost_keys: bool,
     /// New output is not drawn before this time ([`PlatformHal::now_us`]).
     next_live_draw_us: u64,
     /// Since when the program is in the middle of a frame.
@@ -143,6 +151,10 @@ impl<D: DictSource> PicoTermApp<D> {
             mode: AppMode::Picker,
             need_full_redraw: true,
             prediction: Prediction::default(),
+            frame: Frame::new(),
+            typed: terminal::Input::new(),
+            bell_rang: false,
+            lost_keys: false,
             next_live_draw_us: 0,
             frame_since_us: None,
             last_output_us: 0,
@@ -188,6 +200,9 @@ impl<D: DictSource> PicoTermApp<D> {
         if matches!(self.mode, AppMode::Terminal(_)) {
             self.mode = AppMode::Picker;
         }
+        // It was for that pane.
+        self.typed.clear();
+        self.lost_keys = false;
     }
 
     pub fn apply_config(&mut self, cfg: &PicoConfig) {

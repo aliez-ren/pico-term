@@ -191,7 +191,56 @@ impl Row<'_> {
     }
 }
 
+/// A cell, read as the library lays it out: calling it for each field of all cells takes half of the
+/// time there is between two frames. A test compares both.
+#[derive(Clone, Copy)]
+pub(crate) struct Cell(pub(crate) ffi::GhosttyCell);
+
+#[expect(clippy::cast_possible_truncation, reason = "each takes the bits of one field")]
+impl Cell {
+    /// The bits of the character, or of the color that the cell has in place of one.
+    const CONTENT: u64 = 0xFF_FFFF << 2;
+    const WIDE: u64 = 0b11 << 42;
+
+    pub(crate) const fn content_tag(self) -> ffi::GhosttyCellContentTag {
+        (self.0 & 0b11) as ffi::GhosttyCellContentTag
+    }
+
+    /// Whether it has a color in place of a character.
+    pub(crate) const fn is_color(self) -> bool {
+        self.0 & 0b10 != 0
+    }
+
+    pub(crate) const fn code_point(self) -> u32 {
+        if self.is_color() { 0 } else { (self.0 >> 2) as u32 & 0x1F_FFFF }
+    }
+
+    pub(crate) const fn palette_index(self) -> u8 {
+        (self.0 >> 2) as u8
+    }
+
+    pub(crate) const fn rgb(self) -> [u8; 3] {
+        [(self.0 >> 2) as u8, (self.0 >> 10) as u8, (self.0 >> 18) as u8]
+    }
+
+    pub(crate) const fn style_id(self) -> u16 {
+        (self.0 >> 26) as u16
+    }
+
+    pub(crate) const fn wide(self) -> ffi::GhosttyCellWide {
+        (self.0 >> 42 & 0b11) as ffi::GhosttyCellWide
+    }
+
+    /// Whether both have characters, which only differ in what they are and how wide.
+    pub(crate) const fn looks_like(self, other: Self) -> bool {
+        !self.is_color()
+            && !other.is_color()
+            && (self.0 ^ other.0) & !(Self::CONTENT | Self::WIDE | 0b11) == 0
+    }
+}
+
 /// Reads one field of a cell. Returns `value` if the cell has none.
+#[cfg(feature = "selftest")]
 pub(crate) fn cell_get<T>(
     cell: ffi::GhosttyCell,
     data: Field<ffi::CellData, T>,

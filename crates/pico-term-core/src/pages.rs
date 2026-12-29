@@ -223,19 +223,28 @@ pub enum InputsAction {
 
 pub type DictStates = [DictState; DictFile::ALL.len()];
 
+/// What the page says until the next key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputsNews {
+    /// There is no place for dictionaries.
+    NoCard,
+    /// A dictionary came in so many seconds, and so many of them were for the card.
+    Downloaded(u64, u64),
+}
+
 pub struct InputsPage {
     pub selection: Selection,
     /// Of [`DictFile::ALL`].
     states: DictStates,
     /// Whether there is a place for dictionaries.
     has_card: bool,
-    is_card_missed: bool,
+    news: Option<InputsNews>,
 }
 
 impl InputsPage {
     #[must_use]
-    pub fn new(states: DictStates, has_card: bool) -> Self {
-        Self { selection: Selection::default(), states, has_card, is_card_missed: false }
+    pub fn new(states: DictStates, has_card: bool, news: Option<InputsNews>) -> Self {
+        Self { selection: Selection::default(), states, has_card, news }
     }
 
     /// Of what the method needs.
@@ -246,7 +255,7 @@ impl InputsPage {
 
     pub fn handle_key(&mut self, key: Key, cfg: &mut PicoConfig) -> InputsAction {
         if let Some(moved) = self.selection.handle_key(key, InputMethod::ALL.len()) {
-            let had_message = core::mem::take(&mut self.is_card_missed);
+            let had_message = self.news.take().is_some();
             return if moved || had_message { InputsAction::Redraw } else { InputsAction::None };
         }
         let method = InputMethod::ALL[self.selection.at];
@@ -254,7 +263,7 @@ impl InputsPage {
             (Key::Esc | Key::F(1), _) => InputsAction::Back,
             (Key::Enter, Some(file)) if self.state(method) != DictState::Ready => {
                 if !self.has_card {
-                    self.is_card_missed = true;
+                    self.news = Some(InputsNews::NoCard);
                     return InputsAction::Redraw;
                 }
                 if !cfg.has_input(method) {
@@ -280,10 +289,12 @@ impl InputsPage {
             });
         }
         let is_ready = self.state(InputMethod::ALL[self.selection.at]) == DictState::Ready;
-        let (info, info_tone) = if self.is_card_missed {
-            (text::DICTIONARY_NEEDS_CARD, Tone::Warn)
-        } else {
-            (text::INPUTS_INFO, Tone::Dim)
+        let (info, info_tone): (Words<'a>, _) = match self.news {
+            Some(InputsNews::NoCard) => (text::DICTIONARY_NEEDS_CARD.into(), Tone::Warn),
+            Some(InputsNews::Downloaded(all, card)) => {
+                (text::downloaded(all, card).into(), Tone::Good)
+            }
+            None => (text::INPUTS_INFO.into(), Tone::Dim),
         };
         View {
             title: text::INPUTS.into(),
@@ -291,7 +302,7 @@ impl InputsPage {
             status_tone: Tone::Dim,
             battery: None,
             selected: Some(self.selection.at),
-            info: info.into(),
+            info,
             info_tone,
             hints: if is_ready {
                 &[("←→", text::CHANGE), ("↑↓", text::MOVE), ("Esc", text::BACK)]
@@ -1247,7 +1258,7 @@ pub mod tests {
 
     fn input_methods_need_their_dictionary() {
         let mut cfg = PicoConfig::default();
-        let mut page = InputsPage::new([DictState::Ready; DictFile::ALL.len()], true);
+        let mut page = InputsPage::new([DictState::Ready; DictFile::ALL.len()], true, None);
         let at = |method| InputMethod::ALL.iter().position(|other| *other == method).unwrap();
         // The first one is that of the language, and the order stays the same.
         assert_eq!(cfg.input_methods(), [InputMethod::Pinyin]);
@@ -1267,7 +1278,7 @@ pub mod tests {
         for state in [DictState::Missing, DictState::Unusable] {
             let mut cfg = PicoConfig::default();
             let states = [state; DictFile::ALL.len()];
-            let mut page = InputsPage::new(states, true);
+            let mut page = InputsPage::new(states, true, None);
             page.selection.at = at(InputMethod::Zhuyin);
             assert_eq!(page.handle_key(Key::Right, &mut cfg), InputsAction::None);
             let download = InputsAction::Download(DictFile::Pinyin, page.selection.at);
@@ -1277,10 +1288,17 @@ pub mod tests {
             assert_eq!(page.handle_key(Key::Enter, &mut cfg), download);
             assert_eq!(cfg.input_methods(), [InputMethod::Pinyin, InputMethod::Zhuyin]);
 
-            let mut page = InputsPage::new(states, false);
+            let mut page = InputsPage::new(states, false, None);
             assert_eq!(page.handle_key(Key::Enter, &mut cfg), InputsAction::Redraw);
             let view = page.view(&cfg, &mut |_| {});
             assert_eq!(view.info, text::DICTIONARY_NEEDS_CARD.get());
         }
+
+        // How the download went is there until the next key.
+        let states = [DictState::Ready; DictFile::ALL.len()];
+        let mut page = InputsPage::new(states, true, Some(InputsNews::Downloaded(40, 12)));
+        assert_eq!(page.view(&cfg, &mut |_| {}).info, *text::downloaded(40, 12));
+        assert_eq!(page.handle_key(Key::Down, &mut cfg), InputsAction::Redraw);
+        assert_eq!(page.view(&cfg, &mut |_| {}).info, text::INPUTS_INFO.get());
     }
 }

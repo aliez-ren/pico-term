@@ -31,7 +31,7 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
   - SPI1 320×320 ILI9488/ST7365P LCD driver (`GP10–GP15`), sending by DMA
   - STM32F103 I2C1 keyboard & backlight driver (`GP6/GP7`, `0x1F`)
   - PIO1 8 MB APS6404L external PSRAM driver (`GP2-GP5/GP20/GP21`), with four bits per clock and DMA if a check at the start finds that this works, and one bit otherwise. The settings say which: `QSPI` or `SPI`
-  - SPI0 FAT32 SD-card driver (`GP16–GP19`, `GP22`) for `/PICOTERM/CONFIG.JSN`, optional `/PICOTERM/SSH.KEY`, `/PICOTERM/*.DIC` for the input methods, and `/PICOTERM/USERDB.BIN`
+  - SPI0 FAT32 SD-card driver (`GP16–GP19`, `GP22`) for `/PICOTERM/CONFIG.JSN`, optional `/PICOTERM/SSH.KEY`, `/PICOTERM/*.DIC` for the input methods, and `/PICOTERM/USERDB.BIN`. It has 25 MHz, or 12 after an error, and a dictionary is written many blocks at a time (`card.rs`), as a card takes about 2 ms for each block that is written alone
   - CYW43439 Wi-Fi (`PIO0`, `GP23/GP24/GP25/GP29`) with live AP scanning + DHCPv4 + on-device runtime setup UI (no compile-time credentials)
   - Embedded `#![no_std]` SSH client (`sunset` 0.6.0, Curve25519 + Ed25519 / password) multiplexing `rex __internal dial-stdio` channels (no `--allow-anonymous` or plain HTTP port required), with plain TCP WebSocket fallback; for herdr-core, one `hc connect` channel
   - Tailscale ([tailfeather](https://github.com/no-std-rs/tailfeather), pinned by `flake.nix` and patched with `patches/tailfeather/`): WireGuard directly to a device or over a relay, with 55 KiB of memory of its own, which is for updates while it is off
@@ -139,7 +139,7 @@ python3 -m http.server -b 127.0.0.1 -d dist 8000
 
 ### 2b. Dictionaries
 
-An input method needs its dictionary on the SD card. Without one, `Enter` on it in *Input methods* in the settings downloads that, which takes about a minute for the largest one, and turns it on. Several methods share one:
+An input method needs its dictionary on the SD card. Without one, `Enter` on it in *Input methods* in the settings downloads that, and turns it on. The page then says how long that took, and how much of it was for the card. Several methods share one:
 
 | File | For | From |
 |---|---|---|

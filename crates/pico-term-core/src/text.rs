@@ -371,6 +371,7 @@ formats! {
     getting(version: &str): "Getting {version}…", "正在获取 {version}…", "正在取得 {version}…", "{version} を取得しています…";
     github_answers(status: u16): "GitHub answers with error {status}", "GitHub 返回错误 {status}", "GitHub 傳回錯誤 {status}", "GitHub がエラー {status} を返しました";
     progress(done: usize, total: usize): "{done} of {total} KB", "{done} / {total} KB", "{done} / {total} KB", "{done} / {total} KB";
+    downloaded(all: u64, card: u64): "Downloaded in {all} s, {card} s of them for the SD card", "下载用时 {all} 秒，其中写卡 {card} 秒", "下載用時 {all} 秒，其中寫卡 {card} 秒", "{all} 秒で取得、うち SD カードに {card} 秒";
     runs_already(version: &str): "{version} is what runs already", "当前运行的就是 {version}", "目前執行的就是 {version}", "{version} はすでに動作中です";
     ask_install(new: &str, old: &str): "Install {new} over {old}?", "用 {new} 替换 {old}？", "用 {new} 取代 {old}？", "{old} を {new} に更新しますか？";
     enter_installs(kb: usize): "Enter: install, {kb} KB are new", "Enter：安装，更新 {kb} KB", "Enter：安裝，更新 {kb} KB", "Enter：インストール（{kb} KB 更新）";

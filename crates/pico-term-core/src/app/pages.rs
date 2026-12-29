@@ -354,7 +354,7 @@ impl<D: DictSource> PicoTermApp<D> {
     pub(super) fn open_inputs<H: PlatformHal>(&mut self, hal: &H, at: usize) {
         self.ime.clear();
         let states = self.ime.look_for_dictionaries();
-        let mut page = InputsPage::new(states, hal.has_card());
+        let mut page = InputsPage::new(states, hal.has_card(), self.inputs_news.take());
         page.selection.at = at;
         self.open_page(Page::Inputs(page));
     }

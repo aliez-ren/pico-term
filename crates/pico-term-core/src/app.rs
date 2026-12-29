@@ -22,7 +22,7 @@ use crate::font::FontSize;
 use crate::i18n::Language;
 use crate::ime::{DictSource, Ime};
 use crate::open_pane::OpenPane;
-use crate::pages::{LanguagePage, ServerForm, SettingsPage, WifiPage};
+use crate::pages::{InputsNews, LanguagePage, ServerForm, SettingsPage, WifiPage};
 use crate::prediction::Prediction;
 use crate::renderer::{DisplaySink, StripRenderer};
 use crate::tailscale::TailscalePage;
@@ -91,6 +91,8 @@ pub struct PicoTermApp<D: DictSource> {
     ime: Ime<D>,
     /// If the app stopped for a dictionary, it goes on at this place of the page of the input methods.
     returns_to_inputs: Option<usize>,
+    /// How that went.
+    inputs_news: Option<InputsNews>,
     tree: TreePickerState,
     agents: AgentList,
     /// Whether [`AppMode::Picker`] has the list of agents instead of that of all panes.
@@ -133,6 +135,7 @@ impl<D: DictSource> PicoTermApp<D> {
             last_key_us: 0,
             ime,
             returns_to_inputs: None,
+            inputs_news: None,
             tree: TreePickerState::new(),
             agents: AgentList::default(),
             shows_agents: false,
@@ -251,6 +254,11 @@ impl<D: DictSource> PicoTermApp<D> {
             self.open_inputs(hal, at);
         }
         self.need_full_redraw = true;
+    }
+
+    /// The dictionary came in so many seconds, and so many of them were for the card.
+    pub fn downloaded(&mut self, all: u64, card: u64) {
+        self.inputs_news = Some(InputsNews::Downloaded(all, card));
     }
 
     /// Cleanly closes any open data stream and returns block ownership to Rex before exit.

@@ -16,81 +16,21 @@
 use core::cell::RefCell;
 use core::fmt::{self, Write};
 
+use embassy_rp::Peri;
 use embassy_rp::gpio::{Level, Output};
 use embassy_rp::peripherals::{PIN_16, PIN_17, PIN_18, PIN_19, PIN_22, SPI0};
-use embassy_rp::spi::{Blocking, Config as SpiConfig, Error as SpiError, Spi};
-use embassy_rp::{Peri, pac};
-use embassy_time::Delay;
-use embedded_hal::spi::{ErrorType, SpiBus};
-use embedded_hal_bus::spi::ExclusiveDevice;
+use embassy_rp::spi::{Config as SpiConfig, Spi};
+use embassy_time::{Duration, Instant};
 use embedded_sdmmc::{
-    Mode, RawDirectory, RawFile, RawVolume, SdCard, TimeSource, Timestamp, VolumeIdx, VolumeManager,
+    Mode, RawDirectory, RawFile, RawVolume, TimeSource, Timestamp, VolumeIdx, VolumeManager,
 };
 use heapless::Vec;
 use pico_term_core::config::PicoConfig;
 use pico_term_core::ime::{DictFile, DictSource, UserDb};
 use pico_term_vt::num::to_u32;
 
+use crate::card::Card;
 use crate::room;
-
-type SdSpiDev = ExclusiveDevice<SdSpi, Output<'static>, Delay>;
-type SdBlockDev = SdCard<SdSpiDev, Delay>;
-
-/// The SPI of the card. Its driver waits for each byte before it sends the next one, which takes three times
-/// as long as the bytes themselves. This one always has some on the way.
-struct SdSpi(Spi<'static, SPI0, Blocking>);
-
-/// So many bytes can wait to be sent, and as many to be read.
-const FIFO: usize = 8;
-
-impl ErrorType for SdSpi {
-    type Error = SpiError;
-}
-
-impl SpiBus for SdSpi {
-    fn read(&mut self, words: &mut [u8]) -> Result<(), SpiError> {
-        words.fill(0xFF);
-        self.transfer_in_place(words)
-    }
-
-    fn write(&mut self, words: &[u8]) -> Result<(), SpiError> {
-        for &word in words {
-            while !pac::SPI0.sr().read().tnf() {}
-            pac::SPI0.dr().write_value(pac::spi::regs::Dr(word.into()));
-        }
-        self.flush()?;
-        // Nobody wants what came meanwhile.
-        while pac::SPI0.sr().read().rne() {
-            pac::SPI0.dr().read();
-        }
-        pac::SPI0.icr().write(|w| w.set_roric(true));
-        Ok(())
-    }
-
-    fn transfer(&mut self, read: &mut [u8], write: &[u8]) -> Result<(), SpiError> {
-        self.0.blocking_transfer(read, write)
-    }
-
-    fn transfer_in_place(&mut self, words: &mut [u8]) -> Result<(), SpiError> {
-        let (mut sent, mut received) = (0, 0);
-        while received < words.len() {
-            let status = pac::SPI0.sr().read();
-            if status.rne() {
-                words[received] = pac::SPI0.dr().read().data().to_le_bytes()[0];
-                received += 1;
-            }
-            if sent < words.len() && sent - received < FIFO && status.tnf() {
-                pac::SPI0.dr().write_value(pac::spi::regs::Dr(words[sent].into()));
-                sent += 1;
-            }
-        }
-        Ok(())
-    }
-
-    fn flush(&mut self) -> Result<(), SpiError> {
-        self.0.flush()
-    }
-}
 
 struct DummyClock;
 impl TimeSource for DummyClock {
@@ -106,7 +46,7 @@ impl TimeSource for DummyClock {
     }
 }
 
-type Manager = VolumeManager<SdBlockDev, DummyClock, 4, 4, 1>;
+type Manager = VolumeManager<Card, DummyClock, 4, 4, 1>;
 
 /// How many learned words the IME keeps.
 pub const USERDB_ENTRIES: usize = 256;
@@ -119,6 +59,8 @@ pub struct SdCardStorage {
     /// The dictionary that is open, and its length.
     dictionary: Option<(RawFile, usize)>,
     capacity: u64,
+    /// How long the last download of a dictionary waited for the card.
+    waited: Duration,
 }
 
 impl SdCardStorage {
@@ -133,22 +75,12 @@ impl SdCardStorage {
         _pin_cd: Peri<'static, PIN_22>,
     ) -> Option<Self> {
         // Probe SPI directly instead of gating on GP22 card-detect switch polarity.
-        // Start at 400 kHz for SD SPI initialization, then switch to 12 MHz after init.
         let mut cfg = SpiConfig::default();
         cfg.frequency = 400_000;
         let spi = Spi::new_blocking(spi0, pin_sck, pin_mosi, pin_miso, cfg);
-        let cs = Output::new(pin_cs, Level::High);
-        let spi_dev = ExclusiveDevice::new(SdSpi(spi), cs, Delay).ok()?;
+        let (card, capacity) = Card::start(spi, Output::new(pin_cs, Level::High))?;
 
-        let sdcard = SdCard::new(spi_dev, Delay);
-        // Probe card size (performs CMD0/CMD8/ACMD41/CMD9 initialization).
-        let capacity = sdcard.num_bytes().ok()?;
-        // Bump SPI0 clock to 12 MHz to fill pages in the PSRAM fast.
-        sdcard.spi(|dev| {
-            dev.bus_mut().0.set_frequency(12_000_000);
-        });
-
-        let mgr = VolumeManager::new_with_limits(sdcard, DummyClock, 0);
+        let mgr = VolumeManager::new_with_limits(card, DummyClock, 0);
         let vol = mgr.open_raw_volume(VolumeIdx(0)).ok()?;
         let root_dir = mgr.open_root_dir(vol).ok()?;
 
@@ -163,7 +95,15 @@ impl SdCardStorage {
             })
             .unwrap_or(root_dir);
 
-        Some(Self { mgr, _vol: vol, root_dir, app_dir, dictionary: None, capacity })
+        Some(Self {
+            mgr,
+            _vol: vol,
+            root_dir,
+            app_dir,
+            dictionary: None,
+            capacity,
+            waited: Duration::MIN,
+        })
     }
 
     /// The size of the whole card in bytes.
@@ -196,31 +136,60 @@ impl SdCardStorage {
             && self.read(file, out) == out.len()
     }
 
-    /// Makes an empty one, to write to with [`Self::write_dictionary_at`]. Returns whether that worked.
+    /// Makes an empty one, to write to with [`Self::write_dictionary_at`]. Returns whether that worked. Nothing
+    /// else may be written until [`Self::end_dictionary`].
     pub fn start_dictionary(&mut self, which: DictFile) -> bool {
         self.close_dictionary();
-        let mode = Mode::ReadWriteCreateOrTruncate;
-        let file = self.mgr.open_file_in_dir(self.app_dir, which.name(), mode);
-        self.dictionary = file.ok().map(|file| (file, 0));
-        self.dictionary.is_some()
+        self.waited = Duration::MIN;
+        self.time(|this| {
+            if this.mgr.device(|card| card.start_long_write()).is_err() {
+                return false;
+            }
+            let mode = Mode::ReadWriteCreateOrTruncate;
+            let file = this.mgr.open_file_in_dir(this.app_dir, which.name(), mode);
+            this.dictionary = file.ok().map(|file| (file, 0));
+            if this.dictionary.is_none() {
+                let _ = this.mgr.device(|card| card.end_long_write());
+            }
+            this.dictionary.is_some()
+        })
     }
 
     pub fn write_dictionary_at(&mut self, offset: usize, bytes: &[u8]) -> bool {
-        self.dictionary.is_some_and(|(file, _)| {
-            self.mgr.file_seek_from_start(file, to_u32(offset)).is_ok()
-                && self.mgr.write(file, bytes).is_ok()
+        self.time(|this| {
+            this.dictionary.is_some_and(|(file, _)| {
+                this.mgr.file_seek_from_start(file, to_u32(offset)).is_ok()
+                    && this.mgr.write(file, bytes).is_ok()
+            })
         })
     }
 
     /// Ends what [`Self::start_dictionary`] began, and removes the file unless it is complete. Returns
     /// whether it is there.
     pub fn end_dictionary(&mut self, which: DictFile, is_complete: bool) -> bool {
-        let closed = self.dictionary.take().map(|(file, _)| self.mgr.close_file(file));
-        let is_there = is_complete && matches!(closed, Some(Ok(())));
-        if !is_there {
-            let _ = self.mgr.delete_entry_in_dir(self.app_dir, which.name());
-        }
-        is_there
+        self.time(|this| {
+            // All of it has to be on the card before the file has a length.
+            let is_written = is_complete && this.mgr.device(|card| card.settle()).is_ok();
+            let closed = this.dictionary.take().map(|(file, _)| this.mgr.close_file(file));
+            let is_there = is_written && matches!(closed, Some(Ok(())));
+            if !is_there {
+                let _ = this.mgr.delete_entry_in_dir(this.app_dir, which.name());
+            }
+            this.mgr.device(|card| card.end_long_write()).is_ok() && is_there
+        })
+    }
+
+    /// Adds how long it takes to [`Self::waited`].
+    fn time(&mut self, work: impl FnOnce(&mut Self) -> bool) -> bool {
+        let start = Instant::now();
+        let done = work(self);
+        self.waited += start.elapsed();
+        done
+    }
+
+    /// How long the last download of a dictionary waited for the card.
+    pub fn waited(&self) -> Duration {
+        self.waited
     }
 
     /// Reads as much as there is. Returns how much that was.

@@ -146,10 +146,16 @@ async fn get_dictionary(
     buffers: &mut update::Buffers,
 ) -> Result<bool, Line> {
     let sd = hw.sd.ok_or(text::DICTIONARY_NEEDS_CARD)?;
-    let screen = Progress::start(app, &mut hw.display, text::GETTING_DICTIONARY);
-    let progress = &mut |step: &update::Step<'_>| screen.borrow_mut().step(step);
-    let work = update::download_dictionary(dialer, sd, file, hw.cfg.web, buffers, progress);
-    while_waving(pin!(work), |ms| screen.borrow_mut().wave(ms)).await?;
+    let start = Instant::now();
+    let is_there = {
+        let screen = Progress::start(app, &mut hw.display, text::GETTING_DICTIONARY);
+        let progress = &mut |step: &update::Step<'_>| screen.borrow_mut().step(step);
+        let work = update::download_dictionary(dialer, sd, file, hw.cfg.web, buffers, progress);
+        while_waving(pin!(work), |ms| screen.borrow_mut().wave(ms)).await?
+    };
+    if is_there {
+        app.downloaded(start.elapsed().as_secs(), sd.borrow().waited().as_secs());
+    }
     Ok(false)
 }
 

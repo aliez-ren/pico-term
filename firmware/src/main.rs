@@ -13,6 +13,7 @@
 #![no_main]
 
 mod audio;
+mod card;
 mod core1;
 mod crash;
 mod display;

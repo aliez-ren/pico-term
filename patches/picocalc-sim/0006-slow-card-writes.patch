@@ -1,0 +1,37 @@
+Have the SD card take as long as a real one to write a block alone
+
+Several in one command are done in parallel, and only their end takes that long.
+
+--- a/sim/devices/sdcard.c
++++ b/sim/devices/sdcard.c
+@@ -21,6 +21,13 @@
+ #define BLOCK 512
+ #define OUT_MAX (BLOCK + 16)
+ #define WRITE_BUSY_BYTES 16
++// How long a card programs a block that is written alone, or the end of several: it writes a whole page of
++// its flash again for that. Not in a browser, where nobody measures it.
++#ifdef __EMSCRIPTEN__
++#define PROGRAM_US 0
++#else
++#define PROGRAM_US 2000
++#endif
+ #define PAUSE_EVERY 100
+ 
+ enum card_state { CARD_IDLE, CARD_READY };
+@@ -294,6 +301,8 @@
+     // Data response token: 010 accepted, 110 write error.
+     out_byte(sd, ok ? 0xe5 : 0xed);
+     sd->busy_bytes = WRITE_BUSY_BYTES;
++    if (!sd->multi_write)
++        sd->paused_until = picocalc_sim_uptime_us() + PROGRAM_US;
+     sd->mode = next;
+     if (ok && picocalc_sim_opts.card_busy_ms > 0 && ++sd->since_pause >= picocalc_sim_opts.card_busy_every) {
+         sd->since_pause = 0;
+@@ -341,6 +350,7 @@
+         } else if (sd->multi_write && mosi == 0xfd) {
+             sd->mode = MODE_COMMAND;
+             sd->busy_bytes = WRITE_BUSY_BYTES;
++            sd->paused_until = picocalc_sim_uptime_us() + PROGRAM_US;
+         }
+         break;
+     case MODE_WRITE_DATA:

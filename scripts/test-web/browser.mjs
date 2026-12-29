@@ -242,6 +242,18 @@ const scenarios = {
       if (moved) bad(`${name}: moves from ${JSON.stringify(before[name])} to ${JSON.stringify(after[name])}`);
       else ok(`${name}: nothing moves when the shell is there`);
     }
+    await page.call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+    await page.call("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 2 });
+    // Not Input.synthesizePinchGesture, which touches nothing.
+    for (const [where, y] of [["on the PicoCalc", 300], ["below it", 740]]) {
+      const fingers = (apart) => [195 - apart, 195 + apart].map((x, id) => ({ x, y, id }));
+      await page.call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: fingers(30) });
+      for (let apart = 35; apart <= 120; apart += 5) await page.call("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: fingers(apart) });
+      await page.call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await sleep(200);
+      const scale = await page.eval("visualViewport.scale");
+      if (scale === 1) ok(`two fingers ${where} do not zoom the page`); else bad(`two fingers ${where} zoom the page to ${scale}`);
+    }
   },
   // A server is typed on the PicoCalc, which connects as soon as the page is signed in.
   async typed() {

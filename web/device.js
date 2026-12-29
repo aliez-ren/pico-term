@@ -131,6 +131,9 @@ addEventListener("pointerup", (e) => {
   page.classList.toggle("zoomed");
 });
 
+// Safari zooms with two fingers whatever the viewport says.
+addEventListener("gesturestart", (e) => e.preventDefault(), { passive: false });
+
 const held = new Map();
 addEventListener("keydown", (e) => {
   const map = CODES[e.code] || (e.code === "CapsLock" ? [K.caps] : null);

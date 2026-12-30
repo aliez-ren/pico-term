@@ -29,7 +29,7 @@ use pico_term_core::ime::{DictFile, DictWriter};
 use pico_term_core::key::Key;
 use pico_term_core::psram::PsramStore;
 use pico_term_core::renderer::{SCREEN_W, StripRenderer};
-use pico_term_core::splash::{self, Name, Paint};
+use pico_term_core::splash::{self, Name};
 use pico_term_core::text;
 use pico_term_core::update::{
     CRC_START, FLASH_BYTES, Firmware, INFO_LEN, Receiver, SECTOR, Sector, Target, Unpacker,
@@ -426,8 +426,7 @@ pub fn install(
         reboot: rom_data::reboot::ptr(),
     };
     display.finish();
-    let mut paint = Paint::EMPTY;
-    let (name, font) = (renderer.splash_name().in_ram(&mut paint), renderer.font());
+    let (name, font) = (renderer.splash_name(), renderer.font());
     let mut show = Show {
         left: (SCREEN_W - name.width()) / 2,
         top: renderer.splash_top() * font.line_h(),
@@ -589,8 +588,8 @@ const BAR_FAILED: usize = usize::MAX;
 static IS_IN_RAM: AtomicBool = AtomicBool::new(false);
 
 /// What Core 1 shows meanwhile, in RAM like all that it refers to.
-struct Show<'a> {
-    name: Name<'a>,
+struct Show {
+    name: Name,
     /// Of the name.
     left: usize,
     top: usize,
@@ -640,7 +639,7 @@ extern "Rust" fn ram_show(show: &mut Show) -> ! {
         let mut y = 0;
         while y < bar_h {
             let line = &mut show.lines[y & 1];
-            show.name.draw_bar_line(done, y, ms, line);
+            splash::draw_bar_line(done, &mut line[..splash::BAR_W]);
             let failed = done == BAR_FAILED;
             let from = if failed { &raw const show.red } else { line.as_ptr() };
             ram_pixels(from, splash::BAR_W, failed);

@@ -464,14 +464,10 @@ impl StripRenderer {
 
     /// Draws the bar below the message of the start screen, with `done` of its [`splash::BAR_W`]
     /// pixels full.
-    pub fn draw_splash_bar<D: DisplaySink>(&mut self, sink: &mut D, done: usize, ms: u32) {
-        let name = self.splash_name();
+    pub fn draw_splash_bar<D: DisplaySink>(&mut self, sink: &mut D, done: usize) {
         self.fill_strip(self.palette().bg);
-        for (y, line) in
-            self.buf.as_chunks_mut::<SCREEN_W>().0[..splash::BAR_H].iter_mut().enumerate()
-        {
-            let line = &mut line[splash::BAR_X..splash::BAR_X + splash::BAR_W];
-            name.draw_bar_line(done, y, ms, line);
+        for line in &mut self.buf.as_chunks_mut::<SCREEN_W>().0[..splash::BAR_H] {
+            splash::draw_bar_line(done, &mut line[splash::BAR_X..splash::BAR_X + splash::BAR_W]);
         }
         let pixels = &self.buf[..SCREEN_W * splash::BAR_H];
         sink.push_strip(to_u16(splash::BAR_Y), to_u16(splash::BAR_H), pixels);
@@ -479,7 +475,7 @@ impl StripRenderer {
 
     /// The name as this draws it.
     #[must_use]
-    pub fn splash_name(&self) -> splash::Name<'static> {
+    pub fn splash_name(&self) -> splash::Name {
         splash::Name::new(self.theme, self.font, self.palette().bg)
     }
 
@@ -490,7 +486,7 @@ impl StripRenderer {
     }
 
     /// Fills the line with the background and what is on it of the name.
-    fn fill_splash_row(&mut self, name: &splash::Name<'_>, row: usize, ms: u32) {
+    fn fill_splash_row(&mut self, name: &splash::Name, row: usize, ms: u32) {
         self.fill_strip(self.palette().bg);
         let Some(row) = row.checked_sub(self.splash_top()).filter(|&row| row < splash::ROWS) else {
             return;

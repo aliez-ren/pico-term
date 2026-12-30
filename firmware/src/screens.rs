@@ -285,7 +285,7 @@ fn draw_moving(renderer: &mut StripRenderer, display: &mut PicoCalcDisplay) {
         None => renderer.draw_splash_name(display, ms),
     }
     if let Some(done) = bar {
-        renderer.draw_splash_bar(display, done, ms);
+        renderer.draw_splash_bar(display, done);
     }
     if let Some(status) = status {
         renderer.draw_status_bar(display, &status, text::ESC_STOP.get());

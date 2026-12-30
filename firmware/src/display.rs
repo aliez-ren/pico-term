@@ -17,6 +17,7 @@ use core::sync::atomic::{Ordering, compiler_fence};
 use embassy_rp::Peri;
 use embassy_rp::gpio::{Level, Output};
 use embassy_rp::pac;
+use embassy_rp::pac::dma::regs::CtrlTrig;
 use embassy_rp::pac::dma::vals::{DataSize, TreqSel};
 use embassy_rp::peripherals::{DMA_CH1, PIN_10, PIN_11, PIN_13, PIN_14, PIN_15, SPI1};
 use embassy_rp::spi::{Blocking, Config as SpiConfig, Spi};
@@ -34,11 +35,11 @@ const LCD_DATA_FREQ_HZ: u32 = 75_000_000;
 /// The registers of SPI1, which is only for the display.
 const SPI: pac::spi::Spi = pac::SPI1;
 /// What `dss` in them says for so many bits at a time.
-const DSS_8BIT: u8 = 0b0111;
-const DSS_16BIT: u8 = 0b1111;
+pub const DSS_8BIT: u8 = 0b0111;
+pub const DSS_16BIT: u8 = 0b1111;
 
 /// DMA channel 1, only for the display. Channels 0 and 2 are those of the Wi-Fi.
-const DMA_CHANNEL: usize = 1;
+pub const DMA_CHANNEL: usize = 1;
 
 const MAX_ROWS: usize = FontSize::Px8.screen_rows();
 
@@ -58,6 +59,18 @@ pub struct PicoCalcDisplay {
     valid: u64,
     /// Height of the rows in `hashes`.
     height: u16,
+}
+
+/// Halfwords from memory to SPI1 whenever it has room, chained to itself, which is to none.
+#[expect(clippy::inline_always, reason = "code in RAM uses it")]
+#[inline(always)]
+pub fn pixel_transfer(ctrl: &mut CtrlTrig, incr_read: bool) {
+    ctrl.set_en(true);
+    ctrl.set_data_size(DataSize::SIZE_HALFWORD);
+    ctrl.set_incr_read(incr_read);
+    ctrl.set_chain_to(1);
+    ctrl.set_treq_sel(TreqSel::SPI1_TX);
+    ctrl.set_irq_quiet(true);
 }
 
 impl PicoCalcDisplay {
@@ -131,15 +144,7 @@ impl PicoCalcDisplay {
         dma.read_addr().write_value(to_u32(self.strip.as_ptr().addr()));
         dma.write_addr().write_value(to_u32(SPI.dr().as_ptr().addr()));
         dma.trans_count().write(|count| count.set_count(to_u32(len)));
-        // Halfwords from memory to SPI1 whenever it has room, chained to itself, which is to none.
-        dma.ctrl_trig().write(|ctrl| {
-            ctrl.set_en(true);
-            ctrl.set_data_size(DataSize::SIZE_HALFWORD);
-            ctrl.set_incr_read(true);
-            ctrl.set_chain_to(1);
-            ctrl.set_treq_sel(TreqSel::SPI1_TX);
-            ctrl.set_irq_quiet(true);
-        });
+        dma.ctrl_trig().write(|ctrl| pixel_transfer(ctrl, true));
     }
 
     /// Replaces the pixels in `strip`, each as soon as the DMA is done with it: the display would wait

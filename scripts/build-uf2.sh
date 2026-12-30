@@ -23,7 +23,7 @@ done
 
 # Memory budgets in bytes. The linker only fails once nothing is left, not even for the stack.
 FLASH_MAX=$((4096 * 1024)) # all of it; the linker also limits the code and the assets, see memory.x
-STATIC_MAX=$((118 * 1024)) # SRAM besides all else in check_memory
+STATIC_MAX=$((120 * 1024)) # SRAM besides all else in check_memory
 STACK_MIN=$((41 * 1024)) # Core 0; the deepest calls can take 37 KiB, see also scripts/test-tailscale/run.sh
 
 # The stack has the SRAM below .data (see flip-link), and overflowing it is a fault.
@@ -58,7 +58,7 @@ check_memory() {
 # in the flash, nor get there by a thunk. Those in psram.rs may not wait for it.
 check_update() {
   local name code
-  for name in write_flash ram_give_up ram_load ram_bar ram_lcd ram_psram_ask ram_psram_read ram_psram_write \
+  for name in write_flash ram_give_up ram_load ram_show ram_window ram_pixels ram_lcd ram_psram_ask ram_psram_read ram_psram_write \
     ram_psram_write_long set_read_mode; do
     code="$(llvm-objdump -d --no-show-raw-insn --disassemble-symbols="$name" "$1")"
     if ! grep -qE '^2[0-9a-f]{7} <' <<<"$code" ||

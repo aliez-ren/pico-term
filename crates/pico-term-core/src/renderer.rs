@@ -18,7 +18,7 @@ use pico_term_vt::{CursorShape, Rgb};
 
 use crate::agent::Agent;
 use crate::config::ThemeMode;
-use crate::font::{FontSize, Glyph, MAX_LINE_H, glyph, ui_glyph};
+use crate::font::{FontSize, Glyph, MAX_LINE_H, ui_glyph};
 use crate::ime::ImeBarView;
 use crate::splash;
 use crate::ui::fit;
@@ -437,13 +437,14 @@ impl StripRenderer {
         self.push_row(sink, self.font.screen_rows() - 1);
     }
 
-    /// Draws the start screen, with what is going on and the name as it is at `ms` (see
-    /// [`splash::level`]). The last line is left alone.
-    pub fn draw_splash<D: DisplaySink>(&mut self, sink: &mut D, message: &str, ms: u64) {
+    /// Draws the start screen, with what is going on and the name as it is at `ms`. The last line is
+    /// left alone.
+    pub fn draw_splash<D: DisplaySink>(&mut self, sink: &mut D, message: &str, ms: u32) {
         let p = self.palette();
+        let name = self.splash_name();
         let message_row = self.splash_top() + splash::ROWS + 2;
         for row in 0..self.font.screen_rows() - 1 {
-            self.fill_splash_row(row, ms);
+            self.fill_splash_row(&name, row, ms);
             if row == message_row {
                 self.draw_centered(message, p.dim_fg, p.bg);
             }
@@ -452,32 +453,52 @@ impl StripRenderer {
     }
 
     /// Draws only the name on the start screen again, as it is at `ms`.
-    pub fn draw_splash_name<D: DisplaySink>(&mut self, sink: &mut D, ms: u64) {
+    pub fn draw_splash_name<D: DisplaySink>(&mut self, sink: &mut D, ms: u32) {
+        let name = self.splash_name();
         let top = self.splash_top();
         for row in top..top + splash::ROWS {
-            self.fill_splash_row(row, ms);
+            self.fill_splash_row(&name, row, ms);
             self.push_row(sink, row);
         }
     }
 
+    /// Draws the bar below the message of the start screen, with `done` of its [`splash::BAR_W`]
+    /// pixels full.
+    pub fn draw_splash_bar<D: DisplaySink>(&mut self, sink: &mut D, done: usize, ms: u32) {
+        let name = self.splash_name();
+        self.fill_strip(self.palette().bg);
+        for (y, line) in
+            self.buf.as_chunks_mut::<SCREEN_W>().0[..splash::BAR_H].iter_mut().enumerate()
+        {
+            let line = &mut line[splash::BAR_X..splash::BAR_X + splash::BAR_W];
+            name.draw_bar_line(done, y, ms, line);
+        }
+        let pixels = &self.buf[..SCREEN_W * splash::BAR_H];
+        sink.push_strip(to_u16(splash::BAR_Y), to_u16(splash::BAR_H), pixels);
+    }
+
+    /// The name as this draws it.
+    #[must_use]
+    pub fn splash_name(&self) -> splash::Name<'static> {
+        splash::Name::new(self.theme, self.font, self.palette().bg)
+    }
+
     /// The first line of the name. It is in the middle together with the message.
-    const fn splash_top(&self) -> usize {
+    #[must_use]
+    pub const fn splash_top(&self) -> usize {
         (self.font.screen_rows() - 1 - (splash::ROWS + 3)) / 2
     }
 
     /// Fills the line with the background and what is on it of the name.
-    fn fill_splash_row(&mut self, row: usize, ms: u64) {
+    fn fill_splash_row(&mut self, name: &splash::Name<'_>, row: usize, ms: u32) {
         self.fill_strip(self.palette().bg);
         let Some(row) = row.checked_sub(self.splash_top()).filter(|&row| row < splash::ROWS) else {
             return;
         };
-        let colors = splash::colors(self.theme);
-        let bg = splash::background(self.theme);
-        let left = (self.cols() - splash::COLS) / 2;
-        for col in (0..splash::COLS).filter(|&col| splash::is_letter(col, row)) {
-            let level = splash::level(col, row, ms);
-            let rows = glyph(splash::character(level), false, self.font).rows;
-            self.draw_glyph(&rows, left + col, 1, colors[level], bg);
+        let left = (SCREEN_W - name.width()) / 2;
+        let lines = self.buf.as_chunks_mut::<SCREEN_W>().0;
+        for (y, line) in lines[..self.font.line_h()].iter_mut().enumerate() {
+            name.draw_line(row, y, ms, &mut line[left..]);
         }
     }
 

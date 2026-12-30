@@ -213,9 +213,8 @@ impl HwCtx {
                 app.draw_status_bar(&mut self.display, text::TRYING_ONCE_MORE.get(), "");
             }
             let join = self.wifi_ctrl.join(&ssid, join_opts.clone());
-            let wave = |ms| app.draw_splash_name(&mut self.display, ms);
-            let joined =
-                while_waving(pin!(with_timeout(Duration::from_secs(12), join)), wave).await;
+            let join = with_timeout(Duration::from_secs(12), join);
+            let joined = while_waving(pin!(join), app.renderer(), &mut self.display).await;
             problem = match joined {
                 Ok(Ok(())) => None,
                 Ok(Err(cyw43::JoinError::NetworkNotFound)) => {
@@ -245,9 +244,8 @@ impl HwCtx {
         }
 
         app.draw_status_bar(&mut self.display, text::GETTING_AN_ADDRESS.get(), "");
-        let wave = |ms| app.draw_splash_name(&mut self.display, ms);
         let address = with_timeout(Duration::from_secs(12), stack.wait_config_up());
-        if while_waving(pin!(address), wave).await.is_err() {
+        if while_waving(pin!(address), app.renderer(), &mut self.display).await.is_err() {
             let _ = with_timeout(Duration::from_secs(2), self.wifi_ctrl.leave()).await;
             return Err((text::no_address(&ssid), true));
         }

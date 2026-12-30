@@ -237,10 +237,9 @@ async fn main(spawner: Spawner) {
         dma::Channel::new(p.DMA_CH2, Irqs),
     );
 
-    let mut wave = |ms| app.draw_splash_name(&mut display, ms);
+    let chip = cyw43::new(init_cyw43_state(), pwr, spi, &mut fw, nvram);
     let (net_device, mut control, runner) =
-        while_waving(pin!(cyw43::new(init_cyw43_state(), pwr, spi, &mut fw, nvram)), &mut wave)
-            .await;
+        while_waving(pin!(chip), app.renderer(), &mut display).await;
     drop(fw);
     spawner.spawn(cyw43_task(runner).unwrap());
 
@@ -255,7 +254,7 @@ async fn main(spawner: Spawner) {
     {
         let mut room = room::alone().await;
         let (seed, _) = room.place(|| random::seed(p.TRNG));
-        while_waving(pin!(join(seed, set_up)), &mut wave).await;
+        while_waving(pin!(join(seed, set_up)), app.renderer(), &mut display).await;
     }
 
     let seed = Instant::now().as_ticks() ^ 0x51A7_9023_u64;

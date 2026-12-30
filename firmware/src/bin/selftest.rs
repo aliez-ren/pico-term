@@ -19,6 +19,7 @@ use alloc::rc::Rc;
 use core::cell::RefCell;
 use core::fmt::Write;
 use core::pin::pin;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use cortex_m_rt::entry;
 use embassy_futures::join::join;
@@ -157,6 +158,7 @@ fn main() -> ! {
     core1::start(p.CORE1);
     run("core_1_does_the_work", &core_1_does_the_work);
     run("core_1_takes_turns", &core_1_takes_turns);
+    run("core_1_leaves_aside_work", &core_1_leaves_aside_work);
     run("core_1_draws_like_core_0", &core_1_draws_like_core_0);
     let _ = writeln!(console, "All {passed} tests passed, of {all} in all parts\r");
     loop {
@@ -252,6 +254,44 @@ fn core_1_takes_turns() {
     // SAFETY: `block_on` keeps the future until it is done.
     let there = embassy_futures::block_on(unsafe { core1::run_or_do(current_core) });
     assert_eq!(there, CoreId::Core1);
+}
+
+/// The start screen moves until something else needs Core 1.
+#[expect(unsafe_code, reason = "Core 1 borrows what the future does")]
+fn core_1_leaves_aside_work() {
+    static ROUNDS: AtomicU32 = AtomicU32::new(0);
+    let play = || {
+        while !core1::is_wanted() {
+            ROUNDS.fetch_add(1, Ordering::Relaxed);
+        }
+        current_core()
+    };
+    let mut there = None;
+    let other = async {
+        while ROUNDS.load(Ordering::Relaxed) == 0 {
+            embassy_futures::yield_now().await;
+        }
+        assert!(!core1::is_working() && !core1::is_free());
+        // SAFETY: `block_on` keeps the future until it is done.
+        there = Some(unsafe { core1::run(current_core) }.await);
+    };
+    // SAFETY: as above.
+    let aside = async { unsafe { core1::run_aside(play) }.await };
+    let (first, ()) = embassy_futures::block_on(join(aside, other));
+    assert!(first == CoreId::Core1 && there == Some(CoreId::Core1));
+    assert!(core1::is_free() && !core1::is_wanted());
+
+    // It also ends if nobody waits for it any more.
+    ROUNDS.store(0, Ordering::Relaxed);
+    {
+        // SAFETY: the block drops it.
+        let mut aside = pin!(unsafe { core1::run_aside(play) });
+        assert!(embassy_futures::poll_once(aside.as_mut()).is_pending());
+        while ROUNDS.load(Ordering::Relaxed) == 0 {
+            core::hint::spin_loop();
+        }
+    }
+    assert!(core1::is_free() && !core1::is_wanted());
 }
 
 /// Also shows `scripts/test.sh` how much stack that takes.

@@ -1,6 +1,6 @@
-//! Core 1 runs one piece of work at a time: it draws the terminal and the history for the app, and
-//! verifies the certificates of Tailscale's servers. Core 0 goes on with everything else meanwhile, as
-//! those only await the result: Wi-Fi, TCP, SSH, Tailscale and the keyboard.
+//! Core 1 runs one piece of work at a time: it draws the terminal and the history for the app, moves
+//! the start screen, and verifies the certificates of servers. Core 0 goes on with everything else
+//! meanwhile, as those only await the result: Wi-Fi, TCP, SSH, Tailscale and the keyboard.
 //!
 //! Feeding the terminal stays on Core 0, as that can take 23 KiB of stack.
 
@@ -12,12 +12,11 @@
 use core::cell::UnsafeCell;
 use core::future::poll_fn;
 use core::ptr::addr_of_mut;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use core::task::Poll;
 
 use embassy_rp::Peri;
 use embassy_rp::multicore::{Stack, spawn_core1};
-use embassy_rp::pac;
 use embassy_rp::peripherals::CORE1;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
@@ -72,22 +71,24 @@ pub fn start(core1: Peri<'static, CORE1>) {
 
 /// Whether it still works with what [`run`] got.
 pub fn is_working() -> bool {
-    JOB.state.load(Ordering::Acquire) == POSTED
+    JOB.state.load(Ordering::Acquire) == POSTED && !IS_ASIDE.load(Ordering::Relaxed)
 }
 
 /// Whether [`run`] starts at once, if it is called before anything else runs on this core.
 pub fn is_free() -> bool {
-    TURN.try_lock().is_ok()
+    WAITING.load(Ordering::Relaxed) == 0 && TURN.try_lock().is_ok()
 }
 
-/// Resets Core 1, which then waits in the boot ROM. No [`run`] may follow.
-pub fn stop() {
-    let force_off = pac::PSM.frce_off();
-    force_off.modify(|off| off.set_proc1(true));
-    while !force_off.read().proc1() {}
-    // This outlives a restart by the watchdog, and the boot ROM of the RP2350 A2 hangs if it is not 0
-    // then (erratum RP2350-E19).
-    force_off.modify(|off| off.set_proc1(false));
+/// So many [`run`]s wait for their turn.
+static WAITING: AtomicU8 = AtomicU8::new(0);
+/// Nobody wants the result of the work any more.
+static IS_DROPPED: AtomicBool = AtomicBool::new(false);
+/// The work is that of [`run_aside`].
+static IS_ASIDE: AtomicBool = AtomicBool::new(false);
+
+/// Whether what [`run_aside`] got should end.
+pub fn is_wanted() -> bool {
+    WAITING.load(Ordering::Relaxed) != 0 || IS_DROPPED.load(Ordering::Relaxed)
 }
 
 /// Waits until Core 1 is done with what belongs to [`run`], also if that is dropped halfway.
@@ -95,9 +96,11 @@ struct Posted;
 
 impl Drop for Posted {
     fn drop(&mut self) {
+        IS_DROPPED.store(true, Ordering::Relaxed);
         while JOB.state.load(Ordering::Acquire) != DONE {
             core::hint::spin_loop();
         }
+        IS_DROPPED.store(false, Ordering::Relaxed);
         JOB.state.store(IDLE, Ordering::Relaxed);
     }
 }
@@ -111,7 +114,46 @@ static TURN: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
 /// # Safety
 /// The future may be dropped at any time, but not forgotten: Core 1 uses what is in it.
 pub async unsafe fn run<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+    let waiting = Raised::new(&WAITING);
     let _turn = TURN.lock().await;
+    drop(waiting);
+    // SAFETY: the caller promises the same.
+    unsafe { hand_over(work) }.await
+}
+
+/// One more, as long as this is there.
+struct Raised(&'static AtomicU8);
+
+impl Raised {
+    fn new(count: &'static AtomicU8) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count)
+    }
+}
+
+impl Drop for Raised {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Like [`run`], for work that lasts, but ends as soon as it sees that this [`is_wanted`]. It may not
+/// use anything that belongs to a task, see [`is_working`].
+///
+/// # Safety
+/// As for [`run`].
+pub async unsafe fn run_aside<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+    struct Aside;
+
+    impl Drop for Aside {
+        fn drop(&mut self) {
+            IS_ASIDE.store(false, Ordering::Relaxed);
+        }
+    }
+
+    let _turn = TURN.lock().await;
+    IS_ASIDE.store(true, Ordering::Relaxed);
+    let _aside = Aside;
     // SAFETY: the caller promises the same.
     unsafe { hand_over(work) }.await
 }
@@ -126,6 +168,50 @@ pub async unsafe fn run_or_do<R: Send>(work: impl FnOnce() -> R + Send) -> R {
         Ok(_turn) => unsafe { hand_over(work) }.await,
         Err(_) => work(),
     }
+}
+
+/// That nobody else gets a turn any more.
+pub struct LastTurn(());
+
+/// Waits until Core 1 is done with the work of all others. No [`run`] may follow, as it would wait
+/// forever.
+pub async fn last_turn() -> LastTurn {
+    core::mem::forget(TURN.lock().await);
+    LastTurn(())
+}
+
+/// Has Core 1 do `work` with `data` from now on.
+///
+/// This does not reset Core 1 for that: starting it again with `spawn_core1` hangs if its boot ROM
+/// empties the FIFO only after the first word is there.
+///
+/// # Safety
+/// `work` has to do with the `data`, which nobody else may use any more.
+pub unsafe fn give_to(_turn: LastTurn, work: unsafe fn(*mut ()) -> !, data: *mut ()) {
+    struct Given(unsafe fn(*mut ()) -> !, *mut ());
+
+    /// # Safety
+    /// `given` has to be a [`Given`] that stays.
+    unsafe fn call(given: *mut ()) {
+        // SAFETY: the caller promises it, and that of `give_to` the rest.
+        unsafe {
+            let Given(work, data) = &*given.cast::<Given>();
+            work(*data)
+        }
+    }
+
+    static GIVEN: SyncCell = SyncCell(UnsafeCell::new(None));
+    struct SyncCell(UnsafeCell<Option<Given>>);
+    // SAFETY: only the one who has the turn uses it, and nobody has it again.
+    unsafe impl Sync for SyncCell {}
+
+    // SAFETY: it is the last turn, so Core 1 is `IDLE`, and leaves both alone.
+    unsafe {
+        let given = (*GIVEN.0.get()).insert(Given(work, data));
+        *JOB.work.get() = Some((call, (&raw mut *given).cast()));
+    }
+    JOB.state.store(POSTED, Ordering::Release);
+    cortex_m::asm::sev();
 }
 
 /// # Safety

@@ -11,6 +11,7 @@ use core::hint::black_box;
 use core::num::NonZeroUsize;
 use core::pin::pin;
 use core::ptr::read_volatile;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering, compiler_fence};
 
 use embassy_futures::select::{Either, select};
 use embassy_net::IpEndpoint;
@@ -18,7 +19,7 @@ use embassy_net::dns::DnsQueryType;
 use embassy_rp::flash::{Blocking, Flash};
 use embassy_rp::peripherals::FLASH;
 use embassy_rp::{pac, rom_data};
-use embassy_time::{Duration, Timer, with_timeout};
+use embassy_time::{Duration, Instant, Timer, with_timeout};
 use embedded_io_async::{Read, Write};
 use embedded_tls::{TlsConfig, TlsConnection, TlsContext, TlsError};
 use heapless::String;
@@ -27,6 +28,8 @@ use pico_term_core::http::{HeadReader, MAX_LINE, Url, release_tag};
 use pico_term_core::ime::{DictFile, DictWriter};
 use pico_term_core::key::Key;
 use pico_term_core::psram::PsramStore;
+use pico_term_core::renderer::{SCREEN_W, StripRenderer};
+use pico_term_core::splash::{self, Name, Paint};
 use pico_term_core::text;
 use pico_term_core::update::{
     CRC_START, FLASH_BYTES, Firmware, INFO_LEN, Receiver, SECTOR, Sector, Target, Unpacker,
@@ -37,10 +40,12 @@ use tailfeather::control::tls::{
     RsaWorkspace, Suite, TLS_READ_BUFFER, TLS_WRITE_BUFFER, VerifyingProvider,
 };
 
-use crate::display::PicoCalcDisplay;
+use crate::core1::LastTurn;
+use crate::display::{DMA_CHANNEL, DSS_8BIT, DSS_16BIT, PicoCalcDisplay, pixel_transfer};
 use crate::net::{DialError, Dialer, Socket};
 use crate::psram::{READ_CHUNK, ram_psram_read};
 use crate::random::Rng;
+use crate::screens::now_ms;
 use crate::sdcard::SdCardStorage;
 use crate::tailscale::{self, WallClock};
 use crate::{core1, keyboard};
@@ -392,10 +397,18 @@ struct Plan<'a> {
 
 type Reboot = extern "C" fn(u32, u32, u32, u32) -> i32;
 
-/// Writes the sectors from the PSRAM to the flash, and restarts.
-/// Draws how far it is at [`BAR_Y`].
+/// Writes the sectors from the PSRAM to the flash, and restarts. Core 1 shows how far it is, on the start
+/// screen that is there.
 #[expect(unsafe_code, reason = "it stops all else that `write_flash` wants stopped")]
-pub fn install(buffers: &mut Buffers, display: &mut PicoCalcDisplay) -> ! {
+pub fn install(
+    buffers: &mut Buffers,
+    renderer: &StripRenderer,
+    display: &mut PicoCalcDisplay,
+    turn: LastTurn,
+) -> ! {
+    /// This much is enough to start it.
+    const START: Duration = Duration::from_millis(100);
+
     let Buffers { sector: buf, firmware, .. } = buffers;
     // `Unpacker::finish` saw to it that there is a first one.
     let (first, others) = firmware.sectors.split_first().expect("a firmware");
@@ -413,9 +426,27 @@ pub fn install(buffers: &mut Buffers, display: &mut PicoCalcDisplay) -> ! {
         reboot: rom_data::reboot::ptr(),
     };
     display.finish();
-    core1::stop();
+    let mut paint = Paint::EMPTY;
+    let (name, font) = (renderer.splash_name().in_ram(&mut paint), renderer.font());
+    let mut show = Show {
+        left: (SCREEN_W - name.width()) / 2,
+        top: renderer.splash_top() * font.line_h(),
+        line_h: font.line_h(),
+        name,
+        ms: now_ms(),
+        lines: [[0; splash::MAX_WIDTH]; 2],
+        red: 0xE9A6,
+    };
+    // SAFETY: `play` takes such a `Show`, and this one stays, as this function never returns.
+    unsafe { core1::give_to(turn, play, (&raw mut show).cast()) };
+    let started = Instant::now();
+    while !IS_IN_RAM.load(Ordering::Acquire) {
+        // The old firmware is still there then.
+        assert!(started.elapsed() < START, "Core 1 does not start");
+    }
     cortex_m::interrupt::disable();
-    // SAFETY: nothing else runs any more that could need the flash, neither here nor on Core 1.
+    // SAFETY: nothing else runs any more that could need the flash: here because of the line above, and
+    // Core 1 has all that it still does in RAM.
     unsafe { write_flash(&mut plan) }
 }
 
@@ -423,7 +454,7 @@ pub fn install(buffers: &mut Buffers, display: &mut PicoCalcDisplay) -> ! {
 /// is there, too; `scripts/build-uf2.sh` checks that. So nothing that could panic.
 ///
 /// # Safety
-/// Interrupts have to be off, and Core 1 has to be stopped.
+/// Interrupts have to be off, and Core 1 may not need the flash.
 #[expect(
     unsafe_code,
     reason = "in RAM and with a name for `scripts/build-uf2.sh`, which checks it"
@@ -437,7 +468,6 @@ unsafe extern "Rust" fn write_flash(plan: &mut Plan) -> ! {
     let (load_tries, write_tries, size) = (black_box(8), black_box(3), black_box(SECTOR));
     let mut erased_until = 0;
     let mut at = 0;
-    ram_bar(0, BAR_W, BAR_TRACK);
     // SAFETY: as the boot ROM wants it: the flash is connected and left its mode for reading before
     // it is erased or written, always whole sectors, and is made readable again before it is read.
     // The caller has made sure that nobody else needs it.
@@ -493,7 +523,7 @@ unsafe extern "Rust" fn write_flash(plan: &mut Plan) -> ! {
                 (plan.erase)(to_u32(offset), SECTOR, 1 << 31, 0);
             }
             at += 1;
-            ram_bar(0, BAR_W * at / plan.count, BAR_DONE);
+            BAR.store(splash::BAR_W * at / plan.count, Ordering::Relaxed);
             if other.is_none() {
                 break;
             }
@@ -514,8 +544,10 @@ unsafe extern "Rust" fn write_flash(plan: &mut Plan) -> ! {
 extern "C" fn ram_give_up(reboot: Reboot) -> ! {
     const BOOTSEL: u32 = 2;
     const NO_RETURN: u32 = 0x100;
-    ram_bar(0, BAR_W, BAR_FAILED);
-    reboot(BOOTSEL | NO_RETURN, 10, 0, 0);
+    // In milliseconds. Until then the bar is red.
+    const AFTER: u32 = 100;
+    BAR.store(BAR_FAILED, Ordering::Relaxed);
+    reboot(BOOTSEL | NO_RETURN, AFTER, 0, 0);
     loop {
         cortex_m::asm::nop();
     }
@@ -537,17 +569,41 @@ extern "C" fn ram_load(mut from: usize, to: &mut [u8; SECTOR]) -> u32 {
     to.iter().fold(CRC_START, |crc, byte| crc_step(crc, *byte))
 }
 
-/// Where the bar is on the screen: below the message of the start screen.
-pub const BAR_Y: u32 = 260;
-const BAR_X: usize = 40;
-const BAR_W: usize = 240;
-const BAR_H: usize = 6;
-const BAR_TRACK: u32 = 0x4208;
-const BAR_DONE: u32 = 0x4DAF;
-const BAR_FAILED: u32 = 0xE9A6;
-const LCD_CS: u32 = 1 << 13;
+/// Has Core 1 do nothing but this.
+///
+/// # Safety
+/// It has to be a [`Show`] that stays, and that nobody else uses.
+#[expect(unsafe_code, reason = "it comes from the other core")]
+unsafe fn play(show: *mut ()) -> ! {
+    // What handles them is in the flash.
+    cortex_m::interrupt::disable();
+    // SAFETY: the caller promises it.
+    ram_show(unsafe { &mut *show.cast::<Show>() })
+}
 
-/// Fills the bar from `from` to `to`.
+/// So many pixels of the bar are full.
+static BAR: AtomicUsize = AtomicUsize::new(0);
+/// What [`BAR`] is if there is no hope.
+const BAR_FAILED: usize = usize::MAX;
+/// Whether Core 1 no longer needs the flash.
+static IS_IN_RAM: AtomicBool = AtomicBool::new(false);
+
+/// What Core 1 shows meanwhile, in RAM like all that it refers to.
+struct Show<'a> {
+    name: Name<'a>,
+    /// Of the name.
+    left: usize,
+    top: usize,
+    line_h: usize,
+    ms: u32,
+    /// The DMA sends one of them while the other one is drawn.
+    lines: [[u16; splash::MAX_WIDTH]; 2],
+    /// For the bar if there is no hope.
+    red: u16,
+}
+
+/// Moves the name on the start screen and fills the bar, until the chip restarts. Core 0 does not wait
+/// for any of this, so nothing that goes wrong here stops the update.
 #[expect(
     unsafe_code,
     reason = "in RAM and with a name for `scripts/build-uf2.sh`, which checks it"
@@ -555,33 +611,113 @@ const LCD_CS: u32 = 1 << 13;
 #[unsafe(link_section = ".data.ram_func")]
 #[unsafe(no_mangle)]
 #[inline(never)]
-extern "C" fn ram_bar(from: usize, to: usize, color: u32) {
-    if from >= to {
-        return;
+extern "Rust" fn ram_show(show: &mut Show) -> ! {
+    // As in the loops of `write_flash`.
+    let (rows, bar_h) = (black_box(splash::ROWS), black_box(splash::BAR_H));
+    let clock = pac::TIMER0.timerawl();
+    let start = clock.read();
+    let mut next = start;
+    IS_IN_RAM.store(true, Ordering::Release);
+    loop {
+        while clock.read().wrapping_sub(next).cast_signed() < 0 {}
+        next = next.wrapping_add(splash::FRAME_US);
+        let ms = show.ms.wrapping_add(clock.read().wrapping_sub(start) / 1000);
+        let width = show.name.width();
+        ram_window([show.left, show.top, width, rows * show.line_h]);
+        let mut row = 0;
+        while row < rows {
+            let mut y = 0;
+            while y < show.line_h {
+                let line = &mut show.lines[y & 1];
+                show.name.draw_line(row, y, ms, line);
+                ram_pixels(line.as_ptr(), width, false);
+                y += 1;
+            }
+            row += 1;
+        }
+        ram_window([splash::BAR_X, splash::BAR_Y, splash::BAR_W, bar_h]);
+        let done = BAR.load(Ordering::Relaxed);
+        let mut y = 0;
+        while y < bar_h {
+            let line = &mut show.lines[y & 1];
+            show.name.draw_bar_line(done, y, ms, line);
+            let failed = done == BAR_FAILED;
+            let from = if failed { &raw const show.red } else { line.as_ptr() };
+            ram_pixels(from, splash::BAR_W, failed);
+            y += 1;
+        }
     }
-    let (left, right) = (to_u32(BAR_X + from), to_u32(BAR_X + to - 1));
-    let bottom = BAR_Y + to_u32(BAR_H) - 1;
-    let mut left_pixels = (to - from) * BAR_H;
-    // Until the end, as a pixel is two bytes.
-    pac::SIO.gpio_out(0).value_clr().write_value(LCD_CS);
-    ram_lcd(false, 0x2A);
-    ram_lcd(true, left >> 8);
-    ram_lcd(true, left & 0xFF);
-    ram_lcd(true, right >> 8);
-    ram_lcd(true, right & 0xFF);
-    ram_lcd(false, 0x2B);
-    ram_lcd(true, BAR_Y >> 8);
-    ram_lcd(true, BAR_Y & 0xFF);
-    ram_lcd(true, bottom >> 8);
-    ram_lcd(true, bottom & 0xFF);
-    ram_lcd(false, 0x2C);
-    while left_pixels > 0 {
-        ram_lcd(true, color >> 8);
-        ram_lcd(true, color & 0xFF);
-        left_pixels -= 1;
-    }
-    pac::SIO.gpio_out(0).value_set().write_value(LCD_CS);
 }
+
+/// Has the display take the pixels of an area with this left, top, width and height.
+#[expect(
+    unsafe_code,
+    reason = "in RAM and with a name for `scripts/build-uf2.sh`, which checks it"
+)]
+#[unsafe(link_section = ".data.ram_func")]
+#[unsafe(no_mangle)]
+#[inline(never)]
+extern "Rust" fn ram_window([left, top, width, height]: [usize; 4]) {
+    const LCD_CS: u32 = 1 << 13;
+    // Off since the last pixels, and on until those that follow this are there.
+    ram_sent();
+    while pac::SPI1.sr().read().bsy() {}
+    ram_word_bits(DSS_8BIT);
+    pac::SIO.gpio_out(0).value_set().write_value(LCD_CS);
+    cortex_m::asm::delay(10);
+    pac::SIO.gpio_out(0).value_clr().write_value(LCD_CS);
+    for (command, from, size) in [(0x2A, left, width), (0x2B, top, height)] {
+        let to = from + size - 1;
+        ram_lcd(false, command);
+        ram_lcd(true, to_u32(from >> 8));
+        ram_lcd(true, to_u32(from & 0xFF));
+        ram_lcd(true, to_u32(to >> 8));
+        ram_lcd(true, to_u32(to & 0xFF));
+    }
+    ram_lcd(false, 0x2C);
+    pac::SIO.gpio_out(0).value_set().write_value(LCD_DC);
+    ram_word_bits(DSS_16BIT);
+}
+
+/// Has the DMA send `count` pixels from `from`, or as many times the one there, once it has sent the last
+/// ones.
+#[expect(
+    unsafe_code,
+    reason = "in RAM and with a name for `scripts/build-uf2.sh`, which checks it"
+)]
+#[unsafe(link_section = ".data.ram_func")]
+#[unsafe(no_mangle)]
+#[inline(never)]
+extern "Rust" fn ram_pixels(from: *const u16, count: usize, is_one: bool) {
+    ram_sent();
+    let dma = pac::DMA.ch(DMA_CHANNEL);
+    // The pixels have to be in memory first.
+    cortex_m::asm::dsb();
+    dma.read_addr().write_value(to_u32(from.addr()));
+    dma.write_addr().write_value(to_u32(pac::SPI1.dr().as_ptr().addr()));
+    dma.trans_count().write(|to_send| to_send.set_count(to_u32(count)));
+    dma.ctrl_trig().write(|ctrl| pixel_transfer(ctrl, !is_one));
+}
+
+/// Waits until the DMA has read all pixels.
+#[expect(clippy::inline_always, reason = "code in RAM uses it")]
+#[inline(always)]
+fn ram_sent() {
+    while pac::DMA.ch(DMA_CHANNEL).ctrl_trig().read().busy() {}
+    compiler_fence(Ordering::Acquire);
+}
+
+/// Sets how many bits the display gets at a time, once it has the last ones.
+#[expect(clippy::inline_always, reason = "code in RAM uses it")]
+#[inline(always)]
+fn ram_word_bits(dss: u8) {
+    pac::SPI1.cr1().modify(|cr1| cr1.set_sse(false));
+    pac::SPI1.cr0().modify(|cr0| cr0.set_dss(dss));
+    pac::SPI1.cr1().modify(|cr1| cr1.set_sse(true));
+}
+
+/// High for data, and low for a command.
+const LCD_DC: u32 = 1 << 14;
 
 /// Sends a command or a byte of data to the display.
 #[expect(
@@ -592,9 +728,8 @@ extern "C" fn ram_bar(from: usize, to: usize, color: u32) {
 #[unsafe(no_mangle)]
 #[inline(never)]
 extern "C" fn ram_lcd(is_data: bool, byte: u32) {
-    const DC: u32 = 1 << 14;
     let gpio = pac::SIO.gpio_out(0);
-    if is_data { gpio.value_set() } else { gpio.value_clr() }.write_value(DC);
+    if is_data { gpio.value_set() } else { gpio.value_clr() }.write_value(LCD_DC);
     pac::SPI1.dr().write_value(pac::spi::regs::Dr(byte));
     while pac::SPI1.sr().read().bsy() {}
     while pac::SPI1.sr().read().rne() {

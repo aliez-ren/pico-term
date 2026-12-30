@@ -1,4 +1,4 @@
-# proxy.py CERT KEY PORT TO: TLS in front of a local port
+# proxy.py CERT KEY PORT TO [ADDRESS...]: TLS in front of a local port, also at these addresses
 import asyncio,ssl,sys
 c=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain(sys.argv[1],sys.argv[2]); up=int(sys.argv[4])
 async def cp(r,w):
@@ -12,6 +12,6 @@ async def h(r,w):
     except OSError: w.close(); return
     await asyncio.gather(cp(r,b),cp(a,w))
 async def m():
-    s=await asyncio.start_server(h,'127.0.0.1',int(sys.argv[3]),ssl=c)
+    s=await asyncio.start_server(h,['127.0.0.1',*sys.argv[5:]],int(sys.argv[3]),ssl=c)
     async with s: await s.serve_forever()
 asyncio.run(m())

@@ -30,6 +30,17 @@ With a login and saved servers, over a direct path or, with -relay, never over o
   elsewhere[-relay]  the device's home relay is not ours
   idle[-relay]       nothing happens for 290 seconds
 
+As from home, in a network of its own (needs user namespaces): the control server is far away, packets
+get lost, there are 27 regions of relays, and names take a while to look up:
+  far             the device has many addresses, and one of them works
+  far-blocked     none of them works, so everything goes over a relay
+  far-offline     the control server cannot be reached
+  far-moved       the device has a new key meanwhile
+  far-late        the device is off at first
+RUNS=N: how many times to start for the first two, 5 without it.
+
+SCENARIO.1 SCENARIO.2 ... is the same one several times, for how long something takes.
+
 Everything ends up in poc/tailscale/SCENARIO. "ok" lines are checked by the script; the
 screenshots are to be looked at.
 USAGE
@@ -41,6 +52,13 @@ if [[ -z "${TAILSCALE_TEST_TOOLS:-}" ]]; then
   exec nix shell --inputs-from "$ROOT_DIR" nixpkgs#headscale nixpkgs#tailscale nixpkgs#openssl nixpkgs#openssh \
     nixpkgs#mtools nixpkgs#python3 nixpkgs#zbar --command "$0" "$@"
 fi
+if [[ $# == 1 && "$1" == far* && -z "${FAR_NETWORK:-}" ]]; then
+  # With the rights to set it up, and then without them, as sshd would do more as root.
+  export FAR_NETWORK=1
+  exec unshare --user --map-root-user --net bash -c \
+    '"$0" "$2" && exec unshare --user --map-user="$3" --map-group="$4" "$1" "$2"' \
+    "$HERE/far-network.sh" "$0" "$1" "$(id -u)" "$(id -g)"
+fi
 if [[ $# -gt 1 ]]; then
   cpus="$(getconf _NPROCESSORS_ONLN)"
   mkdir -p "$ROOT_DIR/poc/tailscale"
@@ -51,16 +69,17 @@ if [[ $# -gt 1 ]]; then
 fi
 
 SCENARIO="$1"
-KIND="${SCENARIO%-relay}"
+KIND="${SCENARIO%%.*}"
 DIR="$ROOT_DIR/poc/tailscale/$SCENARIO"
 force=999 fakes=0
 unset RELAY
-[[ "$SCENARIO" == "$KIND" ]] || export RELAY=1
+[[ "$KIND" != *-relay ]] || { KIND="${KIND%-relay}"; export RELAY=1; }
 case "$KIND" in
   login | forgotten) fakes=12 ;;
   late | damaged | wifi | changed-key | eight | ws | restart | idle) ;;
   # Without direct paths the firmware does not measure, and takes the first region.
   elsewhere) [[ -n "${RELAY:-}" ]] || force=998 ;;
+  far | far-blocked | far-offline | far-moved | far-late) force=7 ;;
   *) echo "Unknown scenario '$SCENARIO'" >&2; usage >&2; exit 1 ;;
 esac
 
@@ -74,7 +93,8 @@ cd "$DIR"
 # Sockets need a short path, and sshd wants keys that nobody else can change.
 # Its name claims the ports, so that runs at the same time have different ones. They are below 32768,
 # where Linux starts to take ports for outgoing connections.
-until base=$((20000 + RANDOM % 798 * 16)) TMP="/tmp/pico-ts.$base"; mkdir -m 700 "$TMP" 2>/dev/null; do sleep 0.1; done
+if [[ -n "${FAR_NETWORK:-}" ]]; then base=20000 TMP="$(mktemp -d /tmp/pico-ts.XXXXXX)"
+else until base=$((20000 + RANDOM % 798 * 16)) TMP="/tmp/pico-ts.$base"; mkdir -m 700 "$TMP" 2>/dev/null; do sleep 0.1; done; fi
 pids=() lock=""
 cleanup() {
   [[ -z "$lock" ]] || rmdir "$lock"
@@ -130,7 +150,12 @@ node() { # ID CODE STUN PORT
   echo "  $1: {regionid: $1, regioncode: $2, regionname: $2, nodes: [{name: ${1}a, regionid: $1, hostname: localhost, ipv4: 127.0.0.1, stunport: $3, stunonly: false, derpport: $4, insecurefortests: true}]}"
 }
 # 998 is the slower one, so everyone's home is 999 unless told otherwise.
-{ echo "regions:"; node 999 near "$stun" "$control"; node 998 far "$slow_stun" "$control2"; } >derp.yaml
+if [[ -n "${FAR_NETWORK:-}" ]]; then
+  python3 -I "$HERE/regions.py" yaml "$control" "$control2" >derp.yaml
+  cc -shared -fPIC -o "$TMP/names.so" "$HERE/names.c" -ldl
+else
+  { echo "regions:"; node 999 near "$stun" "$control"; node 998 far "$slow_stun" "$control2"; } >derp.yaml
+fi
 config() { # FOLDER ID CODE PORT HTTP STUN SOCKET
   cat <<Y
 server_url: https://localhost:$4
@@ -153,8 +178,8 @@ config "$DIR/elsewhere" 998 far "$control2" "$http2" "$stun2" "$TMP/hs2.sock" >e
 
 hs() { headscale -c config.yaml "$@"; }
 ts() { tailscale --socket="$TMP/ts.sock" "$@"; }
-proxy() { background python3 -I "$HERE/proxy.py" cert.pem key.pem "$1" "$2" >>proxy.log 2>&1; }
-peer() { background tailscaled --tun=userspace-networking --state="$TMP/state" --statedir="$TMP" --socket="$TMP/ts.sock" --port=0 --no-logs-no-support >>peer.log 2>&1; peer_pid=$!; }
+proxy() { background python3 -I "$HERE/proxy.py" cert.pem key.pem "$1" "$2" ${FAR_NETWORK:+10.0.2.2} >>proxy.log 2>&1; }
+peer() { background env SSL_CERT_FILE="$CA/ca.pem" tailscaled --tun=userspace-networking --state="$TMP/state" --statedir="$TMP" --socket="$TMP/ts.sock" --port=0 --no-logs-no-support >>peer.log 2>&1; peer_pid=$!; }
 hskey() { hs preauthkeys create --user 1 --expiration 20m 2>/dev/null | tail -1; }
 
 background headscale serve -c config.yaml >headscale.log 2>&1
@@ -162,6 +187,7 @@ background headscale serve -c elsewhere/config.yaml >elsewhere/headscale.log 2>&
 proxy "$control" "$http"; proxy_pid=$!
 proxy "$control2" "$http2"
 background python3 -I "$HERE/stun.py" "$slow_stun" 60 >stun.log 2>&1
+[[ -z "${FAR_NETWORK:-}" ]] || background python3 -I "$HERE/regions.py" serve >regions.log 2>&1
 
 # The device's Rex server, over SSH and ws://. Its shell adds a line to `typed` for each T<Enter>.
 cat >"$TMP/shell" <<S
@@ -194,6 +220,12 @@ wait_for "$TMP/ts.sock"
 timeout 20 tailscale --socket="$TMP/ts.sock" up --login-server="http://127.0.0.1:$http" --authkey="$(hskey)" --hostname=official >up.log 2>&1
 ts debug force-prefer-derp $force
 ts debug restun
+if [[ -n "${FAR_NETWORK:-}" ]]; then
+  for _ in $(seq 100); do ts status --json | grep -q '"Relay": "r7"' && break; sleep 0.1; done
+  # Otherwise the test would find mistakes in itself.
+  ts debug derp 7 >derp.log 2>&1 || true
+  grep -q 'Successfully established a DERP connection' derp.log || { echo "The official client does not reach its relay" >&2; exit 1; }
+fi
 # So that the page's own server, without a port, works.
 ts serve --bg --tcp 22 "tcp://127.0.0.1:$ssh" >serve.log 2>&1
 for n in $(seq $fakes); do
@@ -213,7 +245,7 @@ bad() { printf 'BAD  %s: %s\n' "$SCENARIO" "$*"; result=1; }
 start() { # CARD
   rm -f "$TMP/keys"; mkfifo "$TMP/keys"
   started=$(now)
-  background "$SIM" --headless --protection --board pico2_w --flash none --card "$1" --console --script "$TMP/keys" -t 900 fw.elf >>sim.log 2>&1
+  background env ${FAR_NETWORK:+LD_PRELOAD="$TMP/names.so"} "$SIM" --headless --protection --board pico2_w --flash none --card "$1" --console --script "$TMP/keys" -t 900 fw.elf >>sim.log 2>&1
   sim_pid=$!
   exec 3>"$TMP/keys"
   # What is in SRAM when nothing has run yet.

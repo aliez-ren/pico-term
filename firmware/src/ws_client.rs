@@ -18,6 +18,7 @@ use sunset_async::ChanInOut;
 use crate::net::{DialError, Socket};
 use crate::room::{READ, ReadBuffer, ReadBuffers};
 use crate::stage::{Inflater, InflaterMemory};
+use crate::tailscale::Failure;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetError {
@@ -29,10 +30,23 @@ pub enum NetError {
     Io,
     Protocol,
     Timeout,
-    Tailscale(Line),
+    Tailscale(Failure),
 }
 
 impl NetError {
+    /// Whether it may work later without the user.
+    pub const fn may_pass(&self) -> bool {
+        match self {
+            Self::BadAddress | Self::Handshake | Self::Protocol => false,
+            Self::Connect
+            | Self::ConnectTimeout
+            | Self::HandshakeTimeout
+            | Self::Io
+            | Self::Timeout => true,
+            Self::Tailscale(failure) => failure.may_pass,
+        }
+    }
+
     pub fn describe(&self) -> Line {
         match self {
             Self::BadAddress => text::WS_BAD_ADDRESS.into(),
@@ -43,7 +57,7 @@ impl NetError {
             Self::Io => text::WS_IO.into(),
             Self::Protocol => text::WS_PROTOCOL.into(),
             Self::Timeout => text::WS_TIMEOUT.into(),
-            Self::Tailscale(error) => error.clone(),
+            Self::Tailscale(failure) => failure.error.clone(),
         }
     }
 }

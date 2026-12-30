@@ -19,6 +19,7 @@ use sunset_async::{ChanInOut, ProgressHolder, SSHClient};
 
 use crate::net::{DialError, Socket};
 use crate::server_pool::SshKey;
+use crate::tailscale::Failure;
 use crate::ws_client::NetError;
 
 /// Exact connection stage failure reported back to the Server Config UI.
@@ -40,10 +41,27 @@ pub enum SshFailReason {
     WsHandshakeTimeout,
     WsHandshakeFailed,
     RexHelloFailed,
+    /// One that will not go away by itself.
     Detail(Line),
+    /// One that may.
+    Passing(Line),
 }
 
 impl SshFailReason {
+    /// Whether it may work later without the user. Too many wrong passwords can lock them out, so
+    /// nothing about the login is here.
+    pub const fn may_pass(&self) -> bool {
+        matches!(
+            self,
+            Self::TcpTimeout
+                | Self::TcpRefused
+                | Self::AuthTimeout(_)
+                | Self::ChannelTimeout
+                | Self::WsHandshakeTimeout
+                | Self::Passing(_)
+        )
+    }
+
     pub fn message(&self) -> Line {
         match self {
             Self::MissingUser => text::SSH_NEEDS_USER.into(),
@@ -61,7 +79,7 @@ impl SshFailReason {
             Self::WsHandshakeTimeout => text::REX_NO_ANSWER.into(),
             Self::WsHandshakeFailed => text::REX_NOT_RUNNING.into(),
             Self::RexHelloFailed => text::REX_UNEXPECTED.into(),
-            Self::Detail(s) => s.clone(),
+            Self::Detail(s) | Self::Passing(s) => s.clone(),
         }
     }
 }
@@ -112,10 +130,11 @@ pub struct SshConfig<'a> {
 impl From<DialError> for SshFailReason {
     fn from(error: DialError) -> Self {
         match error {
-            DialError::NoMemory => Self::Detail(text::SSH_NO_MEMORY.into()),
+            DialError::NoMemory => Self::Passing(text::SSH_NO_MEMORY.into()),
             DialError::Timeout => Self::TcpTimeout,
             DialError::Refused => Self::TcpRefused,
-            DialError::Tailscale(error) => Self::Detail(error),
+            DialError::Tailscale(Failure { error, may_pass: true }) => Self::Passing(error),
+            DialError::Tailscale(Failure { error, .. }) => Self::Detail(error),
         }
     }
 }
@@ -194,7 +213,7 @@ where
 
     let classify_eof = || {
         if authenticated.get() {
-            SshFailReason::Detail(words!("SSH[{}]: closed after auth", stage.get()))
+            SshFailReason::Passing(words!("SSH[{}]: closed after auth", stage.get()))
         } else {
             not_let_in("TCP EOF / closed")
         }

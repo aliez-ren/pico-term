@@ -4,11 +4,10 @@ use embassy_net::tcp::{FarMemory, TcpReader, TcpSocket, TcpWriter};
 use embassy_net::{IpAddress, IpEndpoint, Stack};
 use embassy_time::{Duration, Timer, with_timeout};
 use embedded_io_async::{Error as _, ErrorKind, ErrorType, Read, Write};
-use pico_term_core::fixed::Line;
 
 use crate::room::TcpBuffers;
 use crate::stage::SharedStage;
-use crate::tailscale::{Tailscale, TailscaleStream};
+use crate::tailscale::{Failure, Tailscale, TailscaleStream};
 
 pub const KEEP_ALIVE: Duration = Duration::from_secs(15);
 pub const TIMEOUT: Duration = Duration::from_secs(60);
@@ -19,7 +18,7 @@ pub enum DialError {
     NoMemory,
     Timeout,
     Refused,
-    Tailscale(Line),
+    Tailscale(Failure),
 }
 
 /// How to reach servers.

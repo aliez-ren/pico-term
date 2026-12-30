@@ -1,0 +1,1742 @@
+Connect at once, also when packets get lost.
+
+`Node::save_map` and `restore_map` keep what it takes to reach the peers while the power is off, so that a
+start does not have to wait for the control server. Nobody can connect to this node with that alone, as the
+packet filter is not a part of it. `Node::is_map_doubtful` says when a peer has not answered for a while,
+although there is a way to it, and `Runtime::maps` when there is a new map, before `sync` is done.
+
+All regions of relays are measured at once, not four at a time: one question each within 60 ms, and another
+one to those that did not answer or are near. Without any answer the home stays where it was, and is not the
+first region of the map. The addresses of the relays come from the map, so that nothing has to look up
+dozens of names; the names are for when all addresses of a region fail.
+
+WireGuard repeats a handshake after 0.4, 0.8, 1.6 and 3.2 seconds before it waits 5 seconds each time. The
+official client drops the first one, as it only sets up the tunnel then. On demand the first one goes over
+the relay, unless a direct path is known, and it starts again once there is one. All addresses of a peer are
+probed one right after the other, not one per second.
+
+diff --git a/crates/tailfeather-reactor/src/runtime/control.rs b/crates/tailfeather-reactor/src/runtime/control.rs
+index 0fc827b..dd2f504 100644
+--- a/crates/tailfeather-reactor/src/runtime/control.rs
++++ b/crates/tailfeather-reactor/src/runtime/control.rs
+@@ -178,7 +178,7 @@ fn endpoints<P: Network, S: State, const PEERS: usize, const A: usize>(
+         .collect()
+ }
+ 
+-fn local_candidates<P: Network>(network: &P) -> Vec<SocketAddrV4, 8> {
++pub(super) fn local_candidates<P: Network>(network: &P) -> Vec<SocketAddrV4, 8> {
+     let Ok(endpoint) = network.local_endpoint() else {
+         return Vec::new();
+     };
+@@ -265,11 +265,11 @@ fn validated_home<const PEERS: usize>(
+     }
+ }
+ 
+-struct ClearProbe<'a>(&'a RefCell<Probes>);
++struct EndSweep<'a>(&'a RefCell<Option<Sweep>>);
+ 
+-impl Drop for ClearProbe<'_> {
++impl Drop for EndSweep<'_> {
+     fn drop(&mut self) {
+-        *self.0.borrow_mut() = Probes::default();
++        *self.0.borrow_mut() = None;
+     }
+ }
+ 
+@@ -304,6 +304,7 @@ fn apply_map<P: Network, S: State, const PEERS: usize, const A: usize>(
+             address: Some(address),
+             error: None,
+         });
++        runtime.maps.set(runtime.maps.get().wrapping_add(1));
+     }
+     Ok(())
+ }
+@@ -325,11 +326,15 @@ const TRIGGERED_RESWEEP_MS: u64 = 2_000;
+ /// How long to look for the nearest relay before telling the server and connecting to another one.
+ const FIRST_SWEEP_MS: u64 = 2_500;
+ /// The longest that a relay may take to answer.
+-const STUN_MS: u64 = 200;
++const STUN_MS: u64 = 300;
+ /// How much longer than the fastest one until now.
+-const STUN_SLACK_MS: u64 = 50;
+-/// How many relays of a region to try.
++const STUN_SLACK_MS: u64 = 30;
++/// How many times a region is asked, each time another relay of it.
+ const STUN_TRIES: usize = 2;
++/// Between two questions, as the socket has room for few packets.
++const STUN_PAUSE_MS: u64 = 2;
++/// How long the name of a relay may take, if the map does not say where that is.
++const STUN_NAME_MS: u64 = 2_000;
+ 
+ async fn session<P: Network, S: State, const PEERS: usize, const A: usize>(
+     runtime: &Runtime<'_, P, S, PEERS, A>,
+@@ -915,100 +920,168 @@ where
+     }
+ }
+ 
++/// Asks all regions at once how far away they are, and chooses the nearest one as our home. That takes a
++/// fraction of a second, however many there are.
+ async fn discover_home<P: Network, S: State, const PEERS: usize, const A: usize>(
+     runtime: &Runtime<'_, P, S, PEERS, A>,
+     reactor: &Reactor<&P>,
+ ) -> u16 {
+-    let _clear_probe = ClearProbe(&runtime.probes);
+-    let selection = RefCell::new(tailfeather::stun::Selection::new(
+-        runtime.node.borrow().netmap(),
+-    ));
+     if runtime.config.relay_only {
+-        return selection.into_inner().home();
++        return tailfeather::stun::Selection::new(runtime.node.borrow().netmap()).home();
+     }
+-    let candidates = RefCell::new(local_candidates(runtime.network));
+-    let deadline = reactor.clock_millis().saturating_add(12_000);
+-    let next = Cell::new(0);
+-    let fastest = Cell::new(STUN_MS);
+-    embassy_futures::join::join_array(core::array::from_fn::<_, PROBES, _>(|slot| {
+-        let (selection, candidates, next, fastest) = (&selection, &candidates, &next, &fastest);
+-        async move {
+-            loop {
+-                let region = runtime
+-                    .node
+-                    .borrow()
+-                    .netmap()
+-                    .derp
+-                    .iter()
+-                    .nth(next.replace(next.get() + 1))
+-                    .cloned();
+-                let Some(region) = region else {
+-                    return;
+-                };
+-                let relays = region.nodes.iter().filter(|relay| relay.stun_port != 0);
+-                for relay in relays.take(STUN_TRIES) {
+-                    let remaining = deadline.saturating_sub(reactor.clock_millis());
+-                    let addresses = match reactor
+-                        .timeout(remaining, runtime.network.resolve(&relay.host_name))
+-                        .await
+-                    {
+-                        Ok(Ok(addresses)) => addresses,
+-                        Ok(Err(_)) => continue,
+-                        Err(_) => return,
+-                    };
+-                    let Some(address) = addresses.first() else {
+-                        continue;
+-                    };
+-                    let server = SocketAddrV4::new(*address, relay.stun_port);
+-                    let limit = (fastest.get() + STUN_SLACK_MS).min(STUN_MS);
+-                    let now = reactor.clock_millis();
+-                    if let Ok(Ok(mapped)) = reactor.timeout(limit, probe(runtime, slot, server)).await
+-                    {
+-                        let latency = reactor.clock_millis().saturating_sub(now);
+-                        fastest.set(fastest.get().min(latency));
+-                        let mut candidates = candidates.borrow_mut();
+-                        if !candidates.contains(&mapped) {
+-                            let _ = candidates.push(mapped);
+-                        }
+-                        selection.borrow_mut().record(&region, latency, mapped);
+-                        break;
+-                    }
+-                }
++    let _end = EndSweep(&runtime.sweep);
++    let mut candidates = local_candidates(runtime.network);
++    let mut transaction = [0; 11];
++    Rng::fill_bytes(&mut runtime.network.rng(), &mut transaction);
++    let since = reactor.clock_millis();
++    *runtime.sweep.borrow_mut() = Some(Sweep {
++        transaction,
++        since,
++        questions: Vec::new(),
++        latencies: [None; MEASURED],
++        mapped: Vec::new(),
++    });
++
++    let old = runtime.node.borrow().netmap().home_derp;
++    for attempt in 0..STUN_TRIES {
++        // Our home first: it is most likely the nearest one still.
++        let order = {
++            let node = runtime.node.borrow();
++            let count = node.netmap().derp.len().min(MEASURED);
++            let home = node
++                .netmap()
++                .derp
++                .iter()
++                .take(count)
++                .position(|region| region.id == old);
++            home.into_iter()
++                .chain((0..count).filter(move |&at| Some(at) != home))
++        };
++        for region in order {
++            if let Some((relay, at)) = stun_relay(runtime, region, attempt) {
++                let _ = ask(runtime, reactor, region, &relay, at).await;
++            }
++        }
++        // Whoever is nearer than the fastest one has answered by then, too.
++        let asked = reactor.clock_millis();
++        loop {
++            let best = runtime.sweep.borrow().as_ref().and_then(Sweep::best);
++            let limit = best.map_or(STUN_MS, |best| STUN_MS.min(u64::from(best) + STUN_SLACK_MS));
++            if reactor.clock_millis() >= asked + limit {
++                break;
+             }
++            let _ = select(runtime.answered.wait(), reactor.sleep_until(asked + limit)).await;
++        }
++        let sweep = runtime.sweep.borrow();
++        let latencies = &sweep.as_ref().expect("until this returns").latencies;
++        let node = runtime.node.borrow();
++        if old != 0 && nearest(node.netmap(), latencies, old) == old {
++            break;
++        }
++    }
++
++    let sweep = runtime.sweep.borrow_mut().take().expect("until this returns");
++    for mapped in sweep.mapped {
++        if !candidates.contains(&mapped) {
++            let _ = candidates.push(mapped);
+         }
+-    }))
+-    .await;
+-    runtime.candidates(candidates.into_inner());
+-    selection.into_inner().home()
++    }
++    runtime.candidates(candidates);
++    nearest(runtime.node.borrow().netmap(), &sweep.latencies, old)
+ }
+ 
+-/// Ask one server for our address as it sees it.
+-async fn probe<P: Network, S: State, const PEERS: usize, const A: usize>(
++/// Which relay of a region to ask, and where it is, if the map says so. `None` for one that is known to be
++/// far away. The nearest ones are asked again, as we may have been slow to look at their answer.
++fn stun_relay<P: Network, S: State, const PEERS: usize, const A: usize>(
+     runtime: &Runtime<'_, P, S, PEERS, A>,
+-    slot: usize,
+-    server: SocketAddrV4,
+-) -> Result<SocketAddrV4, Error> {
+-    let mut transaction = [0; 12];
+-    Rng::fill_bytes(&mut runtime.network.rng(), &mut transaction);
+-    runtime.probed[slot].reset();
+-    runtime.probes.borrow_mut()[slot] = Some(Probe {
+-        transaction,
+-        server,
+-        received: None,
+-    });
++    region: usize,
++    attempt: usize,
++) -> Option<(tailfeather::netmap::DerpNode, Option<Ipv4Addr>)> {
++    if let Some(sweep) = &*runtime.sweep.borrow()
++        && let (Some(best), Some(latency)) = (sweep.best(), sweep.latencies[region])
++        && u64::from(latency - best) > STUN_MS / 2
++    {
++        return None;
++    }
++    let node = runtime.node.borrow();
++    let region = node.netmap().derp.iter().nth(region)?;
++    if region.no_measure_no_home {
++        return None;
++    }
++    let relays = || region.nodes.iter().filter(|relay| relay.stun_port != 0);
++    let relay = relays().nth(attempt).or_else(|| relays().next())?;
++    Some((relay.clone(), relay.ipv4))
++}
++
++async fn ask<P: Network, S: State, const PEERS: usize, const A: usize>(
++    runtime: &Runtime<'_, P, S, PEERS, A>,
++    reactor: &Reactor<&P>,
++    region: usize,
++    relay: &tailfeather::netmap::DerpNode,
++    address: Option<Ipv4Addr>,
++) -> Result<(), Error> {
++    let address = match address {
++        Some(address) => address,
++        None => {
++            let addresses = reactor
++                .timeout(STUN_NAME_MS, runtime.network.resolve(&relay.host_name))
++                .await
++                .map_err(|_| "DNS deadline")??;
++            *addresses.first().ok_or("DNS has no addresses")?
++        }
++    };
++    let transaction = {
++        let mut sweep = runtime.sweep.borrow_mut();
++        let sweep = sweep.as_mut().ok_or("no sweep")?;
++        let mut transaction = [0; 12];
++        transaction[..11].copy_from_slice(&sweep.transaction);
++        transaction[11] = sweep.questions.len() as u8;
++        let at = reactor.clock_millis().saturating_sub(sweep.since);
++        let question = (region as u8, u16::try_from(at).map_err(|_| "sweep deadline")?);
++        sweep.questions.push(question).map_err(|_| "too many questions")?;
++        transaction
++    };
++    let server = SocketAddrV4::new(address, relay.stun_port);
+     runtime
+         .network
+         .send(&tailfeather::stun::request(transaction), server)
+         .await?;
+-    loop {
+-        let received = runtime.probes.borrow()[slot]
+-            .as_ref()
+-            .and_then(|probe| probe.received);
+-        if let Some(received) = received {
+-            return Ok(received);
++    reactor.sleep(STUN_PAUSE_MS).await;
++    Ok(())
++}
++
++/// The nearest region that can be our home. It stays the `old` one unless another is much nearer, as
++/// all peers have to learn of it.
++fn nearest<const PEERS: usize>(
++    map: &tailfeather::netmap::Netmap<PEERS>,
++    latencies: &[Option<u16>; MEASURED],
++    old: u16,
++) -> u16 {
++    const CLOSE_MS: u16 = 10;
++    let homes = || {
++        map.derp
++            .iter()
++            .zip(latencies)
++            .filter(|(region, _)| region.can_be_home())
++            .filter_map(|(region, latency)| latency.map(|latency| (region.id, latency)))
++    };
++    let Some((best, latency)) = homes().min_by_key(|(_, latency)| *latency) else {
++        // Nobody answers, maybe as there is no UDP here.
++        if map.derp.region(old).is_some_and(|region| region.can_be_home()) {
++            return old;
+         }
+-        runtime.probed[slot].wait().await;
+-    }
++        // The home of a peer is more likely to be near than any.
++        return map
++            .peers
++            .iter()
++            .map(|peer| peer.home_derp)
++            .find(|&id| map.derp.region(id).is_some_and(|region| region.can_be_home()))
++            .unwrap_or_else(|| tailfeather::stun::Selection::new(map).home());
++    };
++    let stays = homes().any(|(id, other)| {
++        id == old && (other <= latency.saturating_add(CLOSE_MS) || u32::from(latency) * 3 > u32::from(other) * 2)
++    });
++    if stays { old } else { best }
+ }
+ 
+ #[cfg(test)]
+@@ -1608,6 +1681,7 @@ mod tests {
+         let mut map = Netmap::<1>::new();
+         let relay = DerpNode {
+             host_name: String::try_from("relay.invalid").unwrap(),
++            ipv4: None,
+             cert_name: None,
+             port: 443,
+             stun_port: 3478,
+@@ -1629,26 +1703,100 @@ mod tests {
+         assert_eq!(validated_home(&map, 17), 0);
+     }
+ 
++    fn sweep() -> Sweep {
++        let mut sweep = Sweep {
++            transaction: [5; 11],
++            since: 1_000,
++            questions: Vec::new(),
++            latencies: [None; MEASURED],
++            mapped: Vec::new(),
++        };
++        for question in [(0, 0), (1, 2), (0, 300)] {
++            sweep.questions.push(question).unwrap();
++        }
++        sweep
++    }
++
++    fn answer(number: u8) -> [u8; 32] {
++        let mut packet = [0; 32];
++        packet[..8].copy_from_slice(&[1, 1, 0, 12, 0x21, 0x12, 0xa4, 0x42]);
++        packet[8..19].fill(5);
++        packet[19] = number;
++        packet[20..].copy_from_slice(&[0, 0x20, 0, 8, 0, 1, 0x21, 0x13, 0xe1, 0x12, 0xa6, 0x43]);
++        packet
++    }
++
+     #[test]
+-    fn abandoning_a_session_clears_its_pending_stun_probe() {
+-        let probe = RefCell::new(Probes::default());
+-        probe.borrow_mut()[1] = Some(Probe {
+-            transaction: [17; 12],
+-            server: "192.0.2.1:3478".parse().unwrap(),
+-            received: None,
+-        });
++    fn answers_of_a_sweep_belong_to_their_questions() {
++        let mut sweep = sweep();
++        assert!(sweep.answer(&answer(1), 1_012));
++        // Late, but to the first question, or to the second one in time.
++        assert!(sweep.answer(&answer(0), 1_340) && sweep.answer(&answer(2), 1_341));
++        assert_eq!(sweep.latencies[..3], [Some(41), Some(10), None]);
++        assert_eq!(sweep.best(), Some(10));
++        assert_eq!(sweep.mapped.len(), 1);
++
++        let mut foreign = answer(1);
++        foreign[8] = 6;
++        assert!(!sweep.answer(&foreign, 1_002), "another transaction");
++        assert!(!sweep.answer(&answer(3), 1_002), "never asked");
++        assert!(!sweep.answer(&answer(1)[..19], 1_002));
++        assert_eq!(sweep.latencies[1], Some(10));
++    }
++
++    #[test]
++    fn home_moves_only_to_a_much_nearer_region() {
++        use tailfeather::netmap::{DerpNode, DerpRegion, Netmap};
++        let mut map = Netmap::<1>::new();
++        for id in 1..=3 {
++            let mut region = DerpRegion {
++                id,
++                code: String::new(),
++                no_measure_no_home: false,
++                nodes: tailfeather::BoundedVec::new(),
++            };
++            let relay = DerpNode {
++                host_name: String::try_from("relay.invalid").unwrap(),
++                ipv4: None,
++                cert_name: None,
++                port: 443,
++                stun_port: 3478,
++            };
++            region.nodes.push(relay).unwrap();
++            map.derp.insert(region).unwrap();
++        }
++        let measured = |first, second, third| {
++            let mut latencies = [None; MEASURED];
++            latencies[..3].copy_from_slice(&[first, second, third]);
++            latencies
++        };
++        assert_eq!(nearest(&map, &measured(Some(100), Some(20), None), 0), 2);
++        assert_eq!(nearest(&map, &measured(Some(28), Some(20), None), 1), 1);
++        assert_eq!(nearest(&map, &measured(Some(100), Some(80), None), 1), 1);
++        assert_eq!(nearest(&map, &measured(Some(100), Some(20), None), 1), 2);
++        assert_eq!(nearest(&map, &measured(None, Some(20), None), 1), 2);
++        // Without any answer, it stays where it was, or goes to a peer.
++        assert_eq!(nearest(&map, &measured(None, None, None), 3), 3);
++        let key = tailfeather::keys::NodePrivate::from_bytes([1; 32]).public();
++        let mut peer = tailfeather::netmap::Peer::new(1, key);
++        peer.home_derp = 2;
++        map.peers.upsert(peer).unwrap();
++        assert_eq!(nearest(&map, &measured(None, None, None), 0), 2);
++    }
++
++    #[test]
++    fn abandoning_a_session_ends_its_sweep() {
++        let current = RefCell::new(Some(sweep()));
+         {
+-            let mut sweep = core::pin::pin!(async {
+-                let _clear = ClearProbe(&probe);
++            let mut work = core::pin::pin!(async {
++                let _end = EndSweep(&current);
+                 core::future::pending::<()>().await;
+             });
+-            assert_eq!(
+-                sweep.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+-                Poll::Pending
+-            );
+-            assert!(probe.borrow()[1].is_some());
++            let mut context = Context::from_waker(core::task::Waker::noop());
++            assert!(work.as_mut().poll(&mut context).is_pending());
++            assert!(current.borrow().is_some());
+         }
+-        assert!(probe.borrow()[1].is_none());
++        assert!(current.borrow().is_none());
+     }
+ 
+     #[test]
+diff --git a/crates/tailfeather-reactor/src/runtime/derp.rs b/crates/tailfeather-reactor/src/runtime/derp.rs
+index 6e2bea0..e8f0912 100644
+--- a/crates/tailfeather-reactor/src/runtime/derp.rs
++++ b/crates/tailfeather-reactor/src/runtime/derp.rs
+@@ -344,11 +344,15 @@ async fn connection<P: Network, S: State, const PEERS: usize, const A: usize>(
+     buffers: &mut LinkBuffers,
+ ) -> Result<(), Error> {
+     let tls_name = endpoint.tls_name.as_deref().unwrap_or(&endpoint.host);
++    let mut address = String::<16>::new();
++    if let Some(known) = endpoint.address {
++        write!(address, "{known}").map_err(|_| "relay address")?;
++    }
+     let mut stream = reactor
+         .timeout(
+             35_000,
+             runtime.network.connect(
+-                &endpoint.host,
++                if address.is_empty() { &endpoint.host } else { &address },
+                 endpoint.port,
+                 tls_name,
+                 runtime.config.control_ca_der,
+diff --git a/crates/tailfeather-reactor/src/runtime/mod.rs b/crates/tailfeather-reactor/src/runtime/mod.rs
+index 51cfdcb..b0809db 100644
+--- a/crates/tailfeather-reactor/src/runtime/mod.rs
++++ b/crates/tailfeather-reactor/src/runtime/mod.rs
+@@ -303,14 +303,53 @@ pub struct Status {
+     pub error: Option<Error>,
+ }
+ 
+-/// How many STUN servers are asked at the same time. That many names can also be looked up.
+-const PROBES: usize = 4;
+-type Probes = [Option<Probe>; PROBES];
+-
+-struct Probe {
+-    transaction: [u8; 12],
+-    server: SocketAddrV4,
+-    received: Option<SocketAddrV4>,
++/// How many regions are measured, the first ones of the map.
++const MEASURED: usize = 40;
++
++/// Questions to the STUN servers of all regions, and what they said.
++struct Sweep {
++    /// The start of all transactions, which end with the number of the question.
++    transaction: [u8; 11],
++    since: u64,
++    /// The region that was asked, by its place in the map, and how many ms after `since`.
++    questions: Vec<(u8, u16), { 2 * MEASURED }>,
++    /// How many ms each region took at least.
++    latencies: [Option<u16>; MEASURED],
++    /// Our address as they see it, more than one behind some NATs.
++    mapped: Vec<SocketAddrV4, 4>,
++}
++
++impl Sweep {
++    fn best(&self) -> Option<u16> {
++        self.latencies.iter().flatten().copied().min()
++    }
++
++    /// Whether `packet` was an answer to one of the questions.
++    fn answer(&mut self, packet: &[u8], now: u64) -> bool {
++        let Some(transaction) = packet.get(8..20) else {
++            return false;
++        };
++        let (start, number) = transaction.split_at(11);
++        let Some(&(region, asked)) = self.questions.get(usize::from(number[0])) else {
++            return false;
++        };
++        if start != self.transaction {
++            return false;
++        }
++        let transaction = transaction.try_into().expect("12 bytes");
++        let Ok((ip, port)) = tailfeather::stun::response(packet, transaction) else {
++            return false;
++        };
++        let took = now.saturating_sub(self.since + u64::from(asked));
++        let took = u16::try_from(took).unwrap_or(u16::MAX);
++        let latency = &mut self.latencies[usize::from(region)];
++        *latency = Some(latency.map_or(took, |other| other.min(took)));
++        let mapped = SocketAddrV4::new(ip.into(), port);
++        if !self.mapped.contains(&mapped) {
++            let _ = self.mapped.push(mapped);
++        }
++        true
++    }
+ }
+ 
+ /// Packets for the device. What waits for room among them is still an action.
+@@ -330,8 +369,9 @@ pub struct Runtime<'a, P: Network, S: State, const PEERS: usize, const A: usize
+     slots: [derp::Slot<A>; 2],
+     candidates: RefCell<Vec<SocketAddrV4, 8>>,
+     candidate_generation: Cell<u64>,
+-    probes: RefCell<Probes>,
+-    probed: [Signal<NoopRawMutex, ()>; PROBES],
++    sweep: RefCell<Option<Sweep>>,
++    /// Something answered the sweep.
++    answered: Signal<NoopRawMutex, ()>,
+     /// The control server did not go on with the connection that it gave its key on.
+     reconnect: Cell<bool>,
+     /// First packets of connections, which wait for a session with the peer, and since when.
+@@ -347,6 +387,9 @@ pub struct Runtime<'a, P: Network, S: State, const PEERS: usize, const A: usize
+     pub control_error: Cell<Error>,
+     /// How far [`Self::sync`] is.
+     pub phase: Cell<Phase>,
++    /// How many maps came from the control server. A new one is in use before
++    /// [`Self::sync`] is done.
++    pub maps: Cell<u32>,
+     /// Where someone has to approve this node, while [`Phase::Login`].
+     pub login_url: RefCell<heapless::String<256>>,
+     /// What the control server said when it refused to register this node.
+@@ -439,8 +482,8 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+             slots: [derp::Slot::new(), derp::Slot::new()],
+             candidates: RefCell::new(Vec::new()),
+             candidate_generation: Cell::new(0),
+-            probes: RefCell::new(Probes::default()),
+-            probed: [const { Signal::new() }; PROBES],
++            sweep: RefCell::new(None),
++            answered: Signal::new(),
+             reconnect: Cell::new(false),
+             opening: RefCell::new(Vec::new()),
+             restun_requested: Cell::new(false),
+@@ -450,6 +493,7 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+             running: Cell::new(false),
+             control_error: Cell::new(""),
+             phase: Cell::new(Phase::Idle),
++            maps: Cell::new(0),
+             login_url: RefCell::new(heapless::String::new()),
+             refusal: RefCell::new(heapless::String::new()),
+         }
+@@ -506,6 +550,10 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+                 address: Some(address),
+                 error: None,
+             });
++            // It goes on with the map that it had, see `Node::restore_map`.
++            if !config.relay_only {
++                self.candidates(control::local_candidates(self.network));
++            }
+         }
+         self.space.sender().send(0);
+         Ok(())
+@@ -625,6 +673,16 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+         self.node.borrow_mut().set_wanted(peers);
+     }
+ 
++    /// [`Node::save_map`], for [`Node::restore_map`] of the next start.
++    pub fn save_map(&self, out: &mut [u8]) -> Option<usize> {
++        self.node.borrow().save_map(out)
++    }
++
++    /// [`Node::is_map_doubtful`]
++    pub fn is_map_doubtful(&self) -> bool {
++        self.node.borrow().is_map_doubtful()
++    }
++
+     /// Whether the peer at `address` is reached without a relay.
+     pub fn is_direct(&self, address: Ipv4Addr) -> bool {
+         self.node.borrow().is_direct(address)
+@@ -1048,11 +1106,19 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+                         );
+                         discovery_cursor = (index + 1) % active.len();
+                     }
++                    // Some have many addresses, and whoever waits for the
++                    // connection should not wait for each.
++                    let probing = active
++                        .iter()
++                        .any(|peer| self.node.borrow().is_probing(peer));
++                    if probing {
++                        next_maintenance = now.saturating_add(10);
++                    }
+                     // A passive peer's authenticated rendezvous can precede
+                     // its first TCP SYN. Keep background discovery progressing
+                     // after active peers, within the same bounded probe budget.
+                     // This also serves devices such as TUN with no inventory.
+-                    if self.actions.borrow().len() < A.div_ceil(2) {
++                    if !probing && self.actions.borrow().len() < A.div_ceil(2) {
+                         self.enqueue(
+                             self.node
+                                 .borrow_mut()
+@@ -1095,20 +1161,14 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+             if let Either::First(received) = received {
+                 let (len, from) = received?;
+                 let packet = datagram.get(..len).ok_or("UDP receive length")?;
+-                let stun = self
+-                    .probes
++                let now = reactor.clock_millis();
++                let is_answer = self
++                    .sweep
+                     .borrow_mut()
+-                    .iter_mut()
+-                    .enumerate()
+-                    .find_map(|(slot, probe)| {
+-                        let probe = probe.as_mut().filter(|probe| probe.server == from)?;
+-                        let (ip, port) =
+-                            tailfeather::stun::response(packet, probe.transaction).ok()?;
+-                        probe.received = Some(SocketAddrV4::new(ip.into(), port));
+-                        Some(slot)
+-                    });
+-                if let Some(slot) = stun {
+-                    self.probed[slot].signal(());
++                    .as_mut()
++                    .is_some_and(|sweep| sweep.answer(packet, now));
++                if is_answer {
++                    self.answered.signal(());
+                 } else {
+                     self.enqueue(
+                         self.node
+diff --git a/crates/tailfeather/src/lib.rs b/crates/tailfeather/src/lib.rs
+index 31c0e07..7c38902 100644
+--- a/crates/tailfeather/src/lib.rs
++++ b/crates/tailfeather/src/lib.rs
+@@ -40,6 +40,7 @@ pub mod local_tcp;
+ pub mod netmap;
+ pub mod node;
+ pub mod noise;
++mod saved;
+ pub mod state;
+ pub mod stun;
+ pub mod time;
+diff --git a/crates/tailfeather/src/netmap/derp.rs b/crates/tailfeather/src/netmap/derp.rs
+index 05ffe02..e91d448 100644
+--- a/crates/tailfeather/src/netmap/derp.rs
++++ b/crates/tailfeather/src/netmap/derp.rs
+@@ -44,6 +44,8 @@ pub struct DerpNode {
+     /// hosted service publishes host names, and resolving them is the caller's
+     /// problem — the lab publishes a dotted quad, which parses trivially.
+     pub host_name: heapless::String<MAX_DERP_HOSTNAME>,
++    /// Where that is, if the map says so.
++    pub ipv4: Option<core::net::Ipv4Addr>,
+     /// Reference to a certificate-name override in the containing map. When
+     /// absent, the certificate name is [`Self::host_name`].
+     pub cert_name: Option<DerpCertName>,
+diff --git a/crates/tailfeather/src/netmap/parser.rs b/crates/tailfeather/src/netmap/parser.rs
+index 27fdb7e..7d12da6 100644
+--- a/crates/tailfeather/src/netmap/parser.rs
++++ b/crates/tailfeather/src/netmap/parser.rs
+@@ -353,6 +353,7 @@ struct PendingRegion {
+     stun_fallback: Option<DerpNode>,
+     node_host: heapless::String<{ crate::netmap::MAX_DERP_HOSTNAME }>,
+     node_cert: heapless::String<{ crate::netmap::MAX_DERP_HOSTNAME }>,
++    node_ipv4: Option<core::net::Ipv4Addr>,
+     node_port: u16,
+     node_stun: u16,
+     /// Bit zero is STUNOnly; bit one is InsecureForTests; bit two marks a
+@@ -442,6 +443,7 @@ impl PendingRegion {
+             nodes: crate::BoundedVec::new(),
+             stun_fallback: None,
+             node_host: heapless::String::new(),
++            node_ipv4: None,
+             node_cert: heapless::String::new(),
+             node_port: 0,
+             node_stun: 0,
+@@ -688,6 +690,7 @@ impl State {
+             }
+             Context::DerpNode => {
+                 self.region.node_host.clear();
++                self.region.node_ipv4 = None;
+                 self.region.node_cert.clear();
+                 self.region.node_port = DEFAULT_DERP_PORT;
+                 self.region.node_stun = DEFAULT_STUN_PORT;
+@@ -752,6 +755,7 @@ impl State {
+             Context::DerpNode => {
+                 let mut node = DerpNode {
+                     host_name: self.region.node_host.clone(),
++                    ipv4: self.region.node_ipv4,
+                     cert_name: None,
+                     port: self.region.node_port,
+                     stun_port: self.region.node_stun,
+@@ -1470,6 +1474,14 @@ impl State {
+                     netmap.derp.mark_truncated();
+                 }
+             },
++            // Without a usable one, or with "none", the name is looked up.
++            Context::DerpNode if key == "IPv4" => {
++                self.region.node_ipv4 = value.parse().ok().filter(
++                    |address: &core::net::Ipv4Addr| {
++                        !address.is_unspecified() && !address.is_loopback()
++                    },
++                );
++            }
+             Context::DerpNode if key == "CertName" => match heapless::String::try_from(value) {
+                 Ok(host) => self.region.node_cert = host,
+                 Err(_) => {
+diff --git a/crates/tailfeather/src/node.rs b/crates/tailfeather/src/node.rs
+index a550b25..ff1a62b 100644
+--- a/crates/tailfeather/src/node.rs
++++ b/crates/tailfeather/src/node.rs
+@@ -24,6 +24,8 @@ pub const MAX_CONTROL_BODY: usize = MAX_ACTION_PACKET;
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub struct Endpoint {
+     pub host: String<128>,
++    /// Where that is, if the DERP map says so. Nobody has to look it up then.
++    pub address: Option<core::net::Ipv4Addr>,
+     pub port: u16,
+     /// Optional TLS/SNI name when it differs from the address resolved for
+     /// the TCP connection.
+@@ -36,6 +38,7 @@ impl Endpoint {
+     pub fn new(host: &str, port: u16) -> Result<Self, NodeError> {
+         Ok(Self {
+             host: String::try_from(host).map_err(|_| NodeError::Capacity)?,
++            address: None,
+             port,
+             tls_name: None,
+             insecure_for_tests: false,
+@@ -518,6 +521,14 @@ struct PeerPath {
+     disco_attempts: u8,
+ }
+ 
++impl PeerPath {
++    /// Whether some of its addresses were probed, but not all.
++    fn is_in_round(&self) -> bool {
++        let count = self.advertised.len();
++        self.disco_tx.is_some() && count > 0 && usize::from(self.disco_attempts) % count != 0
++    }
++}
++
+ struct PendingDerp {
+     region: u16,
+     peer: NodePublic,
+@@ -548,6 +559,8 @@ pub struct Node<const PEERS: usize = 32> {
+     derp_connecting: Vec<u16, 2>,
+     derp_disconnecting: Vec<u16, 2>,
+     derp_last_failed: Option<u16>,
++    /// How many times one after another no relay could be connected.
++    derp_failures: u8,
+     /// The region, other than our own home, that carries traffic to peers.
+     active_peer_derp: Option<u16>,
+     active_derp_used: bool,
+@@ -600,6 +613,7 @@ impl<const PEERS: usize> Node<PEERS> {
+             derp_connecting: Vec::new(),
+             derp_disconnecting: Vec::new(),
+             derp_last_failed: None,
++            derp_failures: 0,
+             active_peer_derp: None,
+             active_derp_used: false,
+             active_derp_used_ms: 0,
+@@ -754,6 +768,40 @@ impl<const PEERS: usize> Node<PEERS> {
+             .collect();
+     }
+ 
++    /// What it takes to reach the peers without asking the control server
++    /// again, for [`Self::restore_map`]. Returns how much of `out` that is, or
++    /// `None` if there is no map or too little room.
++    pub fn save_map(&self, out: &mut [u8]) -> Option<usize> {
++        crate::saved::write(&self.netmap, &self.map_owner(), out)
++    }
++
++    /// Continue with what [`Self::save_map`] wrote, until there is a new map.
++    /// To be called before the first one. Changes nothing unless `saved` is
++    /// whole and of this very node.
++    ///
++    /// It has no packet filter, so nobody can open a connection to this node
++    /// until then.
++    pub fn restore_map(&mut self, saved: &[u8]) -> Result<(), NodeError> {
++        if !self.enrolled || self.netmap.has_assigned_ipv4() {
++            return Err(NodeError::InvalidState);
++        }
++        let owner = self.map_owner();
++        let result = crate::saved::read(&mut self.netmap, &owner, saved)
++            .and_then(|()| self.reconcile_peers());
++        if result.is_err() {
++            crate::saved::clear(&mut self.netmap);
++            self.reconcile_peers()?;
++        }
++        result
++    }
++
++    fn map_owner(&self) -> [u8; 48] {
++        let mut owner = [0; 48];
++        owner[..32].copy_from_slice(self.identity.node.public().as_bytes());
++        owner[32..].copy_from_slice(&self.authority_hash);
++        owner
++    }
++
+     /// Whether packets go straight to the peer at `address`, not through a relay.
+     pub fn is_direct(&self, address: core::net::Ipv4Addr) -> bool {
+         self.netmap
+@@ -1166,11 +1214,13 @@ impl<const PEERS: usize> Node<PEERS> {
+             packet.first().copied(),
+             Some(tunnel::messages::TYPE_INITIATION | tunnel::messages::TYPE_RESPONSE)
+         );
++        // Whoever waits for this one should not lose time with an address that may lead nowhere, when the
++        // relay is sure to work. If a direct path answers its probe, the handshake starts again there.
+         let probe_direct = handshake
+             && direct_paths
+             && !path.direct_healthy
+             && path.direct.is_some()
+-            && (path.direct_probe_pending || path.home_derp == 0);
++            && (path.home_derp == 0 || path.direct_probe_pending && !self.initiate_on_demand);
+         if probe_direct {
+             path.direct_probe_pending = false;
+         }
+@@ -1422,8 +1472,10 @@ impl<const PEERS: usize> Node<PEERS> {
+         self.route_relay(*peer, region, &packet[..len]).map(Some)
+     }
+ 
+-    /// Emit at most one authenticated direct-path probe. Three unanswered
+-    /// attempts bound each discovery round before DERP fallback takes over.
++    /// Emit at most one authenticated direct-path probe. The addresses of a
++    /// peer are probed one right after the other, as a peer with containers
++    /// has many that lead nowhere, and all again after a second. After three
++    /// times without an answer DERP fallback takes over.
+     /// Peers observed on a relay get a fresh round after a ten-second pause,
+     /// allowing a previously blocked or expired NAT mapping to recover.
+     pub fn poll_disco(
+@@ -1446,6 +1498,18 @@ impl<const PEERS: usize> Node<PEERS> {
+         self.poll_disco_matching(Some(peer), now_ms, rng)
+     }
+ 
++    /// Whether [`Self::poll_disco_for`] has more addresses of `peer` to probe
++    /// at once.
++    pub fn is_probing(&self, peer: &NodePublic) -> bool {
++        self.direct_paths
++            && self.paths.iter().any(|path| {
++                path.key == *peer
++                    && path.disco.is_some()
++                    && (!path.direct_healthy || path.direct_probe_pending)
++                    && path.is_in_round()
++            })
++    }
++
+     fn poll_disco_matching(
+         &mut self,
+         peer: Option<&NodePublic>,
+@@ -1472,13 +1536,23 @@ impl<const PEERS: usize> Node<PEERS> {
+                 && !path.advertised.is_empty()
+                 && path.disco.is_some()
+                 && usize::from(path.disco_attempts) < path.advertised.len().saturating_mul(3)
+-                && (path.disco_tx.is_none() || now_ms >= path.disco_deadline_ms)
++                && (path.disco_tx.is_none()
++                    || path.is_in_round()
++                    || now_ms >= path.disco_deadline_ms)
+         }) else {
+             return Ok(None);
+         };
+ 
+-        let mut tx_id = [0; 12];
+-        rng.fill_bytes(&mut tx_id);
++        // All addresses of a round are asked the same, as an answer may come
++        // after the next one was asked.
++        let tx_id = match self.paths[index].disco_tx {
++            Some(tx_id) if self.paths[index].is_in_round() => tx_id,
++            _ => {
++                let mut tx_id = [0; 12];
++                rng.fill_bytes(&mut tx_id);
++                tx_id
++            }
++        };
+         let peer = self.paths[index].key;
+         let endpoint_index =
+             usize::from(self.paths[index].disco_attempts) % self.paths[index].advertised.len();
+@@ -1552,14 +1626,22 @@ impl<const PEERS: usize> Node<PEERS> {
+         else {
+             return Ok(None);
+         };
+-        let relay = self
++        let nodes = &self
+             .netmap
+             .derp
+             .region(region)
+-            .and_then(|region| region.nodes.iter().find(|node| node.port != 0))
++            .ok_or(NodeError::InvalidState)?
++            .nodes;
++        let relay = nodes
++            .iter()
++            .find(|node| node.port != 0)
+             .ok_or(NodeError::InvalidState)?;
++        // The next failure has another one tried. If all failed, the addresses may be old ones, so try
++        // the names then.
++        let is_address_good = (usize::from(self.derp_failures) / nodes.len()).is_multiple_of(2);
+         let mut endpoint = Endpoint::new(relay.host_name.as_str(), relay.port)?
+             .with_tls_name(self.netmap.derp.cert_name(relay))?;
++        endpoint.address = relay.ipv4.filter(|_| is_address_good);
+         endpoint.insecure_for_tests = relay.insecure_for_tests();
+         self.derp_connecting
+             .push(region)
+@@ -1609,6 +1691,7 @@ impl<const PEERS: usize> Node<PEERS> {
+     ) -> Result<Option<NodeAction>, NodeError> {
+         match event {
+             DerpEvent::Connected { region } => {
++                self.derp_failures = 0;
+                 if self.derp_last_failed == Some(region) {
+                     self.derp_last_failed = None;
+                 }
+@@ -1627,10 +1710,9 @@ impl<const PEERS: usize> Node<PEERS> {
+                     self.connected_derp
+                         .push(region)
+                         .map_err(|_| NodeError::Capacity)?;
+-                    // Peers answer by our relay, so what they said until now is lost.
+-                    if region == self.netmap.home_derp {
+-                        self.tunnel.retry_handshakes();
+-                    }
++                    // Peers answer by our relay, so what they said until now is lost. For the relay
++                    // of a peer, only one packet could wait.
++                    self.tunnel.retry_handshakes();
+                 }
+                 if self
+                     .pending_derp
+@@ -1657,6 +1739,7 @@ impl<const PEERS: usize> Node<PEERS> {
+                 }
+                 if let Some(index) = self.derp_connecting.iter().position(|item| *item == region) {
+                     self.derp_connecting.swap_remove(index);
++                    self.derp_failures = self.derp_failures.wrapping_add(1);
+                 }
+                 if let Some(index) = self
+                     .derp_disconnecting
+@@ -1893,14 +1976,22 @@ impl<const PEERS: usize> Node<PEERS> {
+                         path.disco == Some(claimed) && path.disco_tx == Some(pong.tx_id)
+                     })
+                     .ok_or(NodeError::InvalidState)?;
++                let is_new = !self.paths[index].direct_healthy;
+                 Self::learn_direct_path(&mut self.paths[index], source, true);
++                if is_new {
++                    self.retry_handshake(index);
++                }
+                 Ok(None)
+             }
+             crate::disco::Message::Ping(ping) => {
+                 let index = self
+                     .disco_path_index(claimed, ping.node_key)
+                     .ok_or(NodeError::InvalidState)?;
++                let is_new = !self.paths[index].direct_healthy;
+                 Self::learn_direct_path(&mut self.paths[index], source, false);
++                if is_new {
++                    self.retry_handshake(index);
++                }
+                 let peer = self.paths[index].key;
+                 let pong = crate::disco::Message::Pong(crate::disco::Pong {
+                     tx_id: ping.tx_id,
+@@ -1927,6 +2018,30 @@ impl<const PEERS: usize> Node<PEERS> {
+         }
+     }
+ 
++    /// Whether a peer does not answer our handshakes, although there is a way
++    /// to it. It may have a new key, or another relay, so the map is an old one.
++    pub fn is_map_doubtful(&self) -> bool {
++        // They take 2.8 s.
++        const INITIATIONS: u8 = 4;
++        self.paths.iter().any(|path| {
++            (path.direct_healthy || self.connected_derp.contains(&path.home_derp))
++                && self
++                    .tunnel
++                    .peer_by_public_key(path.key.as_bytes())
++                    .is_some_and(|peer| self.tunnel.unanswered_initiations(peer) >= INITIATIONS)
++        })
++    }
++
++    /// A handshake that is under way may be waiting for a relay, or lost.
++    fn retry_handshake(&mut self, path: usize) {
++        let peer = self
++            .tunnel
++            .peer_by_public_key(self.paths[path].key.as_bytes());
++        if let Some(peer) = peer {
++            self.tunnel.retry_handshake(peer);
++        }
++    }
++
+     fn disco_path_index(
+         &self,
+         disco: crate::keys::DiscoPublic,
+@@ -2537,6 +2652,7 @@ mod tests {
+         nodes
+             .push(crate::netmap::DerpNode {
+                 host_name: heapless::String::try_from("derp.example").unwrap(),
++                ipv4: None,
+                 cert_name: Some(cert_name),
+                 port: 443,
+                 stun_port: 3478,
+@@ -2605,6 +2721,7 @@ mod tests {
+         nodes
+             .push(crate::netmap::DerpNode {
+                 host_name: heapless::String::try_from("derp.example").unwrap(),
++                ipv4: None,
+                 cert_name: None,
+                 port: 443,
+                 stun_port: 3478,
+@@ -2843,6 +2960,48 @@ mod tests {
+         ));
+     }
+ 
++    #[test]
++    fn relays_are_looked_up_again_once_all_addresses_failed() {
++        on_node_test_stack(|| {
++            let mut node = Node::<1>::factory_reset(Identity::generate(&mut Counter(1)), 1);
++            let mut region = crate::netmap::DerpRegion {
++                id: 7,
++                code: heapless::String::new(),
++                no_measure_no_home: false,
++                nodes: crate::BoundedVec::new(),
++            };
++            for (host, last) in [("a.example", 1), ("b.example", 2)] {
++                region
++                    .nodes
++                    .push(crate::netmap::DerpNode {
++                        host_name: heapless::String::try_from(host).unwrap(),
++                        ipv4: Some(core::net::Ipv4Addr::new(192, 0, 2, last)),
++                        cert_name: None,
++                        port: 443,
++                        stun_port: 3478,
++                    })
++                    .unwrap();
++            }
++            node.netmap.derp.insert(region).unwrap();
++            node.netmap.home_derp = 7;
++            let mut tried = std::vec::Vec::new();
++            let mut next = node.poll_derp().unwrap();
++            for _ in 0..5 {
++                let Some(NodeAction::Derp(DerpCommand::Connect { endpoint, .. })) = next else {
++                    panic!("no relay to connect");
++                };
++                tried.push((endpoint.host.as_str() == "a.example", endpoint.address.is_some()));
++                let failed = DerpEvent::Disconnected { region: 7 };
++                next = node.handle_derp_event(failed, 0, &mut Counter(2)).unwrap();
++            }
++            let expected = [(true, true), (false, true), (true, false), (false, false), (true, true)];
++            assert_eq!(tried, expected);
++            node.handle_derp_event(DerpEvent::Connected { region: 7 }, 0, &mut Counter(2))
++                .unwrap();
++            assert_eq!(node.derp_failures, 0);
++        });
++    }
++
+     #[test]
+     fn peer_gone_restarts_exhausted_direct_discovery() {
+         on_node_test_stack(peer_gone_restarts_exhausted_direct_discovery_fixture);
+@@ -3472,6 +3631,7 @@ mod tests {
+             nodes
+                 .push(crate::netmap::DerpNode {
+                     host_name: heapless::String::try_from("derp.example").unwrap(),
++                    ipv4: None,
+                     cert_name: None,
+                     port: 443,
+                     stun_port: 3478,
+@@ -3540,6 +3700,7 @@ mod tests {
+             .unwrap();
+         let mut relay = crate::netmap::DerpNode {
+             host_name: heapless::String::try_from("derp.example").unwrap(),
++            ipv4: None,
+             cert_name: Some(cert_name),
+             port: 443,
+             stun_port: 3478,
+@@ -3585,6 +3746,7 @@ mod tests {
+             nodes
+                 .push(crate::netmap::DerpNode {
+                     host_name: heapless::String::try_from("derp.example").unwrap(),
++                    ipv4: None,
+                     cert_name: None,
+                     port: 443,
+                     stun_port: 3478,
+@@ -3898,6 +4060,7 @@ mod tests {
+             nodes
+                 .push(crate::netmap::DerpNode {
+                     host_name: heapless::String::try_from("derp.example").unwrap(),
++                    ipv4: None,
+                     cert_name: None,
+                     port: 443,
+                     stun_port: 3478,
+@@ -3962,6 +4125,7 @@ mod tests {
+             nodes
+                 .push(crate::netmap::DerpNode {
+                     host_name: heapless::String::try_from("derp.example").unwrap(),
++                    ipv4: None,
+                     cert_name: None,
+                     port: 443,
+                     stun_port: 3478,
+@@ -4033,6 +4197,7 @@ mod tests {
+         nodes
+             .push(crate::netmap::DerpNode {
+                 host_name: heapless::String::try_from("derp.example").unwrap(),
++                ipv4: None,
+                 cert_name: None,
+                 port: 443,
+                 stun_port: 3478,
+diff --git a/crates/tailfeather/src/saved.rs b/crates/tailfeather/src/saved.rs
+new file mode 100644
+index 0000000..19f2eff
+--- /dev/null
++++ b/crates/tailfeather/src/saved.rs
+@@ -0,0 +1,427 @@
++//! What it takes to reach the peers of a [`Netmap`], in a form to keep while
++//! the power is off.
++//!
++//! The control server is far away, and slow or out of reach at times, while
++//! keys, addresses and relays of peers change rarely. With these, a node goes
++//! on where it was at once, and asks for the current map meanwhile. The packet
++//! filter, names and DNS are not here, as nothing can be reached with them.
++//!
++//! A digest covers all of it and whose map it is. It finds what was written
++//! only in part, or by another node; it does not keep out someone who can
++//! write to where this is kept, as the private keys are there, too.
++
++use core::net::{IpAddr, Ipv4Addr, SocketAddrV4};
++
++use sha2::{Digest, Sha256};
++
++use crate::BoundedVec;
++use crate::keys::{DiscoPublic, NodePublic};
++use crate::netmap::{Cidr, Cidr4, DerpNode, DerpRegion, Netmap, Peer};
++use crate::node::NodeError;
++
++const MAGIC: &[u8; 4] = b"TFM1";
++const DIGEST: usize = 32;
++const NO_MEASURE_NO_HOME: u8 = 1;
++const INSECURE: u8 = 1;
++const NAMED: u8 = 2;
++
++fn digest(owner: &[u8; 48], bytes: &[u8]) -> [u8; DIGEST] {
++    Sha256::new()
++        .chain_update(owner)
++        .chain_update(bytes)
++        .finalize()
++        .into()
++}
++
++/// `None` once something did not fit.
++struct Writer<'a> {
++    out: &'a mut [u8],
++    len: usize,
++}
++
++impl Writer<'_> {
++    fn bytes(&mut self, bytes: &[u8]) -> Option<()> {
++        self.out
++            .get_mut(self.len..self.len + bytes.len())?
++            .copy_from_slice(bytes);
++        self.len += bytes.len();
++        Some(())
++    }
++    fn byte(&mut self, byte: u8) -> Option<()> {
++        self.bytes(&[byte])
++    }
++    fn count(&mut self, count: usize) -> Option<()> {
++        self.byte(u8::try_from(count).ok()?)
++    }
++    fn number(&mut self, number: u16) -> Option<()> {
++        self.bytes(&number.to_le_bytes())
++    }
++    fn text(&mut self, text: &str) -> Option<()> {
++        self.count(text.len())?;
++        self.bytes(text.as_bytes())
++    }
++    fn cidrs(&mut self, cidrs: &[Cidr4]) -> Option<()> {
++        self.count(cidrs.len())?;
++        cidrs.iter().try_for_each(|cidr| {
++            self.bytes(&cidr.address.octets())?;
++            self.byte(cidr.prefix)
++        })
++    }
++}
++
++/// `None` once there is nothing more, or something that cannot be.
++struct Reader<'a>(&'a [u8]);
++
++impl<'a> Reader<'a> {
++    fn slice(&mut self, len: usize) -> Option<&'a [u8]> {
++        let (taken, rest) = self.0.split_at_checked(len)?;
++        self.0 = rest;
++        Some(taken)
++    }
++    fn bytes<const N: usize>(&mut self) -> Option<[u8; N]> {
++        self.slice(N)?.try_into().ok()
++    }
++    fn byte(&mut self) -> Option<u8> {
++        Some(self.bytes::<1>()?[0])
++    }
++    fn number(&mut self) -> Option<u16> {
++        Some(u16::from_le_bytes(self.bytes()?))
++    }
++    fn text(&mut self) -> Option<&'a str> {
++        let len = self.byte()?;
++        core::str::from_utf8(self.slice(len.into())?).ok()
++    }
++    fn cidrs<const N: usize>(&mut self, out: &mut heapless::Vec<Cidr4, N>) -> Option<()> {
++        for _ in 0..self.byte()? {
++            let address = Ipv4Addr::from(self.bytes::<4>()?);
++            let prefix = self.byte()?;
++            out.push(Cidr4 { address, prefix }).ok()?;
++        }
++        Some(())
++    }
++}
++
++/// See [`crate::Node::save_map`].
++pub(crate) fn write<const PEERS: usize>(
++    map: &Netmap<PEERS>,
++    owner: &[u8; 48],
++    out: &mut [u8],
++) -> Option<usize> {
++    if !map.has_assigned_ipv4() {
++        return None;
++    }
++    let mut to = Writer { out, len: 0 };
++    to.bytes(MAGIC)?;
++    to.count(map.addresses.len())?;
++    for cidr in &map.addresses {
++        match cidr.address {
++            IpAddr::V4(address) => {
++                to.byte(4)?;
++                to.bytes(&address.octets())?;
++            }
++            IpAddr::V6(address) => {
++                to.byte(6)?;
++                to.bytes(&address.octets())?;
++            }
++        }
++        to.byte(cidr.prefix)?;
++    }
++
++    // Only the relays of someone in this map, as there are dozens.
++    let is_used =
++        |id: u16| map.home_derp == id || map.peers.iter().any(|peer| peer.home_derp == id);
++    to.number(map.home_derp)?;
++    to.count(map.derp.iter().filter(|region| is_used(region.id)).count())?;
++    for region in map.derp.iter().filter(|region| is_used(region.id)) {
++        to.number(region.id)?;
++        to.byte(if region.no_measure_no_home {
++            NO_MEASURE_NO_HOME
++        } else {
++            0
++        })?;
++        to.count(region.nodes.len())?;
++        for node in region.nodes.iter() {
++            let name = map.derp.cert_name(node);
++            let named = name != node.host_name.as_str();
++            let flags = if node.insecure_for_tests() {
++                INSECURE
++            } else {
++                0
++            };
++            to.byte(flags | if named { NAMED } else { 0 })?;
++            to.bytes(&node.ipv4.unwrap_or(Ipv4Addr::UNSPECIFIED).octets())?;
++            to.number(node.port)?;
++            to.number(node.stun_port)?;
++            to.text(&node.host_name)?;
++            if named {
++                to.text(name)?;
++            }
++        }
++    }
++
++    to.count(map.peers.len())?;
++    for peer in map.peers.iter() {
++        to.bytes(&peer.id.to_le_bytes())?;
++        to.bytes(peer.node_key.as_bytes())?;
++        to.count(usize::from(peer.disco_key.is_some()))?;
++        if let Some(key) = &peer.disco_key {
++            to.bytes(key.as_bytes())?;
++        }
++        to.byte(u8::from(peer.online()))?;
++        to.number(peer.home_derp)?;
++        to.cidrs(&peer.addresses)?;
++        to.cidrs(&peer.allowed_ips)?;
++        to.count(peer.endpoints.len())?;
++        for endpoint in &peer.endpoints {
++            to.bytes(&endpoint.ip().octets())?;
++            to.number(endpoint.port())?;
++        }
++    }
++
++    let sum = digest(owner, &to.out[..to.len]);
++    to.bytes(&sum)?;
++    Some(to.len)
++}
++
++/// Fills the empty `map` in its place, as it is large. After an error there
++/// may be a part of it: see [`clear`].
++pub(crate) fn read<const PEERS: usize>(
++    map: &mut Netmap<PEERS>,
++    owner: &[u8; 48],
++    saved: &[u8],
++) -> Result<(), NodeError> {
++    let (bytes, sum) = saved
++        .split_last_chunk::<DIGEST>()
++        .ok_or(NodeError::Persistence)?;
++    if digest(owner, bytes) != *sum {
++        return Err(NodeError::Persistence);
++    }
++    fill(map, Reader(bytes)).ok_or(NodeError::Persistence)
++}
++
++fn fill<const PEERS: usize>(map: &mut Netmap<PEERS>, mut from: Reader<'_>) -> Option<()> {
++    if from.bytes()? != *MAGIC {
++        return None;
++    }
++    for _ in 0..from.byte()? {
++        let address = match from.byte()? {
++            4 => IpAddr::from(from.bytes::<4>()?),
++            6 => IpAddr::from(from.bytes::<16>()?),
++            _ => return None,
++        };
++        let prefix = from.byte()?;
++        map.addresses.push(Cidr { address, prefix }).ok()?;
++    }
++
++    map.home_derp = from.number()?;
++    for _ in 0..from.byte()? {
++        let mut region = DerpRegion {
++            id: from.number()?,
++            code: heapless::String::new(),
++            no_measure_no_home: from.byte()? & NO_MEASURE_NO_HOME != 0,
++            nodes: BoundedVec::new(),
++        };
++        for _ in 0..from.byte()? {
++            let flags = from.byte()?;
++            let address = Ipv4Addr::from(from.bytes::<4>()?);
++            let port = from.number()?;
++            let stun_port = from.number()?;
++            let mut node = DerpNode {
++                host_name: heapless::String::try_from(from.text()?).ok()?,
++                ipv4: (!address.is_unspecified()).then_some(address),
++                cert_name: None,
++                port,
++                stun_port,
++            };
++            if flags & NAMED != 0 {
++                let name = map.derp.intern_cert_name(from.text()?, &mut region.nodes);
++                node.cert_name = Some(name.ok()?);
++            }
++            if flags & INSECURE != 0 {
++                node.mark_insecure_for_tests();
++            }
++            region.nodes.push(node).ok()?;
++        }
++        map.derp.insert_bounded(region);
++    }
++
++    for _ in 0..from.byte()? {
++        let id = u64::from_le_bytes(from.bytes()?);
++        let mut peer = Peer::new(id, NodePublic::from_bytes(from.bytes()?));
++        if from.byte()? != 0 {
++            peer.disco_key = Some(DiscoPublic::from_bytes(from.bytes()?));
++        }
++        peer.set_online(from.byte()? != 0);
++        peer.home_derp = from.number()?;
++        from.cidrs(&mut peer.addresses)?;
++        from.cidrs(&mut peer.allowed_ips)?;
++        for _ in 0..from.byte()? {
++            let address = Ipv4Addr::from(from.bytes::<4>()?);
++            let endpoint = SocketAddrV4::new(address, from.number()?);
++            peer.endpoints.push(endpoint).ok()?;
++        }
++        map.peers.upsert(peer).ok()?;
++    }
++    from.0.is_empty().then_some(())
++}
++
++/// Takes away what [`read`] fills in.
++pub(crate) fn clear<const PEERS: usize>(map: &mut Netmap<PEERS>) {
++    map.addresses.clear();
++    map.derp.clear();
++    map.home_derp = 0;
++    map.peers.clear();
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::keys::{DiscoPrivate, NodePrivate};
++
++    const OWNER: [u8; 48] = [7; 48];
++
++    fn region(id: u16) -> DerpRegion {
++        DerpRegion {
++            id,
++            code: heapless::String::new(),
++            no_measure_no_home: id == 9,
++            nodes: BoundedVec::new(),
++        }
++    }
++
++    fn relay(name: &str, address: Option<Ipv4Addr>) -> DerpNode {
++        DerpNode {
++            host_name: heapless::String::try_from(name).unwrap(),
++            ipv4: address,
++            cert_name: None,
++            port: 443,
++            stun_port: 3478,
++        }
++    }
++
++    fn map() -> std::boxed::Box<Netmap<4>> {
++        let mut map = std::boxed::Box::new(Netmap::new());
++        for address in ["100.64.0.1/32", "fd7a:115c:a1e0::1/128"] {
++            map.addresses.push(Cidr::parse(address).unwrap()).unwrap();
++        }
++        map.home_derp = 7;
++        for id in [1, 7, 9] {
++            let mut region = region(id);
++            region
++                .nodes
++                .push(relay("a.example", Some(Ipv4Addr::new(192, 0, 2, 1))))
++                .unwrap();
++            let mut other = relay("b.example", None);
++            if id == 9 {
++                let name = map.derp.intern_cert_name("c.example", &mut region.nodes);
++                other.cert_name = Some(name.unwrap());
++                other.mark_insecure_for_tests();
++            }
++            region.nodes.push(other).unwrap();
++            map.derp.insert_bounded(region);
++        }
++        for id in 1..=2u8 {
++            let mut peer = Peer::new(id.into(), NodePrivate::from_bytes([id; 32]).public());
++            let cidr = Cidr4 {
++                address: Ipv4Addr::new(100, 64, 0, id + 1),
++                prefix: 32,
++            };
++            peer.addresses.push(cidr).unwrap();
++            peer.allowed_ips.push(cidr).unwrap();
++            if id == 2 {
++                peer.disco_key = Some(DiscoPrivate::from_bytes([20; 32]).public());
++                peer.home_derp = 9;
++                peer.set_online(true);
++                peer.endpoints
++                    .push("192.0.2.8:41641".parse().unwrap())
++                    .unwrap();
++            }
++            map.peers.upsert(peer).unwrap();
++        }
++        map
++    }
++
++    #[test]
++    fn what_reaches_the_peers_comes_back() {
++        let map = map();
++        let mut bytes = [0; 2048];
++        let len = write(&map, &OWNER, &mut bytes).unwrap();
++        let mut read_back = std::boxed::Box::new(Netmap::<4>::new());
++        read(&mut read_back, &OWNER, &bytes[..len]).unwrap();
++        assert_eq!(read_back.addresses, map.addresses);
++        assert_eq!(read_back.home_derp, 7);
++        // Nobody is at the first one.
++        assert_eq!(
++            read_back
++                .derp
++                .iter()
++                .map(|region| region.id)
++                .collect::<std::vec::Vec<_>>(),
++            [7, 9]
++        );
++        for region in read_back.derp.iter() {
++            let before = map.derp.region(region.id).unwrap();
++            assert_eq!(region.no_measure_no_home, before.no_measure_no_home);
++            assert_eq!(region.nodes.len(), before.nodes.len());
++            for (node, before) in region.nodes.iter().zip(before.nodes.iter()) {
++                assert_eq!(
++                    (&node.host_name, node.ipv4),
++                    (&before.host_name, before.ipv4)
++                );
++                assert_eq!((node.port, node.stun_port), (before.port, before.stun_port));
++                assert_eq!(read_back.derp.cert_name(node), map.derp.cert_name(before));
++                assert_eq!(node.insecure_for_tests(), before.insecure_for_tests());
++            }
++        }
++        assert_eq!(read_back.peers.len(), 2);
++        for (peer, before) in read_back.peers.iter().zip(map.peers.iter()) {
++            assert_eq!(
++                (peer.id, peer.node_key, peer.disco_key),
++                (before.id, before.node_key, before.disco_key)
++            );
++            assert_eq!(
++                (peer.online(), peer.home_derp),
++                (before.online(), before.home_derp)
++            );
++            assert_eq!(
++                (&peer.addresses, &peer.allowed_ips),
++                (&before.addresses, &before.allowed_ips)
++            );
++            assert_eq!(peer.endpoints, before.endpoints);
++        }
++        assert!(
++            !read_back.packet_filter.is_valid(),
++            "nobody may connect to us yet"
++        );
++    }
++
++    #[test]
++    fn a_damaged_or_foreign_map_is_not_used() {
++        let mut bytes = [0; 2048];
++        let len = write(&map(), &OWNER, &mut bytes).unwrap();
++        let refused = |owner: &[u8; 48], bytes: &[u8]| {
++            let mut map = std::boxed::Box::new(Netmap::<4>::new());
++            read(&mut map, owner, bytes).is_err() && map.peers.is_empty()
++        };
++        assert!(refused(&[8; 48], &bytes[..len]));
++        assert!(refused(&OWNER, &bytes[..len - 1]) && refused(&OWNER, &[]));
++        for at in (0..len).step_by(7) {
++            let mut damaged = bytes;
++            damaged[at] ^= 1;
++            assert!(refused(&OWNER, &damaged[..len]), "byte {at}");
++        }
++        // One that is whole, but for a table that is too small for it.
++        let mut small = std::boxed::Box::new(Netmap::<1>::new());
++        assert!(read(&mut small, &OWNER, &bytes[..len]).is_err());
++        clear(&mut small);
++        assert!(small.peers.is_empty() && !small.has_assigned_ipv4() && small.derp.is_empty());
++    }
++
++    #[test]
++    fn nothing_is_saved_without_a_map_or_room() {
++        let mut bytes = [0; 2048];
++        assert_eq!(write(&Netmap::<1>::new(), &OWNER, &mut bytes), None);
++        let len = write(&map(), &OWNER, &mut bytes).unwrap();
++        assert_eq!(write(&map(), &OWNER, &mut bytes[..len - 1]), None);
++    }
++}
+diff --git a/crates/wirefeather/src/lib.rs b/crates/wirefeather/src/lib.rs
+index 911e6d8..5c7b4a8 100644
+--- a/crates/wirefeather/src/lib.rs
++++ b/crates/wirefeather/src/lib.rs
+@@ -204,6 +204,7 @@ struct Peer {
+     pending: Option<noise::Handshake>,
+     pending_since: Option<Instant>,
+     pending_last_sent: Option<Instant>,
++    pending_attempts: u8,
+ }
+ 
+ impl Peer {
+@@ -256,7 +257,7 @@ impl Peer {
+             }
+         };
+         (needs_session || self.is_unanswered(now))
+-            && timers::handshake_retry_is_due(self.pending_last_sent, now)
++            && timers::handshake_retry_is_due(self.pending_last_sent, self.pending_attempts, now)
+     }
+ 
+     /// Forget any in-flight handshake. Called once a session supersedes it, and
+@@ -265,6 +266,7 @@ impl Peer {
+         self.pending = None;
+         self.pending_since = None;
+         self.pending_last_sent = None;
++        self.pending_attempts = 0;
+     }
+ }
+ 
+@@ -325,6 +327,7 @@ impl<const PEERS: usize> Device<PEERS> {
+                 pending: None,
+                 pending_since: None,
+                 pending_last_sent: None,
++                pending_attempts: 0,
+             })
+             .map_err(|_| Error::TooManyPeers)?;
+         Ok(id)
+@@ -401,9 +404,24 @@ impl<const PEERS: usize> Device<PEERS> {
+     pub fn retry_handshakes(&mut self) {
+         for peer in self.peers.iter_mut() {
+             peer.pending_last_sent = None;
++            peer.pending_attempts = 0;
+         }
+     }
+ 
++    /// The same for one peer, to which there is a better way now.
++    pub fn retry_handshake(&mut self, peer: PeerId) {
++        if let Some(peer) = self.peers.get_mut(peer.0) {
++            peer.pending_last_sent = None;
++            peer.pending_attempts = 0;
++        }
++    }
++
++    /// How many initiations `peer` did not answer, since the handshake or
++    /// [`Self::retry_handshake`].
++    pub fn unanswered_initiations(&self, peer: PeerId) -> u8 {
++        self.peers.get(peer.0).map_or(0, |peer| peer.pending_attempts)
++    }
++
+     /// Whether a handshake with `peer` has been retrying long enough to treat
+     /// the peer as unreachable.
+     ///
+@@ -575,6 +593,7 @@ impl<const PEERS: usize> Device<PEERS> {
+         // how long since the last packet.
+         p.pending_since.get_or_insert(now);
+         p.pending_last_sent = Some(now);
++        p.pending_attempts = p.pending_attempts.saturating_add(1);
+         p.pending = Some(handshake);
+         Ok(len)
+     }
+diff --git a/crates/wirefeather/src/tests.rs b/crates/wirefeather/src/tests.rs
+index 0f58861..b40b8a9 100644
+--- a/crates/wirefeather/src/tests.rs
++++ b/crates/wirefeather/src/tests.rs
+@@ -1164,18 +1164,21 @@ fn poll_handshakes_initiates_then_waits_for_the_retry_timer() {
+         Action::None
+     ));
+ 
+-    now = Instant(now.0 + timers::REKEY_TIMEOUT_MS - 1);
+-    assert!(matches!(
+-        a.poll_handshakes(now, &TIMESTAMP, &mut TestRng(7), &mut out),
+-        Action::None
+-    ));
+-
+-    // A response never came, so the initiation is repeated.
+-    now = Instant(1_000 + timers::REKEY_TIMEOUT_MS);
+-    assert!(matches!(
+-        a.poll_handshakes(now, &TIMESTAMP, &mut TestRng(7), &mut out),
+-        Action::Send { .. }
+-    ));
++    // A response never came, so the initiation is repeated, soon at first.
++    for attempt in 1..=7 {
++        let wait = timers::handshake_retry_ms(attempt);
++        let last = now.0;
++        now = Instant(last + wait - 1);
++        assert!(matches!(
++            a.poll_handshakes(now, &TIMESTAMP, &mut TestRng(7), &mut out),
++            Action::None
++        ));
++        now = Instant(last + wait);
++        assert!(matches!(
++            a.poll_handshakes(now, &TIMESTAMP, &mut TestRng(7), &mut out),
++            Action::Send { .. }
++        ));
++    }
+ 
+     let peer = a
+         .peer_by_public_key(&Device::<4>::new(RESPONDER_KEY).public_key())
+@@ -1518,7 +1521,7 @@ fn handshakes_on_demand_end_with_the_demand() {
+     // Nothing was sent since, so the session may lapse.
+     let mut attempts = |a: &mut Device<4>, from: u64, until: u64| {
+         (from..until)
+-            .step_by(1_000)
++            .step_by(100)
+             .filter(|at| {
+                 matches!(
+                     a.poll_handshakes(Instant(*at), b"timestamp010", &mut TestRng(*at), &mut out),
+@@ -1537,7 +1540,8 @@ fn handshakes_on_demand_end_with_the_demand() {
+             a.encapsulate(peer_b, &packet[..28], Instant(from), &mut sent),
+             Err(Error::NoSession)
+         ));
+-        let expected = timers::REKEY_ATTEMPT_TIME_MS / timers::REKEY_TIMEOUT_MS;
++        let quick: u64 = (1..=4).map(timers::handshake_retry_ms).sum();
++        let expected = 4 + (timers::REKEY_ATTEMPT_TIME_MS - quick).div_ceil(timers::REKEY_TIMEOUT_MS);
+         assert_eq!(attempts(&mut a, from, from + 500_000) as u64, expected);
+     }
+ }
+diff --git a/crates/wirefeather/src/timers.rs b/crates/wirefeather/src/timers.rs
+index 302c144..d17b1d2 100644
+--- a/crates/wirefeather/src/timers.rs
++++ b/crates/wirefeather/src/timers.rs
+@@ -32,6 +32,12 @@ pub const REKEY_AFTER_TIME_MS: u64 = 120_000;
+ /// How long to wait for a response before repeating an initiation.
+ pub const REKEY_TIMEOUT_MS: u64 = 5_000;
+ 
++/// How long to wait for the first response. One lost packet should not cost
++/// whoever waits for the connection five seconds, and some peers drop the first
++/// one, as they only set up the tunnel then. The next ones have twice the time
++/// each, so that a response from far away comes before the next initiation.
++pub const FIRST_RETRY_MS: u64 = 400;
++
+ /// How long to keep repeating initiations before abandoning the attempt.
+ ///
+ /// Giving up matters on a mesh: a netmap can name peers that are offline or
+@@ -137,12 +143,15 @@ impl Default for HandshakeBudget {
+ }
+ 
+ /// Whether an initiation should be sent now for a handshake that was last
+-/// attempted at `last_attempt`.
+-pub fn handshake_retry_is_due(last_attempt: Option<Instant>, now: Instant) -> bool {
+-    match last_attempt {
+-        None => true,
+-        Some(last) => now.saturating_since(last) >= REKEY_TIMEOUT_MS,
+-    }
++/// attempted at `last_attempt`, for the `attempts`th time.
++pub fn handshake_retry_is_due(last_attempt: Option<Instant>, attempts: u8, now: Instant) -> bool {
++    last_attempt.is_none_or(|last| now.saturating_since(last) >= handshake_retry_ms(attempts))
++}
++
++/// How long to wait for a response after `attempts` initiations.
++pub fn handshake_retry_ms(attempts: u8) -> u64 {
++    let doubled = FIRST_RETRY_MS << attempts.saturating_sub(1).min(8);
++    doubled.min(REKEY_TIMEOUT_MS)
+ }
+ 
+ /// Whether a handshake begun at `started` has been retried for long enough that
+@@ -253,17 +262,18 @@ mod tests {
+ 
+     #[test]
+     fn handshakes_retry_then_give_up() {
+-        assert!(handshake_retry_is_due(None, Instant(0)));
++        assert!(handshake_retry_is_due(None, 0, Instant(0)));
+         let sent = Instant(1_000);
+-        assert!(!handshake_retry_is_due(Some(sent), Instant(1_000)));
+-        assert!(!handshake_retry_is_due(
+-            Some(sent),
+-            Instant(1_000 + REKEY_TIMEOUT_MS - 1)
+-        ));
+-        assert!(handshake_retry_is_due(
+-            Some(sent),
+-            Instant(1_000 + REKEY_TIMEOUT_MS)
+-        ));
++        for (attempts, wait) in [
++            (1, FIRST_RETRY_MS),
++            (2, 2 * FIRST_RETRY_MS),
++            (4, 8 * FIRST_RETRY_MS),
++            (5, REKEY_TIMEOUT_MS),
++            (u8::MAX, REKEY_TIMEOUT_MS),
++        ] {
++            let is_due = |ms| handshake_retry_is_due(Some(sent), attempts, Instant(1_000 + ms));
++            assert!(!is_due(0) && !is_due(wait - 1) && is_due(wait));
++        }
+ 
+         assert!(!handshake_has_expired(
+             sent,

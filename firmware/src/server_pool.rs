@@ -729,7 +729,7 @@ async fn serve_commands<'c>(
                 continue;
             }
             Either3::Second(Err(_)) => {
-                return Err(SshFailReason::Detail(text::CONNECTION_LOST.into()));
+                return Err(SshFailReason::Passing(text::CONNECTION_LOST.into()));
             }
             Either3::Third(()) => continue,
         };
@@ -743,7 +743,7 @@ async fn serve_commands<'c>(
                 let lost = matches!(res, Err(RpcError::ControlLost));
                 slot.answer(pool, control.inbox, call, res.map_err(|_| ()));
                 if lost {
-                    return Err(SshFailReason::Detail(text::CONTROL_LOST.into()));
+                    return Err(SshFailReason::Passing(text::CONTROL_LOST.into()));
                 }
             }
             WorkerCmd::OpenData { call } => {
@@ -821,9 +821,11 @@ async fn run_server(
             open_control(stream, &buffers, ws_addr, slot_idx).await
         };
         let ctrl_ws = match select(connect, slot.cmd_ch.receive()).await {
-            Either::First(connected) => {
-                connected.map_err(|err: NetError| SshFailReason::Detail(err.describe()))?
-            }
+            Either::First(connected) => connected.map_err(|error: NetError| {
+                let reason =
+                    if error.may_pass() { SshFailReason::Passing } else { SshFailReason::Detail };
+                reason(error.describe())
+            })?,
             Either::Second(interrupt) => return Ok(Some(interrupt)),
         };
         let transport = Transport::Tcp { dialer, endpoint, host_header: ws_addr };
@@ -877,6 +879,9 @@ const fn can_connect(state: &ServerConnState) -> bool {
     )
 }
 
+/// How long to wait before each try to connect again. A server that is off should not cost much.
+const RETRY_SECS: [u64; 6] = [3, 10, 30, 60, 120, 300];
+
 /// Long-lived Embassy worker task (pool of [`MAX_CONCURRENT_SERVERS`] instances)
 /// managing one independent Rex server connection.
 #[embassy_executor::task(pool_size = MAX_CONCURRENT_SERVERS)]
@@ -890,16 +895,25 @@ pub async fn server_worker_task(
     let mut inbox = Inbox::new(psram, slot_idx);
     let mut lines = Inbox::for_lines(psram, slot_idx);
     let mut pending_cmd: Option<WorkerCmd> = None;
+    // To connect again without the user, how often that failed one after another.
+    let mut failures: Option<usize> = None;
 
     loop {
-        let cmd = match pending_cmd.take() {
-            Some(c) => c,
-            None => slot.cmd_ch.receive().await,
+        let pause = failures.map(|count| RETRY_SECS[count.min(RETRY_SECS.len() - 1)]);
+        let cmd = match (pending_cmd.take(), pause) {
+            (Some(cmd), _) => cmd,
+            (None, None) => slot.cmd_ch.receive().await,
+            (None, Some(pause)) => {
+                let next = with_timeout(Duration::from_secs(pause), slot.cmd_ch.receive()).await;
+                // It still says why it is not connected, or the user would hear of each failure.
+                next.unwrap_or(WorkerCmd::Connect)
+            }
         };
 
         match cmd {
             WorkerCmd::Connect => {}
             WorkerCmd::Disconnect => {
+                failures = None;
                 slot.set_state(ServerConnState::Disconnected);
                 continue;
             }
@@ -930,6 +944,14 @@ pub async fn server_worker_task(
                 None => Err(SshFailReason::Detail(text::NO_PSRAM.into())),
             };
             Output { live: &pool.live, slot: slot_idx }.close();
+            let was_connected = slot.status.borrow().conn_state == ServerConnState::Connected;
+            failures = match (&ended, failures) {
+                (Err(reason), Some(count)) if reason.may_pass() && !was_connected => {
+                    Some(count + 1)
+                }
+                (Err(reason), _) if reason.may_pass() => Some(0),
+                _ => None,
+            };
             match ended {
                 Ok(Some(next)) => {
                     pending_cmd = Some(next);

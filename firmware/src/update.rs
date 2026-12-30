@@ -302,7 +302,7 @@ async fn get(
     let socket = socket.map_err(|error| match error {
         DialError::NoMemory => text::NOT_ENOUGH_MEMORY.into(),
         DialError::Timeout | DialError::Refused => text::GITHUB_NO_ANSWER.into(),
-        DialError::Tailscale(error) => error,
+        DialError::Tailscale(failure) => failure.error,
     })?;
     let LinkBuffers { rsa, rx, tx, head } = buffers;
     let mut link = if url.is_safe {

@@ -195,8 +195,10 @@ Or take `pico-term.uf2` from the [releases](https://github.com/aliez-ren/pico-te
   - `No session` has the terminals that the app does not show, such as those that agents started for themselves.
   - `PageUp` has the last 150 lines at once. For older ones, and for `Home`, the pane is read again from the server, with up to 4096 lines, or as many as fit into 2.75 MiB if they have very many colors.
 - **Tailscale (`S`, then *Tailscale*)**: Turn it on and scan the QR code with a phone to add the PicoCalc to your network. `Enter` on a device fills in a new server with its address; servers at `100.64.0.0/10` are reached through Tailscale, all others as before.
-  - The PicoCalc only makes connections. It asks for the list of devices when it starts, when you refresh, and when a server does not answer; in between, Tailscale shows it as offline.
-  - After a start, the first connection takes about 12 seconds longer than on the local network.
+  - The PicoCalc only makes connections. It asks for the list of devices soon after it starts, when you refresh, and when a server does not answer; in between, Tailscale shows it as offline.
+  - It keeps where the devices of your servers are on the SD card (`TSMAP.BIN`: their keys and addresses, and the relays), so that it connects to them at once the next time, even while Tailscale's own server cannot be reached.
+  - Without that file, such as without an SD card, the first connection after a start takes about 12 seconds longer than on the local network.
+  - A server that cannot be reached, or whose connection is lost, is tried again after 3 seconds, then less and less often, at last every 5 minutes. `Enter` tries at once. That is not done when it refuses the login or has another key.
   - The login is kept, unencrypted, in `/PICOTERM/TS0.KEY` and `TS1.KEY` on the SD card. Without a card it is gone when the power is.
   - Devices need an IPv4 address, and names (MagicDNS) do not work as `Address`.
 - Settings are persisted on the FAT32 SD card at `/PICOTERM/CONFIG.JSN` (strict FAT 8.3 short filename; a card that has only the old `/PICO-REX` folder keeps using it), as soon as Wi-Fi connects and whenever a server or a setting changes.
@@ -230,7 +232,7 @@ Everything else is built only for the RP2350, so `test.sh` builds the tests as f
 ./scripts/test-tailscale/run.sh login eight     # results in poc/tailscale/
 ```
 
-Runs the firmware in the emulator against [Headscale](https://github.com/juanfont/headscale), two relays and an official Tailscale client with a Rex server behind it, all on this computer. It needs the `rex` command, reads the QR code from the screen, and measures the stack. Several scenarios run at the same time, so all of them take about as long as the longest, `idle`.
+Runs the firmware in the emulator against [Headscale](https://github.com/juanfont/headscale), two relays and an official Tailscale client with a Rex server behind it, all on this computer. Those that begin with `far` have a network of their own like that at home: the control server is 200 ms away, 2% of the packets get lost (`LOSS=`), there are as many relays as Tailscale has, and names take a while. `PACKETS=FILE` writes down what is sent then. It needs the `rex` command, reads the QR code from the screen, and measures the stack. Several scenarios run at the same time, so all of them take about as long as the longest, `idle`.
 
 ### 6a. Testing Both Kinds of Servers
 

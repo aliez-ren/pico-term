@@ -36,6 +36,11 @@ fn fail<T>(reason: Text) -> Res<T> {
     Err(SshFailReason::Detail(reason.into()))
 }
 
+/// What may work the next time.
+fn lost<T>(reason: Text) -> Res<T> {
+    Err(SshFailReason::Passing(reason.into()))
+}
+
 /// What to do with the response to a call.
 enum Call {
     Subscribe,
@@ -79,7 +84,7 @@ pub async fn serve_herdr_slot<C: Read + Write>(
     let slot = &pool.slots[slot_idx];
     let buf = &mut [0; READ];
     let Ok(rest) = with_timeout(CALL_TIMEOUT, say_hello(&mut io, lines, buf)).await else {
-        return fail(text::HC_NO_ANSWER);
+        return lost(text::HC_NO_ANSWER);
     };
     let rest = rest?;
 
@@ -127,7 +132,7 @@ pub async fn serve_herdr_slot<C: Read + Write>(
             Either4::First(WorkerCmd::Disconnect) => return Ok(None),
             Either4::First(cmd) => conn.command(cmd).await?,
             Either4::Second(Ok(n)) if n > 0 => conn.receive(&mut decoder, &buf[..n]).await?,
-            Either4::Second(_) => return fail(text::HC_DROPPED),
+            Either4::Second(_) => return lost(text::HC_DROPPED),
             Either4::Third(()) => {}
             Either4::Fourth(()) => conn.on_time()?,
         }
@@ -141,7 +146,7 @@ async fn say_hello<C: Read + Write>(
     buf: &mut [u8],
 ) -> Res<Range<usize>> {
     if io.write_all(HELLO.as_bytes()).await.is_err() || io.flush().await.is_err() {
-        return fail(text::HC_DROPPED);
+        return lost(text::HC_DROPPED);
     }
     loop {
         let len = match io.read(buf).await {
@@ -176,7 +181,7 @@ impl<C: Read + Write> Connection<'_, C> {
         };
         match with_timeout(WRITE_TIMEOUT, write).await {
             Ok(Ok(())) => Ok(()),
-            _ => fail(text::HC_DROPPED),
+            _ => lost(text::HC_DROPPED),
         }
     }
 

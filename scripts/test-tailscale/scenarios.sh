@@ -129,6 +129,8 @@ case "$KIND" in
     start sd.img
     sleep 20; shot forgotten
     tailscale_page; sleep 1; shot page
+    # It connects as before, and then learns that it has to log in again.
+    login_link
     stop
     ;;
   ws)
@@ -168,6 +170,54 @@ case "$KIND" in
     connected "all servers" 8 90
     use_shell 32
     stop
+    ;;
+  far-offline)
+    # As when the control server is down, or something on the way is.
+    log_in "$(server 0 "$peer_ip:$ssh"),$(server 1 "$peer_ip:$((ssh + 1))")"
+    kill "$proxy_pid"; wait "$proxy_pid" 2>/dev/null || true
+    before=$(logins)
+    start sd.img
+    connected "without the control server" $((before + 2)) 60
+    sleep 3; key enter; sleep 3
+    typing "typing" 10
+    # In the meantime it wants to read the devices, and cannot.
+    sleep 25; typing "typing after 25 s" 10
+    shot after
+    stop
+    ;;
+  far-moved)
+    # The device has another key than the one that ours knows, which finds out by itself.
+    log_in "$(server 0 "$peer_ip:$ssh"),$(server 1 "$peer_ip:$((ssh + 1))")"
+    timeout 30 tailscale --socket="$TMP/ts.sock" up --force-reauth --login-server="http://127.0.0.1:$http" --authkey="$(hskey)" \
+      --hostname=official >>up.log 2>&1 || true
+    [[ "$(ts ip -4)" == "$peer_ip" ]] || { bad "the address changed, too"; exit 1; }
+    before=$(logins)
+    start sd.img
+    connected "with a new key" $((before + 2)) 60
+    stop
+    ;;
+  far-late)
+    # The device is off at first.
+    log_in "$(server 0 "$peer_ip:$ssh"),$(server 1 "$peer_ip:$((ssh + 1))")"
+    kill "$peer_pid"; wait "$peer_pid" 2>/dev/null || true
+    before=$(logins)
+    start sd.img
+    sleep 40; shot failed
+    peer; wait_for "$TMP/ts.sock"; ts debug force-prefer-derp $force
+    started=$(now)
+    connected "by itself, once the device is on" $((before + 2)) 90
+    stop
+    ;;
+  far | far-blocked)
+    log_in "$(server 0 "$peer_ip:$ssh"),$(server 1 "$peer_ip:$((ssh + 1))"),$(server 2 "$peer_ip:$((ssh + 2))")"
+    cp sd.img logged-in.img
+    for ((run = 1; run <= ${RUNS:-5}; run++)); do
+      before=$(logins)
+      start sd.img
+      connected "start $run, first server" $((before + 1)) 60
+      connected "start $run, all servers" $((before + 3)) 60
+      stop
+    done
     ;;
   idle)
     log_in "$(all_servers "$peer_ip")"

@@ -12,7 +12,8 @@ use core::convert::Infallible;
 use core::net::Ipv4Addr;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-use embassy_futures::select::{Either, select};
+use embassy_futures::join::join;
+use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_net::Stack;
 use embassy_net::dns::DnsQueryType;
 use embassy_net::tcp::FarMemory;
@@ -90,7 +91,8 @@ pub struct Tailscale {
     peers: RefCell<heapless::Vec<Ipv4Addr, PEERS>>,
     /// How many times the devices were read, or could not be, and when that was.
     syncs: Cell<u32>,
-    synced_at: Cell<Instant>,
+    synced_at: Cell<Option<Instant>>,
+    syncing: Cell<bool>,
     tcp: &'static TcpStack,
     /// Where connections put what they receive.
     far: &'static dyn FarMemory,
@@ -116,7 +118,8 @@ impl Tailscale {
             revision: Cell::new(0),
             peers: RefCell::new(heapless::Vec::new()),
             syncs: Cell::new(0),
-            synced_at: Cell::new(Instant::MIN),
+            synced_at: Cell::new(None),
+            syncing: Cell::new(false),
         }
     }
 
@@ -171,51 +174,70 @@ impl Tailscale {
         &'static self,
         address: Ipv4Addr,
         port: u16,
-    ) -> Result<TailscaleStream, Line> {
-        let error = |text: Text| Err(words!("Tailscale: {text}"));
+    ) -> Result<TailscaleStream, Failure> {
+        /// How long a device may take that is where it was. The certificates of a relay alone can take
+        /// four seconds, and would take longer next to those of the control server.
+        const PATIENCE: Duration = Duration::from_secs(8);
         let reactor = Reactor::with_clock(SystemClock);
-        for attempt in 0..2 {
-            if attempt == 0 && matches!(self.view.borrow().state, TailscaleState::Failed(_)) {
-                self.sync().await?;
-            }
+        if matches!(self.view.borrow().state, TailscaleState::Failed(_)) {
+            self.sync().await?;
+        }
+        loop {
             self.until_ready().await?;
-            if attempt == 1 || !self.peers.borrow().contains(&address) {
-                // It may be new, or have a new key.
-                self.sync().await?;
-                if !self.peers.borrow().contains(&address) {
-                    return error(text::TS_NOT_IN_NETWORK);
+            let (is_fresh, syncs) = (self.is_fresh(), self.syncs.get());
+            if !self.peers.borrow().contains(&address) {
+                if is_fresh {
+                    return Err(Failure::last(text::TS_NOT_IN_NETWORK));
                 }
+                self.sync().await?;
+                continue;
             }
-            let tcp = self.tcp.connect(
-                &reactor,
-                address,
-                port,
-                49152 + (RoscRng.next_u32() % 16384) as u16,
-            );
-            match with_timeout(Duration::from_secs(15), tcp).await {
-                Ok(Ok(stream)) => {
+            let from = 49152 + (RoscRng.next_u32() % 16384) as u16;
+            let tcp = self.tcp.connect(&reactor, address, port, from);
+            // It may have a new key, or another relay. It may also only be slow, so go on meanwhile.
+            let read_again = async {
+                if is_fresh {
+                    Timer::after_secs(15).await;
+                    return Err(Failure::now(text::TS_NO_ANSWER));
+                }
+                // It may be noticed earlier that the devices have to be read again.
+                if with_timeout(PATIENCE, self.next_sync(syncs)).await.is_err() {
+                    self.sync().await?;
+                }
+                self.until_ready().await
+            };
+            match select(tcp, read_again).await {
+                Either::First(Ok(stream)) => {
                     stream.set_liveness(KEEP_ALIVE.into(), TIMEOUT.into());
                     return Ok(stream);
                 }
-                Ok(Err(tcp_async::Error::Unavailable)) => return error(text::NOT_ENOUGH_MEMORY),
-                Ok(Err(tcp_async::Error::Reset)) => return error(text::TS_REFUSED),
-                Ok(Err(tcp_async::Error::TimedOut)) | Err(_) => {}
-            }
-            if self.synced_at.get().elapsed() < Duration::from_secs(60) {
-                break;
+                Either::First(Err(tcp_async::Error::Unavailable)) => {
+                    return Err(Failure::now(text::NOT_ENOUGH_MEMORY));
+                }
+                Either::First(Err(tcp_async::Error::Reset)) => {
+                    return Err(Failure::now(text::TS_REFUSED));
+                }
+                Either::First(Err(tcp_async::Error::TimedOut)) => {
+                    return Err(Failure::now(text::TS_NO_ANSWER));
+                }
+                Either::Second(result) => result?,
             }
         }
-        error(text::TS_NO_ANSWER)
     }
 
-    async fn until_ready(&self) -> Result<(), Line> {
+    /// Whether the devices were read so short ago that it would not help to do it again.
+    fn is_fresh(&self) -> bool {
+        self.synced_at.get().is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+    }
+
+    async fn until_ready(&self) -> Result<(), Failure> {
         let ready = async {
             loop {
                 match &self.view.borrow().state {
                     TailscaleState::Ready(_) => return Ok(()),
-                    TailscaleState::Login(_) => return Err(text::TS_LOG_IN_FIRST.into()),
-                    TailscaleState::Approval => return Err(text::TS_NOT_APPROVED.into()),
-                    TailscaleState::Failed(error) => return Err(error.clone()),
+                    TailscaleState::Login(_) => return Err(Failure::last(text::TS_LOG_IN_FIRST)),
+                    TailscaleState::Approval => return Err(Failure::last(text::TS_NOT_APPROVED)),
+                    TailscaleState::Failed(error) => return Err(Failure::now(error)),
                     TailscaleState::Off | TailscaleState::Starting(_) => {}
                 }
                 Timer::after_millis(50).await;
@@ -223,22 +245,50 @@ impl Tailscale {
         };
         match with_timeout(Duration::from_secs(40), ready).await {
             Ok(result) => result,
-            Err(_) => Err(text::TS_NO_CONTROL.into()),
+            Err(_) => Err(Failure::now(text::TS_NO_CONTROL)),
         }
-        .map_err(|error: Line| words!("Tailscale: {error}"))
     }
 
-    /// Has the devices read again, and waits for it.
-    async fn sync(&self) -> Result<(), Line> {
+    /// Has the devices read again, unless that goes on already, and waits for it.
+    async fn sync(&self) -> Result<(), Failure> {
         let before = self.syncs.get();
-        self.request(TailscaleRequest::Refresh);
-        let done = async {
-            while self.syncs.get() == before {
-                Timer::after_millis(50).await;
-            }
-        };
-        let _ = with_timeout(Duration::from_secs(30), done).await;
-        self.until_ready().await
+        if !self.syncing.get() {
+            self.request(TailscaleRequest::Refresh);
+        }
+        let done = with_timeout(Duration::from_secs(30), self.next_sync(before)).await;
+        self.until_ready().await?;
+        done.map_err(|_| Failure::now(text::TS_NO_CONTROL))
+    }
+
+    /// Waits until there were more than `before`.
+    async fn next_sync(&self, before: u32) {
+        while self.syncs.get() == before {
+            Timer::after_millis(50).await;
+        }
+    }
+
+    /// The devices were read, or could not be.
+    fn synced(&self) {
+        self.synced_at.set(Some(Instant::now()));
+        self.syncs.set(self.syncs.get().wrapping_add(1));
+    }
+}
+
+/// Why there is no connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub error: Line,
+    /// Whether it may work later without the user.
+    pub may_pass: bool,
+}
+
+impl Failure {
+    fn now(error: impl core::fmt::Display) -> Self {
+        Self { error: words!("Tailscale: {error}"), may_pass: true }
+    }
+
+    fn last(error: Text) -> Self {
+        Self { may_pass: false, ..Self::now(error) }
     }
 }
 
@@ -271,6 +321,8 @@ pub async fn tailscale_task(
             select(session(this, stack, card, stage), off).await
         };
         this.peers.borrow_mut().clear();
+        this.synced_at.set(None);
+        this.syncing.set(false);
         if let Either::First(Err(error)) = result {
             this.change(|view| {
                 view.state = TailscaleState::Failed(error);
@@ -315,12 +367,14 @@ async fn session(
         DAMAGED => text::TS_LOGIN_DAMAGED.into(),
         error => text::ts_failed(error),
     })?;
+    let map = SavedMap { card, mark: Cell::new(0) };
+    map.load(node);
     let (runtime, mut space) =
         space.place(|| Runtime::unprepared(config, node, &network, &identity));
     let runtime = &*runtime;
     runtime.prepare().map_err(text::ts_failed)?;
     let (run, _) = space.place(|| runtime.run_in(this.tcp, &stage));
-    match select(run, follow(this, stack, runtime, stage)).await {
+    match select(run, follow(this, stack, runtime, stage, &map)).await {
         Either::First(Err(error)) => Err(text::ts_failed(error)),
         Either::First(Ok(())) => Err(text::TS_STOPPED.into()),
         Either::Second(result) => result,
@@ -333,11 +387,33 @@ async fn follow(
     stack: Stack<'static>,
     runtime: &Runtime<'_>,
     stage: SharedStage,
+    map: &SavedMap,
 ) -> Result<(), Line> {
+    // The control server is far away, and the devices are most likely where they were. So connect first.
+    if let Some(own) = runtime.status().address {
+        /// Until the servers are connected. If one does not answer, it asks for the devices itself.
+        const FIRST_SYNC: Duration = Duration::from_secs(15);
+        this.synced_at.set(None);
+        *this.peers.borrow_mut() = runtime.peer_addresses();
+        this.show(TailscaleState::Ready(own));
+        // `changed` may be from before this.
+        let asked = async {
+            while this.request.get().is_none() {
+                this.changed.wait().await;
+            }
+        };
+        let _ = with_timeout(FIRST_SYNC, select(asked, doubt(this, runtime))).await;
+        if this.request.get() == Some(TailscaleRequest::NewLogin) {
+            return Ok(());
+        }
+        this.request.set(None);
+    }
     loop {
+        this.syncing.set(true);
         runtime.set_wanted(&this.wanted.borrow());
         let sync = select(runtime.sync_in(&stage), show_progress(this, runtime));
         let Either::First(result) = sync.await;
+        this.syncing.set(false);
         let own = runtime.status().address;
         if let Err(error) = result {
             let refusal = runtime.refusal.borrow();
@@ -348,12 +424,12 @@ async fn follow(
             this.note(&text::ts_cannot_refresh(error));
         } else {
             *this.peers.borrow_mut() = runtime.peer_addresses();
+            map.save(runtime);
         }
         if let Some(own) = own {
             this.show(TailscaleState::Ready(own));
         }
-        this.synced_at.set(Instant::now());
-        this.syncs.set(this.syncs.get().wrapping_add(1));
+        this.synced();
 
         loop {
             match this.request.take() {
@@ -371,16 +447,34 @@ async fn follow(
                 }
             };
             // Others have to know the new address to reach this device directly.
-            if let Either::Second(()) = select(this.changed.wait(), moved).await {
+            if let Either3::Second(()) | Either3::Third(()) =
+                select3(this.changed.wait(), moved, doubt(this, runtime)).await
+            {
                 break;
             }
         }
     }
 }
 
+/// Waits until the devices should be read again, as one does not answer.
+async fn doubt(this: &Tailscale, runtime: &Runtime<'_>) {
+    while this.is_fresh() || !runtime.is_map_doubtful() {
+        Timer::after_millis(200).await;
+    }
+}
+
 async fn show_progress(this: &Tailscale, runtime: &Runtime<'_>) -> Infallible {
     let known = runtime.status().address.is_some();
+    let maps = runtime.maps.get();
+    let mut is_new = false;
     loop {
+        // Measuring the relays and telling the control server about it goes on, but the devices are
+        // there already.
+        if known && !is_new && runtime.maps.get() != maps {
+            is_new = true;
+            *this.peers.borrow_mut() = runtime.peer_addresses();
+            this.synced();
+        }
         let url: Link = runtime.login_url.borrow().clone();
         match runtime.phase.get() {
             Phase::Login if !url.is_empty() => this.show(TailscaleState::Login(url)),
@@ -496,48 +590,59 @@ pub async fn need_clock(stack: Stack<'static>) -> Result<(), Text> {
     set_clock(stack).await
 }
 
-/// Asks one time server after another until one answers.
+/// Asks the time servers, two at a time, until one answers.
 async fn set_clock(stack: Stack<'static>) -> Result<(), Text> {
     let (mut rx_meta, mut tx_meta) = ([PacketMetadata::EMPTY; 1], [PacketMetadata::EMPTY; 1]);
     let (mut rx, mut tx) = ([0; 128], [0; 64]);
     let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);
     socket.bind(0).map_err(|_| text::TS_NO_CLOCK_PORT)?;
-    let mut error = text::TS_NO_TIME_ADDRESS;
-    for host in
-        ["time.cloudflare.com", "time.google.com", "pool.ntp.org", "ntp.nict.jp", "time.apple.com"]
-    {
-        let query = stack.dns_query(host, DnsQueryType::A);
-        let Ok(Ok(addresses)) = with_timeout(Duration::from_secs(5), query).await else {
-            continue;
-        };
-        let Some(address) = addresses.first() else {
-            continue;
-        };
-        error = text::TS_NO_TIME_ANSWER;
-        let mut nonce = [0; 8];
-        rand_core::RngCore::fill_bytes(&mut Rng, &mut nonce);
-        if socket.send_to(&tailfeather::time::request(nonce), (*address, 123)).await.is_err() {
-            continue;
-        }
-        let mut packet = [0; 128];
-        let answer = async {
-            loop {
-                // No server may set the clock back to before the firmware was built.
-                const BUILT: u64 = number(env!("BUILD_EPOCH"));
-                if let Ok((len, _)) = socket.recv_from(&mut packet).await
-                    && let Ok(now) = tailfeather::time::response(&packet[..len], nonce, BUILT)
-                {
-                    return now;
-                }
+    let mut nonce = [0; 8];
+    rand_core::RngCore::fill_bytes(&mut Rng, &mut nonce);
+    let sent = Cell::new(false);
+    let ask = async |hosts: &[&str]| {
+        for host in hosts {
+            let query = stack.dns_query(host, DnsQueryType::A);
+            let addresses = with_timeout(Duration::from_secs(3), query).await;
+            let Some(address) =
+                addresses.ok().and_then(Result::ok).and_then(|all| all.first().copied())
+            else {
+                continue;
+            };
+            // Packets get lost.
+            for _ in 0..2 {
+                let request = tailfeather::time::request(nonce);
+                sent.set(socket.send_to(&request, (address, 123)).await.is_ok() || sent.get());
+                Timer::after_millis(800).await;
             }
-        };
-        if let Ok(now) = with_timeout(Duration::from_secs(2), answer).await {
+        }
+    };
+    let asked = join(ask(&["time.cloudflare.com", "pool.ntp.org", "ntp.nict.jp"]), async {
+        Timer::after_millis(200).await;
+        ask(&["time.google.com", "time.apple.com"]).await;
+        // For the last answer.
+        Timer::after_secs(1).await;
+    });
+    let mut packet = [0; 128];
+    let answer = async {
+        loop {
+            // No server may set the clock back to before the firmware was built.
+            const BUILT: u64 = number(env!("BUILD_EPOCH"));
+            if let Ok((len, _)) = socket.recv_from(&mut packet).await
+                && let Ok(now) = tailfeather::time::response(&packet[..len], nonce, BUILT)
+            {
+                return now;
+            }
+        }
+    };
+    match select(answer, asked).await {
+        Either::First(now) => {
             let booted = now.saturating_sub(Instant::now().as_secs());
             BOOT_TIME.store(booted.try_into().unwrap_or(0), Relaxed);
-            return Ok(());
+            Ok(())
         }
+        Either::Second(_) if sent.get() => Err(text::TS_NO_TIME_ANSWER),
+        Either::Second(_) => Err(text::TS_NO_TIME_ADDRESS),
     }
-    Err(error)
 }
 
 /// The identity in two files, of which at least one is whole whenever the power fails.
@@ -582,8 +687,48 @@ impl SlotStorage for Files {
 
 const DAMAGED: &str = "damaged";
 
+/// Where the devices are, to connect at once at the next start.
+struct SavedMap {
+    card: Option<Card>,
+    /// The end of what is on the card, as it often stays the same.
+    mark: Cell<u32>,
+}
+
+impl SavedMap {
+    const NAME: &str = "TSMAP.BIN";
+    /// 211 bytes for a device at most, and about 100 for a region with three relays.
+    const BYTES: usize = 4096;
+
+    /// It ends with a digest.
+    fn mark(bytes: &[u8]) -> u32 {
+        bytes.last_chunk().map_or(0, |end| u32::from_le_bytes(*end))
+    }
+
+    // Not a part of the task, which has these bytes all the time.
+    #[inline(never)]
+    fn load(&self, node: &mut Node) {
+        let Some(card) = self.card else { return };
+        let mut bytes = [0; Self::BYTES];
+        let len = card.borrow_mut().load_file(Self::NAME, &mut bytes);
+        if node.restore_map(&bytes[..len]).is_ok() {
+            self.mark.set(Self::mark(&bytes[..len]));
+        }
+    }
+
+    #[inline(never)]
+    fn save(&self, runtime: &Runtime<'_>) {
+        let Some(card) = self.card else { return };
+        let mut bytes = [0; Self::BYTES];
+        let Some(len) = runtime.save_map(&mut bytes) else { return };
+        let mark = Self::mark(&bytes[..len]);
+        if mark != self.mark.get() && card.borrow_mut().save_file(Self::NAME, &bytes[..len]) {
+            self.mark.set(mark);
+        }
+    }
+}
+
 fn forget(card: &RefCell<SdCardStorage>) {
-    for name in FILE_NAMES {
+    for name in [FILE_NAMES[0], FILE_NAMES[1], SavedMap::NAME] {
         card.borrow_mut().save_file(name, &[]);
     }
 }

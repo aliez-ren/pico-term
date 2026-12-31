@@ -1,0 +1,21 @@
+Pend an interrupt that the firmware asks for in STIR
+
+embassy-rp wakes an InterruptExecutor that way.
+
+--- a/emu/cpu.c
++++ b/emu/cpu.c
+@@ -2434,6 +2434,14 @@
+         if (!ns)
+             c->sfar = v;
+         break;
++    case 0xef00:
++        // STIR: pends the interrupt with this number. Armv6-M has none.
++        if (c->v8 && (v & 0x1ff) < 64) {
++            unsigned w = (v & 0x1ff) >> 5;
++            c->nvic_pend[w] |= (1u << (v & 31)) & nvic_view(c, ns, w);
++            c->check_exc = true;
++        }
++        break;
+     case 0xef34:
+         *(ns ? &c->fpccr_ns : &c->fpccr) = v;
+         break;

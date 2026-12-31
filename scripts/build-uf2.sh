@@ -23,7 +23,7 @@ done
 
 # Memory budgets in bytes. The linker only fails once nothing is left, not even for the stack.
 FLASH_MAX=$((4096 * 1024)) # all of it; the linker also limits the code and the assets, see memory.x
-STATIC_MAX=$((120 * 1024)) # SRAM besides all else in check_memory
+STATIC_MAX=$((123 * 1024)) # SRAM besides all else in check_memory, with 18 KiB for what the screen shows
 STACK_MIN=$((41 * 1024)) # Core 0; the deepest calls can take 37 KiB, see also scripts/test-tailscale/run.sh
 
 # The stack has the SRAM below .data (see flip-link), and overflowing it is a fault.

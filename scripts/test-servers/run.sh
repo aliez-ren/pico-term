@@ -7,7 +7,7 @@ ROOT_DIR="$(cd "$HERE/../.." && pwd)"
 
 if [[ "${1:-}" == -* ]]; then
   cat <<USAGE
-Usage: $0 [rex] [herdr-core] [speed] [speed-part] [speed-program]
+Usage: $0 [rex] [herdr-core] [speed] [speed-few] [speed-part] [speed-program]
 FIRMWARE=ELF: a firmware to use instead of a new one.
 
 Uses a pane in the same way on each, at the same time. This needs the rex and hc commands, but does
@@ -16,11 +16,12 @@ the script; the screenshots are to be looked at.
 
 speed measures how long the app stands still at most, and how often it draws much output. That is in
 the time of the emulator, so it does not matter how fast this computer is. speed-program does the same
-with a program that paints the whole screen each time, and speed-part with a third of it.
+with a program that paints the whole screen each time, speed-part with a third of it, and speed-few
+with a few cells in each line.
 USAGE
   exit
 fi
-[[ $# -gt 0 ]] || set -- rex herdr-core speed speed-part speed-program
+[[ $# -gt 0 ]] || set -- rex herdr-core speed speed-few speed-part speed-program
 
 if [[ -z "${SERVERS_TEST_TOOLS:-}" ]]; then
   export SERVERS_TEST_TOOLS=1

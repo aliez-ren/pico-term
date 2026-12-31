@@ -1,5 +1,5 @@
 # test.py rex|herdr-core DIR: uses a pane of a new server with the firmware, and with another client.
-# test.py speed|speed-part|speed-program DIR: measures how fast the firmware is with the first one. It has to be an ELF file.
+# test.py speed|speed-few|speed-part|speed-program DIR: measures how fast the firmware is with the first one. It has to be an ELF file.
 # SIM, MKCARD and FIRMWARE are what to run.
 import base64
 import json
@@ -415,7 +415,15 @@ def measure_speed(device, tmp):
     for key in ("enter", "f1", "s", "esc", "down", "up", "enter"):
         device.say(f"key {key}")
         measure(1)
-    if KIND != "speed":
+    if KIND == "speed-few":
+        # Paints the screen once, and then a few cells in the middle of each row in each frame.
+        cells = "abcdefg " * (OURS[0] // 8 - 1)
+        look = [f"\033[48;5;{17 + row % 6}m" for row in range(OURS[1])]
+        text = "".join(f"\033[{row + 1}H{look[row]}|{cells}{' ' * 6}|" for row in range(OURS[1]))
+        for frame in range(400):
+            numbers = (f"\033[{row + 1};20H{look[row]}{(frame * 7 + row) % 10000:04}" for row in range(OURS[1]))
+            text += "\033[?2026h" + "".join(numbers) + "\033[?2026l"
+    elif KIND != "speed":
         # Paints the screen, or a third of it, in each frame, every four cells in other colors.
         text = ""
         for frame in range(40):
@@ -432,9 +440,9 @@ def measure_speed(device, tmp):
     until("much output arrives", 30, lambda: os.path.exists(f"{tmp}/home/begun"))
     measure(5)
     device.shot("much-output")
-    # The app wants 60. The display takes 46 whole screens per second at most, but the ends of lines that stay empty are
-    # not sent. The last one fills all lines.
-    fps = {"speed-part": 57, "speed": 57, "speed-program": 40}[KIND]
+    # The app wants 60. The display takes 46 whole screens per second at most, but only gets the cells that changed. With
+    # the last one, those are all of them.
+    fps = {"speed-few": 57, "speed-part": 57, "speed": 57, "speed-program": 40}[KIND]
     limits = ["--still", "30", "--fps", str(fps)]
     if subprocess.run([sys.executable, "-I", SPEED, "check", *limits, *files]).returncode:
         sys.exit(1)

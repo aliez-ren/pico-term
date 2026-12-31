@@ -5,6 +5,7 @@ use core::ops::Range;
 use pico_term_vt::num::{to_u8, to_u16};
 use pico_term_vt::{CursorShape, Rgb, char_width, grapheme_width};
 
+use super::frame::{DefaultBg, Look};
 use super::terminal::{MAX_ROW_CELLS, RowCell, ink};
 use super::{DisplaySink, StripRenderer, is_light_rgb};
 
@@ -14,10 +15,8 @@ fn push_blanks(
     n_cells: &mut usize,
     col: &mut usize,
     to_col: usize,
-    fg: Rgb,
-    bg: Rgb,
+    (fg, bg): (u16, u16),
 ) {
-    let (fg, bg) = (fg.to_rgb565(), bg.to_rgb565());
     while *col < to_col.min(MAX_ROW_CELLS) && *n_cells < MAX_ROW_CELLS {
         cells[*n_cells] = RowCell { col: to_u16(*col), fg, bg, ..RowCell::BLANK };
         *n_cells += 1;
@@ -244,6 +243,8 @@ impl StripRenderer {
         joins_characters: bool,
     ) {
         let (text_color, default_bg) = default_colors;
+        let background = DefaultBg::new(default_bg);
+        let shown = |colors| Look::new(colors, &background).colors(&background);
         let mut row_cells = [RowCell::BLANK; MAX_ROW_CELLS];
         let mut n_cells = 0usize;
         let bytes = line.as_bytes();
@@ -264,8 +265,7 @@ impl StripRenderer {
                             &mut n_cells,
                             &mut col,
                             to,
-                            text_color,
-                            default_bg,
+                            shown((text_color, default_bg)),
                         );
                     }
                     _ => {}
@@ -282,7 +282,13 @@ impl StripRenderer {
                 i += 1;
                 let next_col = (col + 8) & !7;
                 let bg = style.bg.unwrap_or(default_bg);
-                push_blanks(&mut row_cells, &mut n_cells, &mut col, next_col, text_color, bg);
+                push_blanks(
+                    &mut row_cells,
+                    &mut n_cells,
+                    &mut col,
+                    next_col,
+                    shown((text_color, bg)),
+                );
                 continue;
             }
             // Like the terminal did.
@@ -306,7 +312,7 @@ impl StripRenderer {
                 core::mem::swap(&mut fg_rgb, &mut bg_rgb);
             }
             let wide = width == 2;
-            let (fg, bg) = ink(fg_rgb, bg_rgb, style.bold, style.faint, false);
+            let (fg, bg) = shown(ink(fg_rgb, bg_rgb, style.bold, style.faint, false));
             let underline = style.underline;
             row_cells[n_cells] =
                 RowCell { col: to_u16(col), ch, fg, bg, underline, wide, is_cursor: false };
@@ -314,6 +320,6 @@ impl StripRenderer {
             col += if wide { 2 } else { 1 };
         }
 
-        self.render_row(&row_cells[..n_cells], default_bg.to_rgb565(), CursorShape::Block, 0);
+        self.render_row(&row_cells[..n_cells], background.rgb565, CursorShape::Block, 0);
     }
 }

@@ -21,7 +21,7 @@ use super::{
 };
 
 /// From one frame of the live screen to the next. The display shows about 65 per second itself, but takes
-/// 21 ms for all of the terminal, so there are fewer if all rows change.
+/// 21 ms for all of the terminal, so there are fewer if all cells change.
 pub(super) const FRAME_US: u64 = 16_667;
 
 /// From one look at whether the last line is still right to the next one, unless something says that it
@@ -83,8 +83,7 @@ impl Drawing<'_> {
         let screen = self.term.screen();
         for _ in 0..rows {
             match writer.write_row(&screen, self.prediction) {
-                Ok(true) if writer.has_room() => {}
-                Ok(true) => return true,
+                Ok(true) => {}
                 Ok(false) => return false,
                 Err(problem) => {
                     self.problem = Some(problem);
@@ -519,7 +518,7 @@ impl<D: DictSource> PicoTermApp<D> {
         };
         // Up to the first row that changed.
         drawing.prepare_rows(1);
-        let is_any = drawing.writer.as_ref().is_some_and(FrameWriter::has_written);
+        let is_any = drawing.writer.as_ref().is_some_and(FrameWriter::has_changes);
         if is_any || full {
             let draw = |display: &mut H::Display, waits| {
                 renderer.draw_frame(display, &mut reader, waits);

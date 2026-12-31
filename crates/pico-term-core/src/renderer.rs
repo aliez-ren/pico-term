@@ -5,13 +5,17 @@
 //! the terminal has its place in cells, too. Only glyphs, QR codes and what is thinner than a cell
 //! are drawn in pixels.
 
+mod frame;
 mod history;
 mod terminal;
 #[cfg(feature = "selftest")]
 pub mod tests;
 mod view;
 
+pub use frame::{Frame, FrameReader, FrameWriter};
 pub use history::TextHistory;
+
+use core::ops::Range;
 
 use pico_term_vt::num::{to_u8, to_u16};
 use pico_term_vt::{CursorShape, Rgb};
@@ -24,7 +28,6 @@ use crate::splash;
 use crate::ui::fit;
 
 pub(crate) use terminal::scroll_thumb;
-pub use terminal::{Frame, FrameReader, FrameWriter};
 
 pub const SCREEN_W: usize = 320;
 pub const SCREEN_H: usize = 320;
@@ -33,8 +36,13 @@ pub const SCREEN_H: usize = 320;
 pub trait DisplaySink {
     fn push_strip(&mut self, y: u16, height: u16, rgb565: &[u16]);
 
-    /// The same for one that is not on the screen already, as far as the caller knows. That saves looking.
-    fn push_new_strip(&mut self, y: u16, height: u16, rgb565: &[u16]) {
+    /// Whether it has [`Self::push_part`].
+    const TAKES_PARTS: bool = false;
+
+    /// Only the columns `x` of a strip, for which `rgb565` has all of them. They are not on the screen
+    /// already, as far as the caller knows.
+    fn push_part(&mut self, x: Range<u16>, y: u16, height: u16, rgb565: &[u16]) {
+        debug_assert_eq!(usize::from(x.end - x.start), SCREEN_W);
         self.push_strip(y, height, rgb565);
     }
 }
@@ -224,10 +232,11 @@ impl StripRenderer {
         sink.push_strip(to_u16(row * line_h), to_u16(line_h), &self.buf[..SCREEN_W * line_h]);
     }
 
-    /// The same for a line that changed.
-    fn push_new_row<D: DisplaySink>(&self, sink: &mut D, row: usize) {
-        let line_h = self.font.line_h();
-        sink.push_new_strip(to_u16(row * line_h), to_u16(line_h), &self.buf[..SCREEN_W * line_h]);
+    /// The same for some `cells` of a line that changed.
+    fn push_cells<D: DisplaySink>(&self, sink: &mut D, row: usize, cells: Range<usize>) {
+        let (line_h, cell_w) = (self.font.line_h(), self.font.cell_w());
+        let x = to_u16(cells.start * cell_w)..to_u16(cells.end * cell_w);
+        sink.push_part(x, to_u16(row * line_h), to_u16(line_h), &self.buf[..SCREEN_W * line_h]);
     }
 
     #[inline]

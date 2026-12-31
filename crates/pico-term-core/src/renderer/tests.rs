@@ -1,6 +1,7 @@
 //! Runs on the board. See `scripts/test.sh`.
 
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use pico_term_vt::num::to_u16;
 use pico_term_vt::{Rgb, Terminal, Test, char_width, test_list};
@@ -18,6 +19,7 @@ use super::history::escape_sequence;
 use super::{DisplaySink, Frame, SCREEN_H, SCREEN_W, StripRenderer, TextHistory, take_line};
 
 pub const TESTS: &[Test] = &test_list![
+    only_what_changed_is_drawn,
     no_black_gap_after_narrow_text_in_colored_bar,
     ime_status_bar_reuses_bottom_strip_only,
     input_method_bar_is_on_the_grid,
@@ -88,10 +90,104 @@ fn draw_line(font: FontSize, output: &str) -> (alloc::vec::Vec<u16>, u16) {
     (sink.row0, term.default_colors().1.to_rgb565())
 }
 
+/// Keeps the pixels of the first lines, and counts those that it got.
+struct Panel {
+    pixels: Vec<u16>,
+    drawn: usize,
+}
+
+impl Panel {
+    const LINES: usize = 4;
+
+    fn new(font: FontSize) -> Self {
+        Self { pixels: alloc::vec![0; SCREEN_W * font.line_h() * Self::LINES], drawn: 0 }
+    }
+}
+
+impl DisplaySink for Panel {
+    const TAKES_PARTS: bool = true;
+
+    fn push_strip(&mut self, y: u16, height: u16, rgb565: &[u16]) {
+        self.push_part(0..to_u16(SCREEN_W), y, height, rgb565);
+    }
+
+    fn push_part(&mut self, x: Range<u16>, y: u16, height: u16, rgb565: &[u16]) {
+        let x = usize::from(x.start)..usize::from(x.end);
+        let lines = self.pixels.chunks_mut(SCREEN_W).skip(y.into()).take(height.into());
+        for (to, from) in lines.zip(rgb565.chunks(SCREEN_W)) {
+            to[x.clone()].copy_from_slice(&from[x.clone()]);
+            self.drawn += x.len();
+        }
+    }
+}
+
+/// And it looks as if all of it was.
+fn only_what_changed_is_drawn() {
+    let nothing = Prediction::default();
+    // Some of them reach into the next cell, if there is room.
+    let texts =
+        ["a", "bc", " ", "  ", "中", "文字", "①", "①①", "① ", "½", "─", "█ ", "\u{F07B}", "🙂"];
+    for font in FontSize::ALL {
+        let mut term = Terminal::new(font.cols(), font.rows()).unwrap();
+        let mut frame = alloc::boxed::Box::new(Frame::new());
+        let mut panel = Panel::new(font);
+        let mut renderer = renderer(font);
+        renderer.draw_terminal(&mut panel, &mut frame, &term, &nothing, true).unwrap();
+        let mut random = 1_u32;
+        let mut below = |end: usize| {
+            random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (random >> 16) as usize % end
+        };
+        for step in 0..150 {
+            for _ in 0..=below(3) {
+                // Close to each other, and at both ends of the line.
+                let col = [1 + below(12), usize::from(font.cols()) - below(4)][below(4) / 3];
+                let output = match below(12) {
+                    0 => alloc::format!("\x1b[{} q", 1 + below(6)),
+                    1 => ["\x1b[?25l", "\x1b[?25h"][below(2)].into(),
+                    2 => ["\x1b[K", "\x1b[2X", "\x1b[P", "\x1b[@"][below(4)].into(),
+                    3 => alloc::format!("\x1b[{};{col}H", 1 + below(Panel::LINES)),
+                    _ => alloc::format!(
+                        "\x1b[{};{col}H\x1b[{}m{}\x1b[m",
+                        1 + below(Panel::LINES),
+                        ["", "41", "4", "7", "31"][below(5)],
+                        texts[below(texts.len())]
+                    ),
+                };
+                term.vt_write(output.as_bytes());
+            }
+            if step == 100 {
+                term.vt_write(b"\x1b]11;#123456\x07");
+            }
+            renderer.draw_terminal(&mut panel, &mut frame, &term, &nothing, false).unwrap();
+            let mut whole = Panel::new(font);
+            let mut new = alloc::boxed::Box::new(Frame::new());
+            renderer.draw_terminal(&mut whole, &mut new, &term, &nothing, true).unwrap();
+            assert!(panel.pixels == whole.pixels, "step {step}");
+        }
+
+        let mut draw = |output: &[u8]| {
+            term.vt_write(output);
+            panel.drawn = 0;
+            renderer.draw_terminal(&mut panel, &mut frame, &term, &nothing, false).unwrap();
+            panel.drawn / (font.cell_w() * font.line_h())
+        };
+        draw(b"\x1b[2J\x1b[?25l\x1b[H0123456789 0123456789 0123456789 0123456789");
+        assert_eq!(draw(b"\x1b[H0123456789\x1b[38;5;1m \x1b[m"), 0);
+        // The parts are of two or three cells.
+        let cells = draw(b"\x1b[1;2Hx\x1b[1;30Hx");
+        assert!((2..=6).contains(&cells), "{cells}");
+        let cells = draw(b"\x1b[1;5H\x1b[?25h");
+        assert!((1..=3).contains(&cells), "{cells}");
+        let cells = draw(b"\x1b[1;20H");
+        assert!((2..=6).contains(&cells), "{cells}");
+    }
+}
+
 fn no_black_gap_after_narrow_text_in_colored_bar() {
     for font in FontSize::ALL {
-        let (row, _) = draw_line(font, "\x1b[48;2;30;50;70m hi        \x1b[0m");
-        let bar_bg = Rgb { r: 30, g: 50, b: 70 }.to_rgb565();
+        let (row, _) = draw_line(font, "\x1b[48;2;34;51;68m hi        \x1b[0m");
+        let bar_bg = Rgb { r: 34, g: 51, b: 68 }.to_rgb565();
         // No ink of these letters is in the last line of pixels.
         let bottom = &row[(font.line_h() - 1) * SCREEN_W..];
         assert_eq!(bottom[..11 * font.cell_w()], alloc::vec![bar_bg; 11 * font.cell_w()]);
@@ -173,11 +269,11 @@ fn scrollback_renders_ansi_truecolor_and_256_colors() {
     let mut renderer = StripRenderer::new();
     let mut sink = CaptureSink::new();
     let default_colors = (Rgb { r: 220, g: 220, b: 220 }, Rgb::BLACK);
-    // Full block `█` with TrueColor RGB (240, 114, 54) on row 0
-    let line = "\x1b[38;2;240;114;54m█\x1b[0m";
+    // Full block `█` with TrueColor RGB (238, 119, 51) on row 0
+    let line = "\x1b[38;2;238;119;51m█\x1b[0m";
     let mut history = TextHistory::new(default_colors, true);
     renderer.draw_text_history(&mut sink, &mut history, line, 0, &(0..1));
-    let expected = Rgb { r: 240, g: 114, b: 54 }.to_rgb565();
+    let expected = Rgb { r: 238, g: 119, b: 51 }.to_rgb565();
     assert_eq!(sink.row0[0], expected);
 }
 
@@ -219,7 +315,7 @@ fn scrollback_shows_cursor_moves_as_blank_cells() {
 }
 
 fn text_and_backgrounds_keep_to_the_grid() {
-    let blue = Rgb { r: 40, g: 90, b: 160 }.to_rgb565();
+    let blue = Rgb { r: 34, g: 85, b: 170 }.to_rgb565();
     for font in FontSize::ALL {
         let cell_w = font.cell_w();
         // The last columns are on the screen, whatever is before them.
@@ -240,7 +336,7 @@ fn text_and_backgrounds_keep_to_the_grid() {
         // A powerline pill has no gaps around its text.
         let (row, bg) = draw_line(
             font,
-            "\x1b[38;2;40;90;160m\u{E0B6}\x1b[48;2;40;90;160;38;2;255;255;255mhi\x1b[0;38;2;40;90;160m\u{E0B0}\x1b[0m",
+            "\x1b[38;2;34;85;170m\u{E0B6}\x1b[48;2;34;85;170;38;2;255;255;255mhi\x1b[0;38;2;34;85;170m\u{E0B0}\x1b[0m",
         );
         let bottom = &row[(font.line_h() - 1) * SCREEN_W..];
         assert_eq!(bottom[cell_w..3 * cell_w], alloc::vec![blue; 2 * cell_w]);

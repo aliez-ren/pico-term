@@ -74,7 +74,7 @@ pub trait InputPath {
 /// The terminal while a frame of it is drawn.
 #[expect(async_fn_in_trait, reason = "nothing here asks for `Send` futures")]
 pub trait LiveFrame<P> {
-    /// Prepares some of what is to be drawn, as far as there is room. Returns whether there is more.
+    /// Prepares some of what is to be drawn. Returns whether there is more.
     fn prepare(&mut self) -> bool;
 
     /// Whether to [`Self::take`] output, once all is prepared.

@@ -11,7 +11,7 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
   - `GHOSTSNP\x01\x00` snapshots (`snapshot_stream.rs`), which go to the PSRAM and are cut there to what our screen shows (`snapshot_fit.rs`)
   - Minimal RFC 6455 WebSocket client framing (`ws.rs`)
   - One interface (`backend.rs`) to two kinds of server: Rex (`rex.rs`) and herdr-core (`herdr.rs`)
-  - 320×320 zero-framebuffer RGB565 strip renderer (`renderer.rs`) on a strict half-width / full-width grid, with the monospaced [Fusion Pixel Font](https://github.com/TakWolf/fusion-pixel-font) in two sizes (`F` in the list of panes switches):
+  - 320×320 zero-framebuffer RGB565 strip renderer (`renderer.rs`), which keeps the cells of the terminal, with colors of 12 bits, and draws only those that change (`renderer/frame.rs`), on a strict half-width / full-width grid, with the monospaced [Fusion Pixel Font](https://github.com/TakWolf/fusion-pixel-font) in two sizes (`F` in the list of panes switches):
     - **8 px**: 28,348 characters, `4×8` cells, `8×8` CJK, **`80×39`** terminal. 13 lines have room for about 500 combinations of colors and attributes. If a program shows more, those get the most similar ones
     - **10 px**, the default: 25,142 characters, `5×10` cells, `10×10` CJK, **`64×31`** terminal
     - Both are built into the firmware (576 KB, made by `scripts/build-fonts.py`). The font has box drawing, blocks, arrows and other symbols only two cells wide, but programs give them one in a terminal: there `font/drawn.rs` has its own for one cell. Box drawing is the middle of the font's glyph. Symbols that it does not have are drawn in full if a blank follows, and are a box otherwise. It also draws what the font lacks, such as Greek letters, Powerline and Nerd Font icons
@@ -245,10 +245,10 @@ Panes should act alike on Rex and on herdr-core. This runs the firmware in the e
 ### 6b. Measuring the Speed
 
 ```sh
-./scripts/test-servers/run.sh speed speed-part speed-program
+./scripts/test-servers/run.sh speed speed-few speed-part speed-program
 ```
 
-`speed` fails if the app stands still for more than 30 ms, during which neither a key nor the screen would get anywhere, or if it draws much output less than 57 times a second. The app draws up to 60 frames per second. The display takes no more than 46 whole screens, but the ends of lines that are empty and stay so are not sent. `speed-part` has a program that paints a third of the screen, and wants 57, too. `speed-program` paints all of it with many colors, and wants 40. That needs the functions in `.hot` of `firmware/memory.x` side by side, where they do not push each other out of the cache of the flash: if it fails after an update of the compiler or of libghostty-vt, look there for names that have changed. The scenarios of `test-tailscale` check the first, too, with at most 35 ms. The firmware has nothing in it for that: the emulator notes when it gets to some functions, which `scripts/speed.py` finds by their names, and says so if one is not there any more. All of it is in the emulator's time, which is not quite that of a real PicoCalc.
+`speed` fails if the app stands still for more than 30 ms, during which neither a key nor the screen would get anywhere, or if it draws much output less than 57 times a second. The app draws up to 60 frames per second. The display takes no more than 46 whole screens, but only gets the cells that changed (`renderer/frame.rs`). `speed-few` has a program that changes a few cells in each line, and `speed-part` one that paints a third of the screen. Both want 57, too. `speed-program` paints all of it with many colors, and wants 40. That needs the functions in `.hot` of `firmware/memory.x` side by side, where they do not push each other out of the cache of the flash: if it fails after an update of the compiler or of libghostty-vt, look there for names that have changed. The scenarios of `test-tailscale` check the first, too, with at most 35 ms. The firmware has nothing in it for that: the emulator notes when it gets to some functions, which `scripts/speed.py` finds by their names, and says so if one is not there any more. All of it is in the emulator's time, which is not quite that of a real PicoCalc.
 
 ### 7. Changing the Patches
 

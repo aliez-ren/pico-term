@@ -569,16 +569,20 @@ struct DataStream<'a, 'c> {
     slot: &'a ServerSlot,
     ws: Option<WsClient<'c>>,
     output: Output<'a>,
+    /// Some of what has arrived is still in `ws`, as there was no room for it. The app may have made room
+    /// since, but nothing else would arrive that has it passed on.
+    has_more: bool,
 }
 
 impl DataStream<'_, '_> {
     /// Whether the app has to take some of it first.
     fn is_full(&self) -> bool {
-        self.output.room() < MIN_ROOM
+        self.has_more || self.output.room() < MIN_ROOM
     }
 
     /// Passes on what has arrived, as much as there is room for.
     async fn pass_on(&mut self) {
+        self.has_more = false;
         while let Some(ws) = &mut self.ws {
             ws.ready().await;
             let output = self.output;
@@ -586,7 +590,11 @@ impl DataStream<'_, '_> {
             let event = ws.next_output(&mut Out::new(output.room(), &mut put));
             output.set_dropped_history(ws.dropped_history());
             match event {
-                Ok(None | Some(StreamEvent::Full)) => return,
+                Ok(None) => return,
+                Ok(Some(StreamEvent::Full)) => {
+                    self.has_more = true;
+                    return;
+                }
                 Ok(Some(StreamEvent::Ping(ping))) => ws.send_pong(ping).await,
                 Ok(Some(StreamEvent::Close)) | Err(_) => self.end(),
             }
@@ -749,8 +757,8 @@ async fn serve_connected_slot(
     }
 
     slot.set_state(ServerConnState::Connected);
-    let mut data =
-        DataStream { slot, ws: None, output: Output { live: &pool.live, slot: slot_idx } };
+    let output = Output { live: &pool.live, slot: slot_idx };
+    let mut data = DataStream { slot, ws: None, output, has_more: false };
     let ended = serve_commands(pool, &mut control, &mut data, &opener).await;
     data.close().await;
     if ended.is_ok() {

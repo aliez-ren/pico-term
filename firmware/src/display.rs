@@ -2,7 +2,8 @@
 //!
 //! `push_strip` skips a strip that is on the screen already, by a 32-bit hash of each. Otherwise it
 //! copies the strip, has the DMA send it at the full **75 MHz**, and returns, so that the next one
-//! is drawn meanwhile. A line of text takes about as long to send as to draw. Whichever core has the
+//! is drawn meanwhile. Where a line of text ends, and what was there before did as well, nothing is sent.
+//! All of a line takes about as long to send as to draw. Whichever core has the
 //! display may do this: Core 1 for the terminal (see [`core1`](crate::core1)), Core 0 for the rest.
 //!
 //! Hardware pinout (ClockworkPi v2.0 mainboard):
@@ -24,7 +25,7 @@ use embassy_rp::spi::{Blocking, Config as SpiConfig, Spi};
 use embassy_time::{Duration, Instant, Timer, block_for};
 use pico_term_core::font::{FontSize, MAX_LINE_H};
 use pico_term_core::renderer::{DisplaySink, SCREEN_W};
-use pico_term_vt::num::{to_u16, to_u32};
+use pico_term_vt::num::{to_u8, to_u16, to_u32};
 use static_cell::ConstStaticCell;
 
 /// Conservative SPI clock for panel register initialization commands.
@@ -71,8 +72,46 @@ pub struct PicoCalcDisplay {
     hashes: [u32; MAX_ROWS],
     /// A bit for each row that has its hash.
     valid: u64,
-    /// Height of the rows in `hashes`.
+    ends: [End; MAX_ROWS],
+    /// Height of the rows in `hashes` and `ends`.
     height: u16,
+}
+
+/// Where a strip on the screen ends: after so many `pairs` of pixels, each line only has this `color`.
+/// There is little memory left, so this takes no more than it has to.
+#[derive(Clone, Copy)]
+#[repr(Rust, packed)]
+struct End {
+    pairs: u8,
+    color: u16,
+}
+
+impl End {
+    /// Of a strip that nothing is known about.
+    const UNKNOWN: Self = Self { pairs: to_u8(SCREEN_W / 2), color: 0 };
+
+    fn of(pixels: &[u16]) -> Self {
+        let Some(&color) = pixels.last() else {
+            return Self::UNKNOWN;
+        };
+        let mut x = 0;
+        for line in pixels.as_chunks::<SCREEN_W>().0 {
+            let mut rest = &line[x..];
+            // Many lines are empty for a long way.
+            while let Some((before, last)) = rest.split_last_chunk::<4>()
+                && *last == [color; 4]
+            {
+                rest = before;
+            }
+            while let Some((last, before)) = rest.split_last()
+                && *last == color
+            {
+                rest = before;
+            }
+            x += rest.len();
+        }
+        Self { pairs: to_u8(x.div_ceil(2)), color }
+    }
 }
 
 /// Halfwords from memory to SPI1 whenever it has room, chained to itself, which is to none.
@@ -117,6 +156,7 @@ impl PicoCalcDisplay {
             turned: Instant::MIN,
             hashes: [0; MAX_ROWS],
             valid: 0,
+            ends: [End::UNKNOWN; MAX_ROWS],
             height: 0,
         }
     }
@@ -162,20 +202,23 @@ impl PicoCalcDisplay {
         dma.ctrl_trig().write(|ctrl| pixel_transfer(ctrl, true));
     }
 
-    /// Replaces the pixels in `strip`, each as soon as the DMA is done with it: the display would wait
-    /// if that came after [`Self::finish`].
-    fn copy_behind_dma(&mut self, pixels: &[u16]) {
+    /// Replaces the pixels in `strip` with the first `width` of each line, each as soon as the DMA is done
+    /// with it: the display would wait if that came after [`Self::finish`].
+    fn copy_behind_dma(&mut self, pixels: &[u16], width: usize) {
         const PIECE: usize = 160;
         // What the DMA read may still be on its way.
         const MARGIN: usize = 16;
 
         let dma = pac::DMA.ch(DMA_CHANNEL);
-        let mut end = to_u32(self.strip.as_ptr().addr() + MARGIN);
-        for (to, from) in self.strip.chunks_mut(PIECE).zip(pixels.chunks(PIECE)) {
-            end += to_u32(size_of_val(to));
+        let start = self.strip.as_ptr().addr() + MARGIN;
+        let mut at = 0;
+        for from in pixels.chunks(SCREEN_W).flat_map(|line| line[..width].chunks(PIECE)) {
+            let to = at..at + from.len();
+            at = to.end;
+            let end = to_u32(start + at * size_of::<u16>());
             while self.sending && dma.ctrl_trig().read().busy() && dma.read_addr().read() < end {}
             compiler_fence(Ordering::Acquire);
-            to.copy_from_slice(from);
+            self.strip[to].copy_from_slice(from);
         }
     }
 
@@ -325,13 +368,36 @@ impl PicoCalcDisplay {
         );
     }
 
-    /// Starts to send the strip, once the one before is on the screen.
-    fn show_strip(&mut self, y: u16, height: u16, pixels: &[u16]) {
-        self.copy_behind_dma(pixels);
+    /// Which row the strip is, if the others have its height. Otherwise nothing is known about any of them.
+    fn row(&mut self, y: u16, height: u16) -> Option<usize> {
+        let row = usize::from(y / height);
+        let is_row = y.is_multiple_of(height) && row < MAX_ROWS;
+        if height != self.height || !is_row {
+            self.height = height;
+            self.valid = 0;
+            self.ends = [End::UNKNOWN; MAX_ROWS];
+        }
+        is_row.then_some(row)
+    }
+
+    /// Starts to send what is new of the strip, once the one before is on the screen.
+    fn show_strip(&mut self, row: Option<usize>, y: u16, height: u16, pixels: &[u16]) {
+        let mut width = SCREEN_W;
+        if let Some(row) = row {
+            let end = End::of(pixels);
+            let before = core::mem::replace(&mut self.ends[row], end);
+            if { before.color } == { end.color } {
+                width = 2 * usize::from(before.pairs.max(end.pairs));
+            }
+        }
+        if width == 0 {
+            return;
+        }
+        self.copy_behind_dma(pixels, width);
         self.finish();
-        self.set_window(0, y, to_u16(SCREEN_W - 1), y + height - 1);
+        self.set_window(0, y, to_u16(width - 1), y + height - 1);
         self.write_cmd(0x2C);
-        self.send_strip(pixels.len());
+        self.send_strip(width * usize::from(height));
     }
 
     #[inline]
@@ -368,26 +434,18 @@ impl DisplaySink for PicoCalcDisplay {
         let pixels = &rgb565[..px_count];
 
         // Skip unchanged strips without copying.
-        if height != self.height {
-            self.height = height;
-            self.valid = 0;
-        }
-        if y.is_multiple_of(height) {
-            let row_idx = usize::from(y / height);
-            if row_idx < MAX_ROWS {
-                let h = Self::hash_strip(pixels);
-                let bit = 1u64 << row_idx;
-                if (self.valid & bit) != 0 && self.hashes[row_idx] == h {
-                    return;
-                }
-                self.hashes[row_idx] = h;
-                self.valid |= bit;
+        let row = self.row(y, height);
+        if let Some(row) = row {
+            let h = Self::hash_strip(pixels);
+            let bit = 1u64 << row;
+            if (self.valid & bit) != 0 && self.hashes[row] == h {
+                return;
             }
-        } else {
-            self.valid = 0;
+            self.hashes[row] = h;
+            self.valid |= bit;
         }
 
-        self.show_strip(y, height, pixels);
+        self.show_strip(row, y, height, pixels);
     }
 
     fn push_new_strip(&mut self, y: u16, height: u16, rgb565: &[u16]) {
@@ -398,13 +456,11 @@ impl DisplaySink for PicoCalcDisplay {
         if height == 0 || usize::from(height) > MAX_LINE_H {
             return;
         }
-        // Another strip that comes here later is a new one, too.
-        let row = usize::from(y / height);
-        if height == self.height && y.is_multiple_of(height) && row < MAX_ROWS {
+        let row = self.row(y, height);
+        if let Some(row) = row {
+            // Another strip that comes here later is a new one, too.
             self.valid &= !(1 << row);
-        } else {
-            self.valid = 0;
         }
-        self.show_strip(y, height, pixels);
+        self.show_strip(row, y, height, pixels);
     }
 }

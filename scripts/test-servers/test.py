@@ -432,8 +432,9 @@ def measure_speed(device, tmp):
     until("much output arrives", 30, lambda: os.path.exists(f"{tmp}/home/begun"))
     measure(5)
     device.shot("much-output")
-    # The app wants 60. The display takes 46 whole screens per second at most. The last one is only not to get worse.
-    fps = {"speed-part": 57, "speed": 41, "speed-program": 30}[KIND]
+    # The app wants 60. The display takes 46 whole screens per second at most, but the ends of lines that stay empty are
+    # not sent. The last one fills all lines, and is only not to get worse.
+    fps = {"speed-part": 57, "speed": 57, "speed-program": 30}[KIND]
     limits = ["--still", "30", "--fps", str(fps)]
     if subprocess.run([sys.executable, "-I", SPEED, "check", *limits, *files]).returncode:
         sys.exit(1)

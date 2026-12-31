@@ -16,6 +16,7 @@
 //! and box drawing, blocks, git graphs and trees fit together.
 
 mod drawn;
+pub mod marks;
 #[cfg(feature = "selftest")]
 pub mod tests;
 
@@ -25,6 +26,7 @@ use pico_term_vt::num::{to_u8, to_u16};
 use crate::renderer::SCREEN_W;
 
 use drawn::drawn_glyph;
+use marks::marked_glyph;
 
 /// Height of a line in the larger size.
 pub const MAX_LINE_H: usize = 10;
@@ -192,6 +194,12 @@ pub fn glyph(ch: char, is_wide: bool, size: FontSize) -> CharGlyph {
     let font = font_glyph(ch, size);
     if let Some((rows, is_full_width)) = font
         && (is_wide || !is_full_width)
+    {
+        return CharGlyph { rows, spread: None };
+    }
+    if font.is_none()
+        && !is_wide
+        && let Some(rows) = marked_glyph(ch, size)
     {
         return CharGlyph { rows, spread: None };
     }

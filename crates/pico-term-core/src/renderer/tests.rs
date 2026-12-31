@@ -20,6 +20,7 @@ use super::{DisplaySink, Frame, SCREEN_H, SCREEN_W, StripRenderer, TextHistory, 
 
 pub const TESTS: &[Test] = &test_list![
     only_what_changed_is_drawn,
+    marks_are_on_their_character,
     no_black_gap_after_narrow_text_in_colored_bar,
     ime_status_bar_reuses_bottom_strip_only,
     input_method_bar_is_on_the_grid,
@@ -125,8 +126,10 @@ impl DisplaySink for Panel {
 fn only_what_changed_is_drawn() {
     let nothing = Prediction::default();
     // Some of them reach into the next cell, if there is room.
-    let texts =
-        ["a", "bc", " ", "  ", "中", "文字", "①", "①①", "① ", "½", "─", "█ ", "\u{F07B}", "🙂"];
+    let texts = [
+        "a", "bc", " ", "  ", "中", "文字", "①", "①①", "① ", "½", "─", "█ ", "\u{F07B}", "🙂",
+        "e\u{301}", "x\u{323}",
+    ];
     for font in FontSize::ALL {
         let mut term = Terminal::new(font.cols(), font.rows()).unwrap();
         let mut frame = alloc::boxed::Box::new(Frame::new());
@@ -181,6 +184,43 @@ fn only_what_changed_is_drawn() {
         assert!((1..=3).contains(&cells), "{cells}");
         let cells = draw(b"\x1b[1;20H");
         assert!((2..=6).contains(&cells), "{cells}");
+    }
+}
+
+fn marks_are_on_their_character() {
+    // As file names from macOS are, and as others write the same.
+    let apart =
+        "e\u{301}A\u{30A}c\u{327}か\u{3099}ハ\u{309A}\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}.";
+    let joined = "éÅçがパ한그.";
+    // Both are not in the font, one of them after the other.
+    let several = ["e\u{323}\u{302}", "ê\u{323}", "e\u{302}\u{323}"];
+    let history = |font, line: &str| {
+        let mut history = TextHistory::new((Rgb::WHITE, Rgb::BLACK), true);
+        let mut sink = CaptureSink::new();
+        renderer(font).draw_text_history(&mut sink, &mut history, line, 0, &(0..1));
+        sink.row0
+    };
+    let title = |font, line: &str| {
+        let bar = Bar { chip: "", chip_tone: Tone::Session, text: line, right: &[] };
+        let mut last = LastLine(Vec::new());
+        renderer(font).draw_bar(&mut last, &bar);
+        last.0
+    };
+    for font in FontSize::ALL {
+        for draw in [
+            &|line: &str| draw_line(font, line).0,
+            &|line: &str| history(font, line),
+            &|line: &str| title(font, line),
+        ] as [&dyn Fn(&str) -> Vec<u16>; 3]
+        {
+            assert_eq!(draw(apart), draw(joined));
+            assert!(several.iter().all(|text| draw(text) == draw(several[0])));
+            let looks = ["e", "ê", "e\u{323}", several[0], "s\u{336}", "s", "E\u{303}", "E"];
+            let looks: Vec<_> = looks.iter().map(|text| draw(text)).collect();
+            for (at, look) in looks.iter().enumerate() {
+                assert!(!looks[..at].contains(look), "{at}");
+            }
+        }
     }
 }
 

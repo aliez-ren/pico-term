@@ -39,10 +39,10 @@ const STYLE_LEN: usize = 2 + 16;
 const ROW_HEADER_LEN: usize = 3;
 /// Row (`u16`), column (`u16`), codepoint count (`u16`).
 const GRAPHEME_HEADER_LEN: usize = 6;
-/// Code points of a character, besides the first.
-const MAX_CODE_POINTS: u16 = 16;
-/// Characters of several code points on a screen. A page has room for no more than 16.
-const MAX_GRAPHEMES: usize = 256;
+/// Code points of a character, besides the first. No more than two of them show, see [`pico_term_vt::join`].
+const MAX_CODE_POINTS: u16 = 4;
+/// Characters of several code points on a screen, which are most of it if the language has many marks.
+const MAX_GRAPHEMES: usize = 1500;
 /// Of an escape sequence that the snapshot is in the middle of. What is longer than this is text for
 /// the clipboard, a title, or an image, and we show none of them.
 const MAX_CONTINUATION: usize = 512;

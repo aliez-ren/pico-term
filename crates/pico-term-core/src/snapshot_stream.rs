@@ -212,6 +212,7 @@ pub mod tests {
 
     pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
         oversized_active_page_restores_the_same_screen,
+        marks_of_a_whole_screen_stay,
         damaged_oversized_page_is_rejected,
         impossible_sizes_are_refused,
         huge_history_is_dropped,
@@ -369,6 +370,47 @@ pub mod tests {
                 assert!(accents.len() >= rows.min(38) / 2, "{case}: {accents:?}");
                 assert!(accents.iter().all(|&x| x == 48), "{case}: {accents:?}");
             }
+        }
+    }
+
+    /// A server keeps all of them, and a page of ours has room for few.
+    fn marks_of_a_whole_screen_stay(board: &Board) {
+        const MARKED: u16 = 38;
+        let mut server = Terminal::new(80, 39).unwrap();
+        server.set_scrollback_limit(0).unwrap();
+        server.vt_write(&[&b"\r\n"[..], &[b'e'; MARKED as usize], b"n"].concat().repeat(39));
+        let plain = server.encode_snapshot(64 * 1024).unwrap();
+        let mut snapshot = ENVELOPE.to_vec();
+        let mut at = ENVELOPE.len();
+        while at < plain.len() {
+            let len = RECORD_HEADER_LEN + u32_at(&plain, at + 2) as usize;
+            let mut record = plain[at..at + len].to_vec();
+            at += len;
+            if u16_at(&record, 0) == TAG_PAGE {
+                // The marks are the last part. There were none.
+                let rows = u16_at(&record, RECORD_HEADER_LEN + 2);
+                assert_eq!(record.split_off(len - 4), [0; 4]);
+                record.extend((u32::from(rows) * u32::from(MARKED)).to_le_bytes());
+                for (row, col) in (0..rows).flat_map(|row| (0..MARKED).map(move |col| (row, col))) {
+                    record.extend([row, col, 1, 0x301, 0].iter().flat_map(|n| n.to_le_bytes()));
+                }
+                let len = u32::try_from(record.len() - RECORD_HEADER_LEN).unwrap();
+                record[2..6].copy_from_slice(&len.to_le_bytes());
+                let (header, payload) = record.split_at_mut(RECORD_HEADER_LEN);
+                let crc = !crc32c_update(crc32c_update(!0, &header[..6]), payload);
+                header[6..].copy_from_slice(&crc.to_le_bytes());
+            }
+            snapshot.extend(record);
+        }
+        let mut psram = board.psram(4 * 1024 * 1024);
+        let chunks = snapshot.chunks(4096).map(<[u8]>::to_vec);
+        let (term, _) = restore(&mut psram, &mut small_font(), chunks).unwrap();
+        let screen = term.screen();
+        for y in 0..39 {
+            let mut row = screen.row(y).unwrap();
+            let text: String =
+                core::iter::from_fn(|| row.next_cell()).map(|cell| cell.ch).collect();
+            assert_eq!(text.trim_end(), format!("{}n", "é".repeat(MARKED.into())), "row {y}");
         }
     }
 

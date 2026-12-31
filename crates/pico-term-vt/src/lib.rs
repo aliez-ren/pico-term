@@ -8,6 +8,7 @@
 extern crate alloc;
 
 pub mod ffi;
+pub mod marks;
 pub mod memory;
 pub mod num;
 mod raw;
@@ -16,6 +17,7 @@ mod store;
 use core::cell::RefCell;
 use core::ops::Range;
 
+pub use marks::{Marks, apart, join};
 use num::to_u32;
 #[cfg(feature = "selftest")]
 use raw::cell_get;
@@ -480,6 +482,10 @@ impl<'a> Screen<'a> {
         let mut last_style = None;
         for (x, &raw) in row.row.cells.iter().enumerate() {
             hash = mix(hash, raw);
+            if Cell(raw).has_marks() {
+                let ch = row.row.join_marks(x, character(Cell(raw)));
+                hash = mix(hash, u32::from(ch).into());
+            }
             if last.replace(raw) == Some(raw) {
                 continue;
             }
@@ -516,13 +522,20 @@ pub struct RowCells<'a> {
 }
 
 impl RowCells<'_> {
+    /// The character of the next cell, with the marks on it.
+    #[inline]
+    fn character(&self, cell: Cell) -> char {
+        let ch = character(cell);
+        if cell.has_marks() { self.row.join_marks(self.x, ch) } else { ch }
+    }
+
     pub fn next_cell(&mut self) -> Option<CellInfo> {
         let raw = *self.row.cells.get(self.x)?;
         self.looks_like_last = true;
         let info = match self.last {
-            Some((last, info)) if last == raw => info,
+            Some((last, info)) if last == raw && !Cell(raw).has_marks() => info,
             Some((last, info)) if Cell(raw).looks_like(Cell(last)) => {
-                CellInfo { ch: character(Cell(raw)), width: width(Cell(raw)), ..info }
+                CellInfo { ch: self.character(Cell(raw)), width: width(Cell(raw)), ..info }
             }
             _ => {
                 self.looks_like_last = false;
@@ -593,7 +606,7 @@ impl RowCells<'_> {
         let inverse = (style.flags & ffi::GHOSTTY_STYLE_FLAG_INVERSE) != 0;
         let (fg, bg) = if inverse { (bg, fg) } else { (fg, bg) };
         CellInfo {
-            ch: character(cell),
+            ch: self.character(cell),
             width: width(cell),
             fg,
             bg,
@@ -687,6 +700,7 @@ pub mod tests {
         cells_know_their_width,
         row_hash_changes_with_what_the_row_shows,
         repeats_and_many_styles_show,
+        all_marks_stay,
         more_styles_than_fit_look_alike,
         the_other_screen_goes_to_psram,
         history_goes_to_psram,
@@ -954,6 +968,10 @@ pub mod tests {
             "\x1b[H\x1b[38;2;1;2;4;1mB",
             "\x1b[H\x1b[0mAB",
             "\x1b[HBA",
+            // Only what is on the character differs.
+            "\x1b[He\u{301}",
+            "\x1b[He\u{302}",
+            "\x1b[He\u{302}\u{323}",
             "\x1b[H中",
             // Default colors, which only count once both are set, then a palette entry.
             "\x1b]10;#101112\x07\x1b]11;#202122\x07",
@@ -969,6 +987,30 @@ pub mod tests {
         // Other rows, and writing the same again.
         term.vt_write("\x1b[2;1Hother\x1b[H中".as_bytes());
         assert_eq!(seen.last(), Some(&hash(&term)));
+    }
+
+    /// Although a page only has memory for few of them.
+    fn all_marks_stay() {
+        const COLS: u16 = 64;
+        const ROWS: u16 = 31;
+        let mut term = Terminal::new(COLS, ROWS).expect("create terminal");
+        let texts = ["e\u{301}", "x\u{323}\u{302}", "か\u{3099}", "\u{1112}\u{1161}\u{11AB}", "n"];
+        let shown = ['é', join(join('x', 0x323), 0x302), 'が', '한', 'n'];
+        for _ in 0..ROWS {
+            term.vt_write(b"\r\n");
+            for text in texts.iter().cycle().take(40) {
+                term.vt_write(text.as_bytes());
+            }
+        }
+        let screen = term.screen();
+        for y in 0..ROWS {
+            let mut row = screen.row(y).expect("read row");
+            let cells = core::iter::from_fn(|| row.next_cell()).filter(|cell| cell.width > 0);
+            assert!(
+                cells.map(|cell| cell.ch).take(40).eq(shown.into_iter().cycle().take(40)),
+                "{y}"
+            );
+        }
     }
 
     fn repeats_and_many_styles_show() {
@@ -1082,7 +1124,7 @@ pub mod tests {
             ('⚪', 2),
             (' ', 0),
             ('①', 1),
-            ('e', 1),
+            ('é', 1),
             ('😀', 2),
             (' ', 0),
             (' ', 1),
@@ -1138,7 +1180,7 @@ pub mod tests {
         assert_eq!(look(1), ('B', rgb(1), rgb(0xa0)));
         assert_eq!(look(2), ('中', rgb(0x10), rgb(0x20)));
         assert_eq!(look(3), (' ', rgb(0x10), rgb(0x20)));
-        assert_eq!(look(4), ('e', rgb(0x10), rgb(0x20)));
+        assert_eq!(look(4), ('é', rgb(0x10), rgb(0x20)));
         // Erased with a background color, which the cell holds instead of a style.
         assert_eq!(look(19), (' ', rgb(0x10), rgb(0xa0)));
 

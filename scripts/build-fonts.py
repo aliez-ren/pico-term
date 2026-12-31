@@ -10,12 +10,19 @@ Format:
                 and in the same way a bit for each that is full-width
   - characters: `size * size` bits from the top left, row by row, padded to whole bytes. A half-width
                 one takes the left half.
+
+And marks.bin of crates/pico-term-vt, for characters that come in two parts. For each that one of the
+fonts has, or that is Latin or Greek, it has three numbers (u16, little endian): the mark, such as an
+accent, the character that it is on, and both together. They are sorted. Hangul is not in there, as it
+can be calculated.
 """
 
 import argparse
 import hashlib
 import io
 import os
+import struct
+import unicodedata
 import urllib.request
 import zipfile
 
@@ -109,18 +116,36 @@ def build(glyphs: dict[int, tuple[int, list[int]]], size: int) -> bytes:
     return bytes(table + index + characters)
 
 
+def build_marks(code_points: set[int]) -> bytes:
+    pairs = []
+    # Of the Latin and Greek ones without a glyph, the firmware draws the parts.
+    for both in code_points | set(range(0xC0, 0x400)) | set(range(0x1E00, 0x1F00)):
+        parts = unicodedata.decomposition(chr(both)).split()
+        # Others say how they differ first, or are only another number for the same character.
+        if both < 0x10000 and len(parts) == 2 and not parts[0].startswith("<"):
+            base, mark = (int(part, 16) for part in parts)
+            pairs.append((mark, base, both))
+    return b"".join(struct.pack("<3H", *pair) for pair in sorted(pairs))
+
+
 def main():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     ap = argparse.ArgumentParser(description="Makes the fonts that are built into the firmware")
     ap.add_argument("--out", default=os.path.join(root, "crates/pico-term-core/assets"))
     args = ap.parse_args()
+    code_points = set()
     for size in SHA256:
         glyphs = load_font(size)
+        code_points |= glyphs.keys()
         data = build(glyphs, size)
         path = os.path.join(args.out, f"fusion_{size}px.bin")
         with open(path, "wb") as f:
             f.write(data)
         print(f"{path}: {len(glyphs)} characters, {len(data)} bytes")
+    data = build_marks(code_points)
+    with open(os.path.join(args.out, "../../pico-term-vt/assets/marks.bin"), "wb") as f:
+        f.write(data)
+    print(f"marks.bin: {len(data) // 6} characters, {len(data)} bytes")
 
 
 if __name__ == "__main__":

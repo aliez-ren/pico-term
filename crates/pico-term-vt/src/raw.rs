@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ffi::{self, Field};
 use crate::store::PageStore;
-use crate::{VtError, memory};
+use crate::{VtError, join, memory};
 
 /// Owns a `GhosttyTerminal`.
 pub(crate) struct Terminal {
@@ -189,6 +189,26 @@ impl Row<'_> {
         }
         style
     }
+
+    /// `ch` with all that comes after it in cell `x`.
+    pub(crate) fn join_marks(&self, x: usize, ch: char) -> char {
+        // Those that `ghostty_terminal_vt_write` keeps, and `ch`.
+        let mut buf = [0; 17];
+        let mut count = 0;
+        if let (Ok(x), true) = (u16::try_from(x), x < self.cells.len()) {
+            let at = ffi::GhosttyGridRef { node: self.node.as_ptr(), x, y: self.y };
+            // SAFETY: `new` got the row, and it has this cell. The library gets the room that there is.
+            let result = unsafe {
+                let (buf, len) = (buf.as_mut_ptr(), buf.len());
+                ffi::ghostty_grid_ref_graphemes(&raw const at, buf, len, &raw mut count)
+            };
+            if VtError::check(result).is_err() {
+                count = 0;
+            }
+        }
+        let marks = buf.get(1..count).unwrap_or_default();
+        marks.iter().fold(ch, |ch, &mark| join(ch, mark))
+    }
 }
 
 /// A cell, read as the library lays it out: calling it for each field of all cells takes half of the
@@ -209,6 +229,11 @@ impl Cell {
     /// Whether it has a color in place of a character.
     pub(crate) const fn is_color(self) -> bool {
         self.0 & 0b10 != 0
+    }
+
+    /// Whether it has more code points than [`Self::code_point`].
+    pub(crate) const fn has_marks(self) -> bool {
+        self.content_tag() == ffi::GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME
     }
 
     pub(crate) const fn code_point(self) -> u32 {

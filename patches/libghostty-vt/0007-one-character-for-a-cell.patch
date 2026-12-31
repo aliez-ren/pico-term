@@ -1,0 +1,48 @@
+Keep accents when a page has no room for the codepoints of a character.
+
+A page of patch 0006 has room for no more than 16 characters of several codepoints. The others lost all but the
+first one, so in a list of file names from macOS, most lines had no accents, voiced Kana or Hangul.
+
+Now the program is asked for one codepoint that looks like all of them, which takes no room besides the cell.
+pico-term-vt has `pico_term_join` for that. It returns a codepoint for private use if Unicode has none for both.
+
+diff --git a/src/terminal/page.zig b/src/terminal/page.zig
+index 6dc8db3..57d8ea7 100644
+--- a/src/terminal/page.zig
++++ b/src/terminal/page.zig
+@@ -31,6 +31,10 @@ const log = std.log.scoped(.page);
+ pub const native_freestanding = builtin.target.os.tag == .freestanding and
+     !builtin.target.cpu.arch.isWasm();
+ 
++/// The program has this. It returns the codepoint that looks like the first
++/// one with the second one after it, or the first one if there is none.
++extern fn pico_term_join(first: u32, second: u32) callconv(.c) u32;
++
+ /// Page-aligned allocator used for terminal page backing memory. Pages
+ /// require page-aligned, zeroed memory obtained directly from the OS
+ /// (not the Zig allocator) because the allocation fast-path is
+@@ -1826,10 +1830,9 @@ pub const Page = struct {
+         row.grapheme = true;
+     }
+ 
+-    /// The pages of a microcontroller cannot grow, and its screen only shows
+-    /// the first codepoint of a cell. The others tell how wide the cell is
+-    /// while its text arrives. So the newest text gets the room, and other
+-    /// cells lose what makes more than their first codepoint.
++    /// The pages of a microcontroller cannot grow. Single codepoints tell how
++    /// wide the cell is while its text arrives. So the newest text gets the
++    /// room, and other cells get one codepoint that looks like all of theirs.
+     ///
+     /// Returns whether there is room for `len` codepoints now.
+     fn makeGraphemeRoom(self: *Page, keep: *const Cell, len: usize) bool {
+@@ -1854,7 +1857,10 @@ pub const Page = struct {
+                     kept = true;
+                     continue;
+                 }
++                var joined: u32 = cell.codepoint();
++                for (self.lookupGrapheme(cell).?) |cp| joined = pico_term_join(joined, cp);
+                 self.clearGrapheme(cell);
++                cell.content = .{ .codepoint = .{ .data = @intCast(joined) } };
+                 return true;
+             }
+             if (!kept) row.grapheme = false;

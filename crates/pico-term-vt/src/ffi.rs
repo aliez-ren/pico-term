@@ -277,6 +277,7 @@ pub const GHOSTTY_CELL_WIDE_WIDE: GhosttyCellWide = 1;
 pub const GHOSTTY_CELL_WIDE_SPACER_TAIL: GhosttyCellWide = 2;
 
 pub type GhosttyCellContentTag = c_int;
+pub const GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME: GhosttyCellContentTag = 1;
 pub const GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE: GhosttyCellContentTag = 2;
 pub const GHOSTTY_CELL_CONTENT_BG_COLOR_RGB: GhosttyCellContentTag = 3;
 
@@ -335,6 +336,12 @@ unsafe extern "C" {
     pub fn ghostty_grid_ref_style(
         grid_ref: *const GhosttyGridRef,
         out_style: *mut GhosttyStyle,
+    ) -> GhosttyResult;
+    pub fn ghostty_grid_ref_graphemes(
+        grid_ref: *const GhosttyGridRef,
+        buf: *mut u32,
+        buf_len: usize,
+        out_written: *mut usize,
     ) -> GhosttyResult;
     pub fn ghostty_cell_get(
         cell: GhosttyCell,

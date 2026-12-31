@@ -3,7 +3,7 @@
 use core::ops::Range;
 
 use pico_term_vt::num::{to_u8, to_u16};
-use pico_term_vt::{CursorShape, Rgb, char_width, grapheme_width};
+use pico_term_vt::{CursorShape, Rgb, char_width, grapheme_width, join};
 
 use super::frame::{DefaultBg, Look};
 use super::terminal::{MAX_ROW_CELLS, RowCell, ink};
@@ -297,6 +297,8 @@ impl StripRenderer {
             } else {
                 (ch.len_utf8(), char_width(ch))
             };
+            let marks = line[i..i + len].chars().skip(1);
+            let ch = marks.fold(ch, |ch, mark| join(ch, mark.into()));
             i += len;
             if width == 0 {
                 continue;

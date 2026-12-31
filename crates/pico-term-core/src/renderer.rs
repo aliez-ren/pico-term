@@ -18,7 +18,7 @@ pub use history::TextHistory;
 use core::ops::Range;
 
 use pico_term_vt::num::{to_u8, to_u16};
-use pico_term_vt::{CursorShape, Rgb};
+use pico_term_vt::{CursorShape, Rgb, join};
 
 use crate::agent::Agent;
 use crate::config::ThemeMode;
@@ -402,6 +402,11 @@ impl StripRenderer {
             let mut cells = self.font.char_cells(ch);
             if col + cells > end {
                 break;
+            }
+            let is_mark = |&next: &char| next >= '\u{300}' && self.font.char_cells(next) == 0;
+            let mut ch = ch;
+            while let Some(mark) = chars.next_if(is_mark) {
+                ch = join(ch, mark.into());
             }
             let mut g = ui_glyph(ch, self.font);
             // Our own icons can be two cells wide.

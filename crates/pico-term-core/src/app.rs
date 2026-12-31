@@ -14,6 +14,8 @@ mod terminal;
 #[cfg(feature = "selftest")]
 pub mod tests;
 
+use pico_term_vt::memory::OnPage;
+
 use crate::agents::AgentList;
 use crate::config::{MAX_SERVERS, PicoConfig, RexServerProfile, ServerId, ThemeMode};
 use crate::events::RexNotification;
@@ -25,6 +27,7 @@ use crate::key::Key;
 use crate::open_pane::OpenPane;
 use crate::pages::{InputsNews, LanguagePage, ServerForm, SettingsPage, WifiPage};
 use crate::prediction::Prediction;
+use crate::reading::Reading;
 use crate::renderer::{DisplaySink, Frame, StripRenderer};
 use crate::tailscale::TailscalePage;
 use crate::tree::{RowId, TreePickerState};
@@ -105,6 +108,8 @@ pub struct PicoTermApp<D: DictSource> {
     /// Servers whose sessions changed since they were read.
     stale_servers: heapless::Vec<ServerId, MAX_SERVERS>,
     next_refresh_us: u64,
+    /// The server that is being read. It has memory of the terminals.
+    reading: Option<OnPage<Reading>>,
     /// Attempts to read a server that connected.
     bootstraps: usize,
     last_key_us: u64,
@@ -161,6 +166,7 @@ impl<D: DictSource> PicoTermApp<D> {
             resume: None,
             stale_servers: heapless::Vec::new(),
             next_refresh_us: 0,
+            reading: None,
             bootstraps: 0,
             last_key_us: 0,
             ime,
@@ -267,6 +273,7 @@ impl<D: DictSource> PicoTermApp<D> {
     /// Initializes the app on the list of panes. Servers show up in it as they connect.
     pub fn init<H: PlatformHal>(&mut self, hal: &mut H) {
         self.release_terminal_resources();
+        self.stop_reading(hal);
         self.bootstrapped_servers.clear();
         self.stale_servers.clear();
         self.notice = None;
@@ -302,6 +309,7 @@ impl<D: DictSource> PicoTermApp<D> {
     /// Cleanly closes any open data stream and returns block ownership to Rex before exit.
     pub async fn shutdown<H: PlatformHal>(&mut self, hal: &mut H) {
         // Servers that do not answer do not hold up what comes next.
+        self.stop_reading(hal);
         hal.give_up(Some(GiveUp::AfterUs(SHUTDOWN_US)));
         self.close_terminal(hal).await;
         hal.settle().await;
@@ -397,6 +405,7 @@ impl<D: DictSource> PicoTermApp<D> {
             return;
         }
         self.say_now(hal, text::theme_syncing(next.label()));
+        self.stop_reading(hal);
         hal.give_up(Some(GiveUp::OnKey(is_way_out)));
         let mut apps = 0;
         for server_id in self.bootstrapped_servers.clone() {
@@ -438,6 +447,9 @@ impl<D: DictSource> PicoTermApp<D> {
         while let Some(change) = hal.next_status() {
             if self.tree.set_status(&change) {
                 self.redraw_status();
+            }
+            if let Some(reading) = &mut self.reading {
+                reading.note_status(&change);
             }
         }
         while let Some(change) = hal.next_size() {

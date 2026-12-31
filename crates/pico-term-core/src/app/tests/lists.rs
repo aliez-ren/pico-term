@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 use pico_term_vt::{Test, test_list};
 
 use crate::agents::pane_tone;
+use crate::app::servers::REFRESH_PAUSE_US;
 use crate::app::{AppMode, HalServerInfo, LEAVE_US, NOTICE_US, PlatformHal};
 use crate::config::{RexServerProfile, ServerId};
 use crate::events::{ProgramStatus, RexNotification, StatusChange};
@@ -195,10 +196,11 @@ fn nobody_has_to_wait_for_a_server(board: &Board) {
 
     // Nor does it take long to leave a pane, even with something that was typed there.
     hal.hangs = false;
-    for keys in [&[Key::F(1)][..], &[Key::Char('x'), Key::F(1)]] {
+    for keys in [&[Key::F(1)][..], &[Key::Char('y'), Key::F(1)]] {
         press(&mut app, &mut hal, [Key::Enter]);
         assert_eq!(open_block(&app), Some("two"));
         hal.hangs = true;
+        press(&mut app, &mut hal, [Key::Char('x')]);
         let start = hal.now_us();
         press(&mut app, &mut hal, keys.iter().copied());
         assert_eq!(open_block(&app), None);
@@ -206,6 +208,38 @@ fn nobody_has_to_wait_for_a_server(board: &Board) {
         hal.hangs = false;
     }
     assert_eq!(toast(&app), Some(words!("two: {}", text::LOST_CONNECTION)));
+
+    // The list stays as it was until all of the new one is there.
+    settle(&mut app, &mut hal);
+    hal.rex.tabs.push(String::from("three"));
+    press(&mut app, &mut hal, [Key::Char('r')]);
+    hal.display.clock_us += REFRESH_PAUSE_US;
+    press(&mut app, &mut hal, []);
+    let mut steps = 0;
+    while app.reading.is_some() {
+        assert_eq!(app.tree.panes().count(), 2);
+        press(&mut app, &mut hal, []);
+        steps += 1;
+    }
+    // One for each question.
+    assert_eq!((app.tree.panes().count(), steps), (3, 2 + 2 * 3 + 1));
+    // It can be used meanwhile, and a pane that opens needs the memory of what was read so far.
+    press(&mut app, &mut hal, [Key::Char('r')]);
+    hal.display.clock_us += REFRESH_PAUSE_US;
+    hal.hangs = true;
+    let start = hal.now_us();
+    press(&mut app, &mut hal, []);
+    for selected in [0, 1, 2] {
+        press(&mut app, &mut hal, [if selected == 0 { Key::Home } else { Key::Down }]);
+        assert_eq!((app.reading.is_some(), app.tree.selected), (true, selected));
+    }
+    assert!(hal.now_us() - start < 200_000);
+    hal.hangs = false;
+    open_from_list(&mut app, &mut hal, "three");
+    assert!(app.reading.is_none());
+    press(&mut app, &mut hal, [Key::F(1)]);
+    settle(&mut app, &mut hal);
+    assert_eq!(app.tree.panes().count(), 3);
 }
 
 #[expect(clippy::too_many_lines, reason = "one story, from the first pane to the last")]

@@ -99,9 +99,6 @@ pub struct Panes {
     blocks: Vec<Block, MAX_PANES>,
 }
 
-/// What panes said that they are doing.
-pub(crate) type Statuses = Vec<(RowId, ProgramStatus), MAX_PANES>;
-
 impl Panes {
     pub(crate) const fn new() -> Self {
         Self {
@@ -301,12 +298,61 @@ impl Panes {
         }
     }
 
-    /// Removes what is on the server. Returns what its panes were doing.
-    pub(crate) fn clear(&mut self, server: ServerId) -> Statuses {
-        let status = |pane: PaneRef<'_>| Some((pane.id(), pane.status()?));
-        let statuses = self.in_order(server).filter_map(status).collect();
+    /// Removes what is on the server.
+    pub(crate) fn clear(&mut self, server: ServerId) {
         self.retain_servers(|other| other != server);
-        statuses
+    }
+
+    /// Adds all that the others are, which are on other servers. Returns how many of them there was no
+    /// room for. What is empty without those is left out.
+    pub(crate) fn append(&mut self, others: &Self) -> usize {
+        let name = |name| others.names.get(name);
+        for machine in &others.machines {
+            // There is room for all that can be connected.
+            let _ = self.add_machine(machine.server, name(machine.name), machine.state);
+        }
+        // Where each of the others is here.
+        let mut sessions = Vec::<Option<usize>, MAX_SESSIONS>::new();
+        for session in &others.sessions {
+            let at = self.add_session(session.server, name(session.id), name(session.label));
+            let _ = sessions.push(at);
+        }
+        let mut tabs = Vec::<Option<usize>, MAX_PANES>::new();
+        for tab in &others.tabs {
+            let session = sessions[usize::from(tab.session)];
+            let at = session.and_then(|at| self.add_tab(at, name(tab.id), name(tab.label)));
+            let _ = tabs.push(at);
+        }
+        let mut hidden = 0;
+        for block in &others.blocks {
+            let new = NewBlock {
+                id: name(block.id),
+                title: name(block.title),
+                folder_len: block.folder_len.into(),
+                module: (!block.is_terminal).then(|| name(block.module)),
+                focused: block.focused,
+                agent: block.agent,
+                status: block.status,
+                listed_at: 0,
+            };
+            let at = tabs[usize::from(block.tab)].and_then(|tab| self.add_block(tab, &new));
+            hidden += usize::from(at.is_none());
+        }
+        // From the last one, as that does not move the others.
+        for tab in tabs.into_iter().rev().flatten() {
+            if self.first_block(tab).is_none() {
+                self.remove_tab(tab);
+            }
+        }
+        for (theirs, ours) in sessions.into_iter().enumerate().rev() {
+            if let Some(ours) = ours
+                && self.first_tab(ours).is_none()
+                && others.first_tab(theirs).is_some()
+            {
+                self.remove_session(ours);
+            }
+        }
+        hidden
     }
 
     /// Puts it behind all that are in the tab.
@@ -620,6 +666,7 @@ pub mod tests {
 
     pub const TESTS: &[Test] = &test_list![
         removing_any_part_keeps_the_names_of_the_others,
+        others_come_in_the_same_order_as_far_as_there_is_room,
         what_does_not_fit_leaves_nothing_behind,
     ];
 
@@ -689,12 +736,33 @@ pub mod tests {
             check(&panes, servers, 12);
         }
         let (mut panes, servers) = full();
-        panes.set_status(1, Some(ProgramStatus::Done));
-        let id = panes.pane(1).id();
-        assert_eq!(panes.clear(servers[0])[..], [(id, ProgramStatus::Done)]);
+        panes.clear(servers[0]);
         check(&panes, servers, 8);
         panes.clear(servers[1]);
         assert_eq!(panes.names_used(), (0, 0));
+    }
+
+    fn others_come_in_the_same_order_as_far_as_there_is_room() {
+        let (others, servers) = full();
+        let mut panes = Panes::new();
+        assert_eq!(panes.append(&others), 0);
+        check(&panes, servers, 16);
+        panes.clear(servers[0]);
+        let used = panes.names_used().0;
+        // Those of the other server are there again, but only some of their names fit.
+        let filler = "x".repeat(NAMES - used - 60);
+        panes.set_title(7, &filler, 0);
+        let (tabs, sessions) = (panes.tabs.len(), panes.sessions.len());
+        let mut theirs = Panes::new();
+        theirs.append(&others);
+        theirs.clear(servers[1]);
+        let hidden = panes.append(&theirs);
+        assert!((1..=8).contains(&hidden), "{hidden}");
+        assert_eq!(panes.blocks.len(), 16 - hidden);
+        assert!((tabs..panes.tabs.len()).all(|tab| panes.first_block(tab).is_some()));
+        assert!((sessions..panes.sessions.len()).all(|at| panes.first_tab(at).is_some()));
+        let (used, had) = panes.names_used();
+        assert_eq!(used, had);
     }
 
     fn what_does_not_fit_leaves_nothing_behind() {

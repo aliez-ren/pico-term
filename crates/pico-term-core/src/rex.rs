@@ -1,6 +1,8 @@
 //! What the app asks of a Rex server: `rex.control.v1` calls, and a `rex.data.terminal.v1` stream
 //! that starts with a snapshot of the pane.
 
+use core::ops::Range;
+
 use pico_term_vt::{Rgb, Terminal};
 
 use crate::app::{InputPath, PlatformHal};
@@ -9,7 +11,7 @@ use crate::config::{ServerId, ThemeMode};
 use crate::fixed::whole;
 use crate::font::FontSize;
 use crate::json::{Array, Json, LongText, Members, Object, Quoted, Reader, array_at, str_at};
-use crate::panes::{Id, MAX_ID, MAX_PANES, PaneRef, Panes, Statuses};
+use crate::panes::{Id, MAX_ID, Panes};
 use crate::protocol::{
     DATA_SUBPROTOCOL, TERMINAL_DATA_REF, TerminalBlockMeta, TerminalSetThemeArgs,
     find_in_session_view, format_pane_display_title, is_alternate_screen,
@@ -69,82 +71,149 @@ async fn ask_pane<'h, H: PlatformHal>(
     rpc(hal, pane.server_id, method, payload).await
 }
 
-/// Asks a server that just connected to report events.
-pub(crate) async fn bootstrap<H: PlatformHal>(hal: &mut H, server_id: ServerId) -> Result<(), ()> {
-    let payload = Object::new().text("event_scope", "session");
-    rpc(hal, server_id, "session.bootstrap", payload).await.map(|_| ())
+/// What [`crate::reading`] asks for next.
+pub(crate) enum Next {
+    /// That a server that just connected reports events.
+    Events,
+    Sessions,
+    /// What is in this session.
+    Session(usize),
+    Pane {
+        session: usize,
+        /// Which pane of the session.
+        nth: usize,
+        question: Question,
+        /// What the answers said so far.
+        meta: TerminalBlockMeta,
+    },
 }
 
-/// Reads all sessions into `panes`, see [`crate::backend::fetch_sessions`].
-pub(crate) async fn fetch_sessions<H: PlatformHal>(
-    hal: &mut H,
-    server_id: ServerId,
-    panes: &mut Panes,
-    is_known: bool,
-) -> Result<usize, ()> {
-    let list = rpc(hal, server_id, "session.list", Object::new()).await?;
-    let mut known = panes.clear(server_id);
-    if !is_known {
-        known.clear();
-    }
-    let mut at = panes.session_count();
-    for id in array_at(list.json(), "sessions").filter_map(|it| str_at(it, "session_id")) {
-        if let Some(id) = whole::<MAX_ID>(id) {
-            panes.add_session(server_id, &id, "");
-        }
-    }
-    let mut hidden = 0;
-    // They are the last ones.
-    while at < panes.session_count() {
-        let id = session(panes.session_id(at));
-        let view = rpc(hal, server_id, "session.attach", id).await;
-        let cut = view.ok().and_then(|view| read_session_view(view.json(), panes, at));
-        hidden += cut.unwrap_or(0);
-        // Those that are empty on the server are listed, too.
-        if cut.is_none_or(|cut| cut > 0) && panes.first_tab(at).is_none() {
-            panes.remove_session(at);
-            continue;
-        }
-        ask_about_panes(hal, server_id, panes, at, &known).await;
-        at += 1;
-    }
-    Ok(hidden)
+/// Title and process are for rows with real titles, as those of the desktop Rex.
+#[derive(Clone, Copy)]
+pub(crate) enum Question {
+    Title,
+    Process,
+    Status,
 }
 
-/// Queries `com.superlogical.terminal.title` and `com.superlogical.terminal.process`
-/// for each terminal of a session, so that rows display real titles (matching desktop Rex).
-/// Those that are not in `known` are also asked what they are doing.
-async fn ask_about_panes<H: PlatformHal>(
-    hal: &mut H,
-    server_id: ServerId,
-    panes: &mut Panes,
-    session: usize,
-    known: &Statuses,
-) {
-    let all: heapless::Vec<usize, MAX_PANES> = panes.panes_in(session).map(PaneRef::at).collect();
-    for at in all {
-        let pane = panes.pane(at);
-        let (session_id, block_id) = (pane.session_id(), pane.block_id());
-        let ask = || block(session_id, block_id).with("args", Object::new());
-        let mut meta = TerminalBlockMeta::default();
-        let method = "com.superlogical.terminal.title";
-        if let Ok(answer) = rpc(hal, server_id, method, ask()).await {
-            parse_terminal_title_resp(answer.json(), &mut meta);
+impl Next {
+    pub(crate) const fn first(is_new: bool) -> Self {
+        if is_new { Self::Events } else { Self::Sessions }
+    }
+
+    pub(crate) async fn ask<H: PlatformHal>(
+        &self,
+        hal: &mut H,
+        server_id: ServerId,
+        panes: &Panes,
+    ) -> Result<(), ()> {
+        match *self {
+            Self::Events => {
+                let scope = Object::new().text("event_scope", "session");
+                hal.post(server_id, "session.bootstrap", &scope).await
+            }
+            Self::Sessions => hal.post(server_id, "session.list", &Object::new()).await,
+            Self::Session(at) => {
+                hal.post(server_id, "session.attach", &session(panes.session_id(at))).await
+            }
+            Self::Pane { session, nth, question, .. } => {
+                let pane = panes.panes_in(session).nth(nth).ok_or(())?;
+                let method = match question {
+                    Question::Title => "com.superlogical.terminal.title",
+                    Question::Process => "com.superlogical.terminal.process",
+                    Question::Status => "com.superlogical.terminal.program_status",
+                };
+                let about = block(pane.session_id(), pane.block_id()).with("args", Object::new());
+                hal.post(server_id, method, &about).await
+            }
         }
-        let method = "com.superlogical.terminal.process";
-        if let Ok(answer) = rpc(hal, server_id, method, ask()).await {
-            parse_terminal_process_resp(answer.json(), &mut meta);
+    }
+
+    /// See [`crate::reading::Reading::take`].
+    pub(crate) fn take(
+        &mut self,
+        psram: &mut impl PsramStore,
+        answer: Result<Range<usize>, ()>,
+        server_id: ServerId,
+        panes: &mut Panes,
+        hidden: &mut usize,
+        known: Option<&Panes>,
+    ) -> Result<bool, ()> {
+        let answer = answer.map(|answer| Answer(Reader::new(psram, answer)));
+        match self {
+            Self::Events => {
+                answer?;
+                *self = Self::Sessions;
+                return Ok(false);
+            }
+            Self::Sessions => {
+                let list = answer?;
+                let ids = array_at(list.json(), "sessions");
+                for id in ids.filter_map(|session| str_at(session, "session_id")) {
+                    if let Some(id) = whole::<MAX_ID>(id) {
+                        panes.add_session(server_id, &id, "");
+                    }
+                }
+                *self = Self::Session(0);
+            }
+            Self::Session(at) => {
+                let at = *at;
+                let view = answer.ok();
+                let cut = view.and_then(|view| read_session_view(view.json(), panes, at));
+                *hidden += cut.unwrap_or(0);
+                // Those that are empty on the server are listed, too.
+                if cut.is_none_or(|cut| cut > 0) && panes.first_tab(at).is_none() {
+                    panes.remove_session(at);
+                } else {
+                    *self = Self::pane(at, 0);
+                }
+            }
+            Self::Pane { session, nth, question, meta } => {
+                let pane = panes.panes_in(*session).nth(*nth).ok_or(())?;
+                let at = pane.at();
+                let known = known.and_then(|known| {
+                    known.in_order(server_id).find(|old| old.id() == pane.id())?.status()
+                });
+                match question {
+                    Question::Title => {
+                        if let Ok(answer) = answer {
+                            parse_terminal_title_resp(answer.json(), meta);
+                        }
+                        *question = Question::Process;
+                        return Ok(false);
+                    }
+                    Question::Process => {
+                        if let Ok(answer) = answer {
+                            parse_terminal_process_resp(answer.json(), meta);
+                        }
+                        let (title, folder_len) = format_pane_display_title(pane.title(), meta);
+                        panes.set_title(at, &title, folder_len);
+                        panes.set_agent(at, meta.agent);
+                        if known.is_none() {
+                            *question = Question::Status;
+                            return Ok(false);
+                        }
+                        panes.set_status(at, known);
+                    }
+                    Question::Status => {
+                        let status = answer.ok().map(|val| parse_program_status_resp(val.json()));
+                        panes.set_status(at, status);
+                    }
+                }
+                *self = Self::pane(*session, *nth + 1);
+            }
         }
-        let mut status = known.iter().find(|(id, _)| *id == pane.id()).map(|(_, status)| *status);
-        if status.is_none() {
-            let method = "com.superlogical.terminal.program_status";
-            let answer = rpc(hal, server_id, method, ask()).await;
-            status = answer.ok().map(|val| parse_program_status_resp(val.json()));
+        // To the next one that there is.
+        if let Self::Pane { session, nth, .. } = *self
+            && panes.panes_in(session).nth(nth).is_none()
+        {
+            *self = Self::Session(session + 1);
         }
-        let (title, folder_len) = format_pane_display_title(pane.title(), &meta);
-        panes.set_title(at, &title, folder_len);
-        panes.set_agent(at, meta.agent);
-        panes.set_status(at, status);
+        Ok(matches!(*self, Self::Session(at) if at >= panes.session_count()))
+    }
+
+    fn pane(session: usize, nth: usize) -> Self {
+        Self::Pane { session, nth, question: Question::Title, meta: TerminalBlockMeta::default() }
     }
 }
 

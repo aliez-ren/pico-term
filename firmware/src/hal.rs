@@ -198,14 +198,14 @@ impl<'a> MultiServerHal<'a> {
     }
 
     /// Waits for the answer to the last [`InputPath::post`].
-    async fn finish_post(&mut self) -> Result<(), ()> {
+    async fn finish_post(&mut self) -> Result<Range<usize>, ()> {
         let Some(Posted { slot, until, is_told }) = self.posted.take() else {
-            return Ok(());
+            return Ok(0..0);
         };
         let slot = &self.pool.slots[slot];
         let answer = with_deadline(until, self.wait_for(slot.rpc_resp.wait())).await;
         slot.stop_asking();
-        if is_told { Ok(()) } else { answer.map_err(|_| ())??.map(|_| ()) }
+        if is_told { Ok(0..0) } else { answer.map_err(|_| ())?? }
     }
 
     /// Tells the worker to close the terminal stream, if there is room for that.
@@ -369,20 +369,20 @@ impl InputPath for OpenPath<'_> {
         Ok(())
     }
 
-    fn posted(&mut self) -> Option<Result<(), ()>> {
+    fn posted(&mut self) -> Option<Result<Range<usize>, ()>> {
         let Some(Posted { slot, until, is_told }) = *self.posted else {
-            return Some(Ok(()));
+            return Some(Ok(0..0));
         };
         let slot = &self.pool.slots[slot];
         let is_connected = slot.status.borrow().conn_state == ServerConnState::Connected;
         let answer = match slot.rpc_resp.try_take() {
-            Some(answer) => answer.map(|_| ()),
+            Some(answer) => answer,
             None if is_connected && Instant::now() < until => return None,
             None => Err(()),
         };
         slot.stop_asking();
         *self.posted = None;
-        Some(if is_told { Ok(()) } else { answer })
+        Some(if is_told { Ok(0..0) } else { answer })
     }
 
     async fn write_data_stream(&mut self, input: &[u8]) -> Result<(), ()> {
@@ -419,7 +419,7 @@ impl InputPath for MultiServerHal<'_> {
         Ok(())
     }
 
-    fn posted(&mut self) -> Option<Result<(), ()>> {
+    fn posted(&mut self) -> Option<Result<Range<usize>, ()>> {
         self.open_path().posted()
     }
 
@@ -583,11 +583,18 @@ impl PlatformHal for MultiServerHal<'_> {
         method: &'static str,
         params: &dyn Display,
     ) -> Result<Range<usize>, ()> {
-        let idx = self.ask(server_id, params, |call| WorkerCmd::Rpc { call, method }).await?;
-        let slot = &self.pool.slots[idx];
-        let answer = with_timeout(ANSWER_WITHIN, self.wait_for(slot.rpc_resp.wait())).await;
-        slot.stop_asking();
-        answer.map_err(|_| ())??
+        self.post(server_id, method, params).await?;
+        self.finish_post().await
+    }
+
+    async fn answered(&mut self) -> Result<Range<usize>, ()> {
+        self.finish_post().await
+    }
+
+    fn drop_post(&mut self) {
+        if let Some(posted) = self.posted.take() {
+            self.pool.slots[posted.slot].stop_asking();
+        }
     }
 
     async fn tell(&mut self, server_id: ServerId, method: &'static str, params: &dyn Display) {
@@ -640,7 +647,9 @@ impl PlatformHal for MultiServerHal<'_> {
             self.hw.mark_active().await;
             return first;
         }
-        Timer::after(pause(Duration::from_millis(4))).await;
+        // The app may have something to ask after the next answer.
+        let active = if self.posted.is_some() { 1 } else { 4 };
+        Timer::after(pause(Duration::from_millis(active))).await;
         let second = collect();
         if second.is_empty() {
             self.hw.maybe_enter_power_save().await;

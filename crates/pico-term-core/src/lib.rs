@@ -27,6 +27,7 @@ mod panes;
 pub mod prediction;
 pub mod protocol;
 pub mod psram;
+mod reading;
 pub mod renderer;
 mod rex;
 pub mod rex_output;

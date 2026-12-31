@@ -3,6 +3,8 @@
 //! The connection starts with a line of JSON each way (`hello`), then carries frames:
 //! `[channel u32 LE][kind u8][len u32 LE][payload]`. Channel 0 has JSON-RPC, the others streams.
 
+use core::ops::Range;
+
 use pico_term_vt::Terminal;
 use pico_term_vt::num::to_u32;
 
@@ -19,6 +21,7 @@ use crate::json::{
 use crate::panes::{Id, MAX_ID, MAX_TITLE, MachineState, NewBlock, Panes, Title};
 use crate::protocol::{Path, TerminalBlockMeta, TerminalSetThemeArgs, format_pane_display_title};
 use crate::psram::{HISTORY_PSRAM_AREA, PsramStore, SNAPSHOT_PSRAM_AREA};
+use crate::reading::Reading;
 use crate::spaces;
 use crate::tree::{New, PaneEntry, RowId};
 use crate::words;
@@ -241,15 +244,6 @@ async fn call<'h, H: PlatformHal>(
     Ok(Answer(Reader::new(hal.psram_mut(), answer)))
 }
 
-/// The terminals in the answer of `terminal.list`.
-async fn list_terminals<H: PlatformHal>(
-    hal: &mut H,
-    server_id: ServerId,
-) -> Result<Answer<'_>, ()> {
-    let list = call(hal, server_id, "terminal.list", Object::new()).await?;
-    if list.json().get("terminals").is_some() { Ok(list) } else { Err(()) }
-}
-
 /// Adds one of the terminals that the server lists, without its place. Returns `false` if there is no
 /// room.
 #[inline(never)]
@@ -304,48 +298,93 @@ fn add_machine(panes: &mut Panes, server_id: ServerId, machine: Json<'_>) -> Opt
     panes.add_machine(server_id, &name, state)
 }
 
-/// Reads the spaces of the Herdr app on each machine, and the terminals there that are in none, into
-/// `panes`, see [`crate::backend::fetch_sessions`].
-pub(crate) async fn fetch_sessions<H: PlatformHal>(
-    hal: &mut H,
-    server_id: ServerId,
-    panes: &mut Panes,
-) -> Result<usize, ()> {
-    let list = list_terminals(hal, server_id).await?;
-    // The documents say where they are, but come later.
-    let list = list.0.keep(SNAPSHOT_PSRAM_AREA).ok_or(())?;
-    panes.clear(server_id);
-    let mut hidden = 0;
-    {
-        let list = Answer(Reader::new(hal.psram_mut(), list.clone()));
-        for machine in array_at(list.json(), "machines") {
-            add_machine(panes, server_id, machine);
-        }
-        panes.sort_machines();
-        for terminal in array_at(list.json(), "terminals") {
-            hidden += usize::from(!add_terminal(panes, server_id, terminal));
+/// What [`crate::reading`] asks for next.
+pub(crate) enum Next {
+    /// The terminals and machines.
+    List,
+    /// The spaces of the Herdr app on this machine.
+    Spaces {
+        machine: Id,
+        /// How many machines were before it.
+        done: usize,
+        /// Where the list is. The documents say where the terminals are, but come later.
+        list: Range<usize>,
+    },
+}
+
+impl Next {
+    pub(crate) async fn ask<H: PlatformHal>(
+        &self,
+        hal: &mut H,
+        server_id: ServerId,
+    ) -> Result<(), ()> {
+        match self {
+            Self::List => hal.post(server_id, "terminal.list", &Object::new()).await,
+            Self::Spaces { machine, .. } => {
+                let on = (!machine.is_empty()).then_some(machine.as_str());
+                let params = Object::new().text("name", spaces::DOCUMENT).with("on", Quoted(on));
+                hal.post(server_id, "doc.get", &params).await
+            }
         }
     }
-    let mut next = Some(Id::new());
-    let mut done = 0;
-    while let Some(machine) = next {
-        // Only machines that are connected have terminals in the list.
-        if panes.sessions_on(server_id, &machine).next().is_some() {
-            let on = (!machine.is_empty()).then_some(machine.as_str());
-            let params = Object::new().text("name", spaces::DOCUMENT).with("on", Quoted(on));
-            // Without it, the labels still tell most.
-            let stored = call(hal, server_id, "doc.get", params).await;
-            let document = stored.as_ref().ok().and_then(|stored| stored.json().get("value"));
-            // The app has panes of its own, too.
-            hidden += spaces::place(panes, server_id, &machine, document.unwrap_or(Json::NULL));
-            drop(stored);
-            let list = Reader::new(hal.psram_mut(), list.clone());
-            spaces::finish(panes, server_id, &machine, &list);
+
+    /// See [`crate::reading::Reading::take`].
+    pub(crate) fn take(
+        &mut self,
+        psram: &mut impl PsramStore,
+        answer: Result<Range<usize>, ()>,
+        server_id: ServerId,
+        panes: &mut Panes,
+        hidden: &mut usize,
+    ) -> Result<bool, ()> {
+        let (list, mut done) = match self {
+            Self::List => {
+                let list = Answer(Reader::new(psram, answer?));
+                // Otherwise it is no list.
+                list.json().get("terminals").ok_or(())?;
+                let kept = list.0.keep(SNAPSHOT_PSRAM_AREA).ok_or(())?;
+                let list = Answer(Reader::new(psram, kept.clone()));
+                for machine in array_at(list.json(), "machines") {
+                    add_machine(panes, server_id, machine);
+                }
+                panes.sort_machines();
+                for terminal in array_at(list.json(), "terminals") {
+                    *hidden += usize::from(!add_terminal(panes, server_id, terminal));
+                }
+                (kept, 0)
+            }
+            Self::Spaces { machine, done, list } => {
+                {
+                    // Without it, the labels still tell most.
+                    let stored = answer.ok().map(|answer| Answer(Reader::new(psram, answer)));
+                    let document = stored.as_ref().and_then(|stored| stored.json().get("value"));
+                    let document = document.unwrap_or(Json::NULL);
+                    // The app has panes of its own, too.
+                    *hidden += spaces::place(panes, server_id, machine, document);
+                }
+                spaces::finish(panes, server_id, machine, &Reader::new(psram, list.clone()));
+                (list.clone(), *done + 1)
+            }
+        };
+        // First the server itself. Only machines that are connected have terminals in the list.
+        loop {
+            let machine = match done.checked_sub(1) {
+                None => Some(Id::new()),
+                Some(nth) => {
+                    let at = panes.machines_of(server_id).nth(nth);
+                    at.map(|at| cut(panes.machine_name(at)))
+                }
+            };
+            let Some(machine) = machine else {
+                return Ok(true);
+            };
+            if panes.sessions_on(server_id, &machine).next().is_some() {
+                *self = Self::Spaces { machine, done, list };
+                return Ok(false);
+            }
+            done += 1;
         }
-        next = panes.machines_of(server_id).nth(done).and_then(|at| whole(panes.machine_name(at)));
-        done += 1;
     }
-    Ok(hidden)
 }
 
 /// Our colors and cell size as JSON, which answer the queries of programs.
@@ -477,14 +516,15 @@ pub(crate) async fn close_session<H: PlatformHal>(
     hal: &mut H,
     server_id: ServerId,
     session_id: &str,
-    panes: &mut Panes,
 ) -> Result<(), ()> {
     if !is_space(session_id) {
         return Err(());
     }
     // There may be more in it than when it was listed, or than there was room for.
     for _ in 0..MAX_ROUNDS {
-        fetch_sessions(hal, server_id, panes).await?;
+        let mut reading = Reading::new(server_id, false).ok_or(())?;
+        reading.finish(hal).await?;
+        let (panes, _) = reading.found();
         let Some(session) = panes.find_session(server_id, session_id) else {
             return Ok(());
         };

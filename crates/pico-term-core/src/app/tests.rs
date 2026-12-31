@@ -18,7 +18,7 @@ use crate::font::FontSize;
 use crate::ime::{DictFile, Ime, InputMethod, SliceDictSource};
 use crate::key::Key;
 use crate::open_pane::OpenPane;
-use crate::panes::{Id, Title};
+use crate::panes::{Id, MAX_PANES, Title};
 use crate::tree::PaneEntry;
 
 use fakes::{BlobHal, HERDR, REX};
@@ -88,6 +88,14 @@ fn settle(app: &mut TestApp, hal: &mut BlobHal) {
     for _ in 0..4 {
         hal.display.clock_us += REFRESH_PAUSE_US;
         assert!(block_on(app.step(hal)));
+        // Three questions for each pane, and some more.
+        for _ in 0..4 * MAX_PANES {
+            if app.reading.is_none() {
+                break;
+            }
+            assert!(block_on(app.step(hal)));
+        }
+        assert!(app.reading.is_none());
     }
 }
 

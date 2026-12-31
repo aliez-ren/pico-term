@@ -174,7 +174,7 @@ pub(super) struct BlobHal {
     way_out: Option<Key>,
     /// How often the app has to ask for the answer to a post, and how often it still has to.
     pub(super) answers_late: usize,
-    posted: Option<usize>,
+    posted: Option<(usize, Result<Range<usize>, ()>)>,
     /// What the app stopped for.
     pub(super) wanted: Option<DictFile>,
 }
@@ -457,17 +457,27 @@ impl InputPath for BlobHal {
         method: &'static str,
         params: &dyn Display,
     ) -> Result<(), ()> {
-        assert!(self.posted.is_none_or(|left| left == 0), "one at a time");
-        self.posted = Some(self.answers_late);
-        self.rpc(server_id, method, params).await.map(|_| ())
+        if self.hangs && self.posted.is_some() {
+            // There is none to the last one.
+            self.is_answered();
+            self.posted = None;
+            return Err(());
+        }
+        assert!(self.posted.as_ref().is_none_or(|(left, _)| *left == 0), "one at a time");
+        if self.unreachable {
+            return Err(());
+        }
+        let answer = if self.hangs { Err(()) } else { self.rpc(server_id, method, params).await };
+        let late = if self.hangs { usize::MAX } else { self.answers_late };
+        self.posted = Some((late, answer));
+        Ok(())
     }
-    fn posted(&mut self) -> Option<Result<(), ()>> {
-        if let Some(left @ 1..) = &mut self.posted {
+    fn posted(&mut self) -> Option<Result<Range<usize>, ()>> {
+        if let Some((left @ 1.., _)) = &mut self.posted {
             *left -= 1;
             return None;
         }
-        self.posted = None;
-        Some(Ok(()))
+        Some(self.posted.take().map_or(Ok(0..0), |(_, answer)| answer))
     }
     async fn write_data_stream(&mut self, input: &[u8]) -> Result<(), ()> {
         if !self.is_answered() {
@@ -568,6 +578,12 @@ impl PlatformHal for BlobHal {
         assert!(self.psram.write(start, message.as_bytes()));
         let range = start..start + message.len();
         Ok(range)
+    }
+    async fn answered(&mut self) -> Result<Range<usize>, ()> {
+        self.posted.take().map_or(Ok(0..0), |(_, answer)| answer)
+    }
+    fn drop_post(&mut self) {
+        self.posted = None;
     }
     async fn tell(&mut self, server_id: ServerId, method: &'static str, params: &dyn Display) {
         if !self.hangs {

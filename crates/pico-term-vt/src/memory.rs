@@ -210,6 +210,47 @@ impl Drop for Page {
     }
 }
 
+/// Something else in the memory of a page, which has to be gone before the next terminal needs that.
+pub struct OnPage<T>(NonNull<T>);
+
+impl<T> OnPage<T> {
+    /// Makes it there, without a copy on the stack. `None` as long as there are terminals.
+    #[inline(never)]
+    pub fn new(make: impl FnOnce() -> T) -> Option<Self> {
+        const { assert!(size_of::<T>() <= PAGE_LEN && align_of::<T>() <= PAGE_LAYOUT.align()) };
+        let memory = NonNull::new(alloc(PAGE_LAYOUT))?.cast::<T>();
+        // SAFETY: it is large enough, and nobody else has it.
+        unsafe { memory.write(make()) };
+        Some(Self(memory))
+    }
+}
+
+impl<T> Deref for OnPage<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        // SAFETY: `new` wrote it, and it changes only through `deref_mut`.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl<T> DerefMut for OnPage<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: the same, and nobody else has it.
+        unsafe { self.0.as_mut() }
+    }
+}
+
+impl<T> Drop for OnPage<T> {
+    fn drop(&mut self) {
+        // SAFETY: it is from `new`, and is not used again.
+        unsafe {
+            self.0.drop_in_place();
+            free(self.0.as_ptr().cast(), PAGE_LAYOUT);
+        }
+    }
+}
+
 /// Something of ours that a terminal has, and that stays where it is.
 pub(crate) struct Object<T>(NonNull<T>);
 

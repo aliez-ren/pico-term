@@ -52,6 +52,7 @@ impl<D: DictSource> PicoTermApp<D> {
         self.notice = self.notice.take().filter(|(notice, _)| !notice.is_about(&pane));
         self.toast = None;
         self.draw_opening_bar(hal, &pane, true);
+        self.stop_reading(hal);
         backend::claim_pane(hal, &pane, self.theme, self.renderer.font()).await;
         let id = Some(pane.id());
         self.release_terminal_resources();
@@ -232,6 +233,7 @@ impl<D: DictSource> PicoTermApp<D> {
         let near = near.map(|pane| cut::<{ MAX_ID }>(pane.block_id()));
         let what = new.name();
         self.say_now(hal, text::starting(what));
+        self.stop_reading(hal);
         let font = self.renderer.font();
         hal.give_up(Some(GiveUp::OnKey(is_way_out)));
         let made = backend::create_shell_pane(hal, &new, near.as_deref(), self.theme, font).await;
@@ -251,11 +253,12 @@ impl<D: DictSource> PicoTermApp<D> {
             Closing::Session { server_id, label, .. } => (*server_id, label),
         };
         self.say_now(hal, text::closing(name));
+        self.stop_reading(hal);
         hal.give_up(Some(GiveUp::OnKey(is_way_out)));
         let closed = match closing {
             Closing::Pane(pane) => backend::close_pane(hal, pane).await,
             Closing::Session { session_id, .. } => {
-                backend::close_session(hal, server_id, session_id, self.tree.all_mut()).await
+                backend::close_session(hal, server_id, session_id).await
             }
         };
         hal.give_up(None);

@@ -51,8 +51,8 @@ pub const MAX_SCANNED: usize = 32;
 /// The way from the keyboard to the server, which stays open while a frame is drawn.
 #[expect(async_fn_in_trait, reason = "nothing here asks for `Send` futures")]
 pub trait InputPath {
-    /// Like [`PlatformHal::rpc`], but does not wait for the answer, which nobody reads:
-    /// [`Self::posted`] says whether it came. Any other call waits for it first.
+    /// Like [`PlatformHal::rpc`], but does not wait for the answer: [`Self::posted`] has it once it
+    /// came. Any other call waits for that first.
     async fn post(
         &mut self,
         server_id: ServerId,
@@ -60,9 +60,9 @@ pub trait InputPath {
         params: &dyn Display,
     ) -> Result<(), ()>;
 
-    /// Whether the server did what the last [`Self::post`] asked for. `None` as long as it did not
-    /// answer. Says so once, and that all is well if there was none.
-    fn posted(&mut self) -> Option<Result<(), ()>>;
+    /// The answer to the last [`Self::post`], as [`PlatformHal::rpc`] returns it. `None` as long as the
+    /// server did not answer. Says so once, and that all is well if there was no post.
+    fn posted(&mut self) -> Option<Result<Range<usize>, ()>>;
 
     /// Sends input to the program on the terminal stream (herdr-core only).
     async fn write_data_stream(&mut self, input: &[u8]) -> Result<(), ()>;
@@ -182,6 +182,12 @@ pub trait PlatformHal: InputPath {
         method: &'static str,
         params: &dyn Display,
     ) -> Result<Range<usize>, ()>;
+
+    /// Waits for [`InputPath::posted`].
+    async fn answered(&mut self) -> Result<Range<usize>, ()>;
+
+    /// Nobody needs the answer to the last [`InputPath::post`] any more.
+    fn drop_post(&mut self);
 
     /// Like [`InputPath::post`], but nobody wants to know whether the server did it, so nothing waits
     /// for that for long.

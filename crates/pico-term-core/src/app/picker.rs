@@ -17,10 +17,6 @@ use crate::{text, words};
 use super::pages::Page;
 use super::{AppMode, PicoTermApp, PlatformHal, notice_text};
 
-/// The list is read again only when no key was pressed for this long, as that takes a while, and
-/// not more often than that.
-const REFRESH_IDLE_US: u64 = 400_000;
-
 type Hints = heapless::Vec<Hint<'static>, 6>;
 
 /// What to close if this is confirmed.
@@ -199,9 +195,7 @@ impl<D: DictSource> PicoTermApp<D> {
         } else if bar_dirty && !self.standby {
             self.draw_find_bar(hal);
         }
-        if hal.now_us() >= self.next_refresh_us.max(self.last_key_us + REFRESH_IDLE_US) {
-            self.refresh_one_server(hal).await;
-        }
+        self.read_servers(hal).await;
         if let Some(pane) = self.resume.and_then(|id| self.pane_by_id(id)) {
             self.enter_pane(hal, pane).await;
         }

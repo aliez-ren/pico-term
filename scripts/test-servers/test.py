@@ -260,6 +260,8 @@ class Device:
         self.say(f"screenshot {done}")
         until(f"screenshot {name}", 20, lambda: os.path.exists(done) and os.path.getsize(done))
         os.remove(done)
+        with open(f"{OUT}/{name}.png", "rb") as file:
+            return file.read()
 
 
 def let_answer(tmp, answers):
@@ -350,6 +352,26 @@ def use_pane(server, device, tmp):
     time.sleep(6)
     let_answer(tmp, True)
     until("keys wait for a slow server", 15, lambda: content("typed") == typed)
+
+    # Every key does something at once, although the server does not answer.
+    time.sleep(2)
+    let_answer(tmp, False)
+    keys = [("f1", "list"), ("s", "settings"), ("esc", "list-again"), ("enter", "opening"), ("esc", "not-opened")]
+    keys += [("s", "settings-again")]
+    shots = [device.shot("7-hangs-pane")]
+    for number, (key, name) in enumerate(keys):
+        device.say(f"key {key}")
+        time.sleep(1.5)
+        shots.append(device.shot(f"7-hangs-{number}-{name}"))
+        if shots[-1] == shots[-2]:
+            sys.exit(f"BAD  the {key} key does nothing while the server does not answer")
+    print("ok   nobody has to wait for a server that does not answer", flush=True)
+    let_answer(tmp, True)
+    device.say("key esc")
+    time.sleep(5)
+    device.say("key enter")
+    time.sleep(3)
+    command("it goes on when the server does", "five")
 
 
 def main():

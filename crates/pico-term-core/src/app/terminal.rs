@@ -135,7 +135,7 @@ impl<P: PsramStore> LiveFrame<P> for Drawing<'_> {
         }
         **lost = match path.posted() {
             None => return,
-            Some(Ok(())) => {
+            Some(Ok(_)) => {
                 backend::write_input(path, pane, &core::mem::take(*typed)).await.is_err()
             }
             Some(Err(())) => true,
@@ -535,7 +535,7 @@ impl<D: DictSource> PicoTermApp<D> {
     ) -> bool {
         let mut sent = match hal.posted() {
             _ if core::mem::take(&mut self.lost_keys) => Err(()),
-            Some(sent) => sent,
+            Some(answer) => answer.map(|_| ()),
             None if at_once => Ok(()),
             None => return true,
         };

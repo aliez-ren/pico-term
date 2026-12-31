@@ -6,35 +6,11 @@ use crate::app::{InputPath, PlatformHal};
 use crate::config::{ServerId, ServerKind, ThemeMode};
 use crate::font::FontSize;
 use crate::herdr::FirstPaint;
-use crate::panes::{Id, Panes};
+use crate::panes::Id;
 use crate::protocol::TerminalSetThemeArgs;
 use crate::scrollback::PsramScrollback;
 use crate::tree::{New, PaneEntry};
 use crate::{herdr, rex, spaces};
-
-/// Asks a server that just connected to report events.
-pub(crate) async fn bootstrap<H: PlatformHal>(hal: &mut H, server_id: ServerId) -> Result<(), ()> {
-    match server_id.kind() {
-        ServerKind::Rex => rex::bootstrap(hal, server_id).await,
-        // The connection does that by itself.
-        ServerKind::HerdrCore => Ok(()),
-    }
-}
-
-/// Reads the server's sessions, down to their panes, and the other machines that some of them are on into
-/// `panes`, in place of what it had. That stays as it was if this fails. `is_known` is whether events have
-/// kept what the panes are doing up to date. Returns how many panes there was no room for.
-pub(crate) async fn fetch_sessions<H: PlatformHal>(
-    hal: &mut H,
-    server_id: ServerId,
-    panes: &mut Panes,
-    is_known: bool,
-) -> Result<usize, ()> {
-    match server_id.kind() {
-        ServerKind::Rex => rex::fetch_sessions(hal, server_id, panes, is_known).await,
-        ServerKind::HerdrCore => herdr::fetch_sessions(hal, server_id, panes).await,
-    }
-}
 
 /// The other machine that the session is on, or nothing if that is the server itself.
 pub(crate) fn machine_of(server_id: ServerId, session_id: &str) -> &str {
@@ -87,16 +63,15 @@ pub(crate) async fn close_pane<H: PlatformHal>(hal: &mut H, pane: &PaneEntry) ->
     }
 }
 
-/// Ends what runs in all panes of the session, and the session. `panes` may be read again for that.
+/// Ends what runs in all panes of the session, and the session. No pane may be open.
 pub(crate) async fn close_session<H: PlatformHal>(
     hal: &mut H,
     server_id: ServerId,
     session_id: &str,
-    panes: &mut Panes,
 ) -> Result<(), ()> {
     match server_id.kind() {
         ServerKind::Rex => rex::close_session(hal, server_id, session_id).await,
-        ServerKind::HerdrCore => herdr::close_session(hal, server_id, session_id, panes).await,
+        ServerKind::HerdrCore => herdr::close_session(hal, server_id, session_id).await,
     }
 }
 

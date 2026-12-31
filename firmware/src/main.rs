@@ -183,7 +183,7 @@ async fn in_front(app: Pin<&mut dyn Future<Output = ()>>, chip: &mut Chip) {
 #[embassy_executor::main(executor = "embassy_rp::executor::Executor", entry = "cortex_m_rt::entry")]
 async fn main(spawner: Spawner) {
     flash::speed_up();
-    let p = embassy_rp::init(embassy_rp::config::Config::new(display::clocks()));
+    let p = embassy_rp::init(embassy_rp::config::Config::default());
 
     // 1. Initialize 320x320 SPI1 LCD, and start Core 1, which draws the terminal on it
     let mut display =

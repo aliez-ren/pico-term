@@ -3,18 +3,12 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_UF2="$ROOT_DIR/pico-term.uf2"
-features=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help)
-      echo "Usage: $0 [--lcd-120mhz] [output.uf2]"
-      echo "  --lcd-120mhz: 60 frames per second, with a faster clock than the RP2350 is made for"
+      echo "Usage: $0 [output.uf2]"
       exit 0
-      ;;
-    --lcd-120mhz)
-      features=(--features lcd-120mhz)
-      shift
       ;;
     -*)
       echo "Unknown option $1" >&2
@@ -80,8 +74,7 @@ check_update() {
 (
   cd "$ROOT_DIR/firmware"
   echo "Building RP2350 firmware ..."
-  PICO_TERM_BUILD="${PICO_TERM_BUILD:-$(git describe --always --exclude '*' --dirty=+)}" \
-    cargo build --release ${features[@]+"${features[@]}"}
+  PICO_TERM_BUILD="${PICO_TERM_BUILD:-$(git describe --always --exclude '*' --dirty=+)}" cargo build --release
   ELF="target/thumbv8m.main-none-eabihf/release/pico-term-fw"
   check_memory "$ELF"
   check_update "$ELF"

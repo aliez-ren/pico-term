@@ -15,7 +15,6 @@
 use core::sync::atomic::{Ordering, compiler_fence};
 
 use embassy_rp::Peri;
-use embassy_rp::clocks::{ClockConfig, PeriClkSrc};
 use embassy_rp::gpio::{Level, Output};
 use embassy_rp::pac;
 use embassy_rp::pac::dma::regs::CtrlTrig;
@@ -30,24 +29,8 @@ use static_cell::ConstStaticCell;
 
 /// Conservative SPI clock for panel register initialization commands.
 const LCD_INIT_FREQ_HZ: u32 = 25_000_000;
-/// High-speed TX-only SPI clock for pixel data on RP2350: half of the [`clocks`], which is the most there is.
-const LCD_DATA_FREQ_HZ: u32 = if cfg!(feature = "lcd-120mhz") { 120_000_000 } else { 75_000_000 };
-
-/// The clocks of the chip. The processors, the flash and the PSRAM have the same ones in any case.
-pub fn clocks() -> ClockConfig {
-    let mut clocks = ClockConfig::crystal(12_000_000);
-    if cfg!(feature = "lcd-120mhz") {
-        // The PLL for USB has nothing else to do: 12 MHz * 120 / 6 = 240 MHz. All that has this clock, as the
-        // SD card, the keyboard and the console, divides it by what it needs.
-        if let Some(pll) = clocks.xosc.as_mut().and_then(|xosc| xosc.usb_pll.as_mut()) {
-            (pll.fbdiv, pll.post_div1, pll.post_div2) = (120, 6, 1);
-        }
-        clocks.peri_clk_src = Some(PeriClkSrc::PllUsb);
-        clocks.usb_clk = None;
-        clocks.adc_clk = None;
-    }
-    clocks
-}
+/// High-speed TX-only SPI clock for pixel data on RP2350 (150 MHz / 2 = 75 MHz).
+const LCD_DATA_FREQ_HZ: u32 = 75_000_000;
 
 /// The registers of SPI1, which is only for the display.
 const SPI: pac::spi::Spi = pac::SPI1;

@@ -1,5 +1,5 @@
 # test.py rex|herdr-core DIR: uses a pane of a new server with the firmware, and with another client.
-# test.py speed|speed-120mhz|speed-program DIR: measures how fast the firmware is with the first one. It has to be an ELF file.
+# test.py speed|speed-part|speed-program DIR: measures how fast the firmware is with the first one. It has to be an ELF file.
 # SIM, MKCARD and FIRMWARE are what to run.
 import base64
 import json
@@ -403,12 +403,12 @@ def measure_speed(device, tmp):
     for key in ("enter", "f1", "s", "esc", "down", "up", "enter"):
         device.say(f"key {key}")
         measure(1)
-    if KIND == "speed-program":
-        # Paints all of the screen in each frame, every four cells in other colors.
+    if KIND != "speed":
+        # Paints the screen, or a third of it, in each frame, every four cells in other colors.
         text = ""
         for frame in range(40):
             text += "\033[?2026h"
-            for row in range(OURS[1]):
+            for row in range(OURS[1] // 3 if KIND == "speed-part" else OURS[1]):
                 looks = [(frame * 5 + row * 7 + n * 11) % 30 for n in range(OURS[0] // 4)]
                 text += f"\033[{row + 1}H" + "".join(f"\033[38;5;{20 + n};48;5;{200 - n * 3}m{n:04}" for n in looks)
             text += "\033[?2026l"
@@ -420,8 +420,8 @@ def measure_speed(device, tmp):
     until("much output arrives", 30, lambda: os.path.exists(f"{tmp}/home/begun"))
     measure(5)
     device.shot("much-output")
-    # The first two are close to what the display can take. The last one is only not to get worse.
-    fps = {"speed": 38, "speed-120mhz": 57, "speed-program": 30}[KIND]
+    # The app wants 60. The display takes 46 whole screens per second at most. The last one is only not to get worse.
+    fps = {"speed-part": 57, "speed": 41, "speed-program": 30}[KIND]
     limits = ["--still", "30", "--fps", str(fps)]
     if subprocess.run([sys.executable, "-I", SPEED, "check", *limits, *files]).returncode:
         sys.exit(1)

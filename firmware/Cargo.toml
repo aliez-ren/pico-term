@@ -7,9 +7,6 @@ description = "RP2350 (Pico 2 W / PicoCalc) Embassy firmware for pico-term"
 
 [features]
 selftest = ["pico-term-core/selftest", "dep:embedded-alloc"]
-# Has the display take 120 Mbit/s instead of 75, for 60 frames per second instead of 40. The clock for that is
-# 240 MHz, and 150 is the most that the data sheet of the RP2350 allows, so not every board may do it.
-lcd-120mhz = ["pico-term-core/fps60"]
 
 [[bin]]
 name = "selftest"

@@ -166,8 +166,6 @@ No compile-time credential environment variables are required—Wi-Fi and Rex se
 ./scripts/build-uf2.sh
 ```
 
-`./scripts/build-uf2.sh --lcd-120mhz` has the display show 60 frames per second instead of 40. For that, the clock of the SPI is 240 MHz, and the RP2350 is only specified up to 150, so not every board and display may do it.
-
 Hold **BOOTSEL** on the Pico 2 W, plug in USB, and copy `pico-term.uf2` to the `RP2350` mass-storage drive (or flash with `picotool load -f pico-term.uf2`).
 
 Or take `pico-term.uf2` from the [releases](https://github.com/aliez-ren/pico-term/releases). Later releases can come over Wi-Fi: see *Update* below. A build of your own always goes over USB, and so does the first version whose *Update* asks GitHub.
@@ -247,11 +245,10 @@ Panes should act alike on Rex and on herdr-core. This runs the firmware in the e
 ### 6b. Measuring the Speed
 
 ```sh
-./scripts/test-servers/run.sh speed speed-program  # 40 frames per second, and a program that paints the whole screen
-./scripts/test-servers/run.sh speed speed-120mhz   # and 60, as built with --lcd-120mhz
+./scripts/test-servers/run.sh speed speed-part speed-program
 ```
 
-`speed` fails if the app stands still for more than 30 ms, during which neither a key nor the screen would get anywhere, or if it draws much output less than 38 times a second (57 with `speed-120mhz`). `speed-program` wants 30 frames per second, a little less than there are so far. The scenarios of `test-tailscale` check the first, too, with at most 35 ms. The firmware has nothing in it for that: the emulator notes when it gets to some functions, which `scripts/speed.py` finds by their names, and says so if one is not there any more. All of it is in the emulator's time, which is not quite that of a real PicoCalc.
+`speed` fails if the app stands still for more than 30 ms, during which neither a key nor the screen would get anywhere, or if it draws much output less than 41 times a second. The app draws up to 60 frames per second, but the display takes no more than 46 whole screens. `speed-part` has a program that paints a third of the screen, and wants 57. `speed-program` paints all of it with many colors, and wants 30, a little less than there are so far. The scenarios of `test-tailscale` check the first, too, with at most 35 ms. The firmware has nothing in it for that: the emulator notes when it gets to some functions, which `scripts/speed.py` finds by their names, and says so if one is not there any more. All of it is in the emulator's time, which is not quite that of a real PicoCalc.
 
 ### 7. Changing the Patches
 

@@ -540,6 +540,19 @@ impl RowCells<'_> {
         self.looks_like_last
     }
 
+    /// The character of the next cell, if that has one, takes one cell, and looks like the one that
+    /// [`Self::next_cell`] returned last. This is a faster way to most of them.
+    #[inline]
+    pub fn next_char(&mut self) -> Option<char> {
+        let raw = Cell(*self.row.cells.get(self.x)?);
+        let (last, _) = self.last.as_ref()?;
+        if !raw.is_narrow_like(Cell(*last)) {
+            return None;
+        }
+        self.x += 1;
+        Some(character(raw))
+    }
+
     /// The style of the next cell, which is number `style_id`.
     fn style(&mut self, style_id: u16) -> ffi::GhosttyStyle {
         match self.last_style {

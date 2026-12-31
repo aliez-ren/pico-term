@@ -237,6 +237,12 @@ impl Cell {
             && !other.is_color()
             && (self.0 ^ other.0) & !(Self::CONTENT | Self::WIDE | 0b11) == 0
     }
+
+    /// Whether both have one character of one cell, and only differ in that.
+    #[inline]
+    pub(crate) const fn is_narrow_like(self, other: Self) -> bool {
+        self.0 & (Self::WIDE | 0b11) == 0 && (self.0 ^ other.0) & !Self::CONTENT == 0
+    }
 }
 
 /// Reads one field of a cell. Returns `value` if the cell has none.

@@ -250,21 +250,34 @@ impl FrameWriter<'_> {
         let mut style = None;
         // The last cell, and how often it came after that.
         let mut last: Option<(char, u16)> = None;
-        for col in 0..self.cols {
+        let mut col = 0;
+        while col < self.cols {
+            // Most cells differ from the one before only in the character.
+            if predicted.is_none()
+                && cursor_x.is_none_or(|x| x != col && x + 1 != col)
+                && let Some(ch) = row.next_char()
+            {
+                self.push_char(ch, &mut last);
+                col += 1;
+                next_col = col;
+                continue;
+            }
             let Some(mut cell) = row.next_cell() else {
                 break;
             };
+            let this_col = col;
+            col += 1;
             if let Some((start, text)) = predicted
                 && let Some(&ch) =
-                    col.checked_sub(start).and_then(|index| text.get(usize::from(index)))
+                    this_col.checked_sub(start).and_then(|index| text.get(usize::from(index)))
             {
                 cell.ch = ch.into();
             }
             if cell.width == 0 {
                 continue;
             }
-            let wide = cell.width == 2 && col + 1 < self.cols;
-            let is_cursor = cursor_x.is_some_and(|x| x == col || (wide && x == col + 1));
+            let wide = cell.width == 2 && col < self.cols;
+            let is_cursor = cursor_x.is_some_and(|x| x == this_col || (wide && x == col));
             let (fg, bg) = match style {
                 Some((_, fg, bg)) if row.looks_like_last() => (fg, bg),
                 _ => ink(cell.fg, cell.bg, cell.bold, cell.faint, cell.invisible),
@@ -273,38 +286,44 @@ impl FrameWriter<'_> {
                 + u16::from(wide) * WIDE
                 + u16::from(is_cursor) * CURSOR;
             let new_style = Some((flags, fg, bg));
-            if col == next_col
-                && style == new_style
-                && let Some((ch, times)) = &mut last
-                && *ch == cell.ch
-            {
-                if *times > 0 {
-                    self.at -= 1;
-                }
-                *times += 1;
-                let word = REPEAT | *times;
-                self.push(word);
-            } else {
-                if col != next_col {
-                    self.push(COLUMN | col);
-                }
-                if style != new_style {
-                    style = new_style;
-                    self.push(STYLE | flags);
-                    self.push(fg);
-                    self.push(bg);
-                }
-                let code = u32::from(cell.ch);
-                if let Ok(code) = u16::try_from(code) {
-                    self.push(code);
-                } else {
-                    self.push(LARGE | (code >> 16) as u16);
-                    self.push((code & 0xFFFF) as u16);
-                }
-                last = Some((cell.ch, 0));
+            if this_col != next_col {
+                self.push(COLUMN | this_col);
+                last = None;
             }
-            next_col = col + if wide { 2 } else { 1 };
+            if style != new_style {
+                style = new_style;
+                self.push(STYLE | flags);
+                self.push(fg);
+                self.push(bg);
+                last = None;
+            }
+            self.push_char(cell.ch, &mut last);
+            next_col = this_col + if wide { 2 } else { 1 };
         }
+    }
+
+    /// Adds a character that looks like the `last` one, if there is one, and is right behind it.
+    #[inline]
+    fn push_char(&mut self, ch: char, last: &mut Option<(char, u16)>) {
+        if let Some((last, times)) = last
+            && *last == ch
+        {
+            if *times > 0 {
+                self.at -= 1;
+            }
+            *times += 1;
+            let word = REPEAT | *times;
+            self.push(word);
+            return;
+        }
+        let code = u32::from(ch);
+        if let Ok(code) = u16::try_from(code) {
+            self.push(code);
+        } else {
+            self.push(LARGE | (code >> 16) as u16);
+            self.push((code & 0xFFFF) as u16);
+        }
+        *last = Some((ch, 0));
     }
 }
 
@@ -426,7 +445,7 @@ impl StripRenderer {
             if let Some((y, cells)) = frame.next_row(&mut row_cells) {
                 self.fill_strip(frame.default_bg);
                 self.render_row(cells, frame.default_bg, frame.cursor_shape, frame.cursor_color);
-                self.push_row(sink, y.into());
+                self.push_new_row(sink, y.into());
             } else if has_ended {
                 break;
             } else {
@@ -544,7 +563,8 @@ impl StripRenderer {
                     }
             });
             let width = self.font.cell_w() * if c.wide || spread.is_some() { 2 } else { 1 };
-            self.draw_bitmap(&spread.unwrap_or(g.rows), x, width, fg, bg, c.underline);
+            let rows = spread.as_ref().unwrap_or(&g.rows);
+            self.draw_bitmap(rows, x, width, fg, bg, c.underline);
             if c.is_cursor {
                 self.draw_cursor_overlay(x, width, cursor_shape, cursor_color);
             }

@@ -286,6 +286,15 @@ impl PicoCalcDisplay {
         );
     }
 
+    /// Starts to send the strip, once the one before is on the screen.
+    fn show_strip(&mut self, y: u16, height: u16, pixels: &[u16]) {
+        self.copy_behind_dma(pixels);
+        self.finish();
+        self.set_window(0, y, to_u16(SCREEN_W - 1), y + height - 1);
+        self.write_cmd(0x2C);
+        self.send_strip(pixels.len());
+    }
+
     #[inline]
     fn hash_strip(pixels: &[u16]) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -337,10 +346,23 @@ impl DisplaySink for PicoCalcDisplay {
             self.valid = 0;
         }
 
-        self.copy_behind_dma(pixels);
-        self.finish();
-        self.set_window(0, y, to_u16(SCREEN_W - 1), y + height - 1);
-        self.write_cmd(0x2C);
-        self.send_strip(px_count);
+        self.show_strip(y, height, pixels);
+    }
+
+    fn push_new_strip(&mut self, y: u16, height: u16, rgb565: &[u16]) {
+        let Some(pixels) = rgb565.get(..usize::from(height) * SCREEN_W) else {
+            return;
+        };
+        if height == 0 || usize::from(height) > MAX_LINE_H {
+            return;
+        }
+        // Another strip that comes here later is a new one, too.
+        let row = usize::from(y / height);
+        if height == self.height && y.is_multiple_of(height) && row < MAX_ROWS {
+            self.valid &= !(1 << row);
+        } else {
+            self.valid = 0;
+        }
+        self.show_strip(y, height, pixels);
     }
 }

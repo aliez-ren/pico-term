@@ -32,6 +32,11 @@ pub const SCREEN_H: usize = 320;
 /// Target sink receiving RGB565 horizontal strips (SPI LCD DMA).
 pub trait DisplaySink {
     fn push_strip(&mut self, y: u16, height: u16, rgb565: &[u16]);
+
+    /// The same for one that is not on the screen already, as far as the caller knows. That saves looking.
+    fn push_new_strip(&mut self, y: u16, height: u16, rgb565: &[u16]) {
+        self.push_strip(y, height, rgb565);
+    }
 }
 
 /// Theme-aware RGB565 palette shared by all PicoCalc UI screens.
@@ -156,6 +161,30 @@ fn logo_color(agent: Agent, theme: ThemeMode) -> Rgb {
     Rgb { r: darker(color.r), g: darker(color.g), b: darker(color.b) }
 }
 
+/// Draws `WIDTH` pixels of each row of a glyph from column `px` on, as `PAIRS` times two and maybe one
+/// more. The compiler knows how many there are, which makes this several times as fast.
+#[inline]
+fn draw_pairs<const PAIRS: usize, const WIDTH: usize>(
+    buf: &mut [u16],
+    glyph: &Glyph,
+    px: usize,
+    pairs: &[[u16; 2]; 4],
+) {
+    let lines = buf.as_chunks_mut::<SCREEN_W>().0;
+    for (line, &bits) in lines.iter_mut().zip(glyph) {
+        let Some(to) = line[px..].first_chunk_mut::<WIDTH>() else {
+            return;
+        };
+        let (to, rest) = to.as_chunks_mut::<2>();
+        for (at, to) in to.iter_mut().enumerate().take(PAIRS) {
+            *to = pairs[usize::from(bits >> (14 - 2 * at)) & 3];
+        }
+        if let [last] = rest {
+            *last = pairs[usize::from(bits >> (14 - 2 * PAIRS)) & 3][0];
+        }
+    }
+}
+
 pub struct StripRenderer {
     /// One line. Only its first `SCREEN_W * line_h` pixels are in use.
     buf: [u16; SCREEN_W * MAX_LINE_H],
@@ -195,6 +224,12 @@ impl StripRenderer {
         sink.push_strip(to_u16(row * line_h), to_u16(line_h), &self.buf[..SCREEN_W * line_h]);
     }
 
+    /// The same for a line that changed.
+    fn push_new_row<D: DisplaySink>(&self, sink: &mut D, row: usize) {
+        let line_h = self.font.line_h();
+        sink.push_new_strip(to_u16(row * line_h), to_u16(line_h), &self.buf[..SCREEN_W * line_h]);
+    }
+
     #[inline]
     fn palette(&self) -> UiPalette {
         UiPalette::for_theme(self.theme)
@@ -208,7 +243,10 @@ impl StripRenderer {
 
     #[inline]
     fn fill_strip(&mut self, color: u16) {
-        self.buf.fill(color);
+        // This is faster than one pixel at a time.
+        let (pieces, rest) = self.buf[..SCREEN_W * self.font.line_h()].as_chunks_mut::<16>();
+        pieces.fill([color; 16]);
+        rest.fill(color);
     }
 
     #[inline]
@@ -288,18 +326,20 @@ impl StripRenderer {
             return;
         }
         let line_h = self.font.line_h();
-        let rows = self.buf.as_chunks_mut::<SCREEN_W>().0.iter_mut().zip(&glyph[..line_h]);
+        let buf = &mut self.buf[..SCREEN_W * line_h];
         // Two pixels at a time, by the bits of both.
         let pairs = [[bg, bg], [bg, fg], [fg, bg], [fg, fg]];
-        for (line, &bits) in rows {
-            let mut bits = bits;
-            let (dst, rest) = line[px..px + max_w].as_chunks_mut::<2>();
-            for pair in dst {
-                *pair = pairs[usize::from(bits >> 14)];
-                bits <<= 2;
-            }
-            if let [last] = rest {
-                *last = pairs[usize::from(bits >> 14)][0];
+        match max_w {
+            4 => draw_pairs::<2, 4>(buf, glyph, px, &pairs),
+            5 => draw_pairs::<2, 5>(buf, glyph, px, &pairs),
+            8 => draw_pairs::<4, 8>(buf, glyph, px, &pairs),
+            10 => draw_pairs::<5, 10>(buf, glyph, px, &pairs),
+            _ => {
+                for (line, &bits) in buf.as_chunks_mut::<SCREEN_W>().0.iter_mut().zip(glyph) {
+                    for (x, pixel) in line[px..px + max_w].iter_mut().enumerate() {
+                        *pixel = if bits << x >> 15 == 0 { bg } else { fg };
+                    }
+                }
             }
         }
         if underline {

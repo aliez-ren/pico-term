@@ -1779,7 +1779,7 @@ dependencies = [
 
 [[package]]
 name = "pico-term-fw"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "cortex-m",
  "cortex-m-rt",

@@ -119,8 +119,8 @@ fn lend<const SEND: usize, const PARTS: usize>(
     Some(Lent { receive: receive(which).into(), send, which })
 }
 
-/// What Tailscale keeps while it is on, 62 KiB. It is off during an update.
-const ALONE_BYTES: usize = 124 * 512;
+/// What Tailscale keeps while it is on, 63 KiB. It is off during an update.
+const ALONE_BYTES: usize = 126 * 512;
 pub static ALONE: Room<ALONE_BYTES, 1> = Room::new();
 
 /// Waits until nobody else has it.

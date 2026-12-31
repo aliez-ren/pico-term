@@ -1,0 +1,626 @@
+Compute the shared keys of a peer once
+
+Each message that looks for a direct path cost up to three multiplications on the curve of X25519, which
+take 25 ms each here: one for the box, and one for each public key of our own that is in there. The keys
+are always the same, so they are kept: ours with the node, and that of the box with the peer, until the
+peer has another key.
+
+A WireGuard handshake contains the Diffie-Hellman of both static keys, which is always the same as well.
+WireGuard for Linux keeps it too. So it takes two multiplications to start one instead of three.
+
+After each message of a handshake the others get their turn. Those of several peers were computed one
+right after the other, and nothing else that uses the network went on for up to 0.4 s.
+
+--- a/crates/tailfeather-reactor/src/runtime/derp.rs
++++ b/crates/tailfeather-reactor/src/runtime/derp.rs
+@@ -558,7 +558,12 @@ async fn transfer<
+             } else if !receive(frame, frames.payload(frame))? {
+                 return Ok(());
+             }
++            let was_long = Client::read_packet(frame, frames.payload(frame))
++                .is_ok_and(|(_, packet)| super::is_handshake(packet));
+             frames.consume(frame);
++            if was_long {
++                crate::exec::yield_now().await;
++            }
+         }
+     };
+     let output = async {
+--- a/crates/tailfeather-reactor/src/runtime/mod.rs
++++ b/crates/tailfeather-reactor/src/runtime/mod.rs
+@@ -26,6 +26,17 @@ use tailfeather::control::authority::Authority;
+ use tailfeather::keys::{Identity, Rng};
+ use tailfeather::{ControlCommand, ControlEvent, DerpCommand, Node, NodeAction, PersistState};
+ 
++/// How many turns of the packet loop go by until others get theirs.
++const TURNS: usize = 8;
++
++/// Whether that is a message of a WireGuard handshake. Each takes a while: small
++/// processors need up to 80 ms for one, and the others should not wait for the
++/// handshakes of all peers one after the other.
++fn is_handshake(packet: &[u8]) -> bool {
++    use tailfeather::tunnel::messages::{TYPE_INITIATION, TYPE_RESPONSE};
++    matches!(packet.first(), Some(&(TYPE_INITIATION | TYPE_RESPONSE)))
++}
++
+ type Datagram = (
+     tailfeather::node::SecretBuffer<{ tailfeather::node::MAX_ACTION_PACKET }>,
+     SocketAddrV4,
+@@ -1142,6 +1153,7 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+                     .flatten();
+                 if handshake.is_some() {
+                     self.commit_timestamp(timestamp)?;
++                    budget = TURNS;
+                 }
+                 self.enqueue(handshake);
+                 self.enqueue(
+@@ -1153,7 +1165,7 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+                 );
+             }
+             budget += 1;
+-            if budget == 8 {
++            if budget >= TURNS {
+                 budget = 0;
+                 crate::exec::yield_now().await;
+             }
+@@ -1165,6 +1177,9 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+             if let Either::First(received) = received {
+                 let (len, from) = received?;
+                 let packet = datagram.get(..len).ok_or("UDP receive length")?;
++                if is_handshake(packet) {
++                    budget = TURNS;
++                }
+                 let now = reactor.clock_millis();
+                 let is_answer = self
+                     .sweep
+--- a/crates/tailfeather/src/disco/mod.rs
++++ b/crates/tailfeather/src/disco/mod.rs
+@@ -33,7 +33,7 @@ pub mod message;
+ pub mod packet;
+ 
+ pub use message::{CallMeMaybe, Message, Ping, Pong, TxId};
+-pub use packet::{MAX_PACKET, open, seal};
++pub use packet::{MAX_PACKET, Shared, open, seal};
+ 
+ /// `TS💬` — the two ASCII letters followed by UTF-8 for U+1F4AC.
+ ///
+--- a/crates/tailfeather/src/disco/packet.rs
++++ b/crates/tailfeather/src/disco/packet.rs
+@@ -32,10 +32,76 @@ pub trait Rng {
+     fn fill_bytes(&mut self, dest: &mut [u8]);
+ }
+ 
+-fn shared(ours: &DiscoPrivate, theirs: &DiscoPublic) -> SalsaBox {
+-    let secret = SecretKey::from_bytes(ours.to_bytes());
+-    let public = PublicKey::from_bytes(*theirs.as_bytes());
+-    SalsaBox::new(&public, &secret)
++/// What two nodes seal their messages to each other with.
++///
++/// It takes a Diffie-Hellman to make, by far the most work of a message, and
++/// stays the same as long as both keys do. So keep it for the next one.
++pub struct Shared(SalsaBox);
++
++impl Shared {
++    pub fn new(ours: &DiscoPrivate, theirs: &DiscoPublic) -> Self {
++        let secret = SecretKey::from_bytes(ours.to_bytes());
++        let public = PublicKey::from_bytes(*theirs.as_bytes());
++        Self(SalsaBox::new(&public, &secret))
++    }
++
++    /// The same as [`seal`], for the recipient this was made for.
++    pub fn seal(
++        &self,
++        our_public: &DiscoPublic,
++        plaintext: &[u8],
++        rng: &mut impl Rng,
++        out: &mut [u8],
++    ) -> Result<usize, Error> {
++        let total = HEADER_LEN + plaintext.len() + TAG_LEN;
++        let out = out.get_mut(..total).ok_or(Error::BufferTooSmall)?;
++
++        out[..MAGIC.len()].copy_from_slice(&MAGIC);
++        out[MAGIC.len()..MAGIC.len() + 32].copy_from_slice(our_public.as_bytes());
++
++        let mut nonce = [0u8; NONCE_LEN];
++        rng.fill_bytes(&mut nonce);
++        out[MAGIC.len() + 32..HEADER_LEN].copy_from_slice(&nonce);
++
++        // NaCl's layout is tag *then* ciphertext, not ciphertext then tag. Every
++        // other AEAD in this project appends its tag, so this is the one place the
++        // habit is wrong — and a round-trip test between two copies of this code
++        // cannot tell, because both halves would be wrong together. A real
++        // tailscaled reports it as "failed to open naclbox (wrong rcpt?)".
++        let body = &mut out[HEADER_LEN + TAG_LEN..total];
++        body.copy_from_slice(plaintext);
++        let tag = self
++            .0
++            .encrypt_in_place_detached(&nonce.into(), &[], body)
++            .map_err(|_| Error::Decryption)?;
++        out[HEADER_LEN..HEADER_LEN + TAG_LEN].copy_from_slice(&tag);
++        Ok(total)
++    }
++
++    /// The same as [`open`]. `expected_sender` is whom this was made for.
++    pub fn open(
++        &self,
++        expected_sender: &DiscoPublic,
++        packet: &[u8],
++        out: &mut [u8],
++    ) -> Result<Opened, Error> {
++        let sender = expect_sender(expected_sender, packet)?;
++        let sealed = packet.get(HEADER_LEN..).ok_or(Error::Malformed)?;
++        let len = sealed.len().checked_sub(TAG_LEN).ok_or(Error::Malformed)?;
++        let out = out.get_mut(..len).ok_or(Error::BufferTooSmall)?;
++
++        let mut nonce = [0u8; NONCE_LEN];
++        nonce.copy_from_slice(&packet[MAGIC.len() + 32..HEADER_LEN]);
++
++        // Tag first, then ciphertext — see `seal`.
++        let (tag, ciphertext) = sealed.split_at(TAG_LEN);
++        out.copy_from_slice(ciphertext);
++        self.0
++            .decrypt_in_place_detached(&nonce.into(), &[], out, tag.into())
++            .map_err(|_| Error::Decryption)?;
++
++        Ok(Opened { sender, len })
++    }
+ }
+ 
+ /// Seal `plaintext` for `recipient`, writing a complete packet into `out`.
+@@ -47,28 +113,7 @@ pub fn seal(
+     rng: &mut impl Rng,
+     out: &mut [u8],
+ ) -> Result<usize, Error> {
+-    let total = HEADER_LEN + plaintext.len() + TAG_LEN;
+-    let out = out.get_mut(..total).ok_or(Error::BufferTooSmall)?;
+-
+-    out[..MAGIC.len()].copy_from_slice(&MAGIC);
+-    out[MAGIC.len()..MAGIC.len() + 32].copy_from_slice(our_public.as_bytes());
+-
+-    let mut nonce = [0u8; NONCE_LEN];
+-    rng.fill_bytes(&mut nonce);
+-    out[MAGIC.len() + 32..HEADER_LEN].copy_from_slice(&nonce);
+-
+-    // NaCl's layout is tag *then* ciphertext, not ciphertext then tag. Every
+-    // other AEAD in this project appends its tag, so this is the one place the
+-    // habit is wrong — and a round-trip test between two copies of this code
+-    // cannot tell, because both halves would be wrong together. A real
+-    // tailscaled reports it as "failed to open naclbox (wrong rcpt?)".
+-    let body = &mut out[HEADER_LEN + TAG_LEN..total];
+-    body.copy_from_slice(plaintext);
+-    let tag = shared(ours, recipient)
+-        .encrypt_in_place_detached(&nonce.into(), &[], body)
+-        .map_err(|_| Error::Decryption)?;
+-    out[HEADER_LEN..HEADER_LEN + TAG_LEN].copy_from_slice(&tag);
+-    Ok(total)
++    Shared::new(ours, recipient).seal(our_public, plaintext, rng, out)
+ }
+ 
+ /// What opening a packet yields: who sent it, and what they said.
+@@ -91,29 +136,20 @@ pub fn open(
+     packet: &[u8],
+     out: &mut [u8],
+ ) -> Result<Opened, Error> {
++    // Before the Diffie-Hellman.
++    expect_sender(expected_sender, packet)?;
++    Shared::new(ours, expected_sender).open(expected_sender, packet, out)
++}
++
++fn expect_sender(expected: &DiscoPublic, packet: &[u8]) -> Result<DiscoPublic, Error> {
+     let sender = sender_key(packet)?;
+     // The claimed sender is not the authenticated one. Checking it here turns
+     // "the box did not open" into a clear mismatch, and avoids doing the
+     // Diffie-Hellman for a packet that names someone else entirely.
+-    if sender != *expected_sender {
++    if sender != *expected {
+         return Err(Error::Decryption);
+     }
+-
+-    let sealed = packet.get(HEADER_LEN..).ok_or(Error::Malformed)?;
+-    let len = sealed.len().checked_sub(TAG_LEN).ok_or(Error::Malformed)?;
+-    let out = out.get_mut(..len).ok_or(Error::BufferTooSmall)?;
+-
+-    let mut nonce = [0u8; NONCE_LEN];
+-    nonce.copy_from_slice(&packet[MAGIC.len() + 32..HEADER_LEN]);
+-
+-    // Tag first, then ciphertext — see `seal`.
+-    let (tag, ciphertext) = sealed.split_at(TAG_LEN);
+-    out.copy_from_slice(ciphertext);
+-    shared(ours, &sender)
+-        .decrypt_in_place_detached(&nonce.into(), &[], out, tag.into())
+-        .map_err(|_| Error::Decryption)?;
+-
+-    Ok(Opened { sender, len })
++    Ok(sender)
+ }
+ 
+ /// The disco key a packet claims to be from.
+--- a/crates/tailfeather/src/node.rs
++++ b/crates/tailfeather/src/node.rs
+@@ -496,7 +496,6 @@ pub enum DerpEvent<'a> {
+     },
+ }
+ 
+-#[derive(Clone)]
+ struct PeerPath {
+     key: NodePublic,
+     /// Endpoints last advertised by the control plane. Discovery candidates
+@@ -516,12 +515,21 @@ struct PeerPath {
+     /// control-plane HomeDERP field has caught up.
+     relay_region: Option<u16>,
+     disco: Option<crate::keys::DiscoPublic>,
++    /// Once a message went to that key, or came from there.
++    disco_shared: Option<crate::disco::Shared>,
+     disco_tx: Option<crate::disco::TxId>,
+     disco_deadline_ms: u64,
+     disco_attempts: u8,
+ }
+ 
+ impl PeerPath {
++    fn disco_shared(&mut self, identity: &Identity) -> Result<&crate::disco::Shared, NodeError> {
++        let theirs = self.disco.ok_or(NodeError::InvalidState)?;
++        Ok(self
++            .disco_shared
++            .get_or_insert_with(|| crate::disco::Shared::new(&identity.disco, &theirs)))
++    }
++
+     /// Whether some of its addresses were probed, but not all.
+     fn is_in_round(&self) -> bool {
+         let count = self.advertised.len();
+@@ -542,6 +550,10 @@ const DERP_IDLE_MS: u64 = 150_000;
+ 
+ pub struct Node<const PEERS: usize = 32> {
+     identity: Identity,
++    /// Of `identity`, as each takes a multiplication on the curve to make. The
++    /// second one is there once it was needed.
++    node_public: NodePublic,
++    disco_public: Option<crate::keys::DiscoPublic>,
+     netmap: Netmap<PEERS>,
+     tunnel: Device<PEERS>,
+     paths: PeerVec<PeerPath, PEERS>,
+@@ -595,6 +607,8 @@ impl<const PEERS: usize> Node<PEERS> {
+         let generation = generation.max(1);
+         let tunnel = Device::new(identity.node.to_bytes());
+         Self {
++            node_public: NodePublic::from_bytes(tunnel.public_key()),
++            disco_public: None,
+             identity,
+             netmap: Netmap::new(),
+             tunnel,
+@@ -688,6 +702,8 @@ impl<const PEERS: usize> Node<PEERS> {
+         }
+         let identity = state.identity();
+         self.tunnel = Device::new(identity.node.to_bytes());
++        self.node_public = NodePublic::from_bytes(self.tunnel.public_key());
++        self.disco_public = None;
+         self.identity = identity;
+         self.generation = generation;
+         self.authority_hash = bound_authority;
+@@ -738,8 +754,9 @@ impl<const PEERS: usize> Node<PEERS> {
+         {
+             return Err(NodeError::InvalidState);
+         }
+-        self.rotation_old = Some(self.identity.node.public());
++        self.rotation_old = Some(self.node_public);
+         self.identity.node = NodePrivate::generate(rng);
++        self.node_public = self.identity.node.public();
+         self.generation = self
+             .generation
+             .checked_add(1)
+@@ -797,7 +814,7 @@ impl<const PEERS: usize> Node<PEERS> {
+ 
+     fn map_owner(&self) -> [u8; 48] {
+         let mut owner = [0; 48];
+-        owner[..32].copy_from_slice(self.identity.node.public().as_bytes());
++        owner[..32].copy_from_slice(self.node_public.as_bytes());
+         owner[32..].copy_from_slice(&self.authority_hash);
+         owner
+     }
+@@ -1131,7 +1148,14 @@ impl<const PEERS: usize> Node<PEERS> {
+                 self.tunnel.set_initiating(id, !self.initiate_on_demand)?;
+             }
+             let mut path = Self::path(peer);
+-            if let Some(previous) = self.paths.iter().find(|previous| previous.key == path.key) {
++            if let Some(previous) = self
++                .paths
++                .iter_mut()
++                .find(|previous| previous.key == path.key)
++            {
++                if previous.disco == path.disco {
++                    path.disco_shared = previous.disco_shared.take();
++                }
+                 // Preserve an authenticated, possibly NAT-translated source only
+                 // while the control plane continues to advertise the same path.
+                 // A changed or removed endpoint invalidates the old health bit.
+@@ -1192,6 +1216,7 @@ impl<const PEERS: usize> Node<PEERS> {
+             home_derp: peer.home_derp,
+             relay_region: None,
+             disco: peer.disco_key,
++            disco_shared: None,
+             disco_tx: None,
+             disco_deadline_ms: 0,
+             disco_attempts: 0,
+@@ -1446,10 +1471,9 @@ impl<const PEERS: usize> Node<PEERS> {
+         }
+         let path = self
+             .paths
+-            .iter()
++            .iter_mut()
+             .find(|path| &path.key == peer)
+             .ok_or(NodeError::UnknownPeer)?;
+-        let disco = path.disco.ok_or(NodeError::InvalidState)?;
+         let region = path.relay_region.unwrap_or(path.home_derp);
+         let mut candidates = Vec::new();
+         for endpoint in endpoints.iter().take(crate::disco::message::MAX_ENDPOINTS) {
+@@ -1461,10 +1485,9 @@ impl<const PEERS: usize> Node<PEERS> {
+         let mut plaintext = [0; crate::disco::MAX_PACKET];
+         let len = message.encode(&mut plaintext)?;
+         let mut packet = [0; crate::disco::MAX_PACKET];
+-        let len = crate::disco::seal(
+-            &self.identity.disco,
+-            &self.identity.disco.public(),
+-            &disco,
++        let ours = *self.disco_public.get_or_insert_with(|| self.identity.disco.public());
++        let len = path.disco_shared(&self.identity)?.seal(
++            &ours,
+             &plaintext[..len],
+             rng,
+             &mut packet,
+@@ -1557,18 +1580,16 @@ impl<const PEERS: usize> Node<PEERS> {
+         let endpoint_index =
+             usize::from(self.paths[index].disco_attempts) % self.paths[index].advertised.len();
+         let endpoint = SocketAddr::V4(self.paths[index].advertised[endpoint_index]);
+-        let disco = self.paths[index].disco.ok_or(NodeError::InvalidState)?;
+         let ping = crate::disco::Message::Ping(crate::disco::Ping {
+             tx_id,
+-            node_key: Some(self.identity.node.public()),
++            node_key: Some(self.node_public),
+         });
+         let mut plaintext = [0; crate::disco::MAX_PACKET];
+         let plaintext_len = ping.encode(&mut plaintext)?;
+         let mut packet = [0; crate::disco::MAX_PACKET];
+-        let packet_len = crate::disco::seal(
+-            &self.identity.disco,
+-            &self.identity.disco.public(),
+-            &disco,
++        let ours = *self.disco_public.get_or_insert_with(|| self.identity.disco.public());
++        let packet_len = self.paths[index].disco_shared(&self.identity)?.seal(
++            &ours,
+             &plaintext[..plaintext_len],
+             rng,
+             &mut packet,
+@@ -1816,7 +1837,11 @@ impl<const PEERS: usize> Node<PEERS> {
+             .position(|path| path.key == peer && path.disco == Some(claimed))
+             .ok_or(NodeError::UnknownPeer)?;
+         let mut plaintext = [0; crate::disco::MAX_PACKET];
+-        let opened = crate::disco::open(&self.identity.disco, &claimed, datagram, &mut plaintext)?;
++        let opened = self.paths[index].disco_shared(&self.identity)?.open(
++            &claimed,
++            datagram,
++            &mut plaintext,
++        )?;
+         let message = crate::disco::Message::decode(&plaintext[..opened.len])?;
+         if !matches!(message, crate::disco::Message::Pong(_)) {
+             self.direct_path_lost |= self.paths[index].direct_healthy;
+@@ -1869,10 +1894,9 @@ impl<const PEERS: usize> Node<PEERS> {
+                 let mut encoded = [0; crate::disco::MAX_PACKET];
+                 let encoded_len = pong.encode(&mut encoded)?;
+                 let mut packet = [0; crate::disco::MAX_PACKET];
+-                let packet_len = crate::disco::seal(
+-                    &self.identity.disco,
+-                    &self.identity.disco.public(),
+-                    &claimed,
++                let ours = *self.disco_public.get_or_insert_with(|| self.identity.disco.public());
++                let packet_len = self.paths[index].disco_shared(&self.identity)?.seal(
++                    &ours,
+                     &encoded[..encoded_len],
+                     rng,
+                     &mut packet,
+@@ -1962,11 +1986,17 @@ impl<const PEERS: usize> Node<PEERS> {
+         rng: &mut impl crate::disco::packet::Rng,
+     ) -> Result<Option<NodeAction>, NodeError> {
+         let claimed = crate::disco::packet::sender_key(datagram)?;
+-        if !self.paths.iter().any(|path| path.disco == Some(claimed)) {
+-            return Err(NodeError::UnknownPeer);
+-        }
++        let from = self
++            .paths
++            .iter()
++            .position(|path| path.disco == Some(claimed))
++            .ok_or(NodeError::UnknownPeer)?;
+         let mut plaintext = [0; crate::disco::MAX_PACKET];
+-        let opened = crate::disco::open(&self.identity.disco, &claimed, datagram, &mut plaintext)?;
++        let opened = self.paths[from].disco_shared(&self.identity)?.open(
++            &claimed,
++            datagram,
++            &mut plaintext,
++        )?;
+         match crate::disco::Message::decode(&plaintext[..opened.len])? {
+             crate::disco::Message::Pong(pong) => {
+                 let index = self
+@@ -2000,10 +2030,9 @@ impl<const PEERS: usize> Node<PEERS> {
+                 let mut encoded = [0; crate::disco::MAX_PACKET];
+                 let encoded_len = pong.encode(&mut encoded)?;
+                 let mut packet = [0; crate::disco::MAX_PACKET];
+-                let packet_len = crate::disco::seal(
+-                    &self.identity.disco,
+-                    &self.identity.disco.public(),
+-                    &claimed,
++                let ours = *self.disco_public.get_or_insert_with(|| self.identity.disco.public());
++                let packet_len = self.paths[index].disco_shared(&self.identity)?.seal(
++                    &ours,
+                     &encoded[..encoded_len],
+                     rng,
+                     &mut packet,
+@@ -3447,6 +3476,42 @@ mod tests {
+             // ordinarily a truncated netmap rather than a fault.
+             Some(NodeError::UnknownPeer)
+         );
++
++        // With a new key it is another box, also for a peer that was heard.
++        assert!(node.paths[0].disco_shared.is_some());
++        let new_disco = DiscoPrivate::from_bytes([98; 32]);
++        let mut known = node.netmap.peers.iter().next().unwrap().clone();
++        known.disco_key = Some(new_disco.public());
++        node.netmap.peers.upsert(known).unwrap();
++        node.reconcile_peers().unwrap();
++        let mut ping_from = |disco: &DiscoPrivate| {
++            let len = crate::disco::seal(
++                disco,
++                &disco.public(),
++                &node.identity.disco.public(),
++                &plaintext[..ping_len],
++                &mut Counter(70),
++                &mut datagram,
++            )
++            .unwrap();
++            let event = DerpEvent::Packet {
++                region: 9,
++                peer: peer_key,
++                payload: &datagram[..len],
++            };
++            node.handle_derp_event(event, 12, &mut Counter(80))
++        };
++        assert_eq!(
++            ping_from(&peer_disco).err(),
++            Some(NodeError::UnknownPeer)
++        );
++        let Some(NodeAction::Derp(DerpCommand::Send { packet, .. })) =
++            ping_from(&new_disco).unwrap()
++        else {
++            panic!("a ping from the new key must be answered");
++        };
++        let our_public = node.identity.disco.public();
++        crate::disco::open(&new_disco, &our_public, packet.as_slice(), &mut opened).unwrap();
+     }
+ 
+     #[test]
+--- a/crates/wirefeather/src/lib.rs
++++ b/crates/wirefeather/src/lib.rs
+@@ -177,6 +177,9 @@ impl core::error::Error for Error {}
+ 
+ struct Peer {
+     public: PublicKey,
++    /// The Diffie-Hellman of both static keys, once it was needed. It is a part
++    /// of every handshake, and always the same.
++    static_shared: Option<Zeroizing<Key>>,
+     /// Zeroed when the peer is dropped: with the `alloc` feature a removed
+     /// peer's storage returns to the heap.
+     preshared_key: Zeroizing<Key>,
+@@ -208,6 +211,14 @@ struct Peer {
+ }
+ 
+ impl Peer {
++    fn static_shared(&mut self, static_private: &StaticSecret) -> Result<&Key, Error> {
++        if self.static_shared.is_none() {
++            let shared = crypto::dh(static_private, &self.public)?;
++            self.static_shared = Some(Zeroizing::new(shared));
++        }
++        self.static_shared.as_deref().ok_or(Error::InvalidPublicKey)
++    }
++
+     /// Retire any session that has aged out, so expired keys are not held.
+     fn expire_sessions(&mut self, now: Instant) {
+         if self.current.as_ref().is_some_and(|s| !s.is_usable(now)) {
+@@ -315,6 +326,7 @@ impl<const PEERS: usize> Device<PEERS> {
+         self.peers
+             .push(Peer {
+                 public: PublicKey::from(public),
++                static_shared: None,
+                 preshared_key: Zeroizing::new(preshared_key.unwrap_or([0u8; 32])),
+                 last_timestamp: None,
+                 current: None,
+@@ -574,14 +586,12 @@ impl<const PEERS: usize> Device<PEERS> {
+ 
+         let local_index = self.allocate_index(rng);
+         let ephemeral = self.random_secret(rng);
+-        let static_private = self.static_private.clone();
+-        let static_public = self.static_public;
+-
+         let p = &mut self.peers[peer.0];
++        let public = p.public;
+         let (len, handshake) = noise::create_initiation(
+-            &static_private,
+-            &static_public,
+-            &p.public,
++            p.static_shared(&self.static_private)?,
++            &self.static_public,
++            &public,
+             local_index,
+             &ephemeral,
+             timestamp,
+@@ -719,6 +729,10 @@ impl<const PEERS: usize> Device<PEERS> {
+             &self.static_public,
+             &self.mac1_key,
+             datagram,
++            |public| match self.peers.iter_mut().find(|peer| peer.public == *public) {
++                Some(peer) => peer.static_shared(&self.static_private).copied(),
++                None => crypto::dh(&self.static_private, public),
++            },
+         )?;
+ 
+         let id = self
+--- a/crates/wirefeather/src/noise.rs
++++ b/crates/wirefeather/src/noise.rs
+@@ -96,11 +96,15 @@ pub fn verify_initiation_mac1(mac1_key: &Key, msg: &[u8]) -> Result<(), Error> {
+ ///
+ /// `mac1` is checked before any Diffie-Hellman work, so forged packets are
+ /// discarded for the cost of one keyed hash rather than two X25519 operations.
++///
++/// `static_shared` is the Diffie-Hellman of our static key and the one it is
++/// given, which the caller may have from an earlier handshake.
+ pub fn consume_initiation(
+     static_private: &StaticSecret,
+     static_public: &PublicKey,
+     mac1_key: &Key,
+     msg: &[u8],
++    static_shared: impl FnOnce(&PublicKey) -> Result<Key, Error>,
+ ) -> Result<Initiation, Error> {
+     verify_initiation_mac1(mac1_key, msg)?;
+ 
+@@ -132,7 +136,7 @@ pub fn consume_initiation(
+     hash = crypto::hash(&[&hash, sealed_static]);
+ 
+     // Decrypt the timestamp using both static keys.
+-    let (ck, key) = crypto::kdf2(&chaining_key, &crypto::dh(static_private, &peer_static)?);
++    let (ck, key) = crypto::kdf2(&chaining_key, &static_shared(&peer_static)?);
+     *chaining_key = ck;
+     let mut timestamp = [0u8; TIMESTAMP_LEN];
+     let sealed_timestamp = &msg[initiation::TIMESTAMP];
+@@ -256,10 +260,12 @@ pub struct Handshake {
+ /// cannot re-handshake until it catches up. That is a property of the protocol,
+ /// not of this implementation.
+ ///
++/// `static_shared` is the Diffie-Hellman of both static keys.
++///
+ /// Returns the number of bytes written along with the state
+ /// [`consume_response`] needs.
+ pub fn create_initiation(
+-    static_private: &StaticSecret,
++    static_shared: &Key,
+     static_public: &PublicKey,
+     responder_static: &PublicKey,
+     local_index: u32,
+@@ -298,10 +304,7 @@ pub fn create_initiation(
+ 
+     // Seal the timestamp under a key derived from both static keys, which only
+     // the intended responder can derive.
+-    let (ck, key) = crypto::kdf2(
+-        &chaining_key,
+-        &crypto::dh(static_private, responder_static)?,
+-    );
++    let (ck, key) = crypto::kdf2(&chaining_key, static_shared);
+     *chaining_key = ck;
+     let sealed = &mut out[initiation::TIMESTAMP];
+     sealed[..TIMESTAMP_LEN].copy_from_slice(timestamp);
+--- a/crates/wirefeather/src/tests.rs
++++ b/crates/wirefeather/src/tests.rs
+@@ -1019,7 +1019,7 @@ fn our_initiation_matches_the_kernel_verified_ladder_byte_for_byte() {
+     let static_public = PublicKey::from(&static_private);
+     let mut ours = [0u8; crate::MAX_DATAGRAM_LEN];
+     let (len, _) = noise::create_initiation(
+-        &static_private,
++        &crypto::dh(&static_private, &responder_public).unwrap(),
+         &static_public,
+         &responder_public,
+         LOCAL_INDEX,

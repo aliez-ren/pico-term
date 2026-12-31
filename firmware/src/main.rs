@@ -338,6 +338,8 @@ async fn main(spawner: Spawner) {
             let _ = to_connect.push_back(id);
         }
 
+        // The app would stand still for that. It does not take long again.
+        pool.load_ssh_key(&hw);
         // Not in a variable, as it would be in the static memory twice then.
         in_front(pin!(run_app(app, &mut hw, pool, to_connect)), &mut chip).await;
         pool.disconnect_all();

@@ -159,7 +159,7 @@ impl<'a> MultiServerHal<'a> {
     }
 
     fn start_connect(&mut self, config_idx: usize) {
-        self.pool.ssh_key.borrow_mut().load(self.hw);
+        self.pool.load_ssh_key(self.hw);
         self.pool.start_connect(&self.hw.cfg.servers[config_idx]);
         self.last_connect = Instant::now();
     }

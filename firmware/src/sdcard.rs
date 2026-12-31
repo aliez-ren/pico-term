@@ -221,7 +221,7 @@ impl SdCardStorage {
     /// Saves `/PICOTERM/USERDB.BIN`.
     pub fn save_userdb(&mut self, userdb: &UserDb) -> bool {
         let (header, entries) = userdb.file();
-        self.write_file("USERDB.BIN", |mgr, file| {
+        self.write_file("USERDB.BIN", Mode::ReadWriteCreateOrTruncate, |mgr, file| {
             mgr.write(file, &header).is_ok() && mgr.write(file, entries).is_ok()
         })
     }
@@ -242,16 +242,21 @@ impl SdCardStorage {
         PicoConfig::from_json_bytes(&file[..len])
     }
 
-    /// Saves `/PICOTERM/CONFIG.JSN`.
+    /// Saves `/PICOTERM/CONFIG.JSN`, or only the blocks of it that are not on the card yet.
     pub fn save_config(&mut self, cfg: &PicoConfig) -> bool {
         let mut len = Length(0);
         // A longer one could not be read again.
         if cfg.write_json(&mut len).is_err() || len.0 > PicoConfig::MAX_FILE {
             return false;
         }
-        self.write_file("CONFIG.JSN", |mgr, file| {
-            let mut out = FileWriter { mgr, file, waiting: Vec::new() };
-            cfg.write_json(&mut out).is_ok() && out.finish().is_ok()
+        self.write_file("CONFIG.JSN", Mode::ReadWriteCreateOrAppend, |mgr, file| {
+            let mut out = FileWriter { mgr, file, at: 0, waiting: Vec::new() };
+            // Spaces are where it was longer before, as much of it as would be read.
+            let before = mgr.file_length(file).map_or(0, |len| len as usize);
+            let more = before.min(PicoConfig::MAX_FILE).saturating_sub(len.0);
+            cfg.write_json(&mut out).is_ok()
+                && write!(out, "{:more$}", "").is_ok()
+                && out.finish().is_ok()
         })
     }
 
@@ -265,6 +270,17 @@ impl SdCardStorage {
         key.truncate(len);
     }
 
+    /// Reads from `at` in a file of `/PICOTERM/`. What is not there is as in flash that was erased.
+    pub fn load_part(&self, name: &str, at: usize, out: &mut [u8]) {
+        out.fill(0xFF);
+        if let Ok(file) = self.mgr.open_file_in_dir(self.app_dir, name, Mode::ReadOnly) {
+            if u32::try_from(at).is_ok_and(|at| self.mgr.file_seek_from_start(file, at).is_ok()) {
+                self.read(file, out);
+            }
+            let _ = self.mgr.close_file(file);
+        }
+    }
+
     fn read_file(&mut self, dir: RawDirectory, name: &str, out: &mut [u8]) -> usize {
         let Ok(file) = self.mgr.open_file_in_dir(dir, name, Mode::ReadOnly) else {
             return 0;
@@ -274,11 +290,14 @@ impl SdCardStorage {
         len
     }
 
-    /// Replaces a file of `/PICOTERM/` with what `write` writes, which returns whether that worked.
-    fn write_file(&mut self, name: &str, write: impl FnOnce(&Manager, RawFile) -> bool) -> bool {
-        let Ok(file) =
-            self.mgr.open_file_in_dir(self.app_dir, name, Mode::ReadWriteCreateOrTruncate)
-        else {
+    /// Has `write` write to a file of `/PICOTERM/`, which returns whether that worked.
+    fn write_file(
+        &mut self,
+        name: &str,
+        mode: Mode,
+        write: impl FnOnce(&Manager, RawFile) -> bool,
+    ) -> bool {
+        let Ok(file) = self.mgr.open_file_in_dir(self.app_dir, name, mode) else {
             return false;
         };
         let ok = write(&self.mgr, file) && self.mgr.flush_file(file).is_ok();
@@ -287,18 +306,55 @@ impl SdCardStorage {
     }
 }
 
-/// Replaces a file of `/PICOTERM/` with `data`, for a task. The card takes long, so the app may go on, and
-/// use the card, between any two parts of this.
-pub fn save_file(card: SharedCard, name: &str, data: &[u8]) -> bool {
+/// Empties a file of `/PICOTERM/`, for a task.
+pub fn empty_file(card: SharedCard, name: &str) {
+    card.borrow_mut().write_file(name, Mode::ReadWriteCreateOrTruncate, |_, _| true);
+}
+
+/// A block of a file that nothing was written to.
+pub const EMPTY: &[u8; BLOCK] = &[0xFF; BLOCK];
+const BLOCK: usize = 512;
+
+/// Writes `parts` of a file of `/PICOTERM/`, each to where it says, for a task. The file has at least `size`
+/// bytes from then on. To replace all of it would take longer, and the most to give back what it had.
+///
+/// The card takes long, so the app may go on, and use the card, between any two blocks.
+pub fn save_parts<'a>(
+    card: SharedCard,
+    name: &str,
+    size: usize,
+    parts: impl IntoIterator<Item = (usize, &'a [u8])>,
+) -> bool {
     let open = || {
         let card = card.borrow();
-        card.mgr.open_file_in_dir(card.app_dir, name, Mode::ReadWriteCreateOrTruncate)
+        card.mgr.open_file_in_dir(card.app_dir, name, Mode::ReadWriteCreateOrAppend)
     };
     let Ok(file) = open() else {
         return false;
     };
-    let mut blocks = data.chunks(512);
-    let ok = blocks.all(|block| card.borrow().mgr.write(file, block).is_ok())
+    let write = |mut at: usize, mut data: &[u8]| {
+        while !data.is_empty() {
+            let (now, later) = data.split_at(data.len().min(BLOCK - at % BLOCK));
+            let mgr = &card.borrow().mgr;
+            let is_there =
+                u32::try_from(at).is_ok_and(|at| mgr.file_seek_from_start(file, at).is_ok());
+            if !is_there || mgr.write(file, now).is_err() {
+                return false;
+            }
+            at += now.len();
+            data = later;
+        }
+        true
+    };
+    let mut len = card.borrow().mgr.file_length(file).map_or(size, |len| len as usize);
+    let mut ok = true;
+    while ok && len < size {
+        let more = (size - len).min(BLOCK - len % BLOCK);
+        ok = write(len, &EMPTY[..more]);
+        len += more;
+    }
+    let ok = ok
+        && parts.into_iter().all(|(at, data)| write(at, data))
         && card.borrow().mgr.flush_file(file).is_ok();
     let _ = card.borrow().mgr.close_file(file);
     ok
@@ -314,16 +370,29 @@ impl Write for Length {
     }
 }
 
-/// Writes text to a file, a block of the card at a time.
+/// Writes text over a file, a block of the card at a time, and none that is there already: to write takes
+/// three times as long as to read.
 struct FileWriter<'a> {
     mgr: &'a Manager,
     file: RawFile,
-    waiting: Vec<u8, 512>,
+    at: usize,
+    waiting: Vec<u8, BLOCK>,
 }
 
 impl FileWriter<'_> {
     fn finish(&mut self) -> fmt::Result {
-        self.mgr.write(self.file, &self.waiting).map_err(|_| fmt::Error)?;
+        let mut there = [0; BLOCK];
+        let there = &mut there[..self.waiting.len()];
+        let mgr = self.mgr;
+        let at = u32::try_from(self.at).map_err(|_| fmt::Error)?;
+        let go_there = || mgr.file_seek_from_start(self.file, at).map_err(|_| fmt::Error);
+        go_there()?;
+        // An error is most likely the end of the file.
+        if mgr.read(self.file, there).ok() != Some(there.len()) || *there != *self.waiting {
+            go_there()?;
+            mgr.write(self.file, &self.waiting).map_err(|_| fmt::Error)?;
+        }
+        self.at += self.waiting.len();
         self.waiting.clear();
         Ok(())
     }

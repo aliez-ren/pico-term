@@ -46,7 +46,7 @@ use crate::core1;
 use crate::net::{KEEP_ALIVE, TIMEOUT};
 use crate::random::Rng;
 use crate::room;
-use crate::sdcard::{SharedCard, save_file};
+use crate::sdcard::{EMPTY, SharedCard, empty_file, save_parts};
 use crate::server_pool::MAX_CONCURRENT_SERVERS;
 use crate::shared::{Lent, Shared, SharedCell, SharedRawMutex};
 use crate::stage::SharedStage;
@@ -652,14 +652,12 @@ struct Files(SharedCard);
 const FILE_NAMES: [&str; 2] = ["TS0.KEY", "TS1.KEY"];
 
 impl Files {
-    fn slot(&self, slot: usize) -> [u8; SLOT_SIZE] {
-        let mut bytes = [0xFF; SLOT_SIZE];
-        self.0.borrow_mut().load_file(FILE_NAMES[slot], &mut bytes);
-        bytes
-    }
-
-    fn store(&self, slot: usize, bytes: &[u8]) -> Result<(), &'static str> {
-        if save_file(self.0, FILE_NAMES[slot], bytes) {
+    fn store<'a>(
+        &self,
+        slot: usize,
+        parts: impl IntoIterator<Item = (usize, &'a [u8])>,
+    ) -> Result<(), &'static str> {
+        if save_parts(self.0, FILE_NAMES[slot], SLOT_SIZE, parts) {
             Ok(())
         } else {
             Err(text::TS_CANNOT_WRITE.get())
@@ -671,18 +669,16 @@ impl SlotStorage for Files {
     type Error = &'static str;
 
     fn read(&mut self, slot: usize, offset: usize, out: &mut [u8]) -> Result<(), Self::Error> {
-        out.copy_from_slice(&self.slot(slot)[offset..][..out.len()]);
+        self.0.borrow().load_part(FILE_NAMES[slot], offset, out);
         Ok(())
     }
 
     fn erase(&mut self, slot: usize) -> Result<(), Self::Error> {
-        self.store(slot, &[0xFF; SLOT_SIZE])
+        self.store(slot, (0..SLOT_SIZE).step_by(EMPTY.len()).map(|at| (at, &EMPTY[..])))
     }
 
     fn write(&mut self, slot: usize, offset: usize, bytes: &[u8]) -> Result<(), Self::Error> {
-        let mut all = self.slot(slot);
-        all[offset..][..bytes.len()].copy_from_slice(bytes);
-        self.store(slot, &all)
+        self.store(slot, [(offset, bytes)])
     }
 }
 
@@ -698,7 +694,9 @@ struct SavedMap {
 impl SavedMap {
     const NAME: &str = "TSMAP.BIN";
     /// 211 bytes for a device at most, and about 100 for a region with three relays.
-    const BYTES: usize = 4096;
+    const BYTES: usize = 4096 - Self::LEN;
+    /// How many of the bytes there are, in the last ones of the file.
+    const LEN: usize = 2;
 
     /// It ends with a digest.
     fn mark(bytes: &[u8]) -> u32 {
@@ -709,10 +707,14 @@ impl SavedMap {
     #[inline(never)]
     fn load(&self, node: &mut Node) {
         let Some(card) = self.card else { return };
-        let mut bytes = [0; Self::BYTES];
-        let len = card.borrow_mut().load_file(Self::NAME, &mut bytes);
-        if node.restore_map(&bytes[..len]).is_ok() {
-            self.mark.set(Self::mark(&bytes[..len]));
+        let mut bytes = [0; Self::BYTES + Self::LEN];
+        card.borrow().load_part(Self::NAME, 0, &mut bytes);
+        let (map, len) = bytes.split_at(Self::BYTES);
+        let len = len.iter().rfold(0, |len, byte| len << 8 | usize::from(*byte));
+        if let Some(map) = map.get(..len)
+            && node.restore_map(map).is_ok()
+        {
+            self.mark.set(Self::mark(map));
         }
     }
 
@@ -722,7 +724,13 @@ impl SavedMap {
         let mut bytes = [0; Self::BYTES];
         let Some(len) = runtime.save_map(&mut bytes) else { return };
         let mark = Self::mark(&bytes[..len]);
-        if mark != self.mark.get() && save_file(card, Self::NAME, &bytes[..len]) {
+        if mark == self.mark.get() {
+            return;
+        }
+        let size = Self::BYTES + Self::LEN;
+        let parts =
+            [(0, &bytes[..len]), (Self::BYTES, &u16::try_from(len).unwrap_or(0).to_le_bytes())];
+        if save_parts(card, Self::NAME, size, parts) {
             self.mark.set(mark);
         }
     }
@@ -730,7 +738,7 @@ impl SavedMap {
 
 fn forget(card: SharedCard) {
     for name in [FILE_NAMES[0], FILE_NAMES[1], SavedMap::NAME] {
-        save_file(card, name, &[]);
+        empty_file(card, name);
     }
 }
 

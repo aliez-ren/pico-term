@@ -99,20 +99,21 @@ pub struct SshKey {
     /// `None` if there is no file, or an error if we cannot use what is in it.
     pub key: Option<Result<SignKey, ()>>,
     pub sd_mounted: bool,
+    /// Of the file that the key is from. To make the key takes 27 ms.
+    mark: [u8; 3],
 }
 
 impl SshKey {
-    /// Not inlined, so that only this has room for the file on the stack.
-    #[inline(never)]
-    pub fn load(&mut self, hw: &HwCtx) {
-        let mut file = heapless::Vec::<u8, MAX_KEY>::new();
-        hw.load_ssh_key(&mut file);
-        let text = core::str::from_utf8(&file).unwrap_or_default();
-        let text = text.trim_start_matches('\u{feff}').trim();
-        self.key = (!text.is_empty()).then(|| SignKey::from_openssh(text).map_err(drop));
-        self.sd_mounted = hw.sd.is_some();
-        file.fill(0);
-        core::hint::black_box(&file);
+    const NONE: Self = Self { key: None, sd_mounted: false, mark: [0; 3] };
+
+    /// Nearly always another one for another file.
+    fn mark(text: &str) -> [u8; 3] {
+        // FNV-1a. It has these bytes as there is room for them without more memory.
+        let hash = text.bytes().fold(0x811C_9DC5, |hash: u32, byte| {
+            (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+        });
+        let [a, b, c, d] = hash.to_le_bytes();
+        [a ^ d, b, c]
     }
 }
 
@@ -287,7 +288,7 @@ impl ServerPool {
             news: Shared::new(News::new()),
             live: Live::new(),
             request: Mutex::new(Request::new()),
-            ssh_key: Shared::new(SshKey { key: None, sd_mounted: false }),
+            ssh_key: Shared::new(SshKey::NONE),
             use_counter: Shared::new(0),
             calls: SharedCell::new(0),
             spare: Spare::new(),
@@ -312,6 +313,32 @@ impl ServerPool {
     ) -> Option<MutexGuard<'_, SharedRawMutex, Request>> {
         let request = self.request.lock().await;
         slot.is_asked(call).then_some(request)
+    }
+
+    /// Reads the key again, in case there is another card.
+    ///
+    /// Not inlined, so that only this has room for the file on the stack.
+    #[inline(never)]
+    pub fn load_ssh_key(&self, hw: &HwCtx) {
+        let mut file = heapless::Vec::<u8, MAX_KEY>::new();
+        hw.load_ssh_key(&mut file);
+        let text = core::str::from_utf8(&file).unwrap_or_default();
+        let text = text.trim_start_matches('\u{feff}').trim();
+        let mark = SshKey::mark(text);
+        let is_known = {
+            let known = self.ssh_key.borrow();
+            known.key.is_some() && known.mark == mark
+        };
+        // Before it is borrowed, as nothing else goes on during that.
+        let new = (!is_known)
+            .then(|| (!text.is_empty()).then(|| SignKey::from_openssh(text).map_err(drop)));
+        file.fill(0);
+        core::hint::black_box(&file);
+        let mut known = self.ssh_key.borrow_mut();
+        if let Some(new) = new {
+            (known.key, known.mark) = (new, mark);
+        }
+        known.sd_mounted = hw.sd.is_some();
     }
 
     fn next_use_seq(&self) -> u64 {

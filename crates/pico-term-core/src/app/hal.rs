@@ -315,10 +315,10 @@ pub trait PlatformHal: InputPath {
         look(&TailscaleView::EMPTY)
     }
 
-    /// Calls `draw` with the screen, and what the pages show on it.
-    fn show<R>(
+    /// The same as [`Self::draw`], with what the pages show on the screen.
+    async fn show<R: Send>(
         &mut self,
-        draw: impl FnOnce(&mut Self::Display, &PicoConfig, &TailscaleView) -> R,
+        draw: impl FnOnce(&mut Self::Display, &PicoConfig, &TailscaleView) -> R + Send,
     ) -> R;
 
     fn tailscale_request(&mut self, _request: TailscaleRequest) {}

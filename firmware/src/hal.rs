@@ -836,11 +836,15 @@ impl PlatformHal for MultiServerHal<'_> {
         look(&self.hw.tailscale.view.borrow())
     }
 
-    fn show<R>(
+    #[expect(unsafe_code, reason = "Core 1 borrows what the future does")]
+    async fn show<R: Send>(
         &mut self,
-        draw: impl FnOnce(&mut PicoCalcDisplay, &PicoConfig, &TailscaleView) -> R,
+        draw: impl FnOnce(&mut PicoCalcDisplay, &PicoConfig, &TailscaleView) -> R + Send,
     ) -> R {
-        draw(&mut self.hw.display, self.hw.cfg, &self.hw.tailscale.view.borrow())
+        let (display, cfg) = (&mut self.hw.display, &*self.hw.cfg);
+        let tailscale = self.hw.tailscale.view.lend();
+        // SAFETY: as for `draw`.
+        unsafe { core1::run_or_do(move || draw(display, cfg, &tailscale)) }.await
     }
 
     fn tailscale_request(&mut self, request: TailscaleRequest) {

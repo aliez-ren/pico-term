@@ -7,7 +7,11 @@
 use core::cell::{Cell, Ref, RefCell, RefMut};
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use core::ptr::NonNull;
+use core::sync::atomic::{
+    AtomicBool, AtomicU8,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 use cortex_m::peripheral::SCB;
 use cortex_m::peripheral::scb::VectActive;
@@ -75,6 +79,67 @@ impl<T> Shared<T> {
     pub fn borrow_mut(&self) -> Held<RefMut<'_, T>> {
         let quiet = Quiet::new();
         Held { value: self.0.borrow_mut(), _quiet: quiet }
+    }
+}
+
+/// A [`Shared`] that the app gives to Core 1 to read.
+pub struct Lent<T> {
+    value: Shared<T>,
+    is_read: AtomicBool,
+}
+
+impl<T> Lent<T> {
+    pub const fn new(value: T) -> Self {
+        Self { value: Shared::new(value), is_read: AtomicBool::new(false) }
+    }
+
+    pub fn borrow(&self) -> Held<Ref<'_, T>> {
+        self.value.borrow()
+    }
+
+    /// For a task, which waits until Core 1 has read it. The app may go on meanwhile, but this does not
+    /// wait for the app: that may itself wait for the stack that the task has.
+    pub fn borrow_mut(&self) -> Held<RefMut<'_, T>> {
+        loop {
+            let value = self.value.borrow_mut();
+            if !self.is_read.load(Acquire) {
+                return value;
+            }
+            drop(value);
+            core::hint::spin_loop();
+        }
+    }
+
+    /// For work that Core 1 surely does, which has to drop this.
+    pub fn lend(&self) -> Reading<'_, T> {
+        let value = self.value.borrow();
+        assert!(!self.is_read.swap(true, Relaxed), "it is read already");
+        Reading { value: NonNull::from(&*value), is_read: &self.is_read }
+    }
+}
+
+/// What is in a [`Lent`], for either core. Nobody changes it as long as this is there.
+pub struct Reading<'a, T> {
+    value: NonNull<T>,
+    is_read: &'a AtomicBool,
+}
+
+// SAFETY: it is only a reference.
+unsafe impl<T: Sync> Send for Reading<'_, T> {}
+
+impl<T> Deref for Reading<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        // SAFETY: it was borrowed when this was made, and `borrow_mut` gives nothing away until this is
+        // dropped.
+        unsafe { self.value.as_ref() }
+    }
+}
+
+impl<T> Drop for Reading<'_, T> {
+    fn drop(&mut self) {
+        self.is_read.store(false, Release);
     }
 }
 

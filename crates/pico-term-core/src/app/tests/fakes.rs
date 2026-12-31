@@ -547,9 +547,9 @@ impl PlatformHal for BlobHal {
         self.saves += 1;
         true
     }
-    fn show<R>(
+    async fn show<R: Send>(
         &mut self,
-        draw: impl FnOnce(&mut TestDisplay, &PicoConfig, &TailscaleView) -> R,
+        draw: impl FnOnce(&mut TestDisplay, &PicoConfig, &TailscaleView) -> R + Send,
     ) -> R {
         draw(&mut self.display, &self.saved, &TailscaleView::EMPTY)
     }

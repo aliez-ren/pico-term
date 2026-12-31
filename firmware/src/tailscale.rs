@@ -48,7 +48,7 @@ use crate::random::Rng;
 use crate::room;
 use crate::sdcard::{SharedCard, save_file};
 use crate::server_pool::MAX_CONCURRENT_SERVERS;
-use crate::shared::{Shared, SharedCell, SharedRawMutex};
+use crate::shared::{Lent, Shared, SharedCell, SharedRawMutex};
 use crate::stage::SharedStage;
 
 /// Devices that can be reached: those of the saved servers, and some more while there is room.
@@ -85,7 +85,7 @@ pub struct Tailscale {
     request: SharedCell<Option<TailscaleRequest>>,
     /// `on` or `request` changed.
     changed: Signal<SharedRawMutex, ()>,
-    pub view: Shared<TailscaleView>,
+    pub view: Lent<TailscaleView>,
     revision: SharedCell<u32>,
     /// Addresses that can be reached now.
     peers: Shared<heapless::Vec<Ipv4Addr, PEERS>>,
@@ -114,7 +114,7 @@ impl Tailscale {
             wanted: Shared::new(heapless::Vec::new()),
             request: SharedCell::new(None),
             changed: Signal::new(),
-            view: Shared::new(TailscaleView::default()),
+            view: Lent::new(TailscaleView::default()),
             revision: SharedCell::new(0),
             peers: Shared::new(heapless::Vec::new()),
             syncs: SharedCell::new(0),

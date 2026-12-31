@@ -191,7 +191,7 @@ impl<D: DictSource> PicoTermApp<D> {
         }
         let bar_dirty = core::mem::take(&mut self.ime_bar_dirty);
         if self.need_full_redraw && !self.standby {
-            self.draw_list(hal);
+            self.draw_list(hal).await;
         } else if bar_dirty && !self.standby {
             self.draw_find_bar(hal);
         }
@@ -434,7 +434,7 @@ impl<D: DictSource> PicoTermApp<D> {
         self.say(hal, text, Tone::Dim);
     }
 
-    pub(super) fn draw_picker<H: PlatformHal>(&mut self, hal: &mut H) {
+    pub(super) async fn draw_picker<H: PlatformHal>(&mut self, hal: &mut H) {
         let mut status = match (hal.joined_wifi(), self.wifi_icon) {
             (Some(joined), Some(icon)) => words!("{icon}  {joined}"),
             (joined, _) => words!("{}", joined.unwrap_or_default()),
@@ -455,7 +455,13 @@ impl<D: DictSource> PicoTermApp<D> {
         let battery = self.last_battery;
         let view = with_rows(|rows| picker.view(&status, battery, &hints, rows));
         let mut top = if self.shows_agents { self.agents.top } else { self.tree.top };
-        self.renderer.draw_view(hal.display_mut(), &view, &mut top);
+        let renderer = &mut self.renderer;
+        let top = hal
+            .draw(|display| {
+                renderer.draw_view(display, &view, &mut top);
+                top
+            })
+            .await;
         *(if self.shows_agents { &mut self.agents.top } else { &mut self.tree.top }) = top;
         self.draw_find_bar(hal);
     }

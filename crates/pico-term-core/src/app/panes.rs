@@ -112,7 +112,7 @@ impl<D: DictSource> PicoTermApp<D> {
             self.shows_agents = key == Key::F(2);
         }
         self.sync_servers(hal);
-        self.draw_list(hal);
+        self.draw_list(hal).await;
         hal.close_data_stream().await;
         backend::release_pane(hal, &pane).await;
         hal.give_up(None);
@@ -232,7 +232,7 @@ impl<D: DictSource> PicoTermApp<D> {
             self.tree.selected_row().filter(has_folder).and_then(|_| self.tree.selected_pane());
         let near = near.map(|pane| cut::<{ MAX_ID }>(pane.block_id()));
         let what = new.name();
-        self.say_now(hal, text::starting(what));
+        self.say_now(hal, text::starting(what)).await;
         self.stop_reading(hal);
         let font = self.renderer.font();
         hal.give_up(Some(GiveUp::OnKey(is_way_out)));
@@ -252,7 +252,7 @@ impl<D: DictSource> PicoTermApp<D> {
             Closing::Pane(pane) => (pane.server_id, &pane.title),
             Closing::Session { server_id, label, .. } => (*server_id, label),
         };
-        self.say_now(hal, text::closing(name));
+        self.say_now(hal, text::closing(name)).await;
         self.stop_reading(hal);
         hal.give_up(Some(GiveUp::OnKey(is_way_out)));
         let closed = match closing {

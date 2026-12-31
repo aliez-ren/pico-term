@@ -87,7 +87,7 @@ impl<D: DictSource> PicoTermApp<D> {
         }
     }
 
-    pub(super) fn draw_page<H: PlatformHal>(&mut self, hal: &mut H) {
+    pub(super) async fn draw_page<H: PlatformHal>(&mut self, hal: &mut H) {
         let joined = hal.joined_wifi();
         let AppMode::Pages(pages) = &mut self.mode else {
             return;
@@ -121,7 +121,8 @@ impl<D: DictSource> PicoTermApp<D> {
             });
             renderer.draw_view(display, &view, &mut top);
             *page.top() = top;
-        });
+        })
+        .await;
     }
 
     /// Shows the page on top of the current one.
@@ -178,7 +179,7 @@ impl<D: DictSource> PicoTermApp<D> {
                 }
             }
             Some(Page::Wifi(page)) if page.scanning => {
-                self.draw_list(hal);
+                self.draw_list(hal).await;
                 let mut networks = hal.scan_wifi().await;
                 if let Some(Page::Wifi(page)) = self.page() {
                     page.set_networks(&mut networks);
@@ -188,7 +189,7 @@ impl<D: DictSource> PicoTermApp<D> {
             _ => {}
         }
         if self.need_full_redraw && !self.standby {
-            self.draw_list(hal);
+            self.draw_list(hal).await;
         }
         hal.idle().await;
         true

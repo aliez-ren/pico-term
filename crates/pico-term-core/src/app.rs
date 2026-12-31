@@ -342,9 +342,9 @@ impl<D: DictSource> PicoTermApp<D> {
     }
 
     /// Says at once what is being done, before something that takes a while.
-    fn say_now<'a, H: PlatformHal>(&mut self, hal: &mut H, text: impl Into<Words<'a>>) {
+    async fn say_now<'a, H: PlatformHal>(&mut self, hal: &mut H, text: impl Into<Words<'a>>) {
         self.say(hal, text, Tone::Dim);
-        self.draw_list(hal);
+        self.draw_list(hal).await;
     }
 
     /// Has the list of panes or the last line of the terminal drawn again, which show how things are.
@@ -378,11 +378,12 @@ impl<D: DictSource> PicoTermApp<D> {
     }
 
     /// Draws the list of panes, or the page that is open.
-    fn draw_list<H: PlatformHal>(&mut self, hal: &mut H) {
+    async fn draw_list<H: PlatformHal>(&mut self, hal: &mut H) {
         self.need_full_redraw = false;
-        match self.mode {
-            AppMode::Pages(_) => self.draw_page(hal),
-            _ => self.draw_picker(hal),
+        if let AppMode::Pages(_) = self.mode {
+            apart!(self.draw_page(hal));
+        } else {
+            apart!(self.draw_picker(hal));
         }
     }
 
@@ -411,7 +412,7 @@ impl<D: DictSource> PicoTermApp<D> {
             self.say(hal, text::theme(next.label()), Tone::Dim);
             return;
         }
-        self.say_now(hal, text::theme_syncing(next.label()));
+        self.say_now(hal, text::theme_syncing(next.label())).await;
         self.stop_reading(hal);
         hal.give_up(Some(GiveUp::OnKey(is_way_out)));
         let mut apps = 0;

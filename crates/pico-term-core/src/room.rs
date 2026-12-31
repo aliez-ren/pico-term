@@ -233,6 +233,10 @@ pub struct Held<'r, A, B> {
     share: Share<'r>,
 }
 
+// SAFETY: a reference to it gives away no more than one to `B`, and what counts the things there is only
+// used when it is dropped.
+unsafe impl<A: Sync, B: Sync> Sync for Held<'_, A, B> {}
+
 impl<A, B> Held<'_, A, B> {
     /// Which part it has, or the first of them.
     #[must_use]

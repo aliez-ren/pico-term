@@ -146,6 +146,8 @@ pub(super) struct BlobHal {
     pub(super) saved: Box<PicoConfig>,
     /// How often it went to the card.
     pub(super) saves: usize,
+    /// The same for the words that were chosen.
+    pub(super) word_saves: usize,
     pub(super) herdr: FakeHerdr,
     pub(super) servers: Vec<HalServerInfo>,
     pub(super) rex: FakeRex,
@@ -621,7 +623,8 @@ impl PlatformHal for BlobHal {
         Ok(DataPoll::Chunk(len))
     }
     fn save_userdb(&mut self, _userdb: &UserDb) -> bool {
-        false
+        self.word_saves += 1;
+        true
     }
 }
 
@@ -641,6 +644,7 @@ pub(super) fn test_hal(blob: Blob) -> BlobHal {
         idles: 0,
         saved: Box::default(),
         saves: 0,
+        word_saves: 0,
         herdr: FakeHerdr::default(),
         servers: Vec::new(),
         rex: FakeRex::default(),

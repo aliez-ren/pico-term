@@ -39,6 +39,10 @@ pub use hal::{DataPoll, HalServerInfo, InputPath, LiveFrame, MAX_SCANNED, Platfo
 const TOAST_US: u64 = 4_000_000;
 const NOTICE_US: u64 = 8_000_000;
 
+/// The words that were chosen are saved when no key was pressed for this long, as nothing else happens
+/// while the card is busy.
+const SAVE_WORDS_IDLE_US: u64 = 3_000_000;
+
 #[expect(clippy::large_enum_variant, reason = "there is only one, in the app")]
 enum AppMode {
     /// The list of panes, or that of agents.
@@ -89,6 +93,8 @@ pub struct PicoTermApp<D: DictSource> {
     bootstraps: usize,
     last_key_us: u64,
     ime: Ime<D>,
+    /// Words were chosen since they were last saved, or since that failed.
+    has_new_words: bool,
     /// If the app stopped for a dictionary, it goes on at this place of the page of the input methods.
     returns_to_inputs: Option<usize>,
     /// How that went.
@@ -142,6 +148,7 @@ impl<D: DictSource> PicoTermApp<D> {
             bootstraps: 0,
             last_key_us: 0,
             ime,
+            has_new_words: false,
             returns_to_inputs: None,
             inputs_news: None,
             tree: TreePickerState::new(),
@@ -279,9 +286,18 @@ impl<D: DictSource> PicoTermApp<D> {
     /// Cleanly closes any open data stream and returns block ownership to Rex before exit.
     pub async fn shutdown<H: PlatformHal>(&mut self, hal: &mut H) {
         self.close_terminal(hal).await;
+        self.save_words(hal);
         self.bootstrapped_servers.clear();
         self.tree.set_filter(None);
         self.tree.sync_servers([], None);
+    }
+
+    /// Saves which words were chosen, as they come first the next time.
+    fn save_words<H: PlatformHal>(&mut self, hal: &mut H) {
+        // Without a card, the next word is soon enough to try again.
+        if core::mem::take(&mut self.has_new_words) && hal.save_userdb(self.ime.userdb()) {
+            self.ime.userdb_mut().clear_dirty();
+        }
     }
 
     /// Says what was done, for a while.
@@ -446,6 +462,9 @@ impl<D: DictSource> PicoTermApp<D> {
         if !standby && self.notice.as_ref().is_some_and(|notice| now >= notice.1) {
             self.notice = None;
             self.redraw_status();
+        }
+        if self.has_new_words && now >= self.last_key_us + SAVE_WORDS_IDLE_US {
+            self.save_words(hal);
         }
         match &self.mode {
             AppMode::Picker => self.step_picker(hal).await,

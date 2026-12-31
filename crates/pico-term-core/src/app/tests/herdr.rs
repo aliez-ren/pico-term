@@ -10,7 +10,7 @@ use pico_term_vt::{Terminal, Test, test_list};
 use serde_json::Value;
 
 use crate::agent::Agent;
-use crate::app::{AppMode, HalServerInfo};
+use crate::app::{AppMode, HalServerInfo, SAVE_WORDS_IDLE_US};
 use crate::backend;
 use crate::config::{RexServerProfile, ServerId, ServerKind, ThemeMode};
 use crate::events::{RexNotification, SizeChange};
@@ -34,6 +34,7 @@ pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
     herdr_core_terminals_are_listed_as_in_the_herdr_app,
     herdr_core_sessions_are_made_and_closed_as_in_the_herdr_app,
     herdr_core_pane_shows_output_and_takes_input,
+    chosen_words_are_saved_after_the_last_key,
     size_is_taken_back_with_a_key,
     panes_are_alike_on_both_kinds_of_servers,
     herdr_core_history_is_that_of_the_terminal,
@@ -285,6 +286,34 @@ fn herdr_core_pane_shows_output_and_takes_input(board: &Board) {
     // Red is that of our theme.
     let cell = opened(&app).term().unwrap().screen().row(0).unwrap().next_cell().unwrap();
     assert_eq!((cell.fg.r, cell.fg.g, cell.fg.b), (0xe0, 0x60, 0x60));
+}
+
+/// The card would hold up the next keys.
+fn chosen_words_are_saved_after_the_last_key(board: &Board) {
+    let mut app = test_app();
+    let mut hal = test_hal(blob(board, [""]));
+    block_on(app.open_pane(&mut hal, herdr_pane())).unwrap();
+    app.ime.set_methods(methods(&[InputMethod::Pinyin]));
+    press(&mut app, &mut hal, [Key::Ctrl(' ')]);
+    let word = || "zhongwen ".chars().map(Key::Char);
+    press(&mut app, &mut hal, word());
+    assert_eq!(hal.herdr.input, "中文".as_bytes());
+    for idle in [SAVE_WORDS_IDLE_US / 2, SAVE_WORDS_IDLE_US - 1000] {
+        hal.display.clock_us = app.last_key_us + idle;
+        assert!(block_on(app.step(&mut hal)));
+        assert_eq!(hal.word_saves, 0);
+        // Another key starts the wait again, whatever it is.
+        press(&mut app, &mut hal, [Key::Down]);
+    }
+    hal.display.clock_us = app.last_key_us + SAVE_WORDS_IDLE_US;
+    for _ in 0..3 {
+        assert!(block_on(app.step(&mut hal)));
+        assert_eq!((hal.word_saves, app.ime.userdb().is_dirty()), (1, false));
+    }
+    // One that was just chosen is not lost if the app ends.
+    press(&mut app, &mut hal, word());
+    block_on(app.shutdown(&mut hal));
+    assert_eq!((hal.word_saves, app.ime.userdb().is_dirty()), (2, false));
 }
 
 /// It is the same on both kinds of servers.

@@ -234,7 +234,7 @@ impl<D: DictSource> PicoTermApp<D> {
                     return;
                 }
                 ImeAction::Commit(text) => {
-                    self.save_words(hal);
+                    self.has_new_words |= self.ime.userdb().is_dirty();
                     self.find_more(&text);
                     self.need_full_redraw = true;
                     return;
@@ -364,13 +364,6 @@ impl<D: DictSource> PicoTermApp<D> {
             self.tree.set_filter(query);
         }
         fits
-    }
-
-    /// Saves which words were chosen, as they come first the next time.
-    pub(super) fn save_words<H: PlatformHal>(&mut self, hal: &mut H) {
-        if self.ime.userdb().is_dirty() && hal.save_userdb(self.ime.userdb()) {
-            self.ime.userdb_mut().clear_dirty();
-        }
     }
 
     async fn open_selected<H: PlatformHal>(&mut self, hal: &mut H) {

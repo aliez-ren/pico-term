@@ -291,7 +291,7 @@ impl<D: DictSource> PicoTermApp<D> {
             ImeAction::Commit(text) => {
                 self.ime_bar_dirty = true;
                 self.prediction.reset();
-                self.save_words(hal);
+                self.has_new_words |= self.ime.userdb().is_dirty();
                 Some(text)
             }
         }

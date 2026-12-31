@@ -219,6 +219,12 @@ fn frames_are_drawn_when_they_are_complete(board: &Board) {
     // One frame right after another does not keep the first one from being drawn.
     hal.display.clock_us += FRAME_US;
     assert!(run(&mut hal, &["\x1b[?2026h", "\r\none\x1b[?2026l", "\x1b[?2026h\r\ntwo"]) > 0);
+    // Also if all of it comes at once.
+    for _ in 0..3 {
+        hal.display.clock_us += FRAME_US;
+        let next = "\r\nnext\x1b[?2026l\x1b[?2026h";
+        assert!(run(&mut hal, &[&next.repeat(3)]) >= 3);
+    }
     // A program that stops in the middle of one does not hide what it said for long.
     hal.display.clock_us += FRAME_SILENCE_US;
     assert!(run(&mut hal, &[]) > 0);

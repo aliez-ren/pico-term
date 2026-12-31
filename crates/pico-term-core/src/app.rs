@@ -37,7 +37,9 @@ use crate::{apart, backend, i18n, text, words};
 use pages::{Page, PageStack};
 use picker::Closing;
 
-pub use hal::{DataPoll, GiveUp, HalServerInfo, InputPath, LiveFrame, MAX_SCANNED, PlatformHal};
+pub use hal::{
+    DataPoll, GiveUp, HalServerInfo, InputPath, LiveFrame, MAX_SCANNED, PlatformHal, frame_end,
+};
 
 /// How long the app says what it did, and what is new in another pane.
 const TOAST_US: u64 = 4_000_000;
@@ -138,6 +140,9 @@ pub struct PicoTermApp<D: DictSource> {
     lost_keys: bool,
     /// New output is not drawn before this time ([`PlatformHal::now_us`]).
     next_live_draw_us: u64,
+    /// When to look again at whether the last line of the terminal is still right, if it `may_differ`.
+    next_bar_us: u64,
+    bar_may_differ: bool,
     /// Since when the program is in the middle of a frame.
     frame_since_us: Option<u64>,
     last_output_us: u64,
@@ -185,6 +190,8 @@ impl<D: DictSource> PicoTermApp<D> {
             bell_rang: false,
             lost_keys: false,
             next_live_draw_us: 0,
+            next_bar_us: 0,
+            bar_may_differ: false,
             frame_since_us: None,
             last_output_us: 0,
             ime_bar_dirty: false,

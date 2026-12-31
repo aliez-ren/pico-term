@@ -87,6 +87,15 @@ pub trait LiveFrame<P> {
     async fn send_keys(&mut self, path: &mut impl InputPath, now_us: u64);
 }
 
+/// Where the first frame ends that a program completes in this output (synchronized output). What follows has
+/// to wait until the terminal is drawn: if the next frame begins right there, it is never complete.
+#[must_use]
+pub fn frame_end(output: &[u8]) -> Option<usize> {
+    const END: &[u8] = b"\x1b[?2026l";
+    let starts = output.iter().enumerate().filter(|&(_, &byte)| byte == END[0]);
+    starts.map(|(at, _)| at).find(|&at| output[at..].starts_with(END)).map(|at| at + END.len())
+}
+
 /// Platform Hardware Abstraction Layer (implemented by the RP2350 Embassy HAL and by the tests).
 #[expect(async_fn_in_trait, reason = "nothing here asks for `Send` futures")]
 pub trait PlatformHal: InputPath {
@@ -234,7 +243,7 @@ pub trait PlatformHal: InputPath {
     /// server, as the next [`Self::open_data_stream`] does.
     async fn close_data_stream(&mut self);
 
-    /// Polls for the next bytes of the stream, and puts them into `out`.
+    /// Polls for the next bytes of the stream, and puts them into `out`, but none behind a [`frame_end`].
     /// When `wait` is `false`, returns immediately if no chunk is already buffered
     /// (avoiding artificial trailing timeouts after a burst before rendering).
     async fn poll_data_chunk(&mut self, wait: bool, out: &mut [u8]) -> Result<DataPoll, ()>;

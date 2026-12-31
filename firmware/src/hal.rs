@@ -9,7 +9,7 @@ use embassy_futures::yield_now;
 use embassy_time::{Duration, Instant, Timer, with_deadline, with_timeout};
 use heapless::{Deque, Vec};
 use pico_term_core::app::{
-    DataPoll, GiveUp, HalServerInfo, InputPath, LiveFrame, MAX_SCANNED, PlatformHal,
+    DataPoll, GiveUp, HalServerInfo, InputPath, LiveFrame, MAX_SCANNED, PlatformHal, frame_end,
 };
 use pico_term_core::config::{MAX_SERVERS, PicoConfig, ServerId, Typed, WifiAp};
 use pico_term_core::events::{RexNotification, SizeChange, StatusChange};
@@ -305,6 +305,7 @@ impl<'a> MultiServerHal<'a> {
                 Err(_) => return DataPoll::None,
             }
         }
+        let len = keep_next_frame(&mut self.live_queue, &mut self.hw.psram, &out[..len]);
         self.hw.last_activity = Instant::now();
         live.consume(len);
         DataPoll::Chunk(len)
@@ -439,6 +440,14 @@ impl InputPath for MultiServerHal<'_> {
 const TURN_WHILE_DRAWING: Duration = Duration::from_millis(4);
 const TURN_BETWEEN_FRAMES: Duration = Duration::from_millis(20);
 
+/// Has what is behind the end of a frame come again after that. Returns how much of the output is left.
+fn keep_next_frame(queue: &mut PsramQueue, psram: &mut SharedPsram, output: &[u8]) -> usize {
+    match frame_end(output) {
+        Some(end) if queue.push_front(psram, &output[end..]) => end,
+        _ => output.len(),
+    }
+}
+
 /// Moves the output that arrived to the PSRAM. Over SSH the answer to what was posted is behind the output,
 /// and the worker drops all of that if there is no room for it soon.
 fn make_way(live: &Live, queue: &mut PsramQueue, psram: &mut SharedPsram) {
@@ -520,10 +529,11 @@ impl PlatformHal for MultiServerHal<'_> {
                 if path.posted.is_some() {
                     make_way(live, queue, psram);
                 }
-                match queue.pop(psram, &mut buf) {
+                let len = match queue.pop(psram, &mut buf) {
                     0 => with_timeout(KEY_PAUSE, live.read(&mut buf)).await.unwrap_or(0),
                     len => len,
-                }
+                };
+                keep_next_frame(queue, psram, &buf[..len])
             };
             // This starts the work first.
             let Either::Second(len) = select(work.as_mut(), output).await else {

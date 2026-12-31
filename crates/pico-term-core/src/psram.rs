@@ -69,6 +69,18 @@ impl PsramQueue {
         psram.write(self.area.start + at, first) && psram.write(self.area.start, wrapped)
     }
 
+    /// Puts `bytes` before all others, or nothing if they do not fit.
+    pub fn push_front<P: PsramStore>(&mut self, psram: &mut P, bytes: &[u8]) -> bool {
+        if bytes.len() > self.free(psram) {
+            return false;
+        }
+        let at = (self.head + self.area.len() - bytes.len()) % self.area.len();
+        let (first, wrapped) = bytes.split_at(bytes.len().min(self.area.len() - at));
+        self.head = at;
+        self.len += bytes.len();
+        psram.write(self.area.start + at, first) && psram.write(self.area.start, wrapped)
+    }
+
     /// Moves the oldest bytes to `out`, as many as fit. Returns how many.
     pub fn pop<P: PsramStore>(&mut self, psram: &mut P, out: &mut [u8]) -> usize {
         let n = out.len().min(self.len).min(self.area.len() - self.head);
@@ -92,6 +104,7 @@ pub mod tests {
 
     pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
         queue_returns_bytes_in_order_across_the_end_of_its_area,
+        queue_takes_bytes_back,
         queue_without_psram_accepts_nothing,
         bytes_of_any_length_come_back,
     ];
@@ -146,6 +159,29 @@ pub mod tests {
                 assert_eq!(part, &bytes[..len], "{len} bytes at {at}");
             }
         }
+    }
+
+    fn queue_takes_bytes_back(board: &Board) {
+        let mut psram = board.psram(300);
+        let mut queue = PsramQueue::new(100..110);
+        let mut out = [0; 10];
+        // Each time from another place, also across the end.
+        for _ in 0..7 {
+            assert!(queue.push(&mut psram, b"abcdef"));
+            let len = queue.pop(&mut psram, &mut out);
+            let mut taken = out[..len].to_vec();
+            assert!(queue.push_front(&mut psram, &taken[2..]));
+            taken.truncate(2);
+            while taken.len() < 6 {
+                let len = queue.pop(&mut psram, &mut out);
+                assert!(len > 0);
+                taken.extend(&out[..len]);
+            }
+            assert_eq!(taken, b"abcdef");
+            assert_eq!(queue.free(&psram), 10);
+        }
+        assert!(queue.push(&mut psram, b"abcdef"));
+        assert!(!queue.push_front(&mut psram, b"12345"));
     }
 
     fn queue_without_psram_accepts_nothing(board: &Board) {

@@ -23,6 +23,10 @@ use super::{
 /// From one frame of the live screen to the next. The display takes 21 ms for all of the terminal.
 pub(super) const FRAME_US: u64 = 25_000;
 
+/// From one look at whether the last line is still right to the next one, unless something says that it
+/// changed.
+const BAR_US: u64 = 250_000;
+
 /// How long to wait for the end of a frame ([`Terminal::is_mid_frame`]) without any output, in case
 /// the program does not get there.
 pub(super) const FRAME_SILENCE_US: u64 = 1_000_000;
@@ -326,14 +330,14 @@ impl<D: DictSource> PicoTermApp<D> {
         };
         let mut chunk = [0; MAX_CHUNK];
         // Whether there is something that is surely drawn then, for which this does not wait.
-        let draws = if open.is_browsing() {
-            self.need_full_redraw && !self.standby
-        } else {
-            follows
-                && hal.now_us() >= self.next_live_draw_us
-                && open.term().is_some_and(|term| term.has_changed() && !term.is_mid_frame())
-        };
-        for chunk_idx in 0..max_chunks {
+        let draws = open.is_browsing() && self.need_full_redraw && !self.standby;
+        // There is one of the live screen, which takes the next output meanwhile. Now, that could begin
+        // another frame of the program.
+        let is_due = follows
+            && !open.is_browsing()
+            && hal.now_us() >= self.next_live_draw_us
+            && open.live().is_some_and(|(term, is_mid_frame)| term.has_changed() && !is_mid_frame);
+        for chunk_idx in 0..if is_due { 0 } else { max_chunks } {
             let waits = !draws && chunk_idx == 0;
             let bytes = match hal.poll_data_chunk(waits, &mut chunk[..max_chunk]).await {
                 Ok(DataPoll::None) => break,
@@ -461,9 +465,14 @@ impl<D: DictSource> PicoTermApp<D> {
                 redrew = self.draw_frame(hal, pane, full).await?;
             }
         }
-        if redrew || self.ime_bar_dirty {
+        // Nearly always it stays as it was, and to find that out takes a part of the time for a frame.
+        self.bar_may_differ |= redrew;
+        let looks = self.bar_may_differ && draw_start >= self.next_bar_us;
+        if self.need_full_redraw && redrew || self.ime_bar_dirty || looks {
             self.draw_term_bar(hal, pane);
             self.ime_bar_dirty = false;
+            self.bar_may_differ = false;
+            self.next_bar_us = draw_start + BAR_US;
         }
         if redrew {
             self.need_full_redraw = false;

@@ -10,7 +10,7 @@ use core::ops::Range;
 
 use serde_json::Value;
 
-use crate::app::{DataPoll, GiveUp, HalServerInfo, InputPath, LiveFrame, PlatformHal};
+use crate::app::{DataPoll, GiveUp, HalServerInfo, InputPath, LiveFrame, PlatformHal, frame_end};
 use crate::config::{MAX_SERVERS, PicoConfig, ServerId, ServerKind};
 use crate::events::{RexNotification, SizeChange, StatusChange};
 use crate::ime::{DictFile, UserDb};
@@ -616,9 +616,14 @@ impl PlatformHal for BlobHal {
             if !frame.takes_output() {
                 break;
             }
-            let Some(output) = self.output.pop_front() else {
+            let Some(mut output) = self.output.pop_front() else {
                 break;
             };
+            if let Some(end) = frame_end(&output)
+                && end < output.len()
+            {
+                self.output.push_front(output.split_off(end));
+            }
             frame.take(&mut self.psram, &output, now);
         }
     }
@@ -671,7 +676,7 @@ impl PlatformHal for BlobHal {
         let Some(mut chunk) = self.output.pop_front() else {
             return Ok(DataPoll::None);
         };
-        let len = chunk.len().min(out.len());
+        let len = frame_end(&chunk).unwrap_or(chunk.len()).min(out.len());
         out[..len].copy_from_slice(&chunk[..len]);
         if len < chunk.len() {
             chunk.drain(..len);

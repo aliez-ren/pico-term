@@ -196,6 +196,7 @@ async fn main(spawner: Spawner) {
     core1::start(p.CORE1);
 
     draw_boot_splash(&mut display);
+    display.turn_on();
 
     // 2. Initialize STM32 I2C1 keyboard & backlight + PWM speaker task
     //    (defer spawning `kbd_task` until after CYW43 init so I2C never delays Wi-Fi boot)

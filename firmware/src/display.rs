@@ -233,7 +233,8 @@ impl PicoCalcDisplay {
         }
     }
 
-    /// Initializes the ClockworkPi PicoCalc ILI9488 / ST7365P panel in 320x320 RGB565 mode.
+    /// Initializes the ClockworkPi PicoCalc ILI9488 / ST7365P panel in 320x320 RGB565 mode. It shows
+    /// nothing before [`Self::turn_on`].
     pub async fn init(&mut self) {
         self.rst.set_high();
         Timer::after(Duration::from_millis(10)).await;
@@ -274,11 +275,9 @@ impl PicoCalcDisplay {
         // Display function control
         self.cmd_with_data(0xB6, &[0x02, 0x02, 0x3B]);
 
-        // Sleep Out + Display On
+        // Sleep Out
         self.write_cmd(0x11);
         Timer::after(Duration::from_millis(120)).await;
-        self.write_cmd(0x29);
-        Timer::after(Duration::from_millis(50)).await;
 
         // Column inversion: with the default 1-dot inversion, the background of a row darkens
         // when the row has many black pixels. The ST7365P ignores B0h and up until F0h unlocks
@@ -292,6 +291,13 @@ impl PicoCalcDisplay {
 
         // Ramp SPI1 up to 75 MHz (150 MHz / 2) now that panel init is complete.
         self.spi.set_frequency(LCD_DATA_FREQ_HZ);
+    }
+
+    /// Shows what was drawn. Before that, its memory has noise, and the keyboard has the backlight on from
+    /// the start.
+    pub fn turn_on(&mut self) {
+        self.finish();
+        self.write_cmd(0x29);
     }
 
     /// Turns off all of the display but its memory, unless it only just woke up. Then this has to be called

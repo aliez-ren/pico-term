@@ -1,0 +1,369 @@
+Go on when a neighbor or a relay does not answer
+
+A UDP socket sends its packets in order, and one for a device in the same network waited until that answered
+ARP. If it was turned off, it never did, and nothing else could be sent any more: no handshake, no probe, and
+no question to the relays, for which `sync` waited without an end or an error. As the map was only saved after
+a `sync`, the next start did the same again. Now a packet waits for 250 ms and is lost then. Those who sent it
+do so again anyway.
+
+After `Node::restore_map` this node shook hands with all peers all the time, also with those that were off, as
+`set_initiate_on_demand` only counted for peers that came later.
+
+A packet may wait for our home relay while another one becomes our home. Nobody connected to the former one
+then, and no packet could wait for any other relay until the next start. It is dropped now.
+
+diff --git a/crates/tailfeather/src/node.rs b/crates/tailfeather/src/node.rs
+index de93540..b3cf59f 100644
+--- a/crates/tailfeather/src/node.rs
++++ b/crates/tailfeather/src/node.rs
+@@ -883,9 +883,15 @@ impl<const PEERS: usize> Node<PEERS> {
+     /// [`Node::encapsulate_ipv4`] has a packet for them. That first packet is
+     /// refused with [`tunnel::Error::NoSession`]; the handshake follows from
+     /// [`Node::poll_tunnel`], and the sender's own retransmission carries the
+-    /// data. Enable it before the first netmap is applied.
++    /// data. Peers that are there already, as after [`Self::restore_map`],
++    /// start over as responders, too.
+     pub fn set_initiate_on_demand(&mut self, enabled: bool) {
+         self.initiate_on_demand = enabled;
++        for path in self.paths.iter() {
++            if let Some(id) = self.tunnel.peer_by_public_key(path.key.as_bytes()) {
++                let _ = self.tunnel.set_initiating(id, !enabled);
++            }
++        }
+     }
+ 
+     fn forget_direct(path: &mut PeerPath) {
+@@ -1607,6 +1613,17 @@ impl<const PEERS: usize> Node<PEERS> {
+     /// Return one due DERP connection command. DNS and TCP remain the adapter's
+     /// responsibility.
+     pub fn poll_derp(&mut self) -> Result<Option<NodeAction>, NodeError> {
++        // A packet may wait for our home, and that become another one meanwhile. Nobody connects to the
++        // former one then, and no other packet could wait for its relay.
++        if let Some(pending) = &self.pending_derp
++            && !self.derp_region_required(pending.region)
++        {
++            let peer = self.tunnel.peer_by_public_key(pending.peer.as_bytes());
++            self.pending_derp = None;
++            if let Some(peer) = peer {
++                self.tunnel.retry_handshake(peer);
++            }
++        }
+         if let Some(region) = self.connected_derp.iter().copied().find(|region| {
+             !self.derp_region_required(*region) && !self.derp_disconnecting.contains(region)
+         }) {
+@@ -4114,6 +4131,57 @@ mod tests {
+         ));
+     }
+ 
++    #[test]
++    fn a_packet_for_our_former_home_does_not_block_the_relays() {
++        on_node_test_stack(a_packet_for_our_former_home_does_not_block_the_relays_fixture);
++    }
++
++    fn a_packet_for_our_former_home_does_not_block_the_relays_fixture() {
++        let mut node = Node::<2>::factory_reset(Identity::generate(&mut Counter(1)), 1);
++        let keys = [2, 3].map(|id| NodePrivate::from_bytes([id; 32]).public());
++        let mut lease = Netmap::<2>::new();
++        lease.home_derp = 1;
++        for (id, home) in [(0, 1), (1, 2)] {
++            let mut peer = Peer::new(id as u64 + 2, keys[id]);
++            peer.home_derp = home;
++            lease.peers.upsert(peer).unwrap();
++        }
++        for id in 1..=3 {
++            lease.derp.insert(relay_region(id)).unwrap();
++        }
++        persisted(&mut node);
++        node.handle_control_event(ControlEvent::MapFinished {
++            lease: &mut lease,
++            result: Ok(()),
++        })
++        .unwrap();
++        let ids = keys.map(|key| node.tunnel.peer_by_public_key(key.as_bytes()).unwrap());
++
++        // The peer is at our home, which is not connected yet. Meanwhile another one turns out to be nearer.
++        node.route_packet(ids[0], &[4]).unwrap();
++        node.prefer_derp(3).unwrap();
++        for _ in 0..10 {
++            let _ = node.poll_derp().unwrap();
++            for region in node.derp_disconnecting.clone() {
++                node.handle_derp_event(DerpEvent::Disconnected { region }, 0, &mut Counter(1))
++                    .unwrap();
++            }
++            for region in node.derp_connecting.clone() {
++                node.handle_derp_event(DerpEvent::Connected { region }, 0, &mut Counter(1))
++                    .unwrap();
++            }
++        }
++        assert_eq!(node.connected_derp.as_slice(), &[3]);
++
++        // Both can still be reached, one after the other.
++        for (peer, region) in [(0, 1), (1, 2)] {
++            node.route_packet(ids[peer], &[4])
++                .unwrap_or_else(|error| panic!("peer at {region}: {error:?}"));
++            assert_eq!(node.required_derp_regions().as_slice(), &[3, region]);
++            node.pending_derp = None;
++        }
++    }
++
+     #[test]
+     fn failed_home_derp_does_not_block_the_peer_region() {
+         on_node_test_stack(failed_home_derp_does_not_block_the_peer_region_fixture);
+@@ -4688,4 +4756,40 @@ mod tests {
+                 .is_none()
+         );
+     }
++
++    #[test]
++    fn a_restored_map_has_nobody_initiated_to() {
++        on_node_test_stack(a_restored_map_has_nobody_initiated_to_fixture);
++    }
++
++    fn a_restored_map_has_nobody_initiated_to_fixture() {
++        let mut node = Node::<4>::factory_reset(Identity::generate(&mut Counter(1)), 1);
++        persisted(&mut node);
++        node.enrolled = true;
++        let mut lease = Netmap::<4>::new();
++        lease
++            .addresses
++            .push(crate::netmap::Cidr::parse("100.64.0.1/32").unwrap())
++            .unwrap();
++        for (id, region) in [(7, 9), (8, 10), (9, 11)] {
++            let mut peer = Peer::new(id.into(), NodePrivate::from_bytes([70 + id; 32]).public());
++            peer.home_derp = region;
++            lease.peers.upsert(peer).unwrap();
++            lease.derp.insert(relay_region(region)).unwrap();
++        }
++        node.netmap.copy_from(&lease);
++        let mut saved = [0; 2048];
++        let len = node.save_map(&mut saved).unwrap();
++        crate::saved::clear(&mut node.netmap);
++
++        // As the runtime does it: the map is there before it is told how to use it.
++        node.restore_map(&saved[..len]).unwrap();
++        node.set_initiate_on_demand(true);
++        assert!(
++            node.poll_tunnel(0, &[1; 12], &mut Counter(3))
++                .unwrap()
++                .is_none(),
++            "nobody was addressed yet"
++        );
++    }
+ }
+diff --git a/third_party/smoltcp/README.tailfeather.md b/third_party/smoltcp/README.tailfeather.md
+index cf51770..45bfe56 100644
+--- a/third_party/smoltcp/README.tailfeather.md
++++ b/third_party/smoltcp/README.tailfeather.md
+@@ -36,6 +36,8 @@ Local changes, all in `src/socket/tcp.rs` and
+   coalesce segments send stretch ACKs, and RFC 3465's two-segment cap made
+   the ramp additive. The initial window is RFC 6928's.
+ 
++- A datagram waits 250 ms for its neighbor to answer ARP, and is dropped then,
++  as those behind it wait as well.
+ - What a socket received can be in memory outside of the address space: see
+   `src/socket/tcp/receive.rs`.
+ 
+diff --git a/third_party/smoltcp/src/iface/interface/mod.rs b/third_party/smoltcp/src/iface/interface/mod.rs
+index 82ae736..6d72438 100644
+--- a/third_party/smoltcp/src/iface/interface/mod.rs
++++ b/third_party/smoltcp/src/iface/interface/mod.rs
+@@ -772,7 +772,7 @@ impl Interface {
+                 Ok(())
+             };
+ 
+-            let result = match &mut item.socket {
++            let sent = match &mut item.socket {
+                 #[cfg(feature = "socket-raw")]
+                 Socket::Raw(socket) => socket.dispatch(&mut self.inner, |inner, (ip, raw)| {
+                     respond(
+@@ -834,8 +834,22 @@ impl Interface {
+                 }),
+             };
+ 
+-            match result {
++            match sent {
+                 Err(EgressError::Exhausted) => break, // Device buffer full.
++                // A neighbor that does not answer must not keep what is for
++                // others from being sent: a datagram may get lost.
++                #[cfg(feature = "socket-udp")]
++                Err(EgressError::Dispatch) if let Socket::Udp(socket) = &mut item.socket => {
++                    let neighbor = neighbor_addr.expect("non-IP response packet");
++                    if item.meta.datagram_neighbor_missing(self.inner.now, neighbor) {
++                        net_debug!("dropping a datagram for {}: no answer", neighbor);
++                        socket.drop_next();
++                        item.meta.neighbor_settled();
++                        #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
++                        self.inner.neighbor_cache.lift_rate_limit(self.inner.now);
++                        result = PollResult::SocketStateChanged;
++                    }
++                }
+                 Err(EgressError::Dispatch) => {
+                     // `NeighborCache` already takes care of rate limiting the neighbor discovery
+                     // requests from the socket. However, without an additional rate limiting
+@@ -846,6 +860,8 @@ impl Interface {
+                         neighbor_addr.expect("non-IP response packet"),
+                     );
+                 }
++                #[cfg(feature = "socket-udp")]
++                Ok(()) if matches!(item.socket, Socket::Udp(_)) => item.meta.neighbor_settled(),
+                 Ok(()) => {}
+             }
+         }
+diff --git a/third_party/smoltcp/src/iface/interface/tests/ipv4.rs b/third_party/smoltcp/src/iface/interface/tests/ipv4.rs
+index c73f3ff..0585190 100644
+--- a/third_party/smoltcp/src/iface/interface/tests/ipv4.rs
++++ b/third_party/smoltcp/src/iface/interface/tests/ipv4.rs
+@@ -1622,3 +1622,74 @@ fn test_packets_wait_for_room_in_udp_socket(#[case] medium: Medium) {
+     assert_eq!(received(&mut sockets), 4);
+     assert_eq!(received(&mut sockets), 5);
+ }
++
++/// A neighbor that does not answer, such as a computer that was turned off,
++/// must not keep the packets for all others from being sent.
++#[test]
++#[cfg(all(feature = "medium-ethernet", feature = "socket-udp"))]
++fn test_udp_goes_on_after_a_silent_neighbor() {
++    use crate::socket::udp;
++
++    let (mut iface, mut sockets, mut device) = setup(Medium::Ethernet);
++    let here = Ipv4Address::new(192, 168, 1, 2);
++    let hardware = EthernetAddress([0x52, 0x54, 0, 0, 0, 0]);
++    iface.inner.neighbor_cache.fill(
++        here.into(),
++        HardwareAddress::Ethernet(hardware),
++        Instant::ZERO,
++    );
++    let buffer = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 2], vec![0; 64]);
++    let mut socket = udp::Socket::new(buffer(), buffer());
++    socket.bind(4242).unwrap();
++    let gone = Ipv4Address::new(192, 168, 1, 77);
++    for to in [gone, here] {
++        socket.send_slice(b"hello", (to, 9)).unwrap();
++    }
++    assert!(!socket.can_send());
++    let handle = sockets.add(socket);
++
++    // As the caller of this would: at once, and whenever it asks for that.
++    let mut now = Instant::ZERO;
++    let mut sent = None;
++    while sent.is_none() && now < Instant::from_secs(10) {
++        iface.poll(now, &mut device, &mut sockets);
++        while let Some(frame) = device.tx_queue.pop_front() {
++            let frame = EthernetFrame::new_unchecked(&frame);
++            if frame.ethertype() == EthernetProtocol::Ipv4 {
++                assert_eq!(frame.dst_addr(), hardware);
++                sent = Some(now);
++            }
++        }
++        device.rx_queue.clear();
++        let next = iface.poll_at(now, &sockets).unwrap_or(Instant::from_secs(10));
++        now = next.max(now + Duration::from_millis(1));
++    }
++    let sent = sent.expect("the packet for the other one is never sent");
++    assert!(sent < Instant::from_millis(500), "only after {sent}");
++    assert!(sockets.get_mut::<udp::Socket>(handle).can_send());
++}
++
++/// One that answers in time gets the packet that waited for that.
++#[test]
++#[cfg(all(feature = "medium-ethernet", feature = "socket-udp"))]
++fn test_udp_waits_for_a_neighbor() {
++    use crate::socket::udp;
++
++    let (mut iface, mut sockets, mut device) = setup(Medium::Ethernet);
++    let buffer = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 2], vec![0; 64]);
++    let mut socket = udp::Socket::new(buffer(), buffer());
++    socket.bind(4242).unwrap();
++    let there = Ipv4Address::new(192, 168, 1, 2);
++    socket.send_slice(b"hello", (there, 9)).unwrap();
++    sockets.add(socket);
++
++    iface.poll(Instant::ZERO, &mut device, &mut sockets);
++    device.rx_queue.clear();
++    device.tx_queue.clear();
++    let answered = Instant::from_millis(200);
++    let hardware = HardwareAddress::Ethernet(EthernetAddress([0x52, 0x54, 0, 0, 0, 0]));
++    iface.inner.neighbor_cache.fill(there.into(), hardware, answered);
++    iface.poll(answered, &mut device, &mut sockets);
++    let frame = device.tx_queue.pop_front().expect("the packet that waited");
++    assert_eq!(EthernetFrame::new_unchecked(&frame).ethertype(), EthernetProtocol::Ipv4);
++}
+diff --git a/third_party/smoltcp/src/iface/neighbor.rs b/third_party/smoltcp/src/iface/neighbor.rs
+index 6b5c7d0..7c4d63d 100644
+--- a/third_party/smoltcp/src/iface/neighbor.rs
++++ b/third_party/smoltcp/src/iface/neighbor.rs
+@@ -169,6 +169,13 @@ impl Cache {
+         self.silent_until = timestamp + Self::SILENT_TIME;
+     }
+ 
++    /// Allow the next discovery request at once, as nobody waits for the answer
++    /// to the last one any more.
++    #[cfg(feature = "socket-udp")]
++    pub(crate) fn lift_rate_limit(&mut self, timestamp: Instant) {
++        self.silent_until = self.silent_until.min(timestamp);
++    }
++
+     pub(crate) fn flush(&mut self) {
+         self.storage.clear()
+     }
+diff --git a/third_party/smoltcp/src/iface/socket_meta.rs b/third_party/smoltcp/src/iface/socket_meta.rs
+index 1503d69..c4ce792 100644
+--- a/third_party/smoltcp/src/iface/socket_meta.rs
++++ b/third_party/smoltcp/src/iface/socket_meta.rs
+@@ -96,6 +96,38 @@ impl Meta {
+         }
+     }
+ 
++    /// How long a datagram waits for its neighbor. The ones behind it, which
++    /// may be for others, wait as well.
++    #[cfg(feature = "socket-udp")]
++    pub(crate) const DATAGRAM_HOLD_TIME: Duration = Duration::from_millis(250);
++
++    /// The same as [`Self::neighbor_missing`] for a socket whose first datagram
++    /// can be dropped. Returns whether it waited long enough for that.
++    #[cfg(feature = "socket-udp")]
++    pub(crate) fn datagram_neighbor_missing(
++        &mut self,
++        timestamp: Instant,
++        neighbor: IpAddress,
++    ) -> bool {
++        match self.neighbor_state {
++            // It is the first one that waits, until it is sent or dropped.
++            NeighborState::Waiting { silent_until, .. } => timestamp >= silent_until,
++            NeighborState::Active => {
++                self.neighbor_state = NeighborState::Waiting {
++                    neighbor,
++                    silent_until: timestamp + Self::DATAGRAM_HOLD_TIME,
++                };
++                false
++            }
++        }
++    }
++
++    /// Nothing waits for a neighbor any more.
++    #[cfg(feature = "socket-udp")]
++    pub(crate) fn neighbor_settled(&mut self) {
++        self.neighbor_state = NeighborState::Active;
++    }
++
+     pub(crate) fn neighbor_missing(&mut self, timestamp: Instant, neighbor: IpAddress) {
+         net_trace!(
+             "{}: neighbor {} missing, silencing until t+{}",
+diff --git a/third_party/smoltcp/src/socket/udp.rs b/third_party/smoltcp/src/socket/udp.rs
+index ea0a9f1..2bb0ce4 100644
+--- a/third_party/smoltcp/src/socket/udp.rs
++++ b/third_party/smoltcp/src/socket/udp.rs
+@@ -540,6 +540,13 @@ impl<'a> Socket<'a> {
+         self.rx_waker.wake();
+     }
+ 
++    /// Drop the datagram that would be sent next.
++    pub(crate) fn drop_next(&mut self) {
++        let _ = self.tx_buffer.dequeue_with(|_, _| Ok::<_, ()>(()));
++        #[cfg(feature = "async")]
++        self.tx_waker.wake();
++    }
++
+     pub(crate) fn dispatch<F, E>(&mut self, cx: &mut Context, emit: F) -> Result<(), E>
+     where
+         F: FnOnce(&mut Context, PacketMeta, (IpRepr, UdpRepr, &[u8])) -> Result<(), E>,

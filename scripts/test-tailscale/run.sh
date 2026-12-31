@@ -37,6 +37,8 @@ get lost, there are 27 regions of relays, and names take a while to look up:
   far-offline     the control server cannot be reached
   far-moved       the device has a new key meanwhile
   far-late        the device is off at first
+  far-asleep      one of its addresses is in our network, and nobody answers there
+  far-blocked-asleep  the same, with everything over a relay
 RUNS=N: how many times to start for the first two, 5 without it.
 
 SCENARIO.1 SCENARIO.2 ... is the same one several times, for how long something takes.
@@ -90,7 +92,7 @@ case "$KIND" in
   late | damaged | wifi | changed-key | eight | ws | restart | idle) ;;
   # Without direct paths the firmware does not measure, and takes the first region.
   elsewhere) [[ -n "${RELAY:-}" ]] || force=998 ;;
-  far | far-blocked | far-offline | far-moved | far-late) force=7 ;;
+  far | far-blocked | far-offline | far-moved | far-late | far-asleep | far-blocked-asleep) force=7 ;;
   *) echo "Unknown scenario '$SCENARIO'" >&2; usage >&2; exit 1 ;;
 esac
 

@@ -13,6 +13,9 @@ ip addr add 10.0.2.2/32 dev lo
 for n in {17..23}; do ip link add "br$n" type dummy; ip addr add "172.$n.0.1/16" dev "br$n"; ip link set "br$n" up; done
 ip link add lan type dummy; ip addr add 192.168.1.50/24 dev lan; ip link set lan up
 
+# In the same network as the emulated device, where nobody answers: a computer that was turned off.
+if [[ "$1" == far*-asleep ]]; then ip link add gone type dummy; ip addr add 10.0.2.77/32 dev gone; ip link set gone up; fi
+
 # What does not match any filter is between programs that run on the same computer.
 tc qdisc add dev lo root handle 1: prio bands 6 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
 tc qdisc add dev lo parent 1:2 netem limit 10000 delay 100ms loss "$loss"

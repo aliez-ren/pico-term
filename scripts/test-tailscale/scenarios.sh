@@ -224,6 +224,19 @@ case "$KIND" in
       stop
     done
     ;;
+  far-asleep | far-blocked-asleep)
+    # One of the addresses of the device is in the network of ours, but nobody answers there.
+    log_in "$(server 0 "$peer_ip:$ssh"),$(server 1 "$peer_ip:$((ssh + 1))")"
+    for ((run = 1; run <= ${RUNS:-3}; run++)); do
+      before=$(logins)
+      start sd.img
+      connected "start $run, first server" $((before + 1)) 60
+      connected "start $run, all servers" $((before + 2)) 60
+      sleep 10; shot "servers$run"; tailscale_page; sleep 1; shot "page$run"
+      sleep 10; key down enter; sleep 8; shot "page$run-refreshed"
+      stop
+    done
+    ;;
   idle)
     log_in "$(all_servers "$peer_ip")"
     start sd.img

@@ -219,6 +219,7 @@ async fn main(spawner: Spawner) {
     });
     let cfg = init_config(sd_storage);
     keyboard::set_lights(cfg.screen_light, cfg.key_light);
+    keyboard::set_standby_after(cfg.standby_after);
     kbd.light_up().await;
     display.turn_on();
     spawner.spawn(audio::audio_task(p.PWM_SLICE5, p.PIN_26, p.PIN_27).unwrap());

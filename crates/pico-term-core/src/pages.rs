@@ -59,7 +59,7 @@ pub enum SettingsAction {
     Font,
     /// The configuration has another language.
     Language,
-    /// It has new brightness or sound.
+    /// It has new brightness, sound or time until standby.
     Changed,
     Inputs,
     Wifi,
@@ -85,9 +85,10 @@ impl SettingsPage {
     const LANGUAGE: usize = 2;
     const SCREEN_LIGHT: usize = 3;
     const KEY_LIGHT: usize = 4;
-    const SOUND: usize = 5;
-    const INPUTS: usize = 6;
-    const WIFI: usize = 7;
+    const STANDBY_AFTER: usize = 5;
+    const SOUND: usize = 6;
+    const INPUTS: usize = 7;
+    const WIFI: usize = 8;
     const SERVERS: usize = Self::WIFI + 1;
     const TAILSCALE: usize = Self::WIFI + 2;
     const HELP: usize = Self::WIFI + 3;
@@ -118,10 +119,10 @@ impl SettingsPage {
             return if moved { SettingsAction::Redraw } else { SettingsAction::None };
         }
         // From one end, `Enter` goes on at the other.
-        let step = |value: u8, by: u8| match key {
+        let step = |value: u8, by: u8, max: u8| match key {
             Key::Left => value.saturating_sub(by),
-            Key::Enter if value >= 100 => 0,
-            _ => (value + by).min(100),
+            Key::Enter if value >= max => 0,
+            _ => value.saturating_add(by).min(max),
         };
         match (key, self.selection.at) {
             (Key::Esc | Key::F(1 | 2), _) => SettingsAction::Back,
@@ -134,11 +135,15 @@ impl SettingsPage {
                 SettingsAction::Language
             }
             (Key::Enter | Key::Left | Key::Right, Self::SCREEN_LIGHT) => {
-                cfg.screen_light = step(cfg.screen_light, 2);
+                cfg.screen_light = step(cfg.screen_light, 2, 100);
                 SettingsAction::Changed
             }
             (Key::Enter | Key::Left | Key::Right, Self::KEY_LIGHT) => {
-                cfg.key_light = step(cfg.key_light, 10);
+                cfg.key_light = step(cfg.key_light, 10, 100);
+                SettingsAction::Changed
+            }
+            (Key::Enter | Key::Left | Key::Right, Self::STANDBY_AFTER) => {
+                cfg.standby_after = step(cfg.standby_after, 1, 60);
                 SettingsAction::Changed
             }
             (Key::Enter | Key::Left | Key::Right, Self::SOUND) => {
@@ -166,6 +171,11 @@ impl SettingsPage {
         rows(Row::new(text::LANGUAGE).value(cfg.language.unwrap_or_default().label()));
         rows(Row::new(text::SCREEN_LIGHT).value(words!("{}%", cfg.screen_light)));
         rows(Row::new(text::KEY_LIGHT).value(words!("{}%", cfg.key_light)));
+        let standby_after = Row::new(text::STANDBY_AFTER);
+        rows(match cfg.standby_after {
+            0 => standby_after.value(text::NEVER),
+            minutes => standby_after.value(text::minutes(minutes)),
+        });
         rows(Row::new(text::SOUND).value(on_off(cfg.sound)));
         let marks = cfg.input_methods();
         let marks: Line = marks.iter().flat_map(|method| [method.mark(), " "]).collect();
@@ -1245,16 +1255,30 @@ pub mod tests {
         page.selection.at = SettingsPage::KEY_LIGHT;
         page.handle_key(Key::Right, &mut cfg);
         assert_eq!(cfg.key_light, PicoConfig::default().key_light + 10);
+        page.selection.at = SettingsPage::STANDBY_AFTER;
+        for (key, minutes) in
+            [(Key::Left, 0), (Key::Right, 1), (Key::Enter, 2), (Key::Left, 1), (Key::Left, 0)]
+        {
+            assert_eq!(page.handle_key(key, &mut cfg), SettingsAction::Changed);
+            assert_eq!(cfg.standby_after, minutes);
+        }
+        for _ in 0..70 {
+            page.handle_key(Key::Right, &mut cfg);
+        }
+        assert_eq!(cfg.standby_after, 60);
+        page.handle_key(Key::Enter, &mut cfg);
+        assert_eq!(cfg.standby_after, 0);
         // Each thing to select has its row.
         for (at, label) in [
             (0, "Theme"),
             (2, "Language"),
-            (5, "Sound"),
-            (6, "Input methods"),
-            (7, "Wi-Fi"),
-            (9, "Tailscale"),
-            (10, "Help"),
-            (11, "Update"),
+            (5, "Lights off after"),
+            (6, "Sound"),
+            (7, "Input methods"),
+            (8, "Wi-Fi"),
+            (10, "Tailscale"),
+            (11, "Help"),
+            (12, "Update"),
         ] {
             page.selection.at = at;
             let mut rows = Vec::new();

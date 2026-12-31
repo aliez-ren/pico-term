@@ -345,6 +345,8 @@ pub struct PicoConfig {
     /// Brightness in percent.
     pub screen_light: u8,
     pub key_light: u8,
+    /// Minutes without a key until the lights go off by themselves, or 0 for never.
+    pub standby_after: u8,
     /// Whether bells and notifications make a sound.
     pub sound: bool,
     /// At most one for each key and each pane.
@@ -367,6 +369,7 @@ impl Default for PicoConfig {
             known_wifi: Vec::new(),
             screen_light: 70,
             key_light: 20,
+            standby_after: 0,
             sound: true,
             tags: Vec::new(),
         }
@@ -436,6 +439,7 @@ impl PicoConfig {
         }
         cfg.screen_light = number_at(json, "screen_light").unwrap_or(cfg.screen_light);
         cfg.key_light = number_at(json, "key_light").unwrap_or(cfg.key_light);
+        cfg.standby_after = number_at(json, "standby_after").unwrap_or(cfg.standby_after);
         cfg.sound = yes("sound", cfg.sound);
         let tags = array_at(json, "tags").filter_map(|tag| {
             Some(PaneTag {
@@ -497,6 +501,7 @@ impl PicoConfig {
         line("known_wifi", &Array(self.known_wifi.iter().map(WifiNetwork::write)))?;
         line("screen_light", &self.screen_light)?;
         line("key_light", &self.key_light)?;
+        line("standby_after", &self.standby_after)?;
         line("sound", &self.sound)?;
         line("tags", &Array(self.tags.iter().filter_map(|tag| tag.write(&self.servers))))?;
         json.write_str("\n}\n")
@@ -664,6 +669,7 @@ pub mod tests {
             theme: ThemeMode::Light,
             font: FontSize::Px10,
             screen_light: 30,
+            standby_after: 5,
             sound: false,
             language: Some(Language::ZhHant),
             web: true,
@@ -768,6 +774,7 @@ pub mod tests {
         assert_eq!(old.servers[0].kind, ServerKind::Rex);
         assert_eq!((migrated.theme, migrated.font), (ThemeMode::Dark, FontSize::Px10));
         assert_eq!((migrated.screen_light, migrated.sound), (70, true));
+        assert_eq!(migrated.standby_after, 0);
         let web_socket = read(br#"{"ws_server":"10.0.0.5:7297"}"#);
         assert_eq!(web_socket.servers[0].host, "ws://10.0.0.5:7297");
         // What is wrong does not take the rest with it.

@@ -122,7 +122,7 @@ fn settings_are_saved_when_leaving(board: &Board) {
     press(&mut app, &mut hal, [Key::Down, Key::Down, Key::Right, Key::Right]);
     assert_eq!((next(&mut app), next(&mut app)), (Some(InputMethod::PinyinHant), None));
     assert_eq!(hal.saved.inputs, None);
-    press(&mut app, &mut hal, [Key::Down, Key::Down, Key::Down, Key::Down, Key::Enter]);
+    press(&mut app, &mut hal, [Key::Down, Key::Down, Key::Down, Key::Down, Key::Down, Key::Enter]);
     press(&mut app, &mut hal, [Key::Enter, Key::Esc]);
     assert_eq!(hal.saved.inputs, Some(methods(&[InputMethod::Pinyin, InputMethod::PinyinHant])));
     assert_eq!(
@@ -240,7 +240,7 @@ fn dictionaries_are_downloaded_on_request(board: &Board) {
     press(&mut app, &mut hal, [Key::Esc]);
 
     press(&mut app, &mut hal, [Key::Char('s')]);
-    hal.keys.extend([Key::Down; 6]);
+    hal.keys.extend([Key::Down; 7]);
     hal.keys.extend([Key::Enter, Key::Down, Key::Enter]);
     assert!((0..9).any(|_| !block_on(app.step(&mut hal))));
     assert_eq!(hal.wanted, Some(DictFile::Pinyin));

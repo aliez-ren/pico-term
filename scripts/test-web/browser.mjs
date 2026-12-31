@@ -286,13 +286,13 @@ const scenarios = {
     const starts = () => log.filter((line) => line.includes("wifi: joined")).length;
     await keys(page, "Escape");
     await keys(page, "KeyS");
-    await keys(page, ...Array(6).fill("ArrowDown"), "Enter");
+    await keys(page, ...Array(7).fill("ArrowDown"), "Enter");
     await page.shot("dictionary-missing");
     await page.key("Enter");
     await wait("starts again", 40, () => starts() > 1);
     await keys(page, "Escape");
     await keys(page, "KeyS");
-    await keys(page, ...Array(6).fill("ArrowDown"), "Enter");
+    await keys(page, ...Array(7).fill("ArrowDown"), "Enter");
     await page.shot("dictionary-there");
     if (await page.eval(visible("dialog"))) bad("asks for Tailscale");
   },

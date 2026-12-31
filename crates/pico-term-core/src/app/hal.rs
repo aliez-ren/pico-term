@@ -290,6 +290,10 @@ pub trait PlatformHal: InputPath {
     /// Sets the brightness of the screen and the keys, in percent. `save_config` does, too.
     fn set_lights(&mut self, _screen: u8, _keys: u8) {}
 
+    /// Sets after how many minutes without a key standby begins by itself. It never does with 0.
+    /// `save_config` sets this, too.
+    fn set_standby_after(&mut self, _minutes: u8) {}
+
     /// Scans nearby Wi-Fi networks (CYW43439 on RP2350).
     async fn scan_wifi(&mut self) -> heapless::Vec<WifiAp, MAX_SCANNED> {
         heapless::Vec::new()

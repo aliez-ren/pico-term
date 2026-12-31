@@ -101,6 +101,7 @@ impl HwCtx {
     pub(crate) fn save_config(&self) -> bool {
         let cfg = &*self.cfg;
         keyboard::set_lights(cfg.screen_light, cfg.key_light);
+        keyboard::set_standby_after(cfg.standby_after);
         self.tailscale.configure(cfg);
         self.sd.is_some_and(|sd| sd.borrow_mut().save_config(cfg))
     }

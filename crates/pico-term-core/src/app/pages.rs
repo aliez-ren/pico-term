@@ -238,14 +238,10 @@ impl<D: DictSource> PicoTermApp<D> {
             },
             Some(Page::Settings(page)) => {
                 let action = page.handle_key(key, hal.config_mut());
-                if action == SettingsAction::Changed {
-                    let cfg = hal.config();
-                    self.sound = cfg.sound;
-                    let (screen, keys) = (cfg.screen_light, cfg.key_light);
-                    hal.set_lights(screen, keys);
-                    self.need_full_redraw = true;
-                } else if !matches!(action, SettingsAction::None | SettingsAction::Redraw)
-                    && core::mem::take(&mut page.unsaved)
+                if !matches!(
+                    action,
+                    SettingsAction::None | SettingsAction::Redraw | SettingsAction::Changed
+                ) && core::mem::take(&mut page.unsaved)
                 {
                     // Not for each step of the brightness.
                     hal.save_config();
@@ -316,7 +312,16 @@ impl<D: DictSource> PicoTermApp<D> {
     fn settings_action<H: PlatformHal>(&mut self, hal: &mut H, action: SettingsAction, key: Key) {
         match action {
             // The app stops for an update, see `page_key`.
-            SettingsAction::None | SettingsAction::Changed | SettingsAction::Update => {}
+            SettingsAction::None | SettingsAction::Update => {}
+            SettingsAction::Changed => {
+                let cfg = hal.config();
+                self.sound = cfg.sound;
+                let (screen, keys) = (cfg.screen_light, cfg.key_light);
+                let standby_after = cfg.standby_after;
+                hal.set_lights(screen, keys);
+                hal.set_standby_after(standby_after);
+                self.need_full_redraw = true;
+            }
             SettingsAction::Redraw => self.need_full_redraw = true,
             SettingsAction::Back => self.leave_page(key),
             SettingsAction::Theme => self.toggle_theme(hal),

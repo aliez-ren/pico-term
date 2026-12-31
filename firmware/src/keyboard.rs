@@ -37,8 +37,10 @@ static CHARGING: AtomicBool = AtomicBool::new(false);
 static CAPS_LOCK: AtomicBool = AtomicBool::new(false);
 /// Brightness of the screen and the keys to set, from 0 to 255.
 static LIGHTS: [AtomicU8; 2] = [AtomicU8::new(178), AtomicU8::new(51)];
-/// Whether the on/off key turned the lights off. The other keys do nothing then.
+/// Whether the lights are off, by the on/off key or as no key was pressed for long.
 static STANDBY: AtomicBool = AtomicBool::new(false);
+/// Minutes without a key until that, or 0 for never.
+static STANDBY_AFTER: AtomicU8 = AtomicU8::new(0);
 
 /// How often a key that is held down is pressed again, and for how long at most: if the keyboard
 /// loses the event that ends it, it should not go on forever.
@@ -54,6 +56,11 @@ pub fn set_lights(screen: u8, keys: u8) {
     for (light, percent) in LIGHTS.iter().zip([screen, keys]) {
         light.store(to_u8(usize::from(percent.min(100)) * 255 / 100), Ordering::Relaxed);
     }
+}
+
+/// Sets after how many minutes without a key the lights go off. They never do with 0.
+pub fn set_standby_after(minutes: u8) {
+    STANDBY_AFTER.store(minutes, Ordering::Relaxed);
 }
 
 fn with_keys<R>(work: impl FnOnce(&mut Deque<Key, KEYS_MAX>) -> R) -> R {
@@ -116,7 +123,7 @@ pub fn battery_lasts(percent: u8) -> bool {
     cached_battery().is_none_or(|battery| battery.charging || battery.percent > percent)
 }
 
-/// Whether the on/off key turned the lights off, and nobody looks at the screen.
+/// Whether the lights are off, and nobody looks at the screen.
 pub fn is_standby() -> bool {
     STANDBY.load(Ordering::Relaxed)
 }
@@ -124,6 +131,50 @@ pub fn is_standby() -> bool {
 /// Whether Caps Lock is on.
 pub fn caps_lock() -> bool {
     CAPS_LOCK.load(Ordering::Relaxed)
+}
+
+/// When standby begins by itself, and which keys end it.
+struct Standby {
+    /// When a key was used last.
+    used: Instant,
+    /// Whether standby began by itself. Then any key ends it, as the on/off key needs BIOS 1.4. After the
+    /// on/off key the others do nothing, as they may be pressed in a bag.
+    any_key_wakes: bool,
+    /// Code of the key that ended it, which does nothing else until it is let go.
+    woke: Option<u8>,
+}
+
+impl Standby {
+    fn set(&mut self, on: bool, any_key_wakes: bool) {
+        STANDBY.store(on, Ordering::Relaxed);
+        self.any_key_wakes = any_key_wakes;
+        self.used = Instant::now();
+    }
+
+    /// Whether no key was used for as long as the user set.
+    fn is_due(&self) -> bool {
+        let minutes = STANDBY_AFTER.load(Ordering::Relaxed);
+        minutes > 0
+            && !is_standby()
+            && self.used.elapsed() >= Duration::from_secs(60 * u64::from(minutes))
+    }
+
+    /// Returns whether the key is not for the app.
+    fn takes(&mut self, state: u8, code: u8) -> bool {
+        self.used = Instant::now();
+        if is_standby() {
+            if self.any_key_wakes && state == STATE_PRESSED {
+                self.set(false, false);
+                self.woke = Some(code);
+            }
+            return true;
+        }
+        let is_it = self.woke == Some(code);
+        if is_it && state == STATE_RELEASED {
+            self.woke = None;
+        }
+        is_it
+    }
 }
 
 /// Background I2C1 keyboard & battery poller so 10 kHz I2C transactions never stall
@@ -143,13 +194,14 @@ pub async fn kbd_task(mut kbd: PicoCalcKeyboard<'static>) -> ! {
     let mut down = None;
     // When the display was seen asleep last.
     let mut asleep = Instant::MIN;
+    let mut standby = Standby { used: Instant::now(), any_key_wakes: false, woke: None };
 
     loop {
         if let Some((state, code)) = kbd.poll_event().await {
             caps_stale = true;
             if code == POWER {
                 if state == STATE_PRESSED {
-                    STANDBY.store(!is_standby(), Ordering::Relaxed);
+                    standby.set(!is_standby(), false);
                     held = None;
                 }
                 continue;
@@ -164,7 +216,7 @@ pub async fn kbd_task(mut kbd: PicoCalcKeyboard<'static>) -> ! {
             } else if state == STATE_RELEASED && down == Some(code) {
                 down = None;
             }
-            if is_standby() {
+            if standby.takes(state, code) {
                 continue;
             }
             match key {
@@ -189,6 +241,10 @@ pub async fn kbd_task(mut kbd: PicoCalcKeyboard<'static>) -> ! {
             // Keep draining immediately while there is something in the STM32 FIFO: after Shift, or
             // a key that was let go, comes the one that was just pressed.
             continue;
+        }
+        if standby.is_due() {
+            standby.set(true, true);
+            held = None;
         }
         if caps_stale && let Some(on) = kbd.caps_lock().await {
             CAPS_LOCK.store(on, Ordering::Relaxed);

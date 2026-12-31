@@ -805,6 +805,10 @@ impl PlatformHal for MultiServerHal<'_> {
         keyboard::set_lights(screen, keys);
     }
 
+    fn set_standby_after(&mut self, minutes: u8) {
+        keyboard::set_standby_after(minutes);
+    }
+
     async fn scan_wifi(&mut self) -> Vec<WifiAp, MAX_SCANNED> {
         self.hw.mark_active();
         self.hw.radio.scan().await

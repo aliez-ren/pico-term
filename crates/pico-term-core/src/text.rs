@@ -98,6 +98,8 @@ texts! {
     LANGUAGE_INFO: "You can change it later in the settings", "以后可以在设置中更改", "以後可以在設定中變更", "あとで設定から変更できます";
     SCREEN_LIGHT: "Screen light", "屏幕亮度", "螢幕亮度", "画面の明るさ";
     KEY_LIGHT: "Key light", "键盘背光", "鍵盤背光", "キーの明るさ";
+    STANDBY_AFTER: "Lights off after", "自动熄屏", "自動關閉螢幕", "自動消灯";
+    NEVER: "Never", "从不", "永不", "しない";
     SOUND: "Sound", "声音", "聲音", "音";
     // 開 and 關 alone look the same in the smaller font.
     ON: "On", "开", "開啟", "オン";
@@ -355,6 +357,7 @@ formats! {
     history_loading(percent: usize): "Loading {percent}%", "正在加载 {percent}%", "正在載入 {percent}%", "読み込み中 {percent}%";
     cannot_show(error: &str): "Its screen cannot be shown: {error}", "无法显示屏幕内容：{error}", "無法顯示螢幕內容：{error}", "画面を表示できません：{error}";
 
+    minutes(count: u8): "{count} min", "{count} 分钟", "{count} 分鐘", "{count} 分";
     text_size(size: &str, cols: u16, rows: u16): "Text size: {size} ({cols}×{rows})", "文字大小：{size}（{cols}×{rows}）", "文字大小：{size}（{cols}×{rows}）", "文字サイズ：{size}（{cols}×{rows}）";
     theme(name: Text): "Theme: {name}", "主题：{name}", "主題：{name}", "テーマ：{name}";
 

@@ -5,18 +5,27 @@
 //! - SCL : GP7 (I2C1)
 //! - I2C Address : 0x1F (7-bit) @ 10 kHz
 
+use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use embassy_rp::i2c::{Async, Config as I2cConfig, I2c};
 use embassy_rp::peripherals::I2C1;
+use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::channel::Channel;
+use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
+use heapless::Deque;
 use pico_term_core::key::Key;
 use pico_term_core::ui::Battery;
 use pico_term_vt::num::to_u8;
 
-static KEY_CH: Channel<CriticalSectionRawMutex, Key, 16> = Channel::new();
+/// The keyboard has room for 31 more, and for those that are let go.
+const KEYS_MAX: usize = 32;
+/// What was pressed and the app did not take yet.
+static KEYS: Mutex<CriticalSectionRawMutex, RefCell<Deque<Key, KEYS_MAX>>> =
+    Mutex::new(RefCell::new(Deque::new()));
+/// The app took some of them.
+static TAKEN: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// Cached battery percentage (`0..=100`), or `0xFF` if not yet read.
 static BATTERY_PCT: AtomicU8 = AtomicU8::new(0xFF);
 static CHARGING: AtomicBool = AtomicBool::new(false);
@@ -43,16 +52,34 @@ pub fn set_lights(screen: u8, keys: u8) {
     }
 }
 
+fn with_keys<R>(work: impl FnOnce(&mut Deque<Key, KEYS_MAX>) -> R) -> R {
+    KEYS.lock(|keys| work(&mut keys.borrow_mut()))
+}
+
 /// Instant non-blocking key dequeue (0 us vs ~5 ms for a 10 kHz I2C poll).
 #[inline]
 pub fn try_poll_key() -> Option<Key> {
-    KEY_CH.try_receive().ok()
+    take_key(|_| true)
 }
 
 /// The next key, if it is `wanted`. Otherwise it stays the next one.
 pub fn take_key(wanted: impl FnOnce(Key) -> bool) -> Option<Key> {
-    KEY_CH.try_peek().ok().filter(|&key| wanted(key))?;
-    KEY_CH.try_receive().ok()
+    let key = with_keys(|keys| {
+        keys.front().copied().filter(|&key| wanted(key))?;
+        keys.pop_front()
+    });
+    if key.is_some() {
+        TAKEN.signal(());
+    }
+    key
+}
+
+/// Hands the key to the app. As long as there is no room for it, this waits, and those after it stay in
+/// the keyboard, which has some room, too.
+async fn press(key: Key) {
+    while with_keys(|keys| keys.push_back(key)).is_err() {
+        TAKEN.wait().await;
+    }
 }
 
 /// Instant non-blocking cached battery read (refreshed every 10s by `kbd_task`).
@@ -120,14 +147,14 @@ pub async fn kbd_task(mut kbd: PicoCalcKeyboard<'static>) -> ! {
                 // It is pressed again below, and faster than that.
                 Some(_) if is_again && held.is_some_and(|held| held.0 == code) => {}
                 Some(key) if is_again && key.repeats() => {
-                    let _ = KEY_CH.try_send(key);
+                    press(key).await;
                     let now = Instant::now();
                     held = Some((code, key, now, now));
                 }
                 // Those that do not repeat, and Shift, Ctrl and Alt.
                 _ if state == STATE_HOLD => {}
                 Some(key) => {
-                    let _ = KEY_CH.try_send(key);
+                    press(key).await;
                     held = None;
                 }
                 // Another key that is let go changes nothing, unless it is Shift, Ctrl or Alt.
@@ -146,9 +173,9 @@ pub async fn kbd_task(mut kbd: PicoCalcKeyboard<'static>) -> ! {
         if let Some((_, key, since, sent)) = &mut held {
             if since.elapsed() >= REPEAT_MAX {
                 held = None;
-            } else if sent.elapsed() >= REPEAT_EVERY && KEY_CH.is_empty() {
+            } else if sent.elapsed() >= REPEAT_EVERY && with_keys(|keys| keys.is_empty()) {
                 // Only as fast as the app keeps up, so that it stops when the key does.
-                let _ = KEY_CH.try_send(*key);
+                press(*key).await;
                 // Asking for keys takes a part of that time, which does not add up.
                 *sent = (*sent + REPEAT_EVERY).max(Instant::now() - REPEAT_EVERY);
             }

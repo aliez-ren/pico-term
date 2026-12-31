@@ -212,7 +212,7 @@ def start_sshd(run, tmp, connect):
     for name in ("host", "user"):
         output("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "test", "-f", f"{tmp}/{name}")
     with open(f"{tmp}/dial", "w") as file:
-        file.write(f"#!/bin/sh\ntouch {tmp}/login\n{connect}\n")
+        file.write(f"#!/bin/sh\necho $$ >>{tmp}/login\n{connect}\n")
     os.chmod(f"{tmp}/dial", 0o700)
     with open(f"{tmp}/authorized", "w") as file, open(f"{tmp}/user.pub") as key:
         file.write(f'restrict,command="{tmp}/dial" {key.read()}')
@@ -260,6 +260,16 @@ class Device:
         self.say(f"screenshot {done}")
         until(f"screenshot {name}", 20, lambda: os.path.exists(done) and os.path.getsize(done))
         os.remove(done)
+
+
+def let_answer(tmp, answers):
+    """Whether the servers answer from now on, or are only there. More than one may be connected."""
+    with open(f"{tmp}/login") as file:
+        for pid in file.read().split():
+            try:
+                os.kill(int(pid), signal.SIGCONT if answers else signal.SIGSTOP)
+            except ProcessLookupError:
+                pass
 
 
 def use_pane(server, device, tmp):
@@ -329,6 +339,18 @@ def use_pane(server, device, tmp):
     time.sleep(1)
     command("typing goes on after that", "four")
 
+    device.say("key f1")
+    time.sleep(3)
+    let_answer(tmp, False)
+    device.say("key enter")
+    # 39 keys, for which there is room.
+    word = "typed-while-it-is-opening"
+    typed += word + "\n"
+    device.say(f"type echo {word} >>typed\\n")
+    time.sleep(6)
+    let_answer(tmp, True)
+    until("keys wait for a slow server", 15, lambda: content("typed") == typed)
+
 
 def main():
     # Sockets need a short path, and sshd wants keys that nobody else can change.
@@ -353,6 +375,8 @@ def main():
     finally:
         if server:
             server.stop()
+        if os.path.exists(f"{tmp}/login"):
+            let_answer(tmp, True)
         for process in reversed(processes):
             process.terminate()
         for process in processes:

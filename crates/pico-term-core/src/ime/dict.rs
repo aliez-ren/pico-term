@@ -75,6 +75,9 @@ pub trait DictSource {
     }
 
     fn read_at(&mut self, offset: usize, out: &mut [u8]) -> bool;
+
+    /// The files may be others from now on.
+    fn forget(&mut self) {}
 }
 
 /// Dictionaries in memory.
@@ -118,7 +121,10 @@ pub struct PsramCachedDict<B, P, const SLOTS: usize = CACHE_SLOTS> {
     backing: B,
     psram: P,
     base_addr: usize,
-    /// Which page of the file each slot has. A page goes to one of two neighbouring slots, so its number
+    /// The number of the first page of the file that is open, as if the files followed each other. Pages of
+    /// the others stay, for when their input method is used again.
+    first_page: usize,
+    /// Which page of which file each slot has. A page goes to one of two neighbouring slots, so its number
     /// divided by that of those pairs says which it is. The first one's [`NEWER_WAY`] bit tells which was
     /// used last. With one slot per page, a word whose
     /// lookup needs two pages of the same slot would read the card every time.
@@ -135,8 +141,12 @@ const CACHE_SLOTS: usize =
 impl<B: DictSource, P: PsramStore, const SLOTS: usize> PsramCachedDict<B, P, SLOTS> {
     pub fn new(backing: B, psram: P, base_addr: usize) -> Self {
         const { assert!(SLOTS >= 2 && SLOTS.is_multiple_of(2)) };
-        Self { backing, psram, base_addr, tags: [NO_PAGE; SLOTS] }
+        Self { backing, psram, base_addr, first_page: 0, tags: [NO_PAGE; SLOTS] }
     }
+
+    /// Files with more are not cached. As it is no multiple of the pairs of slots, the first pages of all
+    /// files, which are used the most, go to different ones.
+    const FILE_PAGES: usize = NO_PAGE as usize * (SLOTS / 2) / DictFile::ALL.len();
 
     pub fn psram_mut(&mut self) -> &mut P {
         &mut self.psram
@@ -145,8 +155,13 @@ impl<B: DictSource, P: PsramStore, const SLOTS: usize> PsramCachedDict<B, P, SLO
 
 impl<B: DictSource, P: PsramStore, const SLOTS: usize> DictSource for PsramCachedDict<B, P, SLOTS> {
     fn open(&mut self, file: DictFile) -> bool {
-        self.tags.fill(NO_PAGE);
+        self.first_page = usize::from(file.kind() - 1) * Self::FILE_PAGES;
         self.backing.open(file)
+    }
+
+    fn forget(&mut self) {
+        self.tags.fill(NO_PAGE);
+        self.backing.forget();
     }
 
     fn len(&self) -> usize {
@@ -162,7 +177,7 @@ impl<B: DictSource, P: PsramStore, const SLOTS: usize> DictSource for PsramCache
             return false;
         }
         if self.psram.capacity() < self.base_addr + self.tags.len() * CACHE_PAGE_SIZE
-            || total_len > NO_PAGE as usize * (SLOTS / 2) * CACHE_PAGE_SIZE
+            || total_len > Self::FILE_PAGES * CACHE_PAGE_SIZE
         {
             return self.backing.read_at(offset, out);
         }
@@ -173,8 +188,9 @@ impl<B: DictSource, P: PsramStore, const SLOTS: usize> DictSource for PsramCache
             let page = pos / CACHE_PAGE_SIZE;
             let in_page = pos % CACHE_PAGE_SIZE;
             let chunk = (CACHE_PAGE_SIZE - in_page).min(out.len() - written);
-            let first = page % (SLOTS / 2) * 2;
-            let tag = to_u8(page / (SLOTS / 2));
+            let number = self.first_page + page;
+            let first = number % (SLOTS / 2) * 2;
+            let tag = to_u8(number / (SLOTS / 2));
             let hit = (0..2).find(|way| self.tags[first + way] & !NEWER_WAY == tag);
             let way = hit.unwrap_or(usize::from(self.tags[first] & NEWER_WAY == 0));
             let slot = first + way;
@@ -411,6 +427,7 @@ impl<S: DictSource> Dict<S> {
     /// Has the next one read again, also if it was open.
     pub fn close(&mut self) {
         self.open = None;
+        self.source.forget();
     }
 
     fn tree(&self, which: usize) -> Option<Tree> {
@@ -618,6 +635,7 @@ pub mod tests {
     pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
         psram_cached_dict_matches_slice_dict,
         two_pages_of_the_same_slot_stay_cached_together,
+        pages_of_other_dictionaries_stay_cached,
     ];
 
     /// A small dictionary.
@@ -681,8 +699,8 @@ pub mod tests {
 
     fn psram_cached_dict_matches_slice_dict(board: &Board) {
         // The dictionary has some hundred pages: small caches keep evicting them.
-        matches_slice_dict(&mut cached_dict::<8>(board));
-        matches_slice_dict(&mut cached_dict::<16>(board));
+        matches_slice_dict(&mut cached_dict::<32>(board));
+        matches_slice_dict(&mut cached_dict::<64>(board));
         matches_slice_dict(&mut cached_dict::<1024>(board));
     }
 
@@ -706,7 +724,7 @@ pub mod tests {
 
     fn two_pages_of_the_same_slot_stay_cached_together(board: &Board) {
         let backing = CountingSource(SliceDictSource::new(FILES), 0);
-        let mut cache = PsramCachedDict::<_, _, 8>::new(backing, board.psram(64 * 1024), 0);
+        let mut cache = PsramCachedDict::<_, _, 32>::new(backing, board.psram(64 * 1024), 0);
         assert!(cache.open(DictFile::Pinyin));
         let read = |page: usize| {
             let before = cache.backing.1;
@@ -715,9 +733,31 @@ pub mod tests {
             assert_eq!(out, PINYIN[page * CACHE_PAGE_SIZE + 100..][..16]);
             cache.backing.1 > before
         };
-        // Pages 1, 5 and 9 share a slot pair. The one used longest ago makes room.
-        let loads = [1, 5, 1, 5, 1, 9, 1, 9, 5, 9, 1].map(read);
+        // Pages 1, 17 and 33 share a slot pair. The one used longest ago makes room.
+        let loads = [1, 17, 1, 17, 1, 33, 1, 33, 17, 33, 1].map(read);
         assert_eq!(loads, [true, true, false, false, false, true, false, false, true, false, true]);
+    }
+
+    fn pages_of_other_dictionaries_stay_cached(board: &Board) {
+        let mut dict = cached_dict::<1024>(board);
+        let mut look = |file: DictFile, key: &str| {
+            let before = dict.source.backing.1;
+            assert_eq!(dict.open(file), DictState::Ready);
+            let found = all(|found| dict.lookup(0, key, Script::Simplified, 48, found));
+            let mut plain = Dict::new(SliceDictSource::new(FILES));
+            plain.open(file);
+            assert_eq!(found, all(|found| plain.lookup(0, key, Script::Simplified, 48, found)));
+            assert!(!found.is_empty(), "{key}");
+            dict.source.backing.1 > before
+        };
+        let keys = [(DictFile::Pinyin, "women"), (DictFile::Wubi, "a"), (DictFile::Cangjie, "a")];
+        assert_eq!(keys.map(|(file, key)| look(file, key)), [true; 3]);
+        assert_eq!(keys.map(|(file, key)| look(file, key)), [false; 3]);
+        // There may be new ones now.
+        dict.close();
+        let before = dict.source.backing.1;
+        assert_eq!(dict.open(DictFile::Pinyin), DictState::Ready);
+        assert!(dict.source.backing.1 > before);
     }
 
     /// Calls `each` with the keys of a tree and their words, leaf by leaf.

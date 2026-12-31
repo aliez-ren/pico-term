@@ -8,6 +8,8 @@ description = "no_std Rex client core, protocol codec, PSRAM cache, and 320x320 
 [features]
 # Tests, which run on the board. See scripts/test.sh.
 selftest = ["pico-term-vt/selftest", "dep:serde_json", "base64/alloc"]
+# For a display that takes a frame in less than 16 ms.
+fps60 = []
 
 [dependencies]
 pico-term-vt = { path = "../pico-term-vt" }

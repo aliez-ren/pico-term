@@ -20,8 +20,9 @@ use super::{
     leaves_pane, notice_text,
 };
 
-/// From one frame of the live screen to the next. The display takes 21 ms for all of the terminal.
-pub(super) const FRAME_US: u64 = 25_000;
+/// From one frame of the live screen to the next. The display takes 21 ms for all of the terminal, or 14
+/// if it is a fast one.
+pub(super) const FRAME_US: u64 = if cfg!(feature = "fps60") { 16_667 } else { 25_000 };
 
 /// From one look at whether the last line is still right to the next one, unless something says that it
 /// changed.

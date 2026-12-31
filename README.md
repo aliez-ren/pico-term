@@ -166,6 +166,8 @@ No compile-time credential environment variables are required—Wi-Fi and Rex se
 ./scripts/build-uf2.sh
 ```
 
+`./scripts/build-uf2.sh --lcd-120mhz` has the display show 60 frames per second instead of 40. For that, the clock of the SPI is 240 MHz, and the RP2350 is only specified up to 150, so not every board and display may do it.
+
 Hold **BOOTSEL** on the Pico 2 W, plug in USB, and copy `pico-term.uf2` to the `RP2350` mass-storage drive (or flash with `picotool load -f pico-term.uf2`).
 
 Or take `pico-term.uf2` from the [releases](https://github.com/aliez-ren/pico-term/releases). Later releases can come over Wi-Fi: see *Update* below. A build of your own always goes over USB, and so does the first version whose *Update* asks GitHub.

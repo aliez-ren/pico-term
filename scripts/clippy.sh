@@ -32,3 +32,5 @@ for tests in "" selftest; do
     cargo clippy --quiet --release ${tests:+--bin "$tests" --features "$tests"} -- -D warnings
   )
 done
+echo "Clippy: firmware, lcd-120mhz ..."
+(cd firmware && cargo clippy --quiet --release --features lcd-120mhz -- -D warnings)

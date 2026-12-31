@@ -32,7 +32,7 @@ use crate::renderer::{DisplaySink, Frame, StripRenderer};
 use crate::tailscale::TailscalePage;
 use crate::tree::{RowId, TreePickerState};
 use crate::ui::{Battery, Tone, wifi_icon};
-use crate::{backend, i18n, text, words};
+use crate::{apart, backend, i18n, text, words};
 
 use pages::{Page, PageStack};
 use picker::Closing;
@@ -501,8 +501,8 @@ impl<D: DictSource> PicoTermApp<D> {
             self.save_words(hal);
         }
         match &self.mode {
-            AppMode::Picker => self.step_picker(hal).await,
-            AppMode::Pages(_) => return self.step_pages(hal).await,
+            AppMode::Picker => apart!(self.step_picker(hal)),
+            AppMode::Pages(_) => return apart!(self.step_pages(hal)),
             AppMode::Terminal(_) => self.step_terminal(hal).await,
         }
         true

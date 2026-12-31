@@ -1,5 +1,6 @@
 //! The pages that open over the list: settings, forms and questions, which are in [`crate::pages`].
 
+use crate::apart;
 use crate::config::{PicoConfig, RexServerProfile, ServerId};
 use crate::ime::DictSource;
 use crate::key::Key;
@@ -161,7 +162,7 @@ impl<D: DictSource> PicoTermApp<D> {
         while let Some(key) = hal.poll_key().await {
             self.last_key_us = hal.now_us();
             self.need_full_redraw |= self.toast.take().is_some();
-            if !self.page_key(hal, key).await {
+            if !apart!(self.page_key(hal, key)) {
                 return false;
             }
             if !matches!(self.mode, AppMode::Pages(_)) {
@@ -303,7 +304,7 @@ impl<D: DictSource> PicoTermApp<D> {
             SettingsAction::Back => self.close_page(),
             SettingsAction::Theme | SettingsAction::Font => {
                 if action == SettingsAction::Theme {
-                    self.toggle_theme_and_sync(hal).await;
+                    apart!(self.toggle_theme_and_sync(hal));
                 } else {
                     self.toggle_font(hal);
                 }
@@ -364,7 +365,7 @@ impl<D: DictSource> PicoTermApp<D> {
             ServersAction::None => {}
             ServersAction::Redraw => self.need_full_redraw = true,
             ServersAction::Back => self.close_page(),
-            ServersAction::New => self.make(hal, New::Server).await,
+            ServersAction::New => apart!(self.make(hal, New::Server)),
             ServersAction::Edit(idx) => self.edit_server(hal, idx),
             ServersAction::Open(idx) => {
                 hal.config_mut().active_server = idx;

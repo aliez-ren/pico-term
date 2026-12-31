@@ -9,7 +9,7 @@ use crate::pages::ServerForm;
 use crate::panes::{Id, MAX_ID, Title};
 use crate::tree::{New, PaneEntry, PaneRef, PickerRow, PickerRowKind, RowId};
 use crate::ui::Tone;
-use crate::{backend, text, words};
+use crate::{apart, backend, text, words};
 
 use super::pages::Page;
 use super::picker::Closing;
@@ -141,7 +141,7 @@ impl<D: DictSource> PicoTermApp<D> {
     /// Goes back to the pane that was opened last.
     pub(super) async fn open_last<H: PlatformHal>(&mut self, hal: &mut H) {
         match self.last_pane.and_then(|id| self.pane_by_id(id)) {
-            Some(pane) => self.enter_pane(hal, pane).await,
+            Some(pane) => apart!(self.enter_pane(hal, pane)),
             None => self.say(hal, text::NO_PANE_YET, Tone::Dim),
         }
     }
@@ -155,7 +155,7 @@ impl<D: DictSource> PicoTermApp<D> {
         after: bool,
     ) {
         match self.tree.pane_beside(pane.id(), after).map(PaneRef::entry) {
-            Some(pane) => self.enter_pane(hal, pane).await,
+            Some(pane) => apart!(self.enter_pane(hal, pane)),
             None => self.say(hal, text::NO_OTHER_PANE, Tone::Dim),
         }
     }
@@ -173,7 +173,7 @@ impl<D: DictSource> PicoTermApp<D> {
             self.need_full_redraw |= open.leave_history();
             return;
         }
-        self.enter_pane(hal, pane).await;
+        apart!(self.enter_pane(hal, pane));
     }
 
     /// Opens the pane that a notice is about or else the next one that waits for the user, or goes
@@ -207,7 +207,7 @@ impl<D: DictSource> PicoTermApp<D> {
             id.and_then(|id| self.pane_by_id(id))
         };
         match pane {
-            Some(pane) => self.enter_pane(hal, pane).await,
+            Some(pane) => apart!(self.enter_pane(hal, pane)),
             None => self.say(hal, text::NO_OTHER_PANE, Tone::Dim),
         }
     }
@@ -236,7 +236,7 @@ impl<D: DictSource> PicoTermApp<D> {
         self.stop_reading(hal);
         let font = self.renderer.font();
         hal.give_up(Some(GiveUp::OnKey(is_way_out)));
-        let made = backend::create_shell_pane(hal, &new, near.as_deref(), self.theme, font).await;
+        let made = apart!(backend::create_shell_pane(hal, &new, near.as_deref(), self.theme, font));
         hal.give_up(None);
         self.mark_stale(server_id);
         let Ok(pane) = made else {
@@ -244,7 +244,7 @@ impl<D: DictSource> PicoTermApp<D> {
             return;
         };
         self.tree.insert_pane(&pane);
-        self.enter_pane(hal, pane).await;
+        apart!(self.enter_pane(hal, pane));
     }
 
     pub(super) async fn close<H: PlatformHal>(&mut self, hal: &mut H, closing: &Closing) {

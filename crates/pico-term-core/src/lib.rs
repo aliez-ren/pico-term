@@ -7,6 +7,7 @@ extern crate alloc;
 
 pub mod agent;
 mod agents;
+pub mod apart;
 pub mod app;
 mod backend;
 pub mod config;

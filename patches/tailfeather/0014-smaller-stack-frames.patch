@@ -1,0 +1,207 @@
+Keep large futures and the saved state out of the stack frames of others
+
+A future that is awaited is a part of the one that awaits it, so its poll had room for all that was put
+together or read on the way: 10 KiB, below everything that the session with the control server calls.
+
+--- a/crates/tailfeather-reactor/src/runtime/control.rs
++++ b/crates/tailfeather-reactor/src/runtime/control.rs
+@@ -7,20 +7,26 @@ use tailfeather::control::{
+     transport::{self, MapEvent, MapStream},
+ };
+ 
++/// Make a value for a place that is `None`. The compiler puts large futures together on the stack, and
++/// then only this function has room for that.
++#[inline(never)]
++fn put<T>(mut place: Pin<&mut Option<T>>, make: impl FnOnce() -> T) {
++    place.set(Some(make()));
++}
++
+ /// Poll through a trait object: the operation's poll keeps its own stack frame instead of being
+ /// inlined, with every other one, into its caller's.
+ macro_rules! apart {
+     ($future:expr) => {{
+-        // `match` keeps the expression's temporaries alive across the await.
+-        match $future {
+-            future => {
+-                let future = core::pin::pin!(future);
+-                let future: Pin<&mut dyn Future<Output = _>> = future;
+-                future.await
+-            }
+-        }
++        let mut place = core::pin::pin!(None);
++        put(place.as_mut(), || $future);
++        let future: Pin<&mut dyn Future<Output = _>> =
++            place.as_mut().as_pin_mut().expect("it was put there");
++        let output = future.await;
++        output
+     }};
+ }
++
+ /// The link to approve this node is no longer valid.
+ const LOGIN_EXPIRED: Error = "login link expired";
+ /// Nobody approved this node during [`LOGIN_POLL_MS`].
+@@ -42,6 +48,8 @@ fn map_error<E>(error: transport::Error<E>) -> Error {
+     }
+ }
+ 
++/// Not inlined, as this has room for all of the state.
++#[inline(never)]
+ fn persist<P: Network, S: State, const PEERS: usize, const A: usize>(
+     runtime: &Runtime<'_, P, S, PEERS, A>,
+ ) -> Result<(), Error> {
+@@ -349,47 +357,71 @@ async fn session<P: Network, S: State, const PEERS: usize, const A: usize>(
+     let mut host = String::<160>::new();
+     write!(host, "{}:{}", authority.host(), authority.port())
+         .map_err(|_| "control authority length")?;
+-    let mut stream = apart!(reactor
+-            .timeout(
+-                35_000,
+-                runtime.network.connect(
+-                    authority.host(),
+-                    authority.port(),
+-                    authority.host(),
+-                    config.control_ca_der,
+-                    &mut *buffers,
+-                ),
+-            ))
+-            .map_err(|_| "key TLS deadline")??;
+-    let (key, stays) = {
++    let key = {
++        let mut stream = None;
++        apart!(dial(runtime, reactor, authority, buffers, &mut stream))
++            .map_err(|error| error.unwrap_or("key TLS deadline"))?;
++        let stream = stream.as_mut().ok_or("key TLS deadline")?;
+         let candidates = if config.relay_only {
+             Vec::new()
+         } else {
+             local_candidates(runtime.network)
+         };
+         runtime.candidates(candidates);
+-        apart!(reactor
+-            .timeout(20_000, transport::fetch_server_key_and_stay(&mut stream, &host)))
++        let (key, stays) = apart!(reactor
++            .timeout(20_000, transport::fetch_server_key_and_stay(stream, &host)))
+             .map_err(|_| "key fetch deadline")?
+-            .map_err(|_| "key fetch")?
++            .map_err(|_| "key fetch")?;
++        // Another connection costs seconds, but a server may not want more on this one.
++        if stays && !runtime.reconnect.replace(true) {
++            return apart!(serve(
++                runtime, reactor, &host, &key, true, stream, h2, staging, working
++            ));
++        }
++        key
+     };
+-    // Another connection costs seconds, but a server may not want more on this one.
+-    let reused = stays && !runtime.reconnect.replace(true);
+-    if !reused {
+-        drop(stream);
+-        stream = apart!(reactor
+-            .timeout(
+-                35_000,
+-                runtime.network.connect(
+-                    authority.host(),
+-                    authority.port(),
+-                    authority.host(),
+-                    config.control_ca_der,
+-                    &mut *buffers,
+-                ),
+-            ))
+-            .map_err(|_| "control TLS deadline")??;
+-    }
++    let mut stream = None;
++    apart!(dial(runtime, reactor, authority, buffers, &mut stream))
++        .map_err(|error| error.unwrap_or("control TLS deadline"))?;
++    let stream = stream.as_mut().ok_or("control TLS deadline")?;
++    apart!(serve(
++        runtime, reactor, &host, &key, false, stream, h2, staging, working
++    ))
++}
++
++/// Connects to the control server. Puts the connection where it stays, as it is large, and all that hold it
++/// for a moment would keep room for it on the stack. Fails with `None` if it took too long.
++async fn dial<'b, P: Network, S: State, const PEERS: usize, const A: usize>(
++    runtime: &'b Runtime<'_, P, S, PEERS, A>,
++    reactor: &Reactor<&P>,
++    authority: &Authority,
++    buffers: &'b mut LinkBuffers,
++    stream: &mut Option<P::Stream<'b>>,
++) -> Result<(), Option<Error>> {
++    let connect = runtime.network.connect(
++        authority.host(),
++        authority.port(),
++        authority.host(),
++        runtime.config.control_ca_der,
++        buffers,
++    );
++    let connected = reactor.timeout(35_000, connect).await;
++    *stream = Some(connected.map_err(|_| None)?.map_err(Some)?);
++    Ok(())
++}
++
++#[allow(clippy::too_many_arguments)]
++async fn serve<P: Network, S: State, T: SplitStream, const PEERS: usize, const A: usize>(
++    runtime: &Runtime<'_, P, S, PEERS, A>,
++    reactor: &Reactor<&P>,
++    host: &str,
++    key: &tailfeather::keys::MachinePublic,
++    reused: bool,
++    stream: &mut T,
++    h2: &mut H2State<PEERS>,
++    staging: &mut tailfeather::netmap::Netmap<PEERS>,
++    working: &mut tailfeather::netmap::Netmap<PEERS>,
++) -> Result<(), Error> {
+     // The session drops its map read whenever discovery needs the
+     // connection. Adapter reads need not be cancellation-safe, so one
+     // persistent read feeds every protocol read for the connection's life.
+@@ -399,12 +431,11 @@ async fn session<P: Network, S: State, const PEERS: usize, const A: usize>(
+         ahead: &ahead,
+         writer,
+     };
+-    match select(
+-        control(runtime, reactor, &host, &key, reused, pipe, h2, staging, working),
+-        ahead.pump(&mut reader),
+-    )
+-    .await
+-    {
++    let control = core::pin::pin!(control(
++        runtime, reactor, host, key, reused, pipe, h2, staging, working
++    ));
++    let control: Pin<&mut dyn Future<Output = _>> = control;
++    match select(control, ahead.pump(&mut reader)).await {
+         Either::First(result) => result,
+         Either::Second(never) => match never {},
+     }
+@@ -424,10 +455,11 @@ async fn control<P: Network, S: State, T: Read + Write, const PEERS: usize, cons
+     let maps_slot = &mut h2.maps;
+     let config = &runtime.config;
+     let identity = runtime.node.borrow().identity().clone();
++    let mut rng = runtime.network.rng();
+     let noise = apart!(reactor
+         .timeout(
+             20_000,
+-            transport::establish(stream, host, &identity, key, &mut runtime.network.rng()),
++            transport::establish(stream, host, &identity, key, &mut rng),
+         ))
+         .map_err(|_| "control Noise deadline")?
+         .map_err(|_| "control Noise")?;
+--- a/crates/tailfeather-reactor/src/runtime/mod.rs
++++ b/crates/tailfeather-reactor/src/runtime/mod.rs
+@@ -433,6 +433,8 @@ pub fn fresh<P: Network, const PEERS: usize>(config: &Config<'_>, network: &P) -
+ 
+ /// Gives a [`fresh`] node the identity that was saved, if there is one. Corrupt/mismatched state fails
+ /// closed.
++/// Not inlined, as this has room for all of the state.
++#[inline(never)]
+ pub fn restore_into<S: State, const PEERS: usize>(
+     node: &mut Node<PEERS>,
+     config: &Config<'_>,
+@@ -499,6 +501,8 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
+         }
+     }
+ 
++    /// Not inlined, as this has room for all of the state.
++    #[inline(never)]
+     pub fn prepare(&self) -> Result<(), Error> {
+         let Self { config, network, state, .. } = self;
+         let mut node = self.node.borrow_mut();

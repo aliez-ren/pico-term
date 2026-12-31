@@ -32,6 +32,8 @@ use tailfeather_reactor::runtime::{self, Config, Phase, State};
 use tailfeather_reactor::tcp::{Deque, NetStack, Packet, SocketStorage};
 use tailfeather_reactor::tcp_async::{self, Tcp};
 
+use pico_term_core::apart;
+use pico_term_core::apart::apart;
 use pico_term_core::config::{MAX_SERVERS, PicoConfig, RexServerProfile};
 use pico_term_core::fixed::{Line, cut};
 use pico_term_core::i18n::Text;
@@ -316,9 +318,9 @@ pub async fn tailscale_task(
             }
         };
         let result = if this.on_web.get() {
-            select(web::session(this, stack), off).await
+            select(async { apart!(web::session(this, stack)) }, off).await
         } else {
-            select(session(this, stack, card, stage), off).await
+            select(async { apart!(session(this, stack, card, stage)) }, off).await
         };
         this.peers.borrow_mut().clear();
         this.synced_at.set(None);
@@ -373,8 +375,9 @@ async fn session(
         space.place(|| Runtime::unprepared(config, node, &network, &identity));
     let runtime = &*runtime;
     runtime.prepare().map_err(text::ts_failed)?;
-    let (run, _) = space.place(|| runtime.run_in(this.tcp, &stage));
-    match select(run, follow(this, stack, runtime, stage, &map)).await {
+    let (mut run, _) = space.place(|| runtime.run_in(this.tcp, &stage));
+    let follow = async { apart!(follow(this, stack, runtime, stage, &map)) };
+    match select(apart(run.as_mut()), follow).await {
         Either::First(Err(error)) => Err(text::ts_failed(error)),
         Either::First(Ok(())) => Err(text::TS_STOPPED.into()),
         Either::Second(result) => result,
@@ -411,8 +414,8 @@ async fn follow(
     loop {
         this.syncing.set(true);
         runtime.set_wanted(&this.wanted.borrow());
-        let sync = select(runtime.sync_in(&stage), show_progress(this, runtime));
-        let Either::First(result) = sync.await;
+        let sync = async { apart!(runtime.sync_in(&stage)) };
+        let Either::First(result) = select(sync, show_progress(this, runtime)).await;
         this.syncing.set(false);
         let own = runtime.status().address;
         if let Err(error) = result {

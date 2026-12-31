@@ -13,7 +13,7 @@ use crate::renderer::FrameWriter;
 use crate::scrollback::Scroll;
 use crate::tree::PaneEntry;
 use crate::ui::{Bar, Battery, Logo, Tone};
-use crate::{backend, text, words};
+use crate::{apart, backend, text, words};
 
 use super::{
     AppMode, DataPoll, GiveUp, InputPath, LEAVE_US, LiveFrame, PicoTermApp, PlatformHal,
@@ -166,12 +166,12 @@ impl<D: DictSource> PicoTermApp<D> {
         };
         let pane = open.pane().clone();
         hal.give_up(Some(GiveUp::OnKey(leaves_pane)));
-        if self.terminal_keys(hal, &pane).await
-            && self.terminal_output(hal, &pane).await
+        if apart!(self.terminal_keys(hal, &pane))
+            && apart!(self.terminal_output(hal, &pane))
             // What changed is drawn after standby.
             && !self.standby
         {
-            self.draw_open_pane(hal, &pane).await;
+            apart!(self.draw_open_pane(hal, &pane));
         }
         if let Some(key) = hal.give_up(None)
             && matches!(self.mode, AppMode::Terminal(_))
@@ -196,20 +196,8 @@ impl<D: DictSource> PicoTermApp<D> {
                 return false;
             }
             match key {
-                Key::F(1 | 2) => {
-                    self.leave_pane(hal, pane.clone(), None).await;
-                    return false;
-                }
-                Key::F(key @ (3 | 4)) => {
-                    self.open_beside(hal, pane, key == 4).await;
-                    return false;
-                }
-                Key::F(5) => {
-                    self.open_next(hal).await;
-                    return false;
-                }
-                Key::F(key @ 6..=10) => {
-                    self.open_hotkey(hal, key).await;
+                Key::F(key @ 1..=10) => {
+                    apart!(self.go_elsewhere(hal, pane, key));
                     return false;
                 }
                 // Programs get it with Alt, as all of them.
@@ -220,7 +208,7 @@ impl<D: DictSource> PicoTermApp<D> {
 
             // The program does not get the key, as nobody can tell from this screen what it would do.
             if has_foreign_size && self.typed.is_empty() && !self.ime.is_composing() {
-                self.take_size(hal, pane.clone()).await;
+                apart!(self.take_size(hal, pane.clone()));
                 return false;
             }
 
@@ -229,7 +217,7 @@ impl<D: DictSource> PicoTermApp<D> {
                 && let AppMode::Terminal(open) = &mut self.mode
             {
                 // On an error, stay on the live screen. If the server is gone, its data stream says so.
-                if open.open_history(hal).await != Ok(false) {
+                if apart!(open.open_history(hal)) != Ok(false) {
                     self.need_full_redraw = true;
                     continue;
                 }
@@ -249,9 +237,19 @@ impl<D: DictSource> PicoTermApp<D> {
             return false;
         }
         if was_composed {
-            self.take_size(hal, pane.clone()).await;
+            apart!(self.take_size(hal, pane.clone()));
         }
         !was_composed
+    }
+
+    /// Leaves the pane, for the list or another pane, as the function key says.
+    async fn go_elsewhere<H: PlatformHal>(&mut self, hal: &mut H, pane: &PaneEntry, key: u8) {
+        match key {
+            1 | 2 => self.leave_pane(hal, pane.clone(), None).await,
+            3 | 4 => self.open_beside(hal, pane, key == 4).await,
+            5 => self.open_next(hal).await,
+            _ => self.open_hotkey(hal, key).await,
+        }
     }
 
     /// Moves in the history if that is on the screen, or leaves it. Returns whether the key was for
@@ -393,7 +391,7 @@ impl<D: DictSource> PicoTermApp<D> {
             return false;
         }
         // From what is on the screen.
-        if starts_again && self.restart(hal).await.is_err() {
+        if starts_again && apart!(self.restart(hal)).is_err() {
             self.leave_pane(hal, pane.clone(), Some(text::CLOSED.get())).await;
         }
         !starts_again

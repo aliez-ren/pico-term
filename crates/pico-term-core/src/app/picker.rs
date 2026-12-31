@@ -12,7 +12,7 @@ use crate::tree::{
     New, PaneEntry, PaneRef, PickerRow, PickerRowKind, ServerConnState, TreePickerState,
 };
 use crate::ui::{Battery, Hint, Logo, Row, Rows, Tone, View, view_rows, with_rows};
-use crate::{text, words};
+use crate::{apart, text, words};
 
 use super::pages::Page;
 use super::{AppMode, PicoTermApp, PlatformHal, notice_text};
@@ -175,7 +175,7 @@ impl<D: DictSource> PicoTermApp<D> {
         while let Some(key) = hal.poll_key().await {
             self.last_key_us = hal.now_us();
             self.resume = None;
-            self.picker_key(hal, key).await;
+            apart!(self.picker_key(hal, key));
             if !matches!(self.mode, AppMode::Picker) {
                 return;
             }
@@ -197,7 +197,7 @@ impl<D: DictSource> PicoTermApp<D> {
         }
         self.read_servers(hal).await;
         if let Some(pane) = self.resume.and_then(|id| self.pane_by_id(id)) {
-            self.enter_pane(hal, pane).await;
+            apart!(self.enter_pane(hal, pane));
         }
     }
 
@@ -206,7 +206,7 @@ impl<D: DictSource> PicoTermApp<D> {
         if let Some(closing) = self.closing.take() {
             self.need_full_redraw = true;
             if matches!(key, Key::Enter | Key::Char('y' | 'Y')) {
-                self.close(hal, &closing).await;
+                apart!(self.close(hal, &closing));
             }
             return;
         }
@@ -281,7 +281,7 @@ impl<D: DictSource> PicoTermApp<D> {
         match key {
             Key::Enter => {
                 if let Some(pane) = self.agents.selected(&self.tree).map(PaneRef::entry) {
-                    self.enter_pane(hal, pane).await;
+                    apart!(self.enter_pane(hal, pane));
                 }
             }
             Key::F(1) | Key::Esc => {
@@ -308,7 +308,7 @@ impl<D: DictSource> PicoTermApp<D> {
                 self.need_full_redraw = true;
             }
             'n' => match self.tree.new_here() {
-                Some(new) => self.make(hal, new).await,
+                Some(new) => apart!(self.make(hal, new)),
                 None => self.say(hal, text::NOT_CONNECTED, Tone::Dim),
             },
             'x' => self.ask_to_close(hal),
@@ -322,7 +322,7 @@ impl<D: DictSource> PicoTermApp<D> {
             }
             'w' => self.open_page(Page::Wifi(WifiPage::new(hal.config(), "", false))),
             '?' | 'h' => self.open_page(Page::Help(HelpPage { top: 0 })),
-            't' => self.toggle_theme_and_sync(hal).await,
+            't' => apart!(self.toggle_theme_and_sync(hal)),
             'f' => self.toggle_font(hal),
             _ => {}
         }
@@ -367,7 +367,7 @@ impl<D: DictSource> PicoTermApp<D> {
         match &row.kind {
             PickerRowKind::Pane(pane) => {
                 let pane = pane.entry();
-                self.enter_pane(hal, pane).await;
+                apart!(self.enter_pane(hal, pane));
             }
             PickerRowKind::Server { state: ServerConnState::Connecting, .. } => {
                 self.say(hal, text::STILL_CONNECTING, Tone::Dim);
@@ -384,7 +384,7 @@ impl<D: DictSource> PicoTermApp<D> {
                     self.ask_about_key(server_id);
                 }
             }
-            PickerRowKind::AddServer => self.make(hal, New::Server).await,
+            PickerRowKind::AddServer => apart!(self.make(hal, New::Server)),
             _ => self.need_full_redraw |= self.tree.toggle_selected_fold(),
         }
     }

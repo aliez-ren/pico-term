@@ -273,6 +273,13 @@ impl<'a> PicoCalcKeyboard<'a> {
         cfg
     }
 
+    /// Turns both lights on as [`set_lights`] said last. Later [`kbd_task`] does this.
+    pub async fn light_up(&mut self) {
+        let [screen, keys] = LIGHTS.each_ref().map(|light| light.load(Ordering::Relaxed));
+        self.set_lcd_backlight(screen).await;
+        self.set_kbd_backlight(keys).await;
+    }
+
     pub async fn set_lcd_backlight(&mut self, level: u8) {
         let _ = self.i2c.write_async(KBD_ADDR, [REG_ID_BKL | REG_WRITE, level]).await;
     }

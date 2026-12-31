@@ -64,6 +64,7 @@ use pico_term_core::psram::DICTIONARY_PSRAM_AREA;
 use pico_term_core::text;
 use static_cell::StaticCell;
 
+use crate::card::CardSlot;
 use crate::display::PicoCalcDisplay;
 use crate::hal::ToConnect;
 use crate::hw::{FirmwareDictSource, HwCtx, SharedPsram};
@@ -196,15 +197,30 @@ async fn main(spawner: Spawner) {
     core1::start(p.CORE1);
 
     draw_boot_splash(&mut display);
-    display.turn_on();
 
     // 2. Initialize STM32 I2C1 keyboard & backlight + PWM speaker task
     //    (defer spawning `kbd_task` until after CYW43 init so I2C never delays Wi-Fi boot)
     let i2c = I2c::new_async(p.I2C1, p.PIN_7, p.PIN_6, Irqs, PicoCalcKeyboard::i2c_config());
     let mut kbd = PicoCalcKeyboard::new(i2c);
-    kbd.set_lcd_backlight(180).await;
-    kbd.set_kbd_backlight(40).await;
+    // Before the card is read, which may be why it crashed.
     show_crash(&mut display, &mut kbd).await;
+
+    // 2b. Mount optional SPI0 SD card (GP16-GP19) + load runtime config, so that the display is as bright
+    //     as the user wants from the first picture on
+    let mut slot = CardSlot::new(p.SPI0, p.PIN_16, p.PIN_17, p.PIN_18, p.PIN_19);
+    if !slot.answers().await {
+        // Nobody should look at a dark screen while this goes on trying.
+        kbd.light_up().await;
+        display.turn_on();
+    }
+    let sd_storage = SdCardStorage::try_mount(slot).map(|sd| {
+        static CARD: StaticCell<Shared<SdCardStorage>> = StaticCell::new();
+        &*CARD.init(Shared::new(sd))
+    });
+    let cfg = init_config(sd_storage);
+    keyboard::set_lights(cfg.screen_light, cfg.key_light);
+    kbd.light_up().await;
+    display.turn_on();
     spawner.spawn(audio::audio_task(p.PWM_SLICE5, p.PIN_26, p.PIN_27).unwrap());
 
     // 3. Initialize PicoCalc 8 MB PIO1 PSRAM (APS6404L)
@@ -216,18 +232,7 @@ async fn main(spawner: Spawner) {
         SharedPsram(PSRAM.init(Shared::new(psram)))
     };
 
-    // 3b. Mount optional SPI0 SD card (GP16-GP19, GP22) + load runtime config & IME
-    let sd_storage = SdCardStorage::try_mount(
-        p.SPI0, p.PIN_16, p.PIN_17, p.PIN_18, p.PIN_19, p.PIN_22,
-    )
-    .map(|sd| {
-        static CARD: StaticCell<Shared<SdCardStorage>> = StaticCell::new();
-        &*CARD.init(Shared::new(sd))
-    });
-
-    let cfg = init_config(sd_storage);
-
-    keyboard::set_lights(cfg.screen_light, cfg.key_light);
+    // 3b. Load the IME
     let shared_psram: &'static SharedPsram = {
         static SHARED: StaticCell<SharedPsram> = StaticCell::new();
         SHARED.init(psram)

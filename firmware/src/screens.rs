@@ -326,6 +326,8 @@ pub(crate) async fn show_crash(display: &mut PicoCalcDisplay, kbd: &mut PicoCalc
         return;
     };
     draw_crash(display, report);
+    kbd.light_up().await;
+    display.turn_on();
     // Keys from before the restart do not count.
     let start = Instant::now();
     while kbd.poll_key().await.is_none() || start.elapsed() < Duration::from_secs(1) {

@@ -5,7 +5,7 @@
 //! - CS         : GP17
 //! - SCK        : GP18 (SPI0 SCK)
 //! - MOSI (CMD) : GP19 (SPI0 TX)
-//! - CD (Detect): GP22 (active low with pull-up)
+//! - CD (Detect): GP22 (not used: a card is there if it answers)
 //!
 //! Stores (strict FAT32 8.3 short filenames required by `embedded-sdmmc`):
 //! - `/PICOTERM/CONFIG.JSN` (Wi-Fi & Rex server profiles JSON)
@@ -15,10 +15,6 @@
 
 use core::fmt::{self, Write};
 
-use embassy_rp::Peri;
-use embassy_rp::gpio::{Level, Output};
-use embassy_rp::peripherals::{PIN_16, PIN_17, PIN_18, PIN_19, PIN_22, SPI0};
-use embassy_rp::spi::{Config as SpiConfig, Spi};
 use embassy_time::{Duration, Instant};
 use embedded_sdmmc::{
     Mode, RawDirectory, RawFile, RawVolume, TimeSource, Timestamp, VolumeIdx, VolumeManager,
@@ -29,7 +25,7 @@ use pico_term_core::file_map::FileMap;
 use pico_term_core::ime::{DictFile, DictSource, UserDb, WordMemory};
 use pico_term_vt::num::to_u32;
 
-use crate::card::Card;
+use crate::card::{Card, CardSlot};
 use crate::room;
 use crate::shared::Shared;
 
@@ -79,19 +75,8 @@ pub struct SdCardStorage {
 impl SdCardStorage {
     /// Attempts to mount FAT32 Partition 0 on PicoCalc's SPI0 SD card slot.
     /// Returns `None` cleanly if no card is inserted or mounting fails.
-    pub fn try_mount(
-        spi0: Peri<'static, SPI0>,
-        pin_miso: Peri<'static, PIN_16>,
-        pin_cs: Peri<'static, PIN_17>,
-        pin_sck: Peri<'static, PIN_18>,
-        pin_mosi: Peri<'static, PIN_19>,
-        _pin_cd: Peri<'static, PIN_22>,
-    ) -> Option<Self> {
-        // Probe SPI directly instead of gating on GP22 card-detect switch polarity.
-        let mut cfg = SpiConfig::default();
-        cfg.frequency = 400_000;
-        let spi = Spi::new_blocking(spi0, pin_sck, pin_mosi, pin_miso, cfg);
-        let (card, capacity) = Card::start(spi, Output::new(pin_cs, Level::High))?;
+    pub fn try_mount(slot: CardSlot) -> Option<Self> {
+        let (card, capacity) = Card::start(slot)?;
 
         let mgr = VolumeManager::new_with_limits(card, DummyClock, 0);
         let vol = mgr.open_raw_volume(VolumeIdx(0)).ok()?;

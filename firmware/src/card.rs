@@ -8,15 +8,16 @@
 
 use core::cell::{Cell, RefCell};
 
-use embassy_rp::gpio::Output;
+use embassy_rp::Peri;
+use embassy_rp::gpio::{Level, Output};
 use embassy_rp::pac;
-use embassy_rp::peripherals::SPI0;
-use embassy_rp::spi::{Blocking, Error as SpiError, Spi};
-use embassy_time::{Delay, Duration, Instant};
+use embassy_rp::peripherals::{PIN_16, PIN_17, PIN_18, PIN_19, SPI0};
+use embassy_rp::spi::{Blocking, Config as SpiConfig, Error as SpiError, Spi};
+use embassy_time::{Delay, Duration, Instant, Timer};
 use embedded_hal::spi::{ErrorType, Operation, SpiBus, SpiDevice};
 use embedded_hal_bus::spi::ExclusiveDevice;
 use embedded_sdmmc::embedded_sdmmc_types::sdcard::{
-    CardType, DATA_RES_ACCEPTED, DATA_RES_MASK, R1_READY_STATE, STOP_TRAN_TOKEN,
+    CardType, DATA_RES_ACCEPTED, DATA_RES_MASK, R1_IDLE_STATE, R1_READY_STATE, STOP_TRAN_TOKEN,
     WRITE_MULTIPLE_TOKEN, crc7, crc16,
 };
 use embedded_sdmmc::{Block, BlockCount, BlockDevice, BlockIdx, SdCard, SdCardError};
@@ -30,6 +31,57 @@ const LONGEST_WRITE: Duration = Duration::from_secs(1);
 /// `CMD13` and `CMD25`, with the bit before them that begins a command.
 const SEND_STATUS: u8 = 0x4D;
 const WRITE_MULTIPLE_BLOCKS: u8 = 0x59;
+
+/// How long a card that is there may take until it says so. It takes a millisecond after power-on.
+const LONGEST_SILENCE: Duration = Duration::from_millis(100);
+
+/// Where a card may be.
+pub struct CardSlot {
+    spi: Spi<'static, SPI0, Blocking>,
+    cs: Output<'static>,
+}
+
+impl CardSlot {
+    pub fn new(
+        spi0: Peri<'static, SPI0>,
+        miso: Peri<'static, PIN_16>,
+        cs: Peri<'static, PIN_17>,
+        sck: Peri<'static, PIN_18>,
+        mosi: Peri<'static, PIN_19>,
+    ) -> Self {
+        let mut cfg = SpiConfig::default();
+        // Cards want that at the start.
+        cfg.frequency = 400_000;
+        let spi = Spi::new_blocking(spi0, sck, mosi, miso, cfg);
+        Self { spi, cs: Output::new(cs, Level::High) }
+    }
+
+    /// Whether a card answers soon. [`Card::start`] finds slow ones, too, but takes many seconds if there is
+    /// none.
+    pub async fn answers(&mut self) -> bool {
+        /// `CMD0`, which resets the card, with its checksum.
+        const RESET: [u8; 6] = [0x40, 0, 0, 0, 0, 0x95];
+        let start = Instant::now();
+        while start.elapsed() < LONGEST_SILENCE {
+            // A card needs 74 clocks before the first command.
+            let mut answer = [0xFF; 10];
+            let _ = self.spi.blocking_transfer_in_place(&mut answer);
+            self.cs.set_low();
+            answer.fill(0xFF);
+            let asked = self.spi.blocking_write(&RESET);
+            let is_read = asked.and_then(|()| self.spi.blocking_transfer_in_place(&mut answer));
+            self.cs.set_high();
+            // It lets go of the wire one byte later.
+            let _ = self.spi.blocking_transfer_in_place(&mut [0xFF]);
+            if is_read.is_ok() && answer.iter().find(|&&byte| byte != 0xFF) == Some(&R1_IDLE_STATE)
+            {
+                return true;
+            }
+            Timer::after_millis(1).await;
+        }
+        false
+    }
+}
 
 type SdSpiDev = ExclusiveDevice<SdSpi, Output<'static>, Delay>;
 
@@ -108,9 +160,8 @@ fn u32_at(block: &[u8; Block::LEN], at: usize) -> u32 {
 }
 
 impl Card {
-    /// `spi` has 400 kHz, as cards want that at the start. Returns its size in bytes, too, or nothing if there
-    /// is none.
-    pub fn start(spi: Spi<'static, SPI0, Blocking>, cs: Output<'static>) -> Option<(Self, u64)> {
+    /// Returns its size in bytes, too, or nothing if there is none.
+    pub fn start(CardSlot { spi, cs }: CardSlot) -> Option<(Self, u64)> {
         let sd = SdCard::new(ExclusiveDevice::new(SdSpi(spi), cs, Delay).ok()?, Delay);
         let size = sd.num_bytes().ok()?;
         let long_write = LongWrite {

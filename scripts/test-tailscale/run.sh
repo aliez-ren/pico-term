@@ -72,6 +72,17 @@ SCENARIO="$1"
 KIND="${SCENARIO%%.*}"
 DIR="$ROOT_DIR/poc/tailscale/$SCENARIO"
 force=999 fakes=0
+# For how many milliseconds the app may stand still, see scripts/speed.py. More than 35 is too long, but how
+# it is so far:
+still=35
+case "${KIND%-relay}" in
+  # The snapshot of a screen where each word has other colors is made to fit in one piece.
+  wifi | eight | elsewhere) still=80 ;;
+  # To decode the snapshot of the first terminal, the app waits until a handshake gives the stack back.
+  login) still=70 ;;
+  # The files with the identity are emptied in one piece.
+  damaged) still=50 ;;
+esac
 unset RELAY
 [[ "$KIND" != *-relay ]] || { KIND="${KIND%-relay}"; export RELAY=1; }
 case "$KIND" in
@@ -251,9 +262,23 @@ start() { # CARD
   # What is in SRAM when nothing has run yet.
   say "debug dump stack0.txt 0x20000000 $((16#$(llvm-nm fw.elf | awk '$3 == "_stack_start" { print $1 }') - 0x20000000))" \
     "debug on stack-overflow 0x20082000 core 1 log"
+  [[ -z "${FIRMWARE:-}" ]] || return 0
+  rm -f events-*.txt
+  python3 -I "$ROOT_DIR/scripts/speed.py" stops fw.elf >&3
+  # The emulator only remembers the last 10 seconds.
+  background bash -c 'for ((n = 1000; ; n++)); do echo "debug events events-$n.txt"; sleep 2; done' >&3
+  events_pid=$!
 }
 say() { printf '%s\n' "$@" >&3; }
-stop() { say quit; exec 3>&-; wait "$sim_pid" 2>/dev/null || true; }
+stop() {
+  if [[ -z "${FIRMWARE:-}" ]]; then
+    kill "$events_pid" 2>/dev/null || true; wait "$events_pid" 2>/dev/null || true
+    say "debug events events-last.txt"
+  fi
+  say quit; exec 3>&-; wait "$sim_pid" 2>/dev/null || true
+  [[ -z "${FIRMWARE:-}" ]] || return 0
+  if python3 -I "$ROOT_DIR/scripts/speed.py" check --still "$still" events-*.txt; then rm events-*.txt; else result=1; fi
+}
 key() { for k; do say "key $k" "wait 60"; done; }
 shot() { # NAME
   rm -f "$1.png"; say "screenshot $1.png" "screenshot $1.done.png"
@@ -261,13 +286,13 @@ shot() { # NAME
   for _ in $(seq 400); do [[ -s "$1.done.png" ]] && break; sleep 0.05; done
   rm -f "$1.done.png"
 }
-settled() { # NAME SECONDS: a screenshot, once nothing has changed for a second
-  local at
+settled() { # NAME SECONDS: a screenshot, once nothing has changed for three seconds, as the emulator may be slow
+  local at same=0
   at=$(now)
   shot "$1"
   while (($(now) - at < $2 * 1000)); do
     cp "$1.png" "$TMP/before.png"; sleep 1; shot "$1"
-    cmp -s "$1.png" "$TMP/before.png" && return
+    if ! cmp -s "$1.png" "$TMP/before.png"; then same=0; elif ((++same == 3)); then return; fi
   done
   bad "$1: the screen still changes after $2 s"
 }

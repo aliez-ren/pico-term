@@ -1,4 +1,5 @@
 # test.py rex|herdr-core DIR: uses a pane of a new server with the firmware, and with another client.
+# test.py speed|speed-120mhz|speed-program DIR: measures how fast the firmware is with the first one. It has to be an ELF file.
 # SIM, MKCARD and FIRMWARE are what to run.
 import base64
 import json
@@ -17,6 +18,7 @@ import time
 
 KIND, OUT = sys.argv[1:]
 SIM, MKCARD, FIRMWARE = (os.environ[name] for name in ("SIM", "MKCARD", "FIRMWARE"))
+SPEED = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "speed.py")
 # Of the firmware with its default font, and of the other client.
 OURS, FOREIGN = (64, 31), (132, 50)
 SHELL = ["/usr/bin/env", "ENV=", "HISTFILE=/dev/null", "INPUTRC=/dev/null", "PS1=$ ", "/bin/sh", "-i"]
@@ -35,13 +37,14 @@ printf '\\033[?1049l'
 """
 
 
-def until(what, seconds, done):
+def until(what, seconds, done, is_said=True):
     end = time.monotonic() + seconds
     while not done():
         if time.monotonic() > end:
             sys.exit(f"BAD  {what}: not within {seconds} s")
         time.sleep(0.1)
-    print("ok  ", what, flush=True)
+    if is_said:
+        print("ok  ", what, flush=True)
 
 
 def program(name):
@@ -374,6 +377,58 @@ def use_pane(server, device, tmp):
     command("it goes on when the server does", "five")
 
 
+def measure_speed(device, tmp):
+    files, done = [], f"{tmp}/done.txt"
+
+    def now():
+        """In seconds of the emulator, which is slower than this computer when there is much to do."""
+        files.append(f"{OUT}/events-{len(files):03}.txt")
+        # The second one is there when the first is complete.
+        device.say(f"debug events {files[-1]}\ndebug events {done}")
+        until("the emulator answers", 20, lambda: os.path.exists(done), is_said=False)
+        os.remove(done)
+        with open(files[-1]) as file:
+            return max((float(line.split()[0]) for line in file if line[0].isdigit()), default=0)
+
+    def measure(seconds):
+        end = now() + seconds
+        while now() < end:
+            time.sleep(0.5)
+
+    while not os.path.exists(f"{tmp}/login"):
+        if now() > 30:
+            sys.exit("BAD  the firmware does not log in")
+        time.sleep(0.5)
+    measure(3)
+    for key in ("enter", "f1", "s", "esc", "down", "up", "enter"):
+        device.say(f"key {key}")
+        measure(1)
+    if KIND == "speed-program":
+        # Paints all of the screen in each frame, every four cells in other colors.
+        text = ""
+        for frame in range(40):
+            text += "\033[?2026h"
+            for row in range(OURS[1]):
+                looks = [(frame * 5 + row * 7 + n * 11) % 30 for n in range(OURS[0] // 4)]
+                text += f"\033[{row + 1}H" + "".join(f"\033[38;5;{20 + n};48;5;{200 - n * 3}m{n:04}" for n in looks)
+            text += "\033[?2026l"
+    else:
+        text = "".join(f"\033[3{i % 8}m{i} some colored text \033[0m word\r\n" for i in range(3000))
+    with open(f"{tmp}/home/text", "w") as file:
+        file.write(text)
+    device.say("type >begun; while :; do cat text; done\\n")
+    until("much output arrives", 30, lambda: os.path.exists(f"{tmp}/home/begun"))
+    measure(5)
+    device.shot("much-output")
+    # The first two are close to what the display can take. The last one is only not to get worse.
+    fps = {"speed": 38, "speed-120mhz": 57, "speed-program": 30}[KIND]
+    limits = ["--still", "30", "--fps", str(fps)]
+    if subprocess.run([sys.executable, "-I", SPEED, "check", *limits, *files]).returncode:
+        sys.exit(1)
+    for name in files:
+        os.remove(name)
+
+
 def main():
     # Sockets need a short path, and sshd wants keys that nobody else can change.
     tmp = tempfile.mkdtemp(prefix="pico-sv.", dir="/tmp")
@@ -390,9 +445,13 @@ def main():
     # `timeout` in run.sh sends this. Then stop the others, too.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("BAD  it takes too long"))
     try:
-        server = {"rex": Rex, "herdr-core": HerdrCore}[KIND](run, tmp)
+        server = (HerdrCore if KIND == "herdr-core" else Rex)(run, tmp)
         device = Device(run, tmp, start_sshd(run, tmp, server.connect))
-        use_pane(server, device, tmp)
+        if KIND.startswith("speed"):
+            device.say(output(sys.executable, "-I", SPEED, "stops", FIRMWARE))
+            measure_speed(device, tmp)
+        else:
+            use_pane(server, device, tmp)
         device.say("quit")
     finally:
         if server:

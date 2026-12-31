@@ -234,7 +234,7 @@ Everything else is built only for the RP2350, so `test.sh` builds the tests as f
 ./scripts/test-tailscale/run.sh login eight     # results in poc/tailscale/
 ```
 
-Runs the firmware in the emulator against [Headscale](https://github.com/juanfont/headscale), two relays and an official Tailscale client with a Rex server behind it, all on this computer. Those that begin with `far` have a network of their own like that at home: the control server is 200 ms away, 2% of the packets get lost (`LOSS=`), there are as many relays as Tailscale has, and names take a while. `PACKETS=FILE` writes down what is sent then. It needs the `rex` command, reads the QR code from the screen, and measures the stack. Several scenarios run at the same time, so all of them take about as long as the longest, `idle`.
+Runs the firmware in the emulator against [Headscale](https://github.com/juanfont/headscale), two relays and an official Tailscale client with a Rex server behind it, all on this computer. Those that begin with `far` have a network of their own like that at home: the control server is 200 ms away, 2% of the packets get lost (`LOSS=`), there are as many relays as Tailscale has, and names take a while. `PACKETS=FILE` writes down what is sent then. It needs the `rex` command, reads the QR code from the screen, and measures the stack and how long the app stands still. Several scenarios run at the same time, so all of them take about as long as the longest, `idle`.
 
 ### 6a. Testing Both Kinds of Servers
 
@@ -243,6 +243,15 @@ Runs the firmware in the emulator against [Headscale](https://github.com/juanfon
 ```
 
 Panes should act alike on Rex and on herdr-core. This runs the firmware in the emulator against a server of each, started for the test, and does the same on both: it types, lets another client take the size, scrolls, and runs a program that takes the whole screen. It needs the `rex` and `hc` commands, and does not touch the servers that you use. `panes_are_alike_on_both_kinds_of_servers` in `test.sh` compares more, down to the pixels, but with servers that are made up.
+
+### 6b. Measuring the Speed
+
+```sh
+./scripts/test-servers/run.sh speed speed-program  # 40 frames per second, and a program that paints the whole screen
+./scripts/test-servers/run.sh speed speed-120mhz   # and 60, as built with --lcd-120mhz
+```
+
+`speed` fails if the app stands still for more than 30 ms, during which neither a key nor the screen would get anywhere, or if it draws much output less than 38 times a second (57 with `speed-120mhz`). `speed-program` wants 30 frames per second, a little less than there are so far. The scenarios of `test-tailscale` check the first, too, with at most 35 ms. The firmware has nothing in it for that: the emulator notes when it gets to some functions, which `scripts/speed.py` finds by their names, and says so if one is not there any more. All of it is in the emulator's time, which is not quite that of a real PicoCalc.
 
 ### 7. Changing the Patches
 

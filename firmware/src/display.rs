@@ -1,6 +1,6 @@
 //! PicoCalc 320x320 SPI1 LCD driver (ILI9488 / ST7365P).
 //!
-//! `push_strip` skips a strip that is on the screen already, by a 64-bit hash of each. Otherwise it
+//! `push_strip` skips a strip that is on the screen already, by a 32-bit hash of each. Otherwise it
 //! copies the strip, has the DMA send it at the full **75 MHz**, and returns, so that the next one
 //! is drawn meanwhile. A line of text takes about as long to send as to draw. Whichever core has the
 //! display may do this: Core 1 for the terminal (see [`core1`](crate::core1)), Core 0 for the rest.
@@ -12,7 +12,7 @@
 //! - DC   : GP14
 //! - RST  : GP15
 
-use core::sync::atomic::{Ordering, compiler_fence};
+use core::sync::atomic::{AtomicBool, Ordering, compiler_fence};
 
 use embassy_rp::Peri;
 use embassy_rp::gpio::{Level, Output};
@@ -21,7 +21,7 @@ use embassy_rp::pac::dma::regs::CtrlTrig;
 use embassy_rp::pac::dma::vals::{DataSize, TreqSel};
 use embassy_rp::peripherals::{DMA_CH1, PIN_10, PIN_11, PIN_13, PIN_14, PIN_15, SPI1};
 use embassy_rp::spi::{Blocking, Config as SpiConfig, Spi};
-use embassy_time::{Duration, Timer};
+use embassy_time::{Duration, Instant, Timer, block_for};
 use pico_term_core::font::{FontSize, MAX_LINE_H};
 use pico_term_core::renderer::{DisplaySink, SCREEN_W};
 use pico_term_vt::num::{to_u16, to_u32};
@@ -43,6 +43,18 @@ pub const DMA_CHANNEL: usize = 1;
 
 const MAX_ROWS: usize = FontSize::Px8.screen_rows();
 
+/// What the display needs after it was told to sleep or to wake up, before the next command.
+const SLEEP_PAUSE: Duration = Duration::from_millis(5);
+/// How long it takes to wake up, before which it may not go to sleep again.
+pub const WAKE_TIME: Duration = Duration::from_millis(120);
+
+static IS_ASLEEP: AtomicBool = AtomicBool::new(false);
+
+/// Whether the display shows nothing, see [`PicoCalcDisplay::sleep`].
+pub fn is_asleep() -> bool {
+    IS_ASLEEP.load(Ordering::Relaxed)
+}
+
 type Strip = [u16; SCREEN_W * MAX_LINE_H];
 
 pub struct PicoCalcDisplay {
@@ -54,7 +66,9 @@ pub struct PicoCalcDisplay {
     /// The DMA reads it while `sending`.
     strip: &'static mut Strip,
     sending: bool,
-    hashes: [u64; MAX_ROWS],
+    /// When it went to sleep or woke up last.
+    turned: Instant,
+    hashes: [u32; MAX_ROWS],
     /// A bit for each row that has its hash.
     valid: u64,
     /// Height of the rows in `hashes`.
@@ -100,6 +114,7 @@ impl PicoCalcDisplay {
             _dma: dma,
             strip: STRIP.take(),
             sending: false,
+            turned: Instant::MIN,
             hashes: [0; MAX_ROWS],
             valid: 0,
             height: 0,
@@ -274,6 +289,30 @@ impl PicoCalcDisplay {
         self.spi.set_frequency(LCD_DATA_FREQ_HZ);
     }
 
+    /// Turns off all of the display but its memory, unless it only just woke up. Then this has to be called
+    /// again.
+    pub fn sleep(&mut self) {
+        if is_asleep() || self.turned.elapsed() < WAKE_TIME {
+            return;
+        }
+        self.finish();
+        self.write_cmd(0x10);
+        self.turned = Instant::now();
+        IS_ASLEEP.store(true, Ordering::Relaxed);
+    }
+
+    /// Ends that. All that draws does so as well.
+    pub fn wake(&mut self) {
+        if !is_asleep() {
+            return;
+        }
+        block_for(SLEEP_PAUSE.checked_sub(self.turned.elapsed()).unwrap_or(Duration::MIN));
+        self.write_cmd(0x11);
+        self.turned = Instant::now();
+        block_for(SLEEP_PAUSE);
+        IS_ASLEEP.store(false, Ordering::Relaxed);
+    }
+
     #[inline]
     fn set_window(&mut self, x0: u16, y0: u16, x1: u16, y1: u16) {
         self.cmd_with_data(
@@ -296,7 +335,7 @@ impl PicoCalcDisplay {
     }
 
     #[inline]
-    fn hash_strip(pixels: &[u16]) -> u64 {
+    fn hash_strip(pixels: &[u16]) -> u32 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let (chunks, rest) = pixels.as_chunks::<4>();
         for c in chunks {
@@ -311,12 +350,14 @@ impl PicoCalcDisplay {
             h ^= u64::from(px);
             h = h.wrapping_mul(0x1000_0000_01b3);
         }
-        h ^ (h >> 33)
+        // The upper half depends on all of them.
+        (h >> 32) as u32
     }
 }
 
 impl DisplaySink for PicoCalcDisplay {
     fn push_strip(&mut self, y: u16, height: u16, rgb565: &[u16]) {
+        self.wake();
         if height == 0 || (height as usize) > MAX_LINE_H {
             return;
         }
@@ -350,6 +391,7 @@ impl DisplaySink for PicoCalcDisplay {
     }
 
     fn push_new_strip(&mut self, y: u16, height: u16, rgb565: &[u16]) {
+        self.wake();
         let Some(pixels) = rgb565.get(..usize::from(height) * SCREEN_W) else {
             return;
         };

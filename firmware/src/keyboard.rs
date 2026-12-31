@@ -19,6 +19,8 @@ use pico_term_core::key::Key;
 use pico_term_core::ui::Battery;
 use pico_term_vt::num::to_u8;
 
+use crate::display;
+
 /// The keyboard has room for 31 more, and for those that are let go.
 const KEYS_MAX: usize = 28;
 /// What was pressed and the app did not take yet.
@@ -139,6 +141,8 @@ pub async fn kbd_task(mut kbd: PicoCalcKeyboard<'static>) -> ! {
     let mut held: Option<(u8, Key, Instant, Instant)> = None;
     // Code of the key that was pressed last, until it is let go.
     let mut down = None;
+    // When the display was seen asleep last.
+    let mut asleep = Instant::MIN;
 
     loop {
         if let Some((state, code)) = kbd.poll_event().await {
@@ -200,8 +204,13 @@ pub async fn kbd_task(mut kbd: PicoCalcKeyboard<'static>) -> ! {
                 *sent = (*sent + REPEAT_EVERY).max(Instant::now() - REPEAT_EVERY);
             }
         }
+        if display::is_asleep() {
+            asleep = Instant::now();
+        }
         for (at, light) in lights.iter_mut().enumerate() {
-            let level = if is_standby() { 0 } else { LIGHTS[at].load(Ordering::Relaxed) };
+            // There is nothing to see until the display is awake.
+            let is_dark = is_standby() || at == 0 && asleep.elapsed() < display::WAKE_TIME;
+            let level = if is_dark { 0 } else { LIGHTS[at].load(Ordering::Relaxed) };
             if *light != Some(level) {
                 *light = Some(level);
                 if at == 0 {

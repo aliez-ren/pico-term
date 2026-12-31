@@ -344,6 +344,18 @@ def use_pane(server, device, tmp):
     time.sleep(1)
     command("typing goes on after that", "four")
 
+    time.sleep(1)
+    before = device.shot("6a-lights-on")
+    device.say("key power")
+    time.sleep(1)
+    if device.shot("6b-lights-off") == before:
+        sys.exit("BAD  the on/off key does nothing")
+    device.say("key power")
+    time.sleep(1)
+    if device.shot("6c-lights-on-again") != before:
+        sys.exit("BAD  the screen is not as it was before the on/off key")
+    command("typing goes on after the on/off key", "awake")
+
     device.say("key f1")
     time.sleep(3)
     let_answer(tmp, False)

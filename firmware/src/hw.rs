@@ -212,6 +212,11 @@ impl HwCtx {
             self.standby = standby;
             self.mark_active();
         }
+        if standby {
+            self.display.sleep();
+        } else {
+            self.display.wake();
+        }
         key
     }
 

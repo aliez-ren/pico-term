@@ -100,7 +100,7 @@ fn no_black_gap_after_narrow_text_in_colored_bar() {
 }
 
 fn ime_status_bar_reuses_bottom_strip_only() {
-    use crate::ime::{Ime, ImeAction, SliceDictSource, UserDb, dict::tests::FILES};
+    use crate::ime::{Ime, ImeAction, SliceDictSource, dict::tests::FILES, userdb::tests::userdb};
     use crate::key::Key;
 
     struct BarSink {
@@ -112,7 +112,7 @@ fn ime_status_bar_reuses_bottom_strip_only() {
         }
     }
 
-    let mut ime = Ime::new(SliceDictSource::new(FILES), UserDb::new(32));
+    let mut ime = Ime::new(SliceDictSource::new(FILES), userdb(32));
     assert_eq!(ime.handle_key(Key::Ctrl(' ')), ImeAction::Consumed);
     for c in "zhongwen".chars() {
         assert_eq!(ime.handle_key(Key::Char(c)), ImeAction::Consumed);
@@ -132,12 +132,12 @@ fn ime_status_bar_reuses_bottom_strip_only() {
 }
 
 fn input_method_bar_is_on_the_grid() {
-    use crate::ime::{Ime, SliceDictSource, UserDb, dict::tests::FILES};
+    use crate::ime::{Ime, SliceDictSource, dict::tests::FILES, userdb::tests::userdb};
     use crate::key::Key;
 
     for font in FontSize::ALL {
         let palette = renderer(font).palette();
-        let mut ime = Ime::new(SliceDictSource::new(FILES), UserDb::new(32));
+        let mut ime = Ime::new(SliceDictSource::new(FILES), userdb(32));
         ime.set_font(font);
         for key in [Key::Ctrl(' '), Key::Char('s'), Key::Char('h'), Key::Char('i')] {
             ime.handle_key(key);

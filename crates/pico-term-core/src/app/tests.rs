@@ -79,7 +79,7 @@ fn test_app() -> Box<TestApp> {
 
 fn test_app_with(files: &'static [(DictFile, &'static [u8])]) -> Box<TestApp> {
     let dictionaries = SliceDictSource::new(files);
-    let ime = Ime::new(dictionaries, crate::ime::UserDb::new(16));
+    let ime = Ime::new(dictionaries, crate::ime::userdb::tests::userdb(16));
     Box::new(PicoTermApp::new(ime))
 }
 

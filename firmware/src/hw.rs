@@ -9,7 +9,7 @@ use heapless::Vec;
 use pico_term_core::app::PicoTermApp;
 use pico_term_core::config::{PicoConfig, Typed};
 use pico_term_core::fixed::{Line, cut};
-use pico_term_core::ime::{DictFile, PsramCachedDict, UserDb};
+use pico_term_core::ime::{DictFile, PsramCachedDict, UserDb, WordMemory};
 use pico_term_core::key::Key;
 use pico_term_core::pages::About;
 use pico_term_core::psram::PsramStore;
@@ -51,6 +51,16 @@ impl FarMemory for SharedPsram {
     fn read(&self, at: usize, to: &mut [u8]) {
         // Only what was written is read.
         self.0.borrow_mut().read(at, to);
+    }
+}
+
+impl WordMemory for SharedPsram {
+    fn read(&self, at: usize, to: &mut [u8]) -> bool {
+        self.0.borrow_mut().read(at, to)
+    }
+
+    fn write(&self, at: usize, from: &[u8]) -> bool {
+        self.0.borrow_mut().write(at, from)
     }
 }
 

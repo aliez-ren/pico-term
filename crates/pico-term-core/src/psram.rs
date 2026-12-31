@@ -26,8 +26,10 @@ pub const HISTORY_PSRAM_AREA: Range<usize> = SNAPSHOT_PSRAM_AREA.start..SCROLLBA
 pub const STAGE_PSRAM_AREA: Range<usize> = 4512 * KIB..4864 * KIB;
 /// What arrived over TCP and nobody has read yet, also during an update.
 pub const RECEIVE_PSRAM_AREA: Range<usize> = 4864 * KIB..5632 * KIB;
+/// The words that were chosen before, see [`crate::ime::UserDb`].
+pub const WORDS_PSRAM_AREA: Range<usize> = 5632 * KIB..5664 * KIB;
 /// Pages of the Rime dictionary from the SD card, see [`crate::ime::PsramCachedDict`].
-pub const DICTIONARY_PSRAM_AREA: Range<usize> = RECEIVE_PSRAM_AREA.end..PICOCALC_PSRAM_BYTES;
+pub const DICTIONARY_PSRAM_AREA: Range<usize> = WORDS_PSRAM_AREA.end..PICOCALC_PSRAM_BYTES;
 const _: () = assert!(STAGE_PSRAM_AREA.start >= crate::update::FLASH_BYTES);
 
 pub use pico_term_vt::PsramStore;

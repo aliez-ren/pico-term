@@ -25,7 +25,7 @@ use embedded_sdmmc::{
 };
 use heapless::Vec;
 use pico_term_core::config::PicoConfig;
-use pico_term_core::ime::{DictFile, DictSource, UserDb};
+use pico_term_core::ime::{DictFile, DictSource, UserDb, WordMemory};
 use pico_term_vt::num::to_u32;
 
 use crate::card::Card;
@@ -208,21 +208,20 @@ impl SdCardStorage {
     }
 
     /// Loads `/PICOTERM/USERDB.BIN` if present.
-    pub fn load_userdb(&mut self) -> UserDb {
+    pub fn load_userdb(&mut self, memory: &'static dyn WordMemory) -> UserDb {
         let Ok(file) = self.mgr.open_file_in_dir(self.app_dir, "USERDB.BIN", Mode::ReadOnly) else {
-            return UserDb::new(USERDB_ENTRIES);
+            return UserDb::new(memory, USERDB_ENTRIES);
         };
         let mut read = |out: &mut [u8]| self.read(file, out) == out.len();
-        let userdb = UserDb::load(&mut read, USERDB_ENTRIES);
+        let userdb = UserDb::load(&mut read, memory, USERDB_ENTRIES);
         let _ = self.mgr.close_file(file);
         userdb
     }
 
     /// Saves `/PICOTERM/USERDB.BIN`.
     pub fn save_userdb(&mut self, userdb: &UserDb) -> bool {
-        let (header, entries) = userdb.file();
         self.write_file("USERDB.BIN", Mode::ReadWriteCreateOrTruncate, |mgr, file| {
-            mgr.write(file, &header).is_ok() && mgr.write(file, entries).is_ok()
+            userdb.save(&mut |part| mgr.write(file, part).is_ok())
         })
     }
 

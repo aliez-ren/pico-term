@@ -17,7 +17,7 @@ mod pinyin;
 pub mod shuangpin;
 #[cfg(feature = "selftest")]
 pub mod tests;
-mod userdb;
+pub mod userdb;
 pub mod zhuyin;
 
 use core::ops::Range;
@@ -39,7 +39,7 @@ use shuangpin::Scheme;
 
 pub use dict::{DictFile, DictSource, DictState, DictWriter, PsramCachedDict, SliceDictSource};
 pub use pinyin::segment_pinyin;
-pub use userdb::{UserDb, UserDbEntry};
+pub use userdb::{UserDb, UserDbEntry, WordMemory};
 
 /// A word to choose, whose text is in [`Candidates`].
 #[derive(Debug, Clone, Copy)]
@@ -349,7 +349,7 @@ impl<S: DictSource> Chinese<'_, S> {
     /// Those that were chosen before.
     fn user_words(&self, key: &str, max_out: usize, found: &mut dyn FnMut(&str)) {
         let known = self.userdb.lookup(&user_key(self.is_traditional, key));
-        known.iter().take(max_out).for_each(|entry| found(entry.word));
+        known.take(max_out).for_each(|entry| found(entry.word()));
     }
 
     fn best_word_for_key(&mut self, key: &str) -> Option<Line> {
@@ -614,7 +614,7 @@ impl<S: DictSource> Ime<S> {
 
     /// Whether the user chose a word for that before.
     fn has_user_word(&self, key: &str) -> bool {
-        !self.userdb.lookup(&user_key(self.method.is_traditional(), key)).is_empty()
+        self.userdb.lookup(&user_key(self.method.is_traditional(), key)).next().is_some()
     }
 
     /// Rebuilds the ranked candidate list for the current `preedit`.
@@ -707,15 +707,18 @@ impl<S: DictSource> Ime<S> {
         }
         let (lattice, cands) = self.candidates.both();
         let (dict, userdb) = (&mut self.dict, &self.userdb);
-        let user_words = |len: usize| userdb.lookup(&kana[..len].iter().collect::<Line>());
+        let push_chosen = |cands: &mut Candidates, len: usize, most, class| {
+            let words = userdb.lookup(&kana[..len].iter().collect::<Line>());
+            words
+                .take(most)
+                .for_each(|entry| cands.push(entry.word(), reading.ends[len - 1], class));
+        };
 
         // 1. All of it: what was chosen before, the best sentence, words, and as it is
         let all = kana.len();
         let total_len = reading.ends[all - 1];
         let sentence = lattice.convert(dict, kana, self.committed_class, userdb);
-        for entry in user_words(all) {
-            cands.push(entry.word, total_len, sentence.class);
-        }
+        push_chosen(cands, all, usize::MAX, sentence.class);
         cands.push(&sentence.text, total_len, sentence.class);
         cands.push_some(MAX_CANDIDATES / 2, |cands| {
             kana::words(dict, kana, &mut |word, class| cands.push(word, total_len, class));
@@ -734,9 +737,7 @@ impl<S: DictSource> Ime<S> {
             (1..all.min(12)).rev().filter(|&len| len != first && lattice.may_start_with(len));
         for len in core::iter::once(first).filter(|&len| len < all).chain(others) {
             let end = reading.ends[len - 1];
-            for entry in user_words(len).iter().take(2) {
-                cands.push(entry.word, end, sentence.class);
-            }
+            push_chosen(cands, len, 2, sentence.class);
             cands.push_some(if len == first { 16 } else { 4 }, |cands| {
                 kana::words(dict, &kana[..len], &mut |word, class| cands.push(word, end, class));
             });

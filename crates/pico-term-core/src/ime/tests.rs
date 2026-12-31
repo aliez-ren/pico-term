@@ -14,7 +14,7 @@ use crate::key::Key;
 use super::dict::{SliceDictSource, tests::FILES};
 use super::pinyin::segment_pinyin;
 use super::shuangpin::Scheme;
-use super::userdb::UserDb;
+use super::userdb::tests::{reloaded, userdb};
 use super::{DictFile, DictState, Ime, ImeAction, InputMethod, MAX_PREEDIT};
 
 pub const TESTS: &[Test] = &test_list![
@@ -45,7 +45,7 @@ fn segment_pinyin_handles_common_phrases_and_apostrophe() {
 type TestIme = Ime<SliceDictSource>;
 
 fn new_ime() -> TestIme {
-    Ime::new(SliceDictSource::new(FILES), UserDb::new(64))
+    Ime::new(SliceDictSource::new(FILES), userdb(64))
 }
 
 fn ime(method: InputMethod) -> TestIme {
@@ -125,12 +125,8 @@ fn pinyin_finds_words_abbr_sentence_and_userdb() {
     // Sentence composition: "woshizhongguoren" -> "我是中国人"
     assert_eq!(type_keys(&mut ime, "woshizhongguoren1"), "我是中国人");
     // Commit & verify UserDb persistence roundtrip
-    let (header, entries) = ime.userdb().file();
-    let mut file = header.iter().chain(entries).copied();
-    let mut read =
-        |part: &mut [u8]| part.iter_mut().all(|to| file.next().map(|byte| *to = byte).is_some());
-    let reloaded = UserDb::load(&mut read, 64);
-    assert!(reloaded.lookup("woshizhongguoren").iter().any(|e| e.word == "我是中国人"));
+    let reloaded = reloaded(ime.userdb(), 64);
+    assert!(reloaded.lookup("woshizhongguoren").any(|entry| entry.word() == "我是中国人"));
 }
 
 fn traditional_chinese_is_chosen_and_learned_on_its_own() {
@@ -277,7 +273,7 @@ fn methods_take_turns() {
 }
 
 fn methods_need_their_dictionary() {
-    let mut ime = TestIme::new(SliceDictSource::new(&FILES[3..]), UserDb::new(64));
+    let mut ime = TestIme::new(SliceDictSource::new(&FILES[3..]), userdb(64));
     ime.set_methods(methods(&[InputMethod::Pinyin, InputMethod::Zhuyin]));
     assert_eq!(ime.handle_key(Key::Ctrl(' ')), ImeAction::NoDictionary);
     assert_eq!((ime.method(), ime.handle_key(Key::Char('n'))), (None, ImeAction::PassThrough));

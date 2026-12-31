@@ -13,7 +13,7 @@ use crate::fixed::{Line, cut};
 
 use super::UserDb;
 use super::dict::{Dict, DictSource, LONGER, READINGS, Script};
-use super::userdb::UserDbEntry;
+use super::userdb::MAX_FOUND;
 
 /// See `scripts/build-ime-dicts.py`.
 const CLASSES: usize = 160;
@@ -426,9 +426,11 @@ struct Way {
 }
 
 /// What was chosen before, and could be the last word of the sentence so far.
-struct Chosen<'a> {
+struct Chosen {
     start: usize,
-    entry: UserDbEntry<'a>,
+    /// Where it is in the `UserDb`.
+    slot: usize,
+    count: u32,
     /// Which one with that reading.
     nth: u8,
     is_known: bool,
@@ -505,23 +507,23 @@ impl Lattice {
     fn add_words<S: DictSource>(&mut self, dict: &mut Dict<S>, chosen: &UserDb) {
         let end = self.kana.len();
         let text: Line = self.kana.iter().collect();
-        let mut chosen_here: Vec<Chosen<'_>, 16> = Vec::new();
-        for entry in chosen.entries().filter(|entry| text.ends_with(entry.key)) {
-            let start = end - entry.key.chars().count();
+        let mut chosen_here: Vec<Chosen, MAX_FOUND> = Vec::new();
+        chosen.that_end(&text, &mut |slot, entry| {
+            let start = end - entry.key().chars().count();
             let nth = to_u8(chosen_here.iter().filter(|other| other.start == start).count());
-            if chosen_here.push(Chosen { start, entry, nth, is_known: false }).is_err() {
-                break;
-            }
-        }
+            let count = entry.count();
+            let _ = chosen_here.push(Chosen { start, slot, count, nth, is_known: false });
+        });
         for start in 0..end {
             let mut ways: Vec<Way, { MAX_WORDS + 17 }> = Vec::new();
             if end <= self.ends[start].into() {
                 let kana = &self.kana[start..end];
                 let may_go_on = look_up(dict, kana, MAX_WORDS, &mut |word| {
                     let Word { mut cost, right, left, text } = word;
-                    let is_it = |it: &&mut Chosen<'_>| it.start == start && it.entry.word == text;
+                    let is_it =
+                        |it: &&mut Chosen| it.start == start && chosen.has_word(it.slot, text);
                     if let Some(it) = chosen_here.iter_mut().find(is_it) {
-                        let count = it.entry.count.min(4).cast_signed();
+                        let count = it.count.min(4).cast_signed();
                         cost -= CHOSEN_BONUS + CHOSEN_BONUS / 4 * count;
                         it.is_known = true;
                     }
@@ -625,8 +627,9 @@ impl Lattice {
                 }
                 Source::Chosen(nth) => {
                     let key: Line = kana.iter().collect();
-                    let mut same = chosen.entries().filter(|entry| entry.key == key);
-                    let _ = text.push_str(same.nth(nth.into()).map_or("", |entry| entry.word));
+                    if let Some((_, entry)) = chosen.with_key(&key).nth(nth.into()) {
+                        let _ = text.push_str(entry.word());
+                    }
                 }
                 Source::Unknown => {
                     let _ = kana.iter().try_for_each(|ch| text.push(*ch));
@@ -651,6 +654,7 @@ pub mod tests {
     use crate::font::{FontSize, has_glyph};
     use crate::ime::dict::tests::{CountingSource, FILES};
     use crate::ime::dict::{DictFile, DictState, SliceDictSource};
+    use crate::ime::userdb::tests::userdb;
     use pico_term_vt::{Test, test_list};
 
     pub const TESTS: &[Test] = &test_list![
@@ -714,7 +718,7 @@ pub mod tests {
     }
 
     fn sentences_become_words() {
-        let nothing = UserDb::new(16);
+        let nothing = userdb(16);
         for (reading, text) in [
             ("きょうはいいてんきですね", "今日はいい天気ですね"),
             ("にほんごをにゅうりょくできますか", "日本語を入力できますか"),
@@ -734,7 +738,7 @@ pub mod tests {
     }
 
     fn chosen_words_are_preferred() {
-        let mut chosen = UserDb::new(16);
+        let mut chosen = userdb(16);
         assert_eq!(sentence("はしでたべる", &chosen), "橋で食べる");
         chosen.record("はし", "箸");
         chosen.record("はし", "箸");
@@ -791,7 +795,7 @@ pub mod tests {
     }
 
     fn typing_on_is_as_converting_all_of_it() {
-        let mut chosen = UserDb::new(16);
+        let mut chosen = userdb(16);
         chosen.record("なおして", "治して");
         let text = "てすとがしっぱいしているのでなおしてください、はい。";
         let kana: Vec<_> = text.chars().collect();

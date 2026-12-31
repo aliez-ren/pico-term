@@ -59,7 +59,7 @@ use embassy_rp::{bind_interrupts, dma};
 use embassy_time::{Duration, Instant, Timer};
 use pico_term_core::app::PicoTermApp;
 use pico_term_core::config::{PicoConfig, RexServerProfile, Typed};
-use pico_term_core::ime::{Ime, PsramCachedDict, UserDb};
+use pico_term_core::ime::{Ime, PsramCachedDict, UserDb, WordMemory};
 use pico_term_core::psram::DICTIONARY_PSRAM_AREA;
 use pico_term_core::text;
 use static_cell::StaticCell;
@@ -156,13 +156,17 @@ fn init_config(sd: Option<SharedCard>) -> &'static mut PicoConfig {
 fn init_ime_and_app(
     sd: Option<SharedCard>,
     psram: SharedPsram,
+    words: &'static dyn WordMemory,
     cfg: &PicoConfig,
 ) -> &'static mut PicoTermApp<FirmwareDictSource> {
     static APP: StaticCell<PicoTermApp<FirmwareDictSource>> = StaticCell::new();
 
-    let userdb = sd.map_or_else(|| UserDb::new(USERDB_ENTRIES), |sd| sd.borrow_mut().load_userdb());
+    let userdb = sd.map_or_else(
+        || UserDb::new(words, USERDB_ENTRIES),
+        |sd| sd.borrow_mut().load_userdb(words),
+    );
 
-    // A cache in the PSRAM, of 2560 pages with 1 KiB each. It reads the SD card about once in 25 keys, and
+    // A cache in the PSRAM, of 2528 pages with 1 KiB each. It reads the SD card about once in 25 keys, and
     // once in five for words that did not come before. With half the memory it would be up to twice as often.
     let dictionaries = PsramCachedDict::new(SdDictSource(sd), psram, DICTIONARY_PSRAM_AREA.start);
 
@@ -223,7 +227,11 @@ async fn main(spawner: Spawner) {
     let cfg = init_config(sd_storage);
 
     keyboard::set_lights(cfg.screen_light, cfg.key_light);
-    let app = init_ime_and_app(sd_storage, psram, cfg);
+    let shared_psram: &'static SharedPsram = {
+        static SHARED: StaticCell<SharedPsram> = StaticCell::new();
+        SHARED.init(psram)
+    };
+    let app = init_ime_and_app(sd_storage, psram, shared_psram, cfg);
     // In the language, the colors and the font of the user from here on.
     app.draw_splash(&mut display, text::STARTING_WIFI.get(), now_ms());
     app.draw_status_bar(&mut display, "", "");
@@ -281,10 +289,7 @@ async fn main(spawner: Spawner) {
 
     // Spawn the persistent multi-server worker tasks once.
     let pool: &'static ServerPool = init_server_pool();
-    let far: &'static dyn FarMemory = {
-        static FAR: StaticCell<SharedPsram> = StaticCell::new();
-        FAR.init(psram)
-    };
+    let far: &'static dyn FarMemory = shared_psram;
     let tailscale = init_tailscale(far);
     tailscale.configure(cfg);
     spawner.spawn(tailscale_task(tailscale, stack, sd_storage, stage).unwrap());

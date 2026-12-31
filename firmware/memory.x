@@ -34,6 +34,57 @@ SECTIONS {
 } INSERT AFTER .text;
 
 SECTIONS {
+    /* The functions that run the most while a program draws all of the screen, or much output scrolls. The cache of
+       the flash has 16 KiB, and only two places for each address. Functions that run in turns and want the same ones
+       have the processor wait for the flash most of the time. In this order, which was found by trying many with a
+       record of what the emulator read, they seldom do. One whose name changes is only slower:
+       `scripts/test-servers/run.sh speed-program` notices. */
+    .hot : ALIGN(8) SUBALIGN(8)
+    {
+        *(.text._R*_17compiler_builtins3mem6memcpy)
+        *(.text.terminal.ref_counted_set.RefCountedSet*.insert__func_395)
+        *(.text._R*_14pico_term_core8renderer8terminal*13StripRenderer10render_row)
+        *(.text.terminal.c.terminal.vt_write)
+        *(.text._R*_12pico_term_vt*6Screen8row_hash)
+        *(.text._RNCNC*_14pico_term_core3app8terminal*10draw_frame*)
+        *(.text.terminal.c.grid_ref.grid_ref_style)
+        *(.text._R*_8chacha20*25try_apply_keystream_inout*)
+        *(.text.compiler_rt.addf3.add_f64)
+        *(.text._R*_12pico_term_fw7display*15PicoCalcDisplay10show_strip)
+        *(.text.simd.vt.utf8DecodeUntilControlSeq)
+        *(.text._R*_11miniz_oxide7inflate4core15decompress_fast)
+        *(.text._R*_14pico_term_core3app8terminal*7Drawing12prepare_rows)
+        *(.text.terminal.sgr.Parser.next)
+        *(.text._R*_12pico_term_fw3hal15keep_next_frame)
+        *(.text.terminal.ref_counted_set.RefCountedSet*.addContext__func_391)
+        *(.text.terminal.Screen.manualStyleUpdate)
+        *(.text.__aeabi_memcpy4)
+        *(.text.__aeabi_memclr4)
+        *(.text.terminal.stream_terminal.Handler.vt__func_687)
+        *(.text._R*_12pico_term_vt*8RowCells9next_cell)
+        *(.text._R*_12pico_term_vt*8Terminal6screen)
+        *(.text.terminal.stream.Stream*.csiDispatchFinal)
+        *(.text.terminal.c.terminal.getTyped__func_1440)
+        *(.text.terminal.Screen.cursorScrollAbove)
+        *(.text.terminal.PageList.grow)
+        *(.text._R*_14pico_term_core8renderer*13StripRenderer11draw_bitmap)
+        *(.text._R*_11miniz_oxide7inflate4core8transfer)
+        *(.text._R*_14pico_term_core5stage*5Stage*7move_in*)
+        *(.text.memcmp)
+        *(.text.terminal.stream_terminal.Handler.vtPrintAscii)
+        *(.text._R*_14pico_term_core8renderer8terminal*11FrameReader8next_row)
+        *(.text._R*_12pico_term_fw7display*15PicoCalcDisplay6finish)
+        *(.text._R*_10embassy_rp21critical_section_impl*4Impl7acquire)
+        *(.text.terminal.stream_terminal.Handler.vt__func_487)
+        *(.text._R*_8poly13057backend4soft*5State13compute_block)
+        *(.text._RNC*_14pico_term_core3app8terminal*15terminal_output*)
+        *(.text._RNC*_12pico_term_fw8in_front0*)
+        *(.text.terminal.PageList.pin)
+        *(.text.terminal.Terminal.index)
+    } > FLASH
+} INSERT AFTER .bi_entries;
+
+SECTIONS {
     .assets : ALIGN(4)
     {
         KEEP(*(.assets .assets.*));

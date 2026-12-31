@@ -24,6 +24,8 @@ const KEYS_MAX: usize = 32;
 /// What was pressed and the app did not take yet.
 static KEYS: Mutex<CriticalSectionRawMutex, RefCell<Deque<Key, KEYS_MAX>>> =
     Mutex::new(RefCell::new(Deque::new()));
+/// There are more of them.
+static PRESSED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// The app took some of them.
 static TAKEN: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// Cached battery percentage (`0..=100`), or `0xFF` if not yet read.
@@ -74,12 +76,30 @@ pub fn take_key(wanted: impl FnOnce(Key) -> bool) -> Option<Key> {
     key
 }
 
+/// Waits until one of those that the app did not take yet is `wanted`. Only the app may do this.
+pub async fn pressed(wanted: fn(Key) -> bool) {
+    while !with_keys(|keys| keys.iter().any(|&key| wanted(key))) {
+        PRESSED.wait().await;
+    }
+}
+
+/// The first key that is `wanted`, if there is one. Those before it are gone, too.
+pub fn take_through(wanted: fn(Key) -> bool) -> Option<Key> {
+    let key = with_keys(|keys| {
+        let at = keys.iter().position(|&key| wanted(key))?;
+        (0..=at).filter_map(|_| keys.pop_front()).last()
+    });
+    TAKEN.signal(());
+    key
+}
+
 /// Hands the key to the app. As long as there is no room for it, this waits, and those after it stay in
 /// the keyboard, which has some room, too.
 async fn press(key: Key) {
     while with_keys(|keys| keys.push_back(key)).is_err() {
         TAKEN.wait().await;
     }
+    PRESSED.signal(());
 }
 
 /// Instant non-blocking cached battery read (refreshed every 10s by `kbd_task`).

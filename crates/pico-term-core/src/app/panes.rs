@@ -3,6 +3,7 @@
 use crate::config::RexServerProfile;
 use crate::fixed::cut;
 use crate::ime::DictSource;
+use crate::key::Key;
 use crate::open_pane::OpenPane;
 use crate::pages::ServerForm;
 use crate::panes::{Id, MAX_ID, Title};
@@ -12,24 +13,35 @@ use crate::{backend, text, words};
 
 use super::pages::Page;
 use super::picker::Closing;
-use super::{AppMode, PicoTermApp, PlatformHal};
+use super::{AppMode, GiveUp, LEAVE_US, PicoTermApp, PlatformHal, is_way_out};
 
 impl<D: DictSource> PicoTermApp<D> {
-    /// Opens the pane instead of what is there now, or says why that failed.
+    /// Opens the pane instead of what is there now, or says why that failed. The user can go back to the
+    /// list meanwhile. Other keys are for the pane, once it is open.
     pub(super) async fn enter_pane<H: PlatformHal>(&mut self, hal: &mut H, pane: PaneEntry) {
+        hal.give_up(Some(GiveUp::OnKey(is_way_out)));
         self.close_terminal(hal).await;
         self.mode = AppMode::Picker;
         self.closing = None;
         self.resume = None;
         self.tree.set_filter(None);
         self.tree.select_pane(&pane);
-        let (server_id, title) = (pane.server_id, pane.title.clone());
-        if self.open_pane(hal, pane).await.is_err() {
-            self.mode = AppMode::Picker;
-            self.say(hal, text::could_not_open(&title), Tone::Warn);
-            self.mark_stale(server_id);
-            self.next_refresh_us = 0;
+        let is_open = self.open_pane(hal, pane.clone()).await.is_ok();
+        let way_out = hal.give_up(None);
+        if is_open {
+            return;
         }
+        self.mode = AppMode::Picker;
+        if let Some(key) = way_out {
+            self.shows_agents = key == Key::F(2);
+            self.need_full_redraw = true;
+            // It may be ours by now.
+            backend::release_pane(hal, &pane).await;
+        } else {
+            self.say(hal, text::could_not_open(&pane.title), Tone::Warn);
+        }
+        self.mark_stale(pane.server_id);
+        self.next_refresh_us = 0;
     }
 
     pub(super) async fn open_pane<H: PlatformHal>(
@@ -39,7 +51,7 @@ impl<D: DictSource> PicoTermApp<D> {
     ) -> Result<(), ()> {
         self.notice = self.notice.take().filter(|(notice, _)| !notice.is_about(&pane));
         self.toast = None;
-        self.draw_opening_bar(hal, &pane);
+        self.draw_opening_bar(hal, &pane, true);
         backend::claim_pane(hal, &pane, self.theme, self.renderer.font()).await;
         let id = Some(pane.id());
         self.release_terminal_resources();
@@ -95,10 +107,14 @@ impl<D: DictSource> PicoTermApp<D> {
         if let Some(problem) = problem {
             self.say(hal, words!("{}: {problem}", pane.title), Tone::Warn);
         }
+        if let Some(key) = hal.give_up(Some(GiveUp::AfterUs(LEAVE_US))) {
+            self.shows_agents = key == Key::F(2);
+        }
         self.sync_servers(hal);
         self.draw_list(hal);
         hal.close_data_stream().await;
         backend::release_pane(hal, &pane).await;
+        hal.give_up(None);
         self.mark_stale(pane.server_id);
         self.next_refresh_us = 0;
     }
@@ -217,7 +233,9 @@ impl<D: DictSource> PicoTermApp<D> {
         let what = new.name();
         self.say_now(hal, text::starting(what));
         let font = self.renderer.font();
+        hal.give_up(Some(GiveUp::OnKey(is_way_out)));
         let made = backend::create_shell_pane(hal, &new, near.as_deref(), self.theme, font).await;
+        hal.give_up(None);
         self.mark_stale(server_id);
         let Ok(pane) = made else {
             self.say(hal, text::could_not_start(what), Tone::Warn);
@@ -233,12 +251,14 @@ impl<D: DictSource> PicoTermApp<D> {
             Closing::Session { server_id, label, .. } => (*server_id, label),
         };
         self.say_now(hal, text::closing(name));
+        hal.give_up(Some(GiveUp::OnKey(is_way_out)));
         let closed = match closing {
             Closing::Pane(pane) => backend::close_pane(hal, pane).await,
             Closing::Session { session_id, .. } => {
                 backend::close_session(hal, server_id, session_id, self.tree.all_mut()).await
             }
         };
+        hal.give_up(None);
         if closed.is_ok() {
             match closing {
                 Closing::Pane(pane) => self.tree.remove_pane(server_id, &pane.block_id),

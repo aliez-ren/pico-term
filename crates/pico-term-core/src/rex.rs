@@ -234,9 +234,9 @@ pub(crate) async fn claim_pane<H: PlatformHal>(
     set_pane_theme(hal, pane.server_id, &pane.session_id, &pane.block_id, theme).await;
 }
 
-/// Gives the pane back.
+/// Gives the pane back, without waiting for that.
 pub(crate) async fn release_pane<H: PlatformHal>(hal: &mut H, pane: &PaneEntry) {
-    let _ = rpc(hal, pane.server_id, "session.disown_block", own_payload(pane)).await;
+    hal.tell(pane.server_id, "session.disown_block", &own_payload(pane)).await;
 }
 
 /// Requests a one-time `/api/data` ticket and opens the binary stream.

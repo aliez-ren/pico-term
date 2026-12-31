@@ -21,6 +21,7 @@ use crate::fixed::{Line, Words, cut};
 use crate::font::FontSize;
 use crate::i18n::Language;
 use crate::ime::{DictSource, Ime};
+use crate::key::Key;
 use crate::open_pane::OpenPane;
 use crate::pages::{InputsNews, LanguagePage, ServerForm, SettingsPage, WifiPage};
 use crate::prediction::Prediction;
@@ -33,7 +34,7 @@ use crate::{backend, i18n, text, words};
 use pages::{Page, PageStack};
 use picker::Closing;
 
-pub use hal::{DataPoll, HalServerInfo, InputPath, LiveFrame, MAX_SCANNED, PlatformHal};
+pub use hal::{DataPoll, GiveUp, HalServerInfo, InputPath, LiveFrame, MAX_SCANNED, PlatformHal};
 
 /// How long the app says what it did, and what is new in another pane.
 const TOAST_US: u64 = 4_000_000;
@@ -42,6 +43,21 @@ const NOTICE_US: u64 = 8_000_000;
 /// The words that were chosen are saved when no key was pressed for this long, as nothing else happens
 /// while the card is busy.
 const SAVE_WORDS_IDLE_US: u64 = 3_000_000;
+
+/// How long servers have to hear that the user left a pane, or that the app ends. Nothing more is sent to
+/// one that did not answer before that.
+const LEAVE_US: u64 = 1_000_000;
+const SHUTDOWN_US: u64 = 3_000_000;
+
+/// The keys with which the user does not wait for a pane to open, or for something else that takes a while.
+const fn is_way_out(key: Key) -> bool {
+    matches!(key, Key::Esc | Key::F(1 | 2))
+}
+
+/// The same in a pane, whose program gets the others.
+const fn leaves_pane(key: Key) -> bool {
+    matches!(key, Key::F(1 | 2))
+}
 
 #[expect(clippy::large_enum_variant, reason = "there is only one, in the app")]
 enum AppMode {
@@ -285,7 +301,11 @@ impl<D: DictSource> PicoTermApp<D> {
 
     /// Cleanly closes any open data stream and returns block ownership to Rex before exit.
     pub async fn shutdown<H: PlatformHal>(&mut self, hal: &mut H) {
+        // Servers that do not answer do not hold up what comes next.
+        hal.give_up(Some(GiveUp::AfterUs(SHUTDOWN_US)));
         self.close_terminal(hal).await;
+        hal.settle().await;
+        hal.give_up(None);
         self.save_words(hal);
         self.bootstrapped_servers.clear();
         self.tree.set_filter(None);
@@ -377,6 +397,7 @@ impl<D: DictSource> PicoTermApp<D> {
             return;
         }
         self.say_now(hal, text::theme_syncing(next.label()));
+        hal.give_up(Some(GiveUp::OnKey(is_way_out)));
         let mut apps = 0;
         for server_id in self.bootstrapped_servers.clone() {
             apps += backend::switch_app_themes(hal, server_id, next).await;
@@ -386,6 +407,7 @@ impl<D: DictSource> PicoTermApp<D> {
             let (server, session, block) = (pane.server_id(), pane.session_id(), pane.block_id());
             synced += usize::from(backend::set_pane_theme(hal, server, session, block, next).await);
         }
+        hal.give_up(None);
         let text = match (synced, apps) {
             (0, 0) => text::theme(next.label()),
             (_, 0) => text::theme_panes(next.label(), synced),

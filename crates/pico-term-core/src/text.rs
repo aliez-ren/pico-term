@@ -192,6 +192,7 @@ texts! {
     NOTICE_ERROR: "Error", "出错", "發生錯誤", "エラー";
     NOTICE_DONE: "Done", "完成", "完成", "完了";
     BAR_GO: "F5 Go", "F5 前往", "F5 前往", "F5 移動";
+    BAR_BACK: "Esc Back", "Esc 返回", "Esc 返回", "Esc 戻る";
     HISTORY: "History", "历史", "歷史", "履歴";
     HISTORY_KEYS: "↑↓ PgUp PgDn  Esc Live", "↑↓ PgUp PgDn  Esc 实时", "↑↓ PgUp PgDn  Esc 即時", "↑↓ PgUp PgDn  Esc 最新";
     FOREIGN_SIZE: "Another client set the size. Any key takes it back", "尺寸被其他客户端占用，按任意键取回", "尺寸被其他用戶端佔用，按任意鍵取回", "他のクライアントがサイズを変更。何かキーで戻します";

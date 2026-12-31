@@ -27,6 +27,15 @@ pub enum DataPoll {
     Closed,
 }
 
+/// When not to wait for a server any longer that does not answer.
+#[derive(Clone, Copy)]
+pub enum GiveUp {
+    /// As soon as the user presses one of these keys.
+    OnKey(fn(Key) -> bool),
+    /// After so many microseconds from now on.
+    AfterUs(u64),
+}
+
 /// Snapshot of one managed Rex server slot reported by the HAL to `PicoTermApp`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HalServerInfo {
@@ -174,6 +183,19 @@ pub trait PlatformHal: InputPath {
         params: &dyn Display,
     ) -> Result<Range<usize>, ()>;
 
+    /// Like [`InputPath::post`], but nobody wants to know whether the server did it, so nothing waits
+    /// for that for long.
+    async fn tell(&mut self, server_id: ServerId, method: &'static str, params: &dyn Display);
+
+    /// From now on, whatever waits for a server fails when it is time to give up, and so does all that
+    /// follows. With `None`, servers have the time that they need again. Returns the key with which the
+    /// user gave up since the last call, if any. It is gone, and those that were pressed before it are,
+    /// too.
+    fn give_up(&mut self, when: Option<GiveUp>) -> Option<Key>;
+
+    /// Waits for what [`Self::tell`] and [`Self::close_data_stream`] left to do, before the end.
+    async fn settle(&mut self) {}
+
     /// Polls all connected servers for incoming `rex.control.v1` events or connection state
     /// transitions (e.g. background server finished connecting or disconnected).
     /// Returns the list of `server_id`s that need tree/session refresh.
@@ -192,7 +214,8 @@ pub trait PlatformHal: InputPath {
         0
     }
 
-    /// Immediately closes the active `/api/data` stream (WS Close + socket/channel teardown).
+    /// Closes the active `/api/data` stream (WS Close + socket/channel teardown). Does not wait for the
+    /// server, as the next [`Self::open_data_stream`] does.
     async fn close_data_stream(&mut self);
 
     /// Polls for the next bytes of the stream, and puts them into `out`.

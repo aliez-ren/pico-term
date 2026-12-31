@@ -10,7 +10,7 @@ use core::ops::Range;
 
 use serde_json::Value;
 
-use crate::app::{DataPoll, HalServerInfo, InputPath, LiveFrame, PlatformHal};
+use crate::app::{DataPoll, GiveUp, HalServerInfo, InputPath, LiveFrame, PlatformHal};
 use crate::config::{MAX_SERVERS, PicoConfig, ServerId, ServerKind};
 use crate::events::{RexNotification, SizeChange, StatusChange};
 use crate::ime::{DictFile, UserDb};
@@ -166,6 +166,12 @@ pub(super) struct BlobHal {
     pub(super) ended: bool,
     /// No request is answered.
     pub(super) unreachable: bool,
+    /// The same, and it takes the app [`ANSWER_US`] to find out, unless it gives up before that.
+    pub(super) hangs: bool,
+    give_up: Option<GiveUp>,
+    gave_up: bool,
+    /// What the user did that with.
+    way_out: Option<Key>,
     /// How often the app has to ask for the answer to a post, and how often it still has to.
     pub(super) answers_late: usize,
     posted: Option<usize>,
@@ -318,7 +324,29 @@ impl FakeHerdr {
     }
 }
 
+/// How long the app waits for a server.
+pub(super) const ANSWER_US: u64 = 14_000_000;
+
 impl BlobHal {
+    /// Whether a server answers, after the time that it takes to find out.
+    fn is_answered(&mut self) -> bool {
+        if self.hangs && !self.gave_up {
+            let at = match self.give_up {
+                Some(GiveUp::OnKey(is_it)) => self.keys.iter().position(|&key| is_it(key)),
+                _ => None,
+            };
+            self.way_out = at.and_then(|at| self.keys.drain(..=at).next_back());
+            let (gives_up, us) = match self.give_up {
+                Some(GiveUp::AfterUs(us)) => (true, us),
+                _ if at.is_some() => (true, 0),
+                _ => (false, ANSWER_US),
+            };
+            self.gave_up = gives_up;
+            self.display.clock_us += us;
+        }
+        !self.unreachable && !self.hangs && !self.gave_up
+    }
+
     fn read(&self, offset: usize, max_bytes: usize) -> (String, bool) {
         let mut end = (offset + max_bytes).min(self.blob.len);
         while !self.blob.is_char_boundary(end) {
@@ -442,7 +470,7 @@ impl InputPath for BlobHal {
         Some(Ok(()))
     }
     async fn write_data_stream(&mut self, input: &[u8]) -> Result<(), ()> {
-        if self.unreachable {
+        if !self.is_answered() {
             return Err(());
         }
         self.herdr.input.extend_from_slice(input);
@@ -525,7 +553,7 @@ impl PlatformHal for BlobHal {
         method: &'static str,
         params: &dyn Display,
     ) -> Result<Range<usize>, ()> {
-        if self.unreachable {
+        if !self.is_answered() {
             return Err(());
         }
         let params = serde_json::from_str(&params.to_string()).unwrap();
@@ -540,6 +568,16 @@ impl PlatformHal for BlobHal {
         assert!(self.psram.write(start, message.as_bytes()));
         let range = start..start + message.len();
         Ok(range)
+    }
+    async fn tell(&mut self, server_id: ServerId, method: &'static str, params: &dyn Display) {
+        if !self.hangs {
+            let _ = self.rpc(server_id, method, params).await;
+        }
+    }
+    fn give_up(&mut self, when: Option<GiveUp>) -> Option<Key> {
+        self.give_up = when;
+        self.gave_up = false;
+        self.way_out.take()
     }
     async fn draw_while(
         &mut self,
@@ -577,7 +615,7 @@ impl PlatformHal for BlobHal {
         server_id: ServerId,
         request: &dyn Display,
     ) -> Result<(), ()> {
-        if self.unreachable {
+        if !self.is_answered() {
             return Err(());
         }
         if server_id == HERDR {
@@ -659,6 +697,10 @@ pub(super) fn test_hal(blob: Blob) -> BlobHal {
         loses_output: false,
         ended: false,
         unreachable: false,
+        hangs: false,
+        give_up: None,
+        gave_up: false,
+        way_out: None,
         answers_late: 0,
         posted: None,
         wanted: None,

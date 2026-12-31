@@ -114,7 +114,7 @@ pub(crate) async fn claim_pane<H: PlatformHal>(
     }
 }
 
-/// Gives the pane back.
+/// Gives the pane back, without waiting for that.
 pub(crate) async fn release_pane<H: PlatformHal>(hal: &mut H, pane: &PaneEntry) {
     match pane.server_id.kind() {
         ServerKind::Rex => rex::release_pane(hal, pane).await,

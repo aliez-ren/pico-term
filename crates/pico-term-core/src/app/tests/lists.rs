@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use pico_term_vt::{Test, test_list};
 
 use crate::agents::pane_tone;
-use crate::app::{AppMode, HalServerInfo, NOTICE_US};
+use crate::app::{AppMode, HalServerInfo, LEAVE_US, NOTICE_US, PlatformHal};
 use crate::config::{RexServerProfile, ServerId};
 use crate::events::{ProgramStatus, RexNotification, StatusChange};
 use crate::fixed::cut;
@@ -22,13 +22,14 @@ use crate::{text, words};
 use super::fakes::{REX, blob, herdr_line, test_hal};
 use super::herdr::history_top;
 use super::{
-    TestApp, block_on, herdr_pane, methods, open_block, open_from_list, press, row_text, settle,
-    test_app,
+    TestApp, block_on, draw_all, herdr_pane, methods, open_block, open_from_list, press, row_text,
+    settle, test_app,
 };
 
 pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
     panes_are_opened_closed_and_found,
     function_keys_tag_and_switch_panes,
+    nobody_has_to_wait_for_a_server,
     sessions_are_closed_after_a_question,
     panes_show_what_programs_do,
     agents_are_listed_by_what_they_do,
@@ -143,6 +144,68 @@ fn function_keys_tag_and_switch_panes(board: &Board) {
     open_from_list(&mut app, &mut hal, "one");
     press(&mut app, &mut hal, [Key::F(4)]);
     assert_eq!((open_block(&app), toast(&app)), (Some("one"), text::NO_OTHER_PANE.into()));
+}
+
+/// One that does not answer any more.
+fn nobody_has_to_wait_for_a_server(board: &Board) {
+    let mut app = test_app();
+    let mut hal = test_hal(blob(board, [""]));
+    hal.saved.servers.push(RexServerProfile::default()).unwrap();
+    hal.rex.tabs = alloc::vec![String::from("one"), String::from("two")];
+    hal.servers = alloc::vec![HalServerInfo {
+        server_id: REX,
+        label: cut("Mac"),
+        config_idx: Some(0),
+        state: ServerConnState::Connected,
+    }];
+    app.init(&mut hal);
+    settle(&mut app, &mut hal);
+    let toast = |app: &TestApp| app.toast.as_ref().map(|toast| toast.0.clone());
+    let select = |app: &mut TestApp| {
+        let pane = app.tree.find_pane(REX, "two").unwrap().entry();
+        app.tree.select_pane(&pane);
+    };
+
+    // The user can go back to the list, and what was typed for the pane does nothing there.
+    for (key, shows_agents) in [(Key::Esc, false), (Key::F(1), false), (Key::F(2), true)] {
+        app.shows_agents = false;
+        select(&mut app);
+        hal.hangs = true;
+        let start = hal.now_us();
+        press(&mut app, &mut hal, [Key::Enter, Key::Char('x'), Key::Enter, key, Key::Home]);
+        assert_eq!((open_block(&app), app.shows_agents, toast(&app)), (None, shows_agents, None));
+        assert!(app.closing.is_none() && hal.keys.is_empty());
+        // The keys after that are for the list.
+        assert_eq!(app.tree.selected == 0, !shows_agents);
+        assert!(hal.now_us() - start < 100_000, "{key:?}");
+        hal.hangs = false;
+    }
+    app.shows_agents = false;
+    assert_eq!(hal.rex.opened, 0);
+
+    // Without that, the pane gets the keys, or the user hears that it does not open.
+    select(&mut app);
+    press(&mut app, &mut hal, [Key::Enter, Key::Char('l'), Key::Char('s')]);
+    draw_all(&mut app, &mut hal);
+    assert_eq!((open_block(&app), &*hal.typed), (Some("two"), "ls"));
+    press(&mut app, &mut hal, [Key::F(1)]);
+    hal.hangs = true;
+    press(&mut app, &mut hal, [Key::Enter]);
+    assert_eq!((open_block(&app), toast(&app)), (None, Some(text::could_not_open("two"))));
+
+    // Nor does it take long to leave a pane, even with something that was typed there.
+    hal.hangs = false;
+    for keys in [&[Key::F(1)][..], &[Key::Char('x'), Key::F(1)]] {
+        press(&mut app, &mut hal, [Key::Enter]);
+        assert_eq!(open_block(&app), Some("two"));
+        hal.hangs = true;
+        let start = hal.now_us();
+        press(&mut app, &mut hal, keys.iter().copied());
+        assert_eq!(open_block(&app), None);
+        assert!(hal.now_us() - start < 2 * LEAVE_US);
+        hal.hangs = false;
+    }
+    assert_eq!(toast(&app), Some(words!("two: {}", text::LOST_CONNECTION)));
 }
 
 #[expect(clippy::too_many_lines, reason = "one story, from the first pane to the last")]

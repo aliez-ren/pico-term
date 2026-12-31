@@ -4,13 +4,13 @@ use core::fmt::Display;
 use core::ops::Range;
 use core::pin::pin;
 
-use embassy_futures::select::{Either, select};
+use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_futures::yield_now;
 use embassy_net::Stack;
 use embassy_time::{Duration, Instant, Timer, with_deadline, with_timeout};
 use heapless::{Deque, Vec};
 use pico_term_core::app::{
-    DataPoll, HalServerInfo, InputPath, LiveFrame, MAX_SCANNED, PlatformHal,
+    DataPoll, GiveUp, HalServerInfo, InputPath, LiveFrame, MAX_SCANNED, PlatformHal,
 };
 use pico_term_core::config::{MAX_SERVERS, PicoConfig, ServerId, Typed, WifiAp};
 use pico_term_core::events::{RexNotification, SizeChange, StatusChange};
@@ -57,6 +57,10 @@ const STORE: usize = 512;
 /// How long a server has to answer a call.
 const ANSWER_WITHIN: Duration = Duration::from_secs(14);
 
+/// How long to wait for the answer to a [`PlatformHal::tell`]. The worker is busy that long, unless it has
+/// to wait for something else, and then the next call matters more.
+const TOLD_WITHIN: Duration = Duration::from_secs(1);
+
 /// To connect, in this order.
 pub(crate) type ToConnect = Deque<ServerId, MAX_SERVERS>;
 
@@ -76,8 +80,40 @@ pub(crate) struct MultiServerHal<'a> {
     /// What `dropped_history` returned last.
     pub(crate) dropped_history: usize,
     pub(crate) link_down_since: Option<Instant>,
-    /// The slot whose answer to a [`PlatformHal::post`] did not come yet, and since when.
-    posted: Option<(usize, Instant)>,
+    posted: Option<Posted>,
+    /// The slot whose terminal stream is being closed, and whether its worker was told to.
+    closing: Option<(usize, bool)>,
+    way_out: Option<WayOut>,
+    /// It was taken.
+    gave_up: bool,
+}
+
+/// An [`InputPath::post`] whose answer did not come yet.
+#[derive(Clone, Copy)]
+struct Posted {
+    slot: usize,
+    /// How long to wait for that.
+    until: Instant,
+    /// It was a [`PlatformHal::tell`].
+    is_told: bool,
+}
+
+/// See [`PlatformHal::give_up`].
+#[derive(Clone, Copy)]
+enum WayOut {
+    OnKey(fn(Key) -> bool),
+    At(Instant),
+}
+
+impl WayOut {
+    /// Waits until it is time to give up.
+    async fn taken(way_out: Option<Self>) {
+        match way_out {
+            Some(Self::OnKey(is_it)) => keyboard::pressed(is_it).await,
+            Some(Self::At(end)) => Timer::at(end).await,
+            None => core::future::pending().await,
+        }
+    }
 }
 
 impl<'a> MultiServerHal<'a> {
@@ -98,6 +134,9 @@ impl<'a> MultiServerHal<'a> {
             dropped_history: 0,
             link_down_since: None,
             posted: None,
+            closing: None,
+            way_out: None,
+            gave_up: false,
         }
     }
 
@@ -155,24 +194,54 @@ impl<'a> MultiServerHal<'a> {
         // There is room for one call. The app hears of this one if the next fails, too.
         let _ = self.finish_post().await;
         self.hw.mark_active().await;
-        ask(self.pool, server_id, params, cmd).await
+        self.wait_for(ask(self.pool, server_id, params, cmd)).await?
     }
 
     /// Waits for the answer to the last [`InputPath::post`].
     async fn finish_post(&mut self) -> Result<(), ()> {
-        let Some((idx, since)) = self.posted.take() else {
+        let Some(Posted { slot, until, is_told }) = self.posted.take() else {
             return Ok(());
         };
-        let slot = &self.pool.slots[idx];
-        let answer = self.store_output_until(slot.rpc_resp.wait());
-        let answer = with_deadline(since + ANSWER_WITHIN, answer).await;
+        let slot = &self.pool.slots[slot];
+        let answer = with_deadline(until, self.wait_for(slot.rpc_resp.wait())).await;
         slot.stop_asking();
-        answer.map_err(|_| ())?.map(|_| ())
+        if is_told { Ok(()) } else { answer.map_err(|_| ())??.map(|_| ()) }
     }
 
-    /// Waits for `done` and keeps the terminal's output flowing meanwhile: over SSH it shares the
-    /// connection with what the app waits for, and the worker has little room for it.
-    async fn store_output_until<T>(&mut self, done: impl Future<Output = T>) -> T {
+    /// Tells the worker to close the terminal stream, if there is room for that.
+    fn send_close(&mut self) {
+        if let Some((idx, is_told)) = &mut self.closing
+            && !*is_told
+        {
+            *is_told = self.pool.slots[*idx].cmd_ch.try_send(WorkerCmd::CloseData).is_ok();
+        }
+    }
+
+    /// Waits until the terminal stream is closed that [`PlatformHal::close_data_stream`] was for.
+    async fn finish_close(&mut self) {
+        let Some((idx, is_told)) = self.closing.take() else {
+            return;
+        };
+        let slot = &self.pool.slots[idx];
+        let closed = async {
+            if !is_told {
+                let close = slot.cmd_ch.send(WorkerCmd::CloseData);
+                let _ = with_timeout(Duration::from_secs(1), close).await;
+            }
+            let _ = with_timeout(Duration::from_secs(3), slot.close_data_done.wait()).await;
+        };
+        let _ = self.wait_for(closed).await;
+        self.pool.live.close();
+    }
+
+    /// Waits for `done`, unless it is time to [give up](PlatformHal::give_up). Keeps the terminal's
+    /// output flowing meanwhile: over SSH it shares the connection with what the app waits for, and the
+    /// worker has little room for it.
+    async fn wait_for<T>(&mut self, done: impl Future<Output = T>) -> Result<T, ()> {
+        if self.gave_up {
+            return Err(());
+        }
+        let mut given_up = pin!(WayOut::taken(self.way_out));
         let mut done = pin!(done);
         let mut buf = [0; STORE];
         loop {
@@ -184,10 +253,14 @@ impl<'a> MultiServerHal<'a> {
                     core::future::pending().await
                 }
             };
-            match select(done.as_mut(), output).await {
-                Either::First(res) => return res,
-                Either::Second(len) => {
+            match select3(done.as_mut(), output, given_up.as_mut()).await {
+                Either3::First(res) => return Ok(res),
+                Either3::Second(len) => {
                     self.live_queue.push(&mut self.hw.psram, &buf[..len]);
+                }
+                Either3::Third(()) => {
+                    self.gave_up = true;
+                    return Err(());
                 }
             }
         }
@@ -258,10 +331,22 @@ async fn ask(
     Ok(idx)
 }
 
+/// See [`InputPath::write_data_stream`].
+async fn write_data_stream(pool: &ServerPool, slot: Option<usize>, input: &[u8]) -> Result<(), ()> {
+    let slot = &pool.slots[slot.ok_or(())?];
+    let send = async {
+        for part in input.chunks(STORE) {
+            pool.live.input.write_all(part).await;
+            slot.cmd_ch.send(WorkerCmd::Write).await;
+        }
+    };
+    with_timeout(Duration::from_secs(2), send).await.map_err(|_| ())
+}
+
 /// What of the HAL is not in use while the display and the terminal are.
 struct OpenPath<'a> {
     pool: &'static ServerPool,
-    posted: &'a mut Option<(usize, Instant)>,
+    posted: &'a mut Option<Posted>,
     data_slot: Option<usize>,
     /// The Wi-Fi does not have to wake up first.
     is_awake: bool,
@@ -277,36 +362,31 @@ impl InputPath for OpenPath<'_> {
         if self.posted.is_some() {
             return Err(());
         }
-        let idx = ask(self.pool, server_id, params, |call| WorkerCmd::Rpc { call, method }).await?;
-        *self.posted = Some((idx, Instant::now()));
+        let slot =
+            ask(self.pool, server_id, params, |call| WorkerCmd::Rpc { call, method }).await?;
+        let until = Instant::now() + ANSWER_WITHIN;
+        *self.posted = Some(Posted { slot, until, is_told: false });
         Ok(())
     }
 
     fn posted(&mut self) -> Option<Result<(), ()>> {
-        let Some((idx, since)) = *self.posted else {
+        let Some(Posted { slot, until, is_told }) = *self.posted else {
             return Some(Ok(()));
         };
-        let slot = &self.pool.slots[idx];
+        let slot = &self.pool.slots[slot];
         let is_connected = slot.status.borrow().conn_state == ServerConnState::Connected;
         let answer = match slot.rpc_resp.try_take() {
             Some(answer) => answer.map(|_| ()),
-            None if is_connected && since.elapsed() < ANSWER_WITHIN => return None,
+            None if is_connected && Instant::now() < until => return None,
             None => Err(()),
         };
         slot.stop_asking();
         *self.posted = None;
-        Some(answer)
+        Some(if is_told { Ok(()) } else { answer })
     }
 
     async fn write_data_stream(&mut self, input: &[u8]) -> Result<(), ()> {
-        let slot = &self.pool.slots[self.data_slot.ok_or(())?];
-        let send = async {
-            for part in input.chunks(STORE) {
-                self.pool.live.input.write_all(part).await;
-                slot.cmd_ch.send(WorkerCmd::Write).await;
-            }
-        };
-        with_timeout(Duration::from_secs(2), send).await.map_err(|_| ())
+        write_data_stream(self.pool, self.data_slot, input).await
     }
 
     fn take_key(&mut self, wanted: impl FnOnce(Key) -> bool) -> Option<Key> {
@@ -333,8 +413,10 @@ impl InputPath for MultiServerHal<'_> {
         params: &dyn Display,
     ) -> Result<(), ()> {
         self.finish_post().await?;
-        self.hw.mark_active().await;
-        self.open_path().post(server_id, method, params).await
+        let slot = self.ask(server_id, params, |call| WorkerCmd::Rpc { call, method }).await?;
+        let until = Instant::now() + ANSWER_WITHIN;
+        self.posted = Some(Posted { slot, until, is_told: false });
+        Ok(())
     }
 
     fn posted(&mut self) -> Option<Result<(), ()>> {
@@ -343,7 +425,8 @@ impl InputPath for MultiServerHal<'_> {
 
     async fn write_data_stream(&mut self, input: &[u8]) -> Result<(), ()> {
         self.hw.mark_active().await;
-        self.open_path().write_data_stream(input).await
+        let (pool, data_slot) = (self.pool, self.active_data_slot);
+        self.wait_for(write_data_stream(pool, data_slot, input)).await?
     }
 
     fn take_key(&mut self, wanted: impl FnOnce(Key) -> bool) -> Option<Key> {
@@ -502,13 +585,46 @@ impl PlatformHal for MultiServerHal<'_> {
     ) -> Result<Range<usize>, ()> {
         let idx = self.ask(server_id, params, |call| WorkerCmd::Rpc { call, method }).await?;
         let slot = &self.pool.slots[idx];
-        let answer = self.store_output_until(slot.rpc_resp.wait());
-        let answer = with_timeout(ANSWER_WITHIN, answer).await;
+        let answer = with_timeout(ANSWER_WITHIN, self.wait_for(slot.rpc_resp.wait())).await;
         slot.stop_asking();
-        answer.map_err(|_| ())?
+        answer.map_err(|_| ())??
+    }
+
+    async fn tell(&mut self, server_id: ServerId, method: &'static str, params: &dyn Display) {
+        // The app is done with that pane.
+        let _ = self.finish_post().await;
+        let slot = self.pool.find_slot_by_id(server_id).map(|idx| &self.pool.slots[idx]);
+        if slot.is_none_or(|slot| slot.cmd_ch.is_full()) {
+            // It did not do yet what it was told before.
+            return;
+        }
+        if self.post(server_id, method, params).await.is_ok()
+            && let Some(posted) = &mut self.posted
+        {
+            (posted.until, posted.is_told) = (Instant::now() + TOLD_WITHIN, true);
+        }
+    }
+
+    fn give_up(&mut self, when: Option<GiveUp>) -> Option<Key> {
+        let key = match self.way_out.take() {
+            Some(WayOut::OnKey(is_it)) if self.gave_up => keyboard::take_through(is_it),
+            _ => None,
+        };
+        self.gave_up = false;
+        self.way_out = when.map(|when| match when {
+            GiveUp::OnKey(is_it) => WayOut::OnKey(is_it),
+            GiveUp::AfterUs(us) => WayOut::At(Instant::now() + Duration::from_micros(us)),
+        });
+        key
+    }
+
+    async fn settle(&mut self) {
+        self.finish_close().await;
+        let _ = self.finish_post().await;
     }
 
     async fn poll_control_events(&mut self) -> Vec<ServerId, MAX_SERVERS> {
+        self.send_close();
         let collect = || {
             let mut out = Vec::new();
             for slot in &self.pool.slots {
@@ -552,11 +668,14 @@ impl PlatformHal for MultiServerHal<'_> {
         request: &dyn Display,
     ) -> Result<(), ()> {
         self.close_data_stream().await;
+        self.finish_close().await;
         let idx = self.ask(server_id, request, |call| WorkerCmd::OpenData { call }).await?;
         let slot = &self.pool.slots[idx];
-        let opened = with_timeout(Duration::from_secs(20), slot.open_data_resp.wait()).await;
+        let opened = self.wait_for(slot.open_data_resp.wait());
+        let opened = with_timeout(Duration::from_secs(20), opened).await;
+        // If it opens after all, the worker closes it.
         slot.stop_asking();
-        opened.map_err(|_| ())??;
+        opened.map_err(|_| ())???;
         self.active_data_slot = Some(idx);
         Ok(())
     }
@@ -564,12 +683,9 @@ impl PlatformHal for MultiServerHal<'_> {
     async fn close_data_stream(&mut self) {
         self.live_queue.clear();
         if let Some(idx) = self.active_data_slot.take() {
-            let slot = &self.pool.slots[idx];
-            slot.close_data_done.reset();
-            let _ =
-                with_timeout(Duration::from_secs(1), slot.cmd_ch.send(WorkerCmd::CloseData)).await;
-            let _ = with_timeout(Duration::from_secs(3), slot.close_data_done.wait()).await;
-            self.pool.live.close();
+            self.pool.slots[idx].close_data_done.reset();
+            self.closing = Some((idx, false));
+            self.send_close();
         }
     }
 

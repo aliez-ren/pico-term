@@ -15,7 +15,10 @@ use crate::tree::PaneEntry;
 use crate::ui::{Bar, Battery, Logo, Tone};
 use crate::{backend, text, words};
 
-use super::{AppMode, DataPoll, InputPath, LiveFrame, PicoTermApp, PlatformHal, notice_text};
+use super::{
+    AppMode, DataPoll, GiveUp, InputPath, LEAVE_US, LiveFrame, PicoTermApp, PlatformHal,
+    leaves_pane, notice_text,
+};
 
 /// From one frame of the live screen to the next. The display takes 21 ms for all of the terminal.
 pub(super) const FRAME_US: u64 = 25_000;
@@ -162,12 +165,19 @@ impl<D: DictSource> PicoTermApp<D> {
             return;
         };
         let pane = open.pane().clone();
+        hal.give_up(Some(GiveUp::OnKey(leaves_pane)));
         if self.terminal_keys(hal, &pane).await
             && self.terminal_output(hal, &pane).await
             // What changed is drawn after standby.
             && !self.standby
         {
             self.draw_open_pane(hal, &pane).await;
+        }
+        if let Some(key) = hal.give_up(None)
+            && matches!(self.mode, AppMode::Terminal(_))
+        {
+            self.shows_agents = key == Key::F(2);
+            self.leave_pane(hal, pane, Some(text::NO_ANSWER.get())).await;
         }
     }
 
@@ -178,12 +188,15 @@ impl<D: DictSource> PicoTermApp<D> {
             matches!(&self.mode, AppMode::Terminal(open) if open.has_foreign_size());
         while let Some(key) = hal.poll_key().await {
             self.last_key_us = hal.now_us();
+            if leaves_pane(key) {
+                self.shows_agents = key == Key::F(2);
+                hal.give_up(Some(GiveUp::AfterUs(LEAVE_US)));
+            }
             if matches!(key, Key::F(_) | Key::PageUp) && !self.send_typed(hal, pane, true).await {
                 return false;
             }
             match key {
-                Key::F(key @ (1 | 2)) => {
-                    self.shows_agents = key == 2;
+                Key::F(1 | 2) => {
                     self.leave_pane(hal, pane.clone(), None).await;
                     return false;
                 }
@@ -403,7 +416,7 @@ impl<D: DictSource> PicoTermApp<D> {
         }
         if open.is_painting() {
             if core::mem::take(&mut self.need_full_redraw) {
-                self.draw_opening_bar(hal, pane);
+                self.draw_opening_bar(hal, pane, false);
             }
             return;
         }
@@ -574,10 +587,17 @@ impl<D: DictSource> PicoTermApp<D> {
         hotkey.map_or_else(Short::new, |f| cut(format_args!("F{f}")))
     }
 
-    pub(super) fn draw_opening_bar<H: PlatformHal>(&mut self, hal: &mut H, pane: &PaneEntry) {
+    /// With the key to go `back`, as long as the pane does not get the keys.
+    pub(super) fn draw_opening_bar<H: PlatformHal>(
+        &mut self,
+        hal: &mut H,
+        pane: &PaneEntry,
+        back: bool,
+    ) {
         let chip = self.pane_chip(pane.server_id, &pane.block_id);
         let text = text::opening(&pane.title);
-        let bar = Bar { chip: &chip, chip_tone: Tone::Session, text: &text, right: &[] };
+        let right: &[_] = if back { &[(None, text::BAR_BACK.get(), Tone::Dim)] } else { &[] };
+        let bar = Bar { chip: &chip, chip_tone: Tone::Session, text: &text, right };
         self.renderer.draw_bar(hal.display_mut(), &bar);
     }
 
@@ -590,7 +610,7 @@ impl<D: DictSource> PicoTermApp<D> {
         let mut has_foreign_size = false;
         if let AppMode::Terminal(open) = &self.mode {
             if open.term().is_none() {
-                self.draw_opening_bar(hal, pane);
+                self.draw_opening_bar(hal, pane, false);
                 return;
             }
             if let Some(bytes) = open.loaded_bytes() {

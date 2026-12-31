@@ -92,7 +92,7 @@ Controls (`?` in the list of panes shows most of them on the device; the first l
 
 - **List of agents**: the panes with an agent, by what the agents are doing: waiting for you, error, done, working, idle and unknown. The second line of each says which server, session and tab it is in. `Enter`, `F5–F10`, `X`, `R`, `S`, `W`, `T` and `F` do what they do in the list of panes, `F1` or `Esc` goes to that, and `F2` back to the last pane.
 
-- **Terminal**: type normally.
+- **Terminal**: type normally, also while the pane is still opening. `Esc`, `F1` or `F2` go back to the list then, if the server takes too long.
 
   | Key | |
   | --- | --- |

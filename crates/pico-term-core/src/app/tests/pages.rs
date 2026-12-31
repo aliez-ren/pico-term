@@ -53,6 +53,37 @@ fn config_pages_let_other_tasks_run(board: &Board) {
         };
         assert_eq!(pages, left);
     }
+    // `F1` and `F2` go to their list, wherever the page was opened.
+    let servers = [Key::Char('s'), Key::End, Key::Up, Key::Up, Key::Up, Key::Enter];
+    let new_server = [&servers[..], &[Key::Char('n')]].concat();
+    let typed = [&new_server[..], &[Key::Char('1')]].concat();
+    for (open, question) in [
+        (&[Key::Char('s')][..], false),
+        (&[Key::Char('w')], false),
+        (&[Key::Char('?')], false),
+        (&servers, false),
+        (&new_server, false),
+        (&typed, true),
+    ] {
+        for (key, shows_agents) in [(Key::F(1), false), (Key::F(2), true)] {
+            for from_agents in [false, true] {
+                app.shows_agents = from_agents;
+                // One by one, as what follows a page is read in the next step.
+                for &key in open {
+                    press(&mut app, &mut hal, [key]);
+                }
+                assert!(matches!(app.mode, AppMode::Pages(_)));
+                press(&mut app, &mut hal, [key]);
+                if question {
+                    assert!(matches!(app.mode, AppMode::Pages(_)));
+                    press(&mut app, &mut hal, [Key::Enter]);
+                }
+                assert!(matches!(app.mode, AppMode::Picker));
+                assert_eq!(app.shows_agents, shows_agents);
+            }
+        }
+    }
+    app.shows_agents = false;
     // The app stops for an update.
     hal.keys = [Key::Char('s'), Key::End, Key::Enter].into();
     assert!((0..2).any(|_| !block_on(app.step(&mut hal))));
@@ -112,8 +143,13 @@ fn first_start_asks_for_the_language(board: &Board) {
     assert_eq!(hal.saved.language, Some(Language::ZhHant));
     let is_wifi = |app: &TestApp| matches!(&app.mode, AppMode::Pages(pages) if matches!(pages[..], [Page::Language(_), Page::Wifi(_)]));
     assert!(is_wifi(&app));
+    // There are no lists to go to yet.
+    press(&mut app, &mut hal, [Key::F(1), Key::F(2)]);
+    assert!(is_wifi(&app));
     // Back to choose another one.
-    press(&mut app, &mut hal, [Key::Esc, Key::Down, Key::Enter]);
+    press(&mut app, &mut hal, [Key::Esc, Key::F(1), Key::F(2)]);
+    assert!(matches!(&app.mode, AppMode::Pages(pages) if matches!(pages[..], [Page::Language(_)])));
+    press(&mut app, &mut hal, [Key::Down, Key::Enter]);
     assert!(is_wifi(&app));
     assert_eq!((i18n::language(), hal.saved.language), (Language::Ja, Some(Language::Ja)));
 
@@ -121,6 +157,7 @@ fn first_start_asks_for_the_language(board: &Board) {
     for (language, ssid) in [(Some(Language::En), ""), (None, "Home")] {
         (hal.saved.language, hal.saved.wifi_ssid) = (language, cut(ssid));
         app.init_wifi_config(&mut hal, "", false);
+        press(&mut app, &mut hal, [Key::F(1), Key::F(2)]);
         assert!(matches!(&app.mode, AppMode::Pages(pages) if matches!(pages[..], [Page::Wifi(_)])));
         assert_eq!(i18n::language(), Language::En);
     }

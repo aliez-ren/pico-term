@@ -144,7 +144,7 @@ impl TailscalePage {
         let confirming = core::mem::take(&mut self.confirming);
         if self.login(view).is_some() {
             return match key {
-                Key::Esc | Key::F(1) => TailscaleAction::Back,
+                Key::Esc | Key::F(1 | 2) => TailscaleAction::Back,
                 Key::Char('x' | 'X') => self.toggle(),
                 _ => TailscaleAction::None,
             };
@@ -162,7 +162,7 @@ impl TailscalePage {
             return if moved { TailscaleAction::Redraw } else { TailscaleAction::None };
         }
         match key {
-            Key::Esc | Key::F(1) => TailscaleAction::Back,
+            Key::Esc | Key::F(1 | 2) => TailscaleAction::Back,
             Key::Enter | Key::Left | Key::Right if at == TS_ACTION_TOGGLE => self.toggle(),
             Key::Char('r' | 'R') if self.on => TailscaleAction::Request(TailscaleRequest::Refresh),
             Key::Enter if at == TS_ACTION_REFRESH => {

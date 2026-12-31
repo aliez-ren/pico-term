@@ -148,6 +148,18 @@ impl<D: DictSource> PicoTermApp<D> {
         self.need_full_redraw = true;
     }
 
+    /// `F1` and `F2` leave all pages for the list of panes and that of agents, as they do in a pane. Other
+    /// keys go back to where the page was opened.
+    fn leave_page(&mut self, key: Key) {
+        if let Key::F(list) = key {
+            self.mode = AppMode::Picker;
+            self.shows_agents = list == 2;
+            self.need_full_redraw = true;
+        } else {
+            self.close_page();
+        }
+    }
+
     /// Leaves all pages for the list, with this server selected.
     fn show_server<H: PlatformHal>(&mut self, hal: &mut H, server_id: ServerId) {
         self.mode = AppMode::Picker;
@@ -201,10 +213,14 @@ impl<D: DictSource> PicoTermApp<D> {
         let AppMode::Pages(pages) = &mut self.mode else {
             return true;
         };
+        // On the first start there are no lists yet.
+        if matches!((key, pages.first()), (Key::F(_), Some(Page::Language(_)))) {
+            return true;
+        }
         match pages.last_mut() {
             None => self.mode = AppMode::Picker,
             Some(Page::Help(page)) => match page.handle_key(key, visible) {
-                Some(true) => self.close_page(),
+                Some(true) => self.leave_page(key),
                 Some(false) => self.need_full_redraw = true,
                 None => {}
             },
@@ -238,17 +254,17 @@ impl<D: DictSource> PicoTermApp<D> {
                     hal.update_firmware();
                     return false;
                 }
-                self.settings_action(hal, action);
+                self.settings_action(hal, action, key);
             }
             Some(Page::Inputs(page)) => {
                 let action = page.handle_key(key, hal.config_mut());
-                return self.inputs_action(hal, action);
+                return self.inputs_action(hal, action, key);
             }
             Some(Page::Wifi(page)) => match page.handle_key(key, &hal.config().known_wifi) {
                 WifiAction::None => {}
                 // `step_pages` scans.
                 WifiAction::Redraw | WifiAction::Scan => self.need_full_redraw = true,
-                WifiAction::Back => self.close_page(),
+                WifiAction::Back => self.leave_page(key),
                 WifiAction::Join => {
                     page.apply(hal.config_mut());
                     hal.join_wifi();
@@ -257,12 +273,12 @@ impl<D: DictSource> PicoTermApp<D> {
             },
             Some(Page::Servers(page)) => {
                 let action = page.handle_key(key, hal.config());
-                self.servers_action(hal, action).await;
+                self.servers_action(hal, action, key).await;
             }
             Some(Page::Server(page)) => match page.handle_key(key) {
                 FormAction::None => {}
                 FormAction::Redraw => self.need_full_redraw = true,
-                FormAction::Back => self.close_page(),
+                FormAction::Back(key) => self.leave_page(key),
                 FormAction::Save(profile) => {
                     let index = page.index;
                     let Some(idx) = hal.config_mut().upsert_server(index, profile) else {
@@ -280,7 +296,7 @@ impl<D: DictSource> PicoTermApp<D> {
             },
             Some(Page::HostKey(page)) => match page.handle_key(key) {
                 HostKeyAction::None => {}
-                HostKeyAction::Back => self.close_page(),
+                HostKeyAction::Back => self.leave_page(key),
                 HostKeyAction::Trust => {
                     let server_id = page.server_id;
                     let fingerprint = core::mem::take(&mut page.fingerprint);
@@ -291,18 +307,18 @@ impl<D: DictSource> PicoTermApp<D> {
             Some(Page::Tailscale(page)) => {
                 let action = hal.with_tailscale(|view| page.handle_key(key, view));
                 let on = page.on;
-                self.tailscale_action(hal, action, on);
+                self.tailscale_action(hal, action, on, key);
             }
         }
         true
     }
 
-    fn settings_action<H: PlatformHal>(&mut self, hal: &mut H, action: SettingsAction) {
+    fn settings_action<H: PlatformHal>(&mut self, hal: &mut H, action: SettingsAction, key: Key) {
         match action {
             // The app stops for an update, see `page_key`.
             SettingsAction::None | SettingsAction::Changed | SettingsAction::Update => {}
             SettingsAction::Redraw => self.need_full_redraw = true,
-            SettingsAction::Back => self.close_page(),
+            SettingsAction::Back => self.leave_page(key),
             SettingsAction::Theme => self.toggle_theme(hal),
             SettingsAction::Font => self.toggle_font(hal),
             SettingsAction::Language => {
@@ -328,11 +344,16 @@ impl<D: DictSource> PicoTermApp<D> {
     }
 
     /// Returns whether to go on, or else to download something.
-    fn inputs_action<H: PlatformHal>(&mut self, hal: &mut H, action: InputsAction) -> bool {
+    fn inputs_action<H: PlatformHal>(
+        &mut self,
+        hal: &mut H,
+        action: InputsAction,
+        key: Key,
+    ) -> bool {
         match action {
             InputsAction::None => {}
             InputsAction::Redraw => self.need_full_redraw = true,
-            InputsAction::Back => self.close_page(),
+            InputsAction::Back => self.leave_page(key),
             InputsAction::Changed => {
                 hal.save_config();
                 self.ime.set_methods(hal.config().input_methods());
@@ -356,11 +377,16 @@ impl<D: DictSource> PicoTermApp<D> {
         self.open_page(Page::Inputs(page));
     }
 
-    async fn servers_action<H: PlatformHal>(&mut self, hal: &mut H, action: ServersAction) {
+    async fn servers_action<H: PlatformHal>(
+        &mut self,
+        hal: &mut H,
+        action: ServersAction,
+        key: Key,
+    ) {
         match action {
             ServersAction::None => {}
             ServersAction::Redraw => self.need_full_redraw = true,
-            ServersAction::Back => self.close_page(),
+            ServersAction::Back => self.leave_page(key),
             ServersAction::New => apart!(self.make(hal, New::Server)),
             ServersAction::Edit(idx) => self.edit_server(hal, idx),
             ServersAction::Open(idx) => {
@@ -401,11 +427,17 @@ impl<D: DictSource> PicoTermApp<D> {
         self.show_server(hal, server_id);
     }
 
-    fn tailscale_action<H: PlatformHal>(&mut self, hal: &mut H, action: TailscaleAction, on: bool) {
+    fn tailscale_action<H: PlatformHal>(
+        &mut self,
+        hal: &mut H,
+        action: TailscaleAction,
+        on: bool,
+        key: Key,
+    ) {
         match action {
             TailscaleAction::None => {}
             TailscaleAction::Redraw => self.need_full_redraw = true,
-            TailscaleAction::Back => self.close_page(),
+            TailscaleAction::Back => self.leave_page(key),
             TailscaleAction::Toggle => {
                 hal.config_mut().tailscale = on;
                 hal.save_config();

@@ -124,7 +124,7 @@ impl SettingsPage {
             _ => (value + by).min(100),
         };
         match (key, self.selection.at) {
-            (Key::Esc | Key::F(1), _) => SettingsAction::Back,
+            (Key::Esc | Key::F(1 | 2), _) => SettingsAction::Back,
             (Key::Enter | Key::Left | Key::Right, Self::THEME) => SettingsAction::Theme,
             (Key::Enter | Key::Left | Key::Right, Self::FONT) => SettingsAction::Font,
             (Key::Enter | Key::Left | Key::Right, Self::LANGUAGE) => {
@@ -260,7 +260,7 @@ impl InputsPage {
         }
         let method = InputMethod::ALL[self.selection.at];
         match (key, method.dictionary()) {
-            (Key::Esc | Key::F(1), _) => InputsAction::Back,
+            (Key::Esc | Key::F(1 | 2), _) => InputsAction::Back,
             (Key::Enter, Some(file)) if self.state(method) != DictState::Ready => {
                 if !self.has_card {
                     self.news = Some(InputsNews::NoCard);
@@ -506,11 +506,13 @@ impl WifiPage {
             return if moved { WifiAction::Redraw } else { WifiAction::None };
         }
         match (key, self.selection.at) {
-            (Key::Esc | Key::F(1), _) if self.mandatory => {
+            (Key::Esc, _) if self.mandatory => {
                 self.message = text::NOTHING_WITHOUT_WIFI.into();
                 WifiAction::Redraw
             }
-            (Key::Esc | Key::F(1), _) => WifiAction::Back,
+            // There are no lists to go to.
+            (Key::F(_), _) if self.mandatory => WifiAction::None,
+            (Key::Esc | Key::F(1 | 2), _) => WifiAction::Back,
             (Key::Enter, Self::SSID) => {
                 self.selection.at = Self::PASS;
                 WifiAction::Redraw
@@ -635,7 +637,7 @@ impl ServersPage {
             return if moved { ServersAction::Redraw } else { ServersAction::None };
         }
         match key {
-            Key::Esc | Key::F(1) => ServersAction::Back,
+            Key::Esc | Key::F(1 | 2) => ServersAction::Back,
             Key::Enter if at < count => ServersAction::Open(at),
             // The last row says why there is no other one.
             Key::Enter | Key::Char('n' | 'N') if cfg.is_full() => {
@@ -728,7 +730,8 @@ pub const fn server_look(state: &ServerConnState) -> (Text, Tone) {
 pub enum FormAction {
     None,
     Redraw,
-    Back,
+    /// With the key that asked for it, which may be the one before the answer.
+    Back(Key),
     Save(RexServerProfile),
 }
 
@@ -743,8 +746,8 @@ pub struct ServerForm {
     kind: ServerKind,
     pub selection: Selection,
     error: Option<Text>,
-    /// What was typed is lost if this is confirmed.
-    discarding: bool,
+    /// The key that leaves the page. What was typed is lost if this is confirmed.
+    discarding: Option<Key>,
 }
 
 impl ServerForm {
@@ -766,7 +769,7 @@ impl ServerForm {
             original: profile,
             selection: Selection::default(),
             error: None,
-            discarding: false,
+            discarding: None,
         }
     }
 
@@ -826,9 +829,9 @@ impl ServerForm {
     }
 
     pub fn handle_key(&mut self, key: Key) -> FormAction {
-        if core::mem::take(&mut self.discarding) {
+        if let Some(way_out) = self.discarding.take() {
             return match key {
-                Key::Enter | Key::Char('y' | 'Y') => FormAction::Back,
+                Key::Enter | Key::Char('y' | 'Y') => FormAction::Back(way_out),
                 _ => FormAction::Redraw,
             };
         }
@@ -841,11 +844,11 @@ impl ServerForm {
             return if moved { FormAction::Redraw } else { FormAction::None };
         }
         match key {
-            Key::Esc | Key::F(1) if self.profile() != self.original => {
-                self.discarding = true;
+            Key::Esc | Key::F(1 | 2) if self.profile() != self.original => {
+                self.discarding = Some(key);
                 FormAction::Redraw
             }
-            Key::Esc | Key::F(1) => FormAction::Back,
+            Key::Esc | Key::F(1 | 2) => FormAction::Back(key),
             Key::Enter if at == Self::SAVE => {
                 let profile = self.profile();
                 match Self::check(&profile) {
@@ -891,7 +894,7 @@ impl ServerForm {
             Self::KIND => text::KIND_INFO.get(),
             _ => "",
         };
-        let (info, info_tone) = if self.discarding {
+        let (info, info_tone) = if self.discarding.is_some() {
             (text::LEAVE_WITHOUT_SAVING.get(), Tone::Warn)
         } else if let Some(error) = self.error {
             (error.get(), Tone::Warn)
@@ -907,7 +910,9 @@ impl ServerForm {
             info: Words::Given(info),
             info_tone,
             hints: match at {
-                _ if self.discarding => &[("↲", text::LEAVE), ("Esc", text::GO_ON_EDITING)],
+                _ if self.discarding.is_some() => {
+                    &[("↲", text::LEAVE), ("Esc", text::GO_ON_EDITING)]
+                }
                 Self::KIND => &[
                     ("←→", text::CHANGE),
                     ("↲", text::NEXT),
@@ -985,7 +990,7 @@ impl HostKeyPage {
     pub const fn handle_key(&self, key: Key) -> HostKeyAction {
         match key {
             Key::Char('y' | 'Y') => HostKeyAction::Trust,
-            Key::Esc | Key::F(1) => HostKeyAction::Back,
+            Key::Esc | Key::F(1 | 2) => HostKeyAction::Back,
             _ => HostKeyAction::None,
         }
     }
@@ -1021,7 +1026,9 @@ impl HelpPage {
     pub fn handle_key(&mut self, key: Key, visible: usize) -> Option<bool> {
         let last = KEYS.len().saturating_sub(visible);
         let to = match key {
-            Key::Esc | Key::F(1) | Key::Enter | Key::Char('?' | 'q' | 'Q') => return Some(true),
+            Key::Esc | Key::F(1 | 2) | Key::Enter | Key::Char('?' | 'q' | 'Q') => {
+                return Some(true);
+            }
             Key::Up => self.top.saturating_sub(1),
             Key::Down => self.top + 1,
             Key::PageUp | Key::Home => 0,
@@ -1133,7 +1140,7 @@ pub mod tests {
 
     fn server_form_checks_what_was_typed() {
         let mut form = ServerForm::new(None, RexServerProfile::default());
-        assert_eq!(form.handle_key(Key::Esc), FormAction::Back);
+        assert_eq!(form.handle_key(Key::Esc), FormAction::Back(Key::Esc));
         type_text("macbook", |key| {
             form.handle_key(key);
         });
@@ -1176,7 +1183,7 @@ pub mod tests {
         assert_eq!(form.handle_key(Key::Esc), FormAction::Redraw);
         assert_eq!(form.handle_key(Key::Esc), FormAction::Redraw);
         assert_eq!(form.handle_key(Key::Esc), FormAction::Redraw);
-        assert_eq!(form.handle_key(Key::Enter), FormAction::Back);
+        assert_eq!(form.handle_key(Key::Enter), FormAction::Back(Key::Esc));
 
         for (host, user, kind, field) in [
             ("ws://10.0.0.5:7297", "", ServerKind::Rex, None),

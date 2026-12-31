@@ -1,16 +1,14 @@
 //! What the Wi-Fi page without a network and the app with its servers both use: the screen, the
 //! memory, the SD card, and above all the Wi-Fi chip.
 
-use core::cell::RefCell;
 use core::pin::pin;
 
-use embassy_net::Stack;
 use embassy_net::tcp::FarMemory;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use heapless::Vec;
-use pico_term_core::app::{MAX_SCANNED, PicoTermApp};
-use pico_term_core::config::{PicoConfig, Typed, WifiAp};
-use pico_term_core::fixed::{Line, cut, whole};
+use pico_term_core::app::PicoTermApp;
+use pico_term_core::config::{PicoConfig, Typed};
+use pico_term_core::fixed::{Line, cut};
 use pico_term_core::ime::{DictFile, PsramCachedDict, UserDb};
 use pico_term_core::key::Key;
 use pico_term_core::pages::About;
@@ -19,15 +17,17 @@ use pico_term_core::text;
 
 use crate::display::PicoCalcDisplay;
 use crate::psram::PioPsram;
+use crate::radio::{Chip, Radio};
 use crate::screens::{now_ms, while_waving};
-use crate::sdcard::{SdCardStorage, SdDictSource};
+use crate::sdcard::{SdDictSource, SharedCard};
+use crate::shared::Shared;
 use crate::tailscale::Tailscale;
 use crate::update::InstalledFlash;
 use crate::{keyboard, update};
 
 /// Shared handle to PicoCalc's 8 MB PIO PSRAM (see `pico_term_core::psram` for its layout).
 #[derive(Clone, Copy)]
-pub(crate) struct SharedPsram(pub(crate) &'static RefCell<PioPsram<'static>>);
+pub(crate) struct SharedPsram(pub(crate) &'static Shared<PioPsram<'static>>);
 
 impl PsramStore for SharedPsram {
     fn capacity(&self) -> usize {
@@ -57,53 +57,22 @@ impl FarMemory for SharedPsram {
 /// Dictionaries on the SD card, with a cache in the PSRAM.
 pub(crate) type FirmwareDictSource = PsramCachedDict<SdDictSource, SharedPsram>;
 
-async fn scan_cyw43_aps(control: &mut cyw43::Control<'_>) -> Vec<WifiAp, MAX_SCANNED> {
-    let mut aps = Vec::new();
-    let mut scanner = control.scan(cyw43::ScanOptions::default()).await;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !aps.is_full() {
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        match with_timeout(deadline - now, scanner.next()).await {
-            Ok(Some(bss)) => {
-                let len = (bss.ssid_len as usize).min(bss.ssid.len());
-                if let Ok(ssid) = core::str::from_utf8(&bss.ssid[..len]) {
-                    let s = ssid.trim();
-                    if let Some(ssid) = whole(s).filter(|_| !s.is_empty()) {
-                        let _ = aps.push(WifiAp { ssid, rssi: bss.rssi });
-                    }
-                }
-            }
-            _ => break,
-        }
-    }
-    aps
-}
-
 /// Idle duration on the Picker before switching CYW43439 Wi-Fi from `Performance`
 /// to `PowerSave` (wakes back to `Performance` immediately on any key, data, or RPC).
 const WIFI_IDLE_POWERSAVE_SECS: u64 = 45;
-
-/// How often the strength of the Wi-Fi signal is read.
-const RSSI_EVERY: Duration = Duration::from_secs(10);
 
 /// What the Wi-Fi page without a network and the app with its servers both use.
 pub(crate) struct HwCtx {
     pub(crate) display: PicoCalcDisplay,
     pub(crate) psram: SharedPsram,
     pub(crate) flash: InstalledFlash,
-    pub(crate) sd: Option<&'static RefCell<SdCardStorage>>,
-    pub(crate) wifi_ctrl: cyw43::Control<'static>,
+    pub(crate) sd: Option<SharedCard>,
+    pub(crate) radio: &'static Radio,
     pub(crate) cfg: &'static mut PicoConfig,
     /// Empty while there is none.
     pub(crate) joined_ssid: Typed,
-    /// The strength of its signal in dBm, and when that was read.
-    pub(crate) rssi: (Option<i16>, Option<Instant>),
     pub(crate) tailscale: &'static Tailscale,
     pub(crate) last_activity: Instant,
-    pub(crate) wifi_power_save: bool,
     /// What [`keyboard::is_standby`] was when the app asked for a key last.
     pub(crate) standby: bool,
     /// What to get once the app has stopped.
@@ -165,37 +134,16 @@ impl HwCtx {
         about
     }
 
-    /// Only the radio is asked, nothing is sent. In standby nobody sees the answer.
-    pub(crate) async fn wifi_rssi(&mut self) -> Option<i16> {
-        let is_old = self.rssi.1.is_none_or(|read| read.elapsed() >= RSSI_EVERY);
-        if is_old && !self.standby {
-            let read = with_timeout(Duration::from_millis(100), self.wifi_ctrl.get_rssi()).await;
-            if let Ok(rssi) = read {
-                // It is 0 outside of a network.
-                let rssi = rssi.filter(|&rssi| rssi < 0);
-                self.rssi.0 = rssi.and_then(|rssi| i16::try_from(rssi).ok());
-            }
-            self.rssi.1 = Some(Instant::now());
-        }
-        self.rssi.0
-    }
-
-    pub(crate) async fn scan_wifi(&mut self) -> Vec<WifiAp, MAX_SCANNED> {
-        self.mark_active().await;
-        scan_cyw43_aps(&mut self.wifi_ctrl).await
-    }
-
     /// Leaves the network that we are in, and joins the one in `cfg`. Otherwise returns why that
     /// failed, and whether it may work later.
     pub(crate) async fn join_wifi(
         &mut self,
-        stack: Stack<'static>,
+        chip: &mut Chip,
         app: &mut PicoTermApp<FirmwareDictSource>,
     ) -> Result<(), (Line, bool)> {
-        self.wifi_ctrl.set_power_management(cyw43::PowerManagementMode::Performance).await;
-        self.wifi_power_save = false;
+        chip.wake().await;
         if !self.joined_ssid.is_empty() {
-            let _ = with_timeout(Duration::from_secs(3), self.wifi_ctrl.leave()).await;
+            let _ = with_timeout(Duration::from_secs(3), chip.control.leave()).await;
             self.joined_ssid.clear();
         }
         let ssid = self.cfg.wifi_ssid.clone();
@@ -212,7 +160,7 @@ impl HwCtx {
             if attempt > 0 {
                 app.draw_status_bar(&mut self.display, text::TRYING_ONCE_MORE.get(), "");
             }
-            let join = self.wifi_ctrl.join(&ssid, join_opts.clone());
+            let join = chip.control.join(&ssid, join_opts.clone());
             let join = with_timeout(Duration::from_secs(12), join);
             let joined = while_waving(pin!(join), app.renderer(), &mut self.display).await;
             problem = match joined {
@@ -236,7 +184,7 @@ impl HwCtx {
             }
             // The chip may still be in the network, and then takes the next attempt badly: it refuses
             // some settings, and TCP is slow and stalls.
-            let _ = with_timeout(Duration::from_secs(2), self.wifi_ctrl.leave()).await;
+            let _ = with_timeout(Duration::from_secs(2), chip.control.leave()).await;
             Timer::after(Duration::from_millis(300)).await;
         }
         if let Some(problem) = problem {
@@ -244,55 +192,43 @@ impl HwCtx {
         }
 
         app.draw_status_bar(&mut self.display, text::GETTING_AN_ADDRESS.get(), "");
-        let address = with_timeout(Duration::from_secs(12), stack.wait_config_up());
+        let address = with_timeout(Duration::from_secs(12), chip.stack.wait_config_up());
         if while_waving(pin!(address), app.renderer(), &mut self.display).await.is_err() {
-            let _ = with_timeout(Duration::from_secs(2), self.wifi_ctrl.leave()).await;
+            let _ = with_timeout(Duration::from_secs(2), chip.control.leave()).await;
             return Err((text::no_address(&ssid), true));
         }
         self.joined_ssid = ssid;
-        self.rssi = (None, None);
+        chip.joined();
         // Only a network that works is worth keeping.
         self.cfg.remember_wifi();
         self.save_config();
         Ok(())
     }
 
-    pub(crate) async fn poll_key(&mut self) -> Option<Key> {
+    pub(crate) fn poll_key(&mut self) -> Option<Key> {
         let key = keyboard::try_poll_key();
         let standby = keyboard::is_standby();
         if key.is_some() || standby != self.standby {
             self.standby = standby;
-            self.mark_active().await;
+            self.mark_active();
         }
         key
     }
 
     /// Marks user/network activity and wakes CYW43439 back to `Performance` if sleeping, but not in
     /// standby: nobody waits for the screen then.
-    pub(crate) async fn mark_active(&mut self) {
+    pub(crate) fn mark_active(&mut self) {
         self.last_activity = Instant::now();
-        self.set_wifi_power_save(self.standby).await;
+        self.radio.save_power(self.standby);
     }
 
     /// Drops CYW43439 into `PowerSave` after `WIFI_IDLE_POWERSAVE_SECS` of inactivity
     /// to cut radio power and heat while keeping TCP keep-alive connections online.
-    pub(crate) async fn maybe_enter_power_save(&mut self) {
+    pub(crate) fn maybe_enter_power_save(&mut self) {
         if self.standby
             || self.last_activity.elapsed() >= Duration::from_secs(WIFI_IDLE_POWERSAVE_SECS)
         {
-            self.set_wifi_power_save(true).await;
-        }
-    }
-
-    async fn set_wifi_power_save(&mut self, on: bool) {
-        if on != self.wifi_power_save {
-            let mode = if on {
-                cyw43::PowerManagementMode::PowerSave
-            } else {
-                cyw43::PowerManagementMode::Performance
-            };
-            self.wifi_ctrl.set_power_management(mode).await;
-            self.wifi_power_save = on;
+            self.radio.save_power(true);
         }
     }
 }

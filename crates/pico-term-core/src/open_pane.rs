@@ -146,8 +146,10 @@ impl OpenPane {
         if let Some((term, paint)) = opened {
             self.term = Some(term);
             self.source = Source::Paint(paint);
-            // That took the size, too.
+            // That took the size, too. What came until now is from before that: once the last stream is
+            // closed, the pane has another size for a moment.
             self.size = Size::Ours;
+            while hal.next_size().is_some() {}
         } else {
             self.source = Source::Snapshot(Some(Loading::new(self.font)));
             if self.size == Size::Returned {

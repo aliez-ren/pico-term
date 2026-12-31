@@ -27,7 +27,7 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
 - **Emulator**: [picocalc-sim](https://github.com/sg/picocalc-sim) (MIT), pinned by `flake.nix` and patched with `patches/picocalc-sim/`. It runs the real `pico-term.uf2` instruction by instruction on an emulated RP2350: both cores, 520 KB SRAM, PIO, DMA, PSRAM, SD card, keyboard controller, LCD, and CYW43439.
 - **`firmware/`**: Standalone RP2350 Embassy firmware (`embassy-rp`, `cyw43`, `embassy-net`, `sunset`, `embedded-sdmmc`):
   - `main.rs` starts everything, `hal.rs` is the app's `PlatformHal`, `server_pool.rs` keeps the connections to the servers, and `screens.rs` has what is shown outside of the app
-  - Core 1 draws the terminal and the history and verifies TLS certificates (`core1.rs`), while Core 0 goes on with Wi-Fi, TCP, SSH, the keyboard and the rest. It has a stack of 10 KiB, too little to feed libghostty-vt
+  - Core 1 draws the terminal and the history and verifies TLS certificates (`core1.rs`), while Core 0 goes on with the rest. There, the app and the keyboard run in an interrupt, above Wi-Fi, TCP, SSH and Tailscale, so that no handshake holds up a key (`front.rs`, and `shared.rs` for what both sides use). Core 1 has a stack of 10 KiB, too little to feed libghostty-vt
   - SPI1 320×320 ILI9488/ST7365P LCD driver (`GP10–GP15`), sending by DMA
   - STM32F103 I2C1 keyboard & backlight driver (`GP6/GP7`, `0x1F`)
   - PIO1 8 MB APS6404L external PSRAM driver (`GP2-GP5/GP20/GP21`), with four bits per clock and DMA if a check at the start finds that this works, and one bit otherwise. The settings say which: `QSPI` or `SPI`

@@ -1,12 +1,11 @@
 //! The one stream of terminal output that is open, on its way from the server to the app, and what the
 //! user types on its way back.
 
-use core::cell::Cell;
-
-use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::pipe::Pipe;
 use embassy_sync::signal::Signal;
 use pico_term_vt::num::to_u32;
+
+use crate::shared::{SharedCell, SharedRawMutex, at_once};
 
 /// Terminal output held in SRAM. Little builds up until the app's queue in PSRAM is full: the app
 /// empties this into it faster than output arrives.
@@ -20,34 +19,34 @@ pub const CREDIT_STEP: u32 = 32 * 1024;
 
 pub struct Live {
     /// Whose stream it is.
-    slot: Cell<Option<usize>>,
-    output: Pipe<NoopRawMutex, OUTPUT>,
+    slot: SharedCell<Option<usize>>,
+    output: Pipe<SharedRawMutex, OUTPUT>,
     /// The app took some of it.
-    taken: Signal<NoopRawMutex, ()>,
+    taken: Signal<SharedRawMutex, ()>,
     /// No more follows.
-    ended: Cell<bool>,
+    ended: SharedCell<bool>,
     /// Some was dropped. All of it is until the stream is closed, as a new snapshot has to replace it.
-    lost: Cell<bool>,
+    lost: SharedCell<bool>,
     /// Bytes of history that were dropped on arrival.
-    dropped_history: Cell<usize>,
+    dropped_history: SharedCell<usize>,
     /// Bytes that the app took and herdr-core does not know of yet.
-    consumed: Cell<u32>,
+    consumed: SharedCell<u32>,
     /// Set when they reach [`CREDIT_STEP`].
-    pub credit: Signal<NoopRawMutex, ()>,
-    pub input: Pipe<NoopRawMutex, INPUT>,
+    pub credit: Signal<SharedRawMutex, ()>,
+    pub input: Pipe<SharedRawMutex, INPUT>,
 }
 
 /// What the app does with it.
 impl Live {
     pub const fn new() -> Self {
         Self {
-            slot: Cell::new(None),
+            slot: SharedCell::new(None),
             output: Pipe::new(),
             taken: Signal::new(),
-            ended: Cell::new(false),
-            lost: Cell::new(false),
-            dropped_history: Cell::new(0),
-            consumed: Cell::new(0),
+            ended: SharedCell::new(false),
+            lost: SharedCell::new(false),
+            dropped_history: SharedCell::new(0),
+            consumed: SharedCell::new(0),
             credit: Signal::new(),
             input: Pipe::new(),
         }
@@ -86,9 +85,8 @@ impl Live {
 
     /// Notes that the app took so many bytes.
     pub fn consume(&self, bytes: usize) {
-        let consumed = self.consumed.get().saturating_add(to_u32(bytes));
-        self.consumed.set(consumed);
-        if consumed >= CREDIT_STEP {
+        let before = self.consumed.update(|consumed| consumed.saturating_add(to_u32(bytes)));
+        if before.saturating_add(to_u32(bytes)) >= CREDIT_STEP {
             self.credit.signal(());
         }
     }
@@ -104,14 +102,16 @@ impl Live {
     }
 
     fn open(&self, slot: Option<usize>) {
-        self.slot.set(slot);
-        self.output.clear();
-        self.input.clear();
-        self.ended.set(false);
-        self.lost.set(false);
-        self.dropped_history.set(0);
-        self.consumed.set(0);
-        self.taken.signal(());
+        at_once(|| {
+            self.slot.set(slot);
+            self.output.clear();
+            self.input.clear();
+            self.ended.set(false);
+            self.lost.set(false);
+            self.dropped_history.set(0);
+            self.consumed.set(0);
+            self.taken.signal(());
+        });
     }
 }
 
@@ -132,9 +132,7 @@ impl Output<'_> {
     }
 
     pub fn close(self) {
-        if self.is_open() {
-            self.live.close();
-        }
+        self.if_open(Live::close);
     }
 
     /// How much fits. There is always room for what is dropped.
@@ -154,40 +152,47 @@ impl Output<'_> {
     }
 
     pub fn push(self, mut bytes: &[u8]) {
-        if !self.is_open() || self.live.lost.get() {
-            return;
-        }
-        if bytes.len() > self.live.output.free_capacity() {
-            self.lose();
-            return;
-        }
-        // In two parts where the memory of it ends.
-        while let Ok(len) = self.live.output.try_write(bytes) {
-            bytes = &bytes[len..];
-            if bytes.is_empty() {
+        self.if_open(|live| {
+            if live.lost.get() {
                 return;
             }
-        }
+            if bytes.len() > live.output.free_capacity() {
+                self.lose();
+                return;
+            }
+            // In two parts where the memory of it ends.
+            while let Ok(len) = live.output.try_write(bytes) {
+                bytes = &bytes[len..];
+                if bytes.is_empty() {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Nor may the app close it meanwhile.
+    fn if_open(self, work: impl FnOnce(&Live)) {
+        at_once(|| {
+            if self.is_open() {
+                work(self.live);
+            }
+        });
     }
 
     pub fn set_dropped_history(self, bytes: usize) {
-        if self.is_open() {
-            self.live.dropped_history.set(bytes);
-        }
+        self.if_open(|live| live.dropped_history.set(bytes));
     }
 
     /// Drops the output that the app did not take in time.
     pub fn lose(self) {
-        if self.is_open() {
-            self.live.output.clear();
-            self.live.lost.set(true);
-        }
+        self.if_open(|live| {
+            live.output.clear();
+            live.lost.set(true);
+        });
     }
 
     /// Tells the app, after all the output, that there is no more.
     pub fn end(self) {
-        if self.is_open() {
-            self.live.ended.set(true);
-        }
+        self.if_open(|live| live.ended.set(true));
     }
 }

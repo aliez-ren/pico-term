@@ -394,9 +394,14 @@ fn take_size_back(board: &Board, pane: &PaneEntry) {
     assert_eq!(count(&hal), (3, 3));
     draw_all(&mut app, &mut hal);
 
-    // If the size comes back by itself, only the screen is read again.
+    // If the size comes back by itself, only the screen is read again. That it is another one meanwhile
+    // changes nothing.
+    hal.herdr.unattached = Some(foreign);
     hal.sizes.push_back(foreign);
     draw_all(&mut app, &mut hal);
+    hal.sizes.push_back(ours);
+    draw_all(&mut app, &mut hal);
+    // Of taking it over.
     hal.sizes.push_back(ours);
     draw_all(&mut app, &mut hal);
     assert!(!opened(&app).has_foreign_size());

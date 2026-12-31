@@ -281,11 +281,9 @@ impl<C: Read + Write> Connection<'_, C> {
             }
             Call::OpenData(call) if head.channel.is_some() => {
                 self.live = head.channel;
-                if !self.slot.is_asked(call) {
+                if !self.slot.answer_open(call, Some(self.output)) {
                     return self.close_live().await;
                 }
-                self.output.open();
-                self.slot.answer_open(call, true);
             }
             call => {
                 self.call = Some((0, Instant::now(), call));
@@ -298,7 +296,9 @@ impl<C: Read + Write> Connection<'_, C> {
     fn fail_call(&mut self) -> Res<()> {
         match self.call.take() {
             Some((.., Call::Subscribe)) => return fail(text::HC_NO_EVENTS),
-            Some((.., Call::OpenData(call))) => self.slot.answer_open(call, false),
+            Some((.., Call::OpenData(call))) => {
+                self.slot.answer_open(call, None);
+            }
             Some((.., Call::Rpc(call))) => {
                 self.slot.answer(self.pool, self.inbox, call, Err(()));
             }

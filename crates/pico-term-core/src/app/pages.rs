@@ -158,7 +158,7 @@ impl<D: DictSource> PicoTermApp<D> {
 
     pub(super) async fn step_pages<H: PlatformHal>(&mut self, hal: &mut H) -> bool {
         // The servers page shows how they are doing.
-        self.need_full_redraw |= self.sync_servers(hal);
+        self.need_full_redraw |= self.sync_changed_servers(hal);
         while let Some(key) = hal.poll_key().await {
             self.last_key_us = hal.now_us();
             self.need_full_redraw |= self.toast.take().is_some();

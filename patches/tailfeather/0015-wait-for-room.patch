@@ -1,0 +1,269 @@
+Have packets wait for room instead of losing them
+
+The buffer of the UDP socket holds eight packets, but connections inside of the tunnel may have 64 KB on
+their way. When something else had the processor for a moment, a burst of packets came at once, and those
+that did not fit were lost. The sender noticed only after up to four seconds. Now they stay in the device
+until there is room. That is for 100 ms at most, as what makes room may itself wait for one of them, such
+as an answer to ARP.
+
+The stack inside of the tunnel did not take what it had received while there was no room for an answer,
+and lost what came next. It takes it now, as what it sends at once are only resets and repeated
+acknowledgments. This does not wait: sending may itself wait for packets to be received.
+
+--- a/crates/tailfeather-reactor/Cargo.lock
++++ b/crates/tailfeather-reactor/Cargo.lock
+@@ -501,6 +501,7 @@ name = "embedded-tls"
+ version = "0.19.0"
+ dependencies = [
+  "aes-gcm",
++ "chacha20poly1305",
+  "digest",
+  "ecdsa",
+  "embedded-io",
+--- a/crates/tailfeather-reactor/src/tcp.rs
++++ b/crates/tailfeather-reactor/src/tcp.rs
+@@ -155,9 +155,8 @@ impl<const Q: usize, B: PacketQueue<Q>> Device for Tunnel<Q, B> {
+         Self: 'a;
+ 
+     fn receive(&mut self, _: Instant) -> Option<(Rx, Tx<'_, Q, B>)> {
+-        if self.tx.len() >= Q {
+-            return None;
+-        }
++        // Even if there is no room for an answer, which is lost then: it is a
++        // reset or repeats an acknowledgment. All else is sent with `transmit`.
+         let packet = self.rx.pop_front()?;
+         Some((Rx(packet), Tx(self)))
+     }
+--- a/crates/tailfeather-reactor/tests/tcp_parity.rs
++++ b/crates/tailfeather-reactor/tests/tcp_parity.rs
+@@ -157,3 +157,34 @@ async fn owned_storage_on_tokio() {
+     )
+     .await;
+ }
++
++/// What comes in is not lost while there is no room for answers.
++#[test]
++fn receives_without_room_for_answers() {
++    let mut a = Storage::<2, 512>::new();
++    let mut b = Storage::<8, 512>::new();
++    let mut local = NetStack::<2, 2>::with_storage(1, &mut a);
++    let mut remote = NetStack::<8, 8>::with_storage(2, &mut b);
++    local.set_address("100.64.0.1".parse().unwrap(), 0, 1);
++    remote.set_address("100.64.0.2".parse().unwrap(), 0, 2);
++    let mut listener = local.listen_with_backlog(2222, 1).unwrap();
++    let address: core::net::Ipv4Addr = "100.64.0.1".parse().unwrap();
++    // Nobody listens on the first port, so each of these gets an answer.
++    for n in 0..6 {
++        remote.connect(address, 1111, 49152 + n).unwrap();
++    }
++    remote.connect(address, 2222, 50000).unwrap();
++    for packet in remote.poll(0) {
++        local.deliver(&packet);
++        local.poll_stack(0);
++    }
++    while let Some(packet) = local.take_transmit() {
++        remote.deliver(&packet);
++        local.poll_stack(0);
++    }
++    for packet in remote.poll(1) {
++        local.deliver(&packet);
++        local.poll_stack(1);
++    }
++    assert_eq!(local.accept_ready(&mut listener).len(), 1);
++}
+--- a/third_party/smoltcp/src/iface/interface/mod.rs
++++ b/third_party/smoltcp/src/iface/interface/mod.rs
+@@ -116,8 +116,16 @@ pub struct Interface {
+     pub(crate) inner: InterfaceInner,
+     fragments: FragmentsBuffer,
+     fragmenter: Fragmenter,
++    /// Since when a UDP socket has had no room for another packet.
++    #[cfg(feature = "socket-udp")]
++    full_since: Option<Instant>,
+ }
+ 
++/// How long packets stay in the device for a UDP socket without room. After that they are lost, as what
++/// the socket's user waits for may be among them.
++#[cfg(feature = "socket-udp")]
++const MAX_HOLD: Duration = Duration::from_millis(100);
++
+ /// The device independent part of an Ethernet network interface.
+ ///
+ /// Separating the device from the data required for processing and dispatching makes
+@@ -257,6 +265,8 @@ impl Interface {
+                 reassembly_timeout: Duration::from_secs(60),
+             },
+             fragmenter: Fragmenter::new(),
++            #[cfg(feature = "socket-udp")]
++            full_since: None,
+             inner: InterfaceInner {
+                 now,
+                 caps,
+@@ -479,6 +489,10 @@ impl Interface {
+ 
+         // Process ingress while there's packets available.
+         loop {
++            #[cfg(feature = "socket-udp")]
++            if self.holds_ingress(timestamp, sockets) {
++                break;
++            }
+             match self.socket_ingress(device, sockets) {
+                 PollIngressSingleResult::None => break,
+                 PollIngressSingleResult::PacketProcessed => {}
+@@ -497,6 +511,22 @@ impl Interface {
+         res
+     }
+ 
++    /// Whether packets should stay in the device, as a UDP socket has no room for another one.
++    #[cfg(feature = "socket-udp")]
++    fn holds_ingress(&mut self, timestamp: Instant, sockets: &SocketSet<'_>) -> bool {
++        let size = self.inner.caps.max_transmission_unit;
++        let is_full = sockets.items().any(|item| match &item.socket {
++            Socket::Udp(socket) => !socket.has_room(size),
++            #[allow(unreachable_patterns)]
++            _ => false,
++        });
++        if !is_full {
++            self.full_since = None;
++            return false;
++        }
++        timestamp < *self.full_since.get_or_insert(timestamp) + MAX_HOLD
++    }
++
+     /// Transmit packets queued in the sockets.
+     ///
+     /// This function returns a value indicating whether the state of any socket
+@@ -609,6 +639,13 @@ impl Interface {
+             res = res.min(self.inner.slaac.poll_at(timestamp));
+         }
+ 
++        #[cfg(feature = "socket-udp")]
++        if let Some(until) = self.full_since.map(|since| since + MAX_HOLD)
++            && timestamp < until
++        {
++            res = Some(res.map_or(until, |at| at.min(until)));
++        }
++
+         res
+     }
+ 
+--- a/third_party/smoltcp/src/iface/interface/tests/ipv4.rs
++++ b/third_party/smoltcp/src/iface/interface/tests/ipv4.rs
+@@ -1548,3 +1548,77 @@ fn test_ipv4_fragment_size() {
+         );
+     }
+ }
++
++#[rstest]
++#[case(Medium::Ip)]
++#[cfg(all(feature = "socket-udp", feature = "medium-ip"))]
++fn test_packets_wait_for_room_in_udp_socket(#[case] medium: Medium) {
++    use crate::socket::udp;
++
++    let (mut iface, mut sockets, mut device) = setup(medium);
++    let rx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 2], vec![0; 4096]);
++    let tx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 1], vec![0; 64]);
++    let handle = sockets.add(udp::Socket::new(rx, tx));
++    sockets.get_mut::<udp::Socket>(handle).bind(68).unwrap();
++
++    let udp = UdpRepr {
++        src_port: 67,
++        dst_port: 68,
++    };
++    let packet = |byte: u8| {
++        let ip = Ipv4Repr {
++            src_addr: Ipv4Address::new(127, 0, 0, 2),
++            dst_addr: Ipv4Address::new(127, 0, 0, 1),
++            next_header: IpProtocol::Udp,
++            payload_len: udp.header_len() + 1,
++            hop_limit: 64,
++        };
++        let mut bytes = vec![0; ip.buffer_len() + ip.payload_len];
++        let caps = ChecksumCapabilities::default();
++        ip.emit(&mut Ipv4Packet::new_unchecked(&mut bytes), &caps);
++        udp.emit(
++            &mut UdpPacket::new_unchecked(&mut bytes[ip.buffer_len()..]),
++            &ip.src_addr.into(),
++            &ip.dst_addr.into(),
++            1,
++            |payload| payload[0] = byte,
++            &caps,
++        );
++        bytes
++    };
++    let mut received = |sockets: &mut SocketSet<'_>| {
++        let (bytes, _) = sockets.get_mut::<udp::Socket>(handle).recv().unwrap();
++        bytes[0]
++    };
++
++    for byte in 0..4 {
++        device.rx_queue.push_back(packet(byte));
++    }
++    let start = Instant::from_millis(1000);
++    iface.poll(start, &mut device, &mut sockets);
++    assert_eq!(device.rx_queue.len(), 2);
++    assert_eq!(iface.poll_at(start, &sockets), Some(start + MAX_HOLD));
++
++    // There is room for one.
++    assert_eq!(received(&mut sockets), 0);
++    iface.poll(start, &mut device, &mut sockets);
++    assert_eq!(device.rx_queue.len(), 1);
++    assert_eq!(received(&mut sockets), 1);
++    assert_eq!(received(&mut sockets), 2);
++    iface.poll(start, &mut device, &mut sockets);
++    assert_eq!(received(&mut sockets), 3);
++    assert_eq!(iface.poll_at(start, &sockets), None);
++
++    // Nobody takes them.
++    for byte in 4..7 {
++        device.rx_queue.push_back(packet(byte));
++    }
++    iface.poll(start, &mut device, &mut sockets);
++    assert_eq!(device.rx_queue.len(), 1);
++    let end = start + MAX_HOLD;
++    iface.poll(end, &mut device, &mut sockets);
++    assert!(device.rx_queue.is_empty());
++    assert_eq!(iface.poll_at(end, &sockets), None);
++    assert_eq!(received(&mut sockets), 4);
++    assert_eq!(received(&mut sockets), 5);
++}
+--- a/third_party/smoltcp/src/socket/udp.rs
++++ b/third_party/smoltcp/src/socket/udp.rs
+@@ -477,6 +477,11 @@ impl<'a> Socket<'a> {
+         self.rx_buffer.payload_bytes_count()
+     }
+ 
++    /// Whether the receive buffer has room for a packet of this size.
++    pub(crate) fn has_room(&self, size: usize) -> bool {
++        self.rx_buffer.has_room(size)
++    }
++
+     pub(crate) fn accepts(&self, cx: &mut Context, ip_repr: &IpRepr, repr: &UdpRepr) -> bool {
+         if self.endpoint.port != repr.dst_port {
+             return false;
+--- a/third_party/smoltcp/src/storage/packet_buffer.rs
++++ b/third_party/smoltcp/src/storage/packet_buffer.rs
+@@ -71,6 +71,23 @@ impl<'a, H> PacketBuffer<'a, H> {
+         self.metadata_ring.is_full()
+     }
+ 
++    /// Query whether [`enqueue`](Self::enqueue) has room for a packet of this size. A packet that the
++    /// buffer never has room for counts as one that fills it.
++    pub fn has_room(&self, size: usize) -> bool {
++        if self.payload_ring.is_empty() {
++            return !self.metadata_ring.is_full();
++        }
++        let size = size.min(self.payload_ring.capacity());
++        let window = self.payload_ring.window();
++        let contig_window = self.payload_ring.contiguous_window();
++        if contig_window >= size {
++            !self.metadata_ring.is_full()
++        } else {
++            // The padding takes one, too.
++            window - contig_window >= size && self.metadata_ring.window() >= 2
++        }
++    }
++
+     // There is currently no enqueue_with() because of the complexity of managing padding
+     // in case of failure.
+ 

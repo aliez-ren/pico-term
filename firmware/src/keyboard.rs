@@ -20,7 +20,7 @@ use pico_term_core::ui::Battery;
 use pico_term_vt::num::to_u8;
 
 /// The keyboard has room for 31 more, and for those that are let go.
-const KEYS_MAX: usize = 32;
+const KEYS_MAX: usize = 28;
 /// What was pressed and the app did not take yet.
 static KEYS: Mutex<CriticalSectionRawMutex, RefCell<Deque<Key, KEYS_MAX>>> =
     Mutex::new(RefCell::new(Deque::new()));

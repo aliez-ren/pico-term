@@ -14,6 +14,9 @@ mod core1;
 mod heap;
 #[path = "../psram.rs"]
 mod psram;
+#[expect(dead_code, reason = "the tests need only some of it")]
+#[path = "../shared.rs"]
+mod shared;
 
 use alloc::rc::Rc;
 use core::cell::RefCell;
@@ -24,6 +27,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use cortex_m_rt::entry;
 use embassy_futures::join::join;
 use embassy_rp::block::ImageDef;
+use embassy_rp::interrupt;
+use embassy_rp::interrupt::{InterruptExt, Priority, SWI_IRQ_0, SWI_IRQ_1};
 use embassy_rp::multicore::{CoreId, current_core};
 use embassy_rp::pac;
 use embassy_rp::peripherals::PIO1;
@@ -155,6 +160,7 @@ fn main() -> ! {
     run("psram_takes_any_part_of_the_memory", &|| {
         psram_takes_any_part_of_the_memory(&mut *board.psram.borrow_mut());
     });
+    run("the_app_waits_for_what_a_task_has", &the_app_waits_for_what_a_task_has);
     core1::start(p.CORE1);
     run("core_1_does_the_work", &core_1_does_the_work);
     run("core_1_takes_turns", &core_1_takes_turns);
@@ -226,6 +232,57 @@ fn core_1_does_the_work() {
         assert!(embassy_futures::poll_once(work.as_mut()).is_pending());
     }
     assert!(done);
+}
+
+/// How often the interrupts of the app, and those above it, came.
+static CAME: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
+#[interrupt]
+fn SWI_IRQ_0() {
+    CAME[0].fetch_add(1, Ordering::Relaxed);
+}
+
+#[interrupt]
+fn SWI_IRQ_1() {
+    CAME[1].fetch_add(1, Ordering::Relaxed);
+}
+
+#[expect(unsafe_code, reason = "it enables interrupts")]
+fn the_app_waits_for_what_a_task_has() {
+    let pend = || {
+        SWI_IRQ_0.pend();
+        SWI_IRQ_1.pend();
+        cortex_m::asm::dsb();
+        cortex_m::asm::isb();
+        CAME.each_ref().map(|came| came.swap(0, Ordering::Relaxed))
+    };
+    let came_late = || CAME[0].swap(0, Ordering::Relaxed);
+    SWI_IRQ_0.set_priority(shared::FRONT_PRIORITY);
+    SWI_IRQ_1.set_priority(Priority::P2);
+    // SAFETY: they only count.
+    unsafe {
+        SWI_IRQ_0.enable();
+        SWI_IRQ_1.enable();
+    }
+    assert_eq!(pend(), [1, 1]);
+
+    let (first, second) = (shared::Shared::new(1), shared::Shared::new(2));
+    {
+        let mut one = first.borrow_mut();
+        {
+            let two = second.borrow();
+            *one += *two;
+            assert_eq!(pend(), [0, 1]);
+        }
+        // The task still has the other one.
+        assert_eq!(came_late(), 0);
+    }
+    assert_eq!((came_late(), *first.borrow()), (1, 3));
+    assert_eq!(shared::at_once(pend), [0, 1]);
+    assert_eq!(came_late(), 1);
+    assert_eq!(pend(), [1, 1]);
+    SWI_IRQ_0.disable();
+    SWI_IRQ_1.disable();
 }
 
 #[expect(unsafe_code, reason = "Core 1 borrows what the future does")]

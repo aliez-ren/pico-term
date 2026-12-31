@@ -242,6 +242,8 @@ pub(super) struct FakeHerdr {
     pub(super) killed: Vec<String>,
     /// Parameters of the streams opened.
     pub(super) attached: Vec<Value>,
+    /// The size that the pane has between two of them.
+    pub(super) unattached: Option<SizeChange>,
     pub(super) input: Vec<u8>,
     /// Lines of the history and the screen together. The first paint of a stream has them,
     /// unless there are none.
@@ -641,6 +643,7 @@ impl PlatformHal for BlobHal {
                 self.output = self.herdr.paint(to_usize(request["history"].as_u64().unwrap()));
             }
             self.herdr.attached.push(request);
+            self.sizes.extend(self.herdr.unattached);
             return Ok(());
         }
         if server_id == REX {

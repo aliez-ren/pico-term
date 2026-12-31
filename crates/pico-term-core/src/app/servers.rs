@@ -17,6 +17,11 @@ pub(super) const REFRESH_PAUSE_US: u64 = 1_500_000;
 const REFRESH_IDLE_US: u64 = 400_000;
 
 impl<D: DictSource> PicoTermApp<D> {
+    /// The same as [`Self::sync_servers`], but does nothing most of the time.
+    pub(super) fn sync_changed_servers<H: PlatformHal>(&mut self, hal: &mut H) -> bool {
+        hal.servers_changed() && self.sync_servers(hal)
+    }
+
     /// Takes over the servers and their connection states from the HAL. Returns whether anything
     /// changed.
     pub(super) fn sync_servers<H: PlatformHal>(&mut self, hal: &mut H) -> bool {

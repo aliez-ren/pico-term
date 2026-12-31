@@ -5,13 +5,11 @@
 //! active `/api/data` terminal stream across the device. State and SSH buffers are part of
 //! the task, and buffers to receive are in `room.rs`, so that there is always memory to connect.
 
-use core::cell::{Cell, RefCell};
 use core::fmt::{Display, Write};
 use core::ops::Range;
 
 use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_net::IpEndpoint;
-use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::mutex::{Mutex, MutexGuard};
 use embassy_sync::signal::Signal;
@@ -40,6 +38,7 @@ use crate::hw::{HwCtx, SharedPsram};
 use crate::live::{Live, Output};
 use crate::net::Dialer;
 use crate::room::ReadBuffers;
+use crate::shared::{Shared, SharedCell, SharedRawMutex, at_once};
 use crate::ssh::{
     DEFAULT_DIAL_STDIO_CMD, HC_CONNECT_CMD, SshConfig, SshFailReason, SshTunnel, run_ssh_tunnel,
 };
@@ -118,6 +117,8 @@ pub struct SlotStatus {
     pub server_id: Option<ServerId>,
     pub label: Line,
     pub conn_state: ServerConnState,
+    /// It was set since the app looked last.
+    pub has_new_state: bool,
     pub has_event: bool,
     pub last_used: u64,
     pub data_open: bool,
@@ -129,6 +130,7 @@ impl SlotStatus {
             server_id: None,
             label: Line::new(),
             conn_state: ServerConnState::Disconnected,
+            has_new_state: false,
             has_event: false,
             last_used: 0,
             data_open: false,
@@ -137,28 +139,28 @@ impl SlotStatus {
 }
 
 pub struct ServerSlot {
-    pub cmd_ch: Channel<NoopRawMutex, WorkerCmd, 4>,
+    pub cmd_ch: Channel<SharedRawMutex, WorkerCmd, 4>,
     /// What to connect to.
-    profile: RefCell<RexServerProfile>,
+    profile: Shared<RexServerProfile>,
     /// The call that the app waits for. It gives up on one that takes too long.
-    asked: Cell<Option<u32>>,
+    asked: SharedCell<Option<u32>>,
     /// Where the answer to it is, see [`Inbox::hand_over`].
-    pub rpc_resp: Signal<NoopRawMutex, Result<Range<usize>, ()>>,
-    pub open_data_resp: Signal<NoopRawMutex, Result<(), ()>>,
-    pub close_data_done: Signal<NoopRawMutex, ()>,
-    pub status: RefCell<SlotStatus>,
+    pub rpc_resp: Signal<SharedRawMutex, Result<Range<usize>, ()>>,
+    pub open_data_resp: Signal<SharedRawMutex, Result<(), ()>>,
+    pub close_data_done: Signal<SharedRawMutex, ()>,
+    pub status: Shared<SlotStatus>,
 }
 
 impl ServerSlot {
     pub const fn new() -> Self {
         Self {
             cmd_ch: Channel::new(),
-            profile: RefCell::new(RexServerProfile::EMPTY),
-            asked: Cell::new(None),
+            profile: Shared::new(RexServerProfile::EMPTY),
+            asked: SharedCell::new(None),
             rpc_resp: Signal::new(),
             open_data_resp: Signal::new(),
             close_data_done: Signal::new(),
-            status: RefCell::new(SlotStatus::empty()),
+            status: Shared::new(SlotStatus::empty()),
         }
     }
 
@@ -166,6 +168,7 @@ impl ServerSlot {
     pub fn set_state(&self, state: ServerConnState) {
         let mut st = self.status.borrow_mut();
         st.conn_state = state;
+        st.has_new_state = true;
         st.data_open = false;
         st.has_event = true;
     }
@@ -177,22 +180,25 @@ impl ServerSlot {
         ev
     }
 
-    pub fn record_control_event(&self, event: Json<'_>, news: &RefCell<News>) {
-        let mut st = self.status.borrow_mut();
-        st.has_event = true;
-        let Some(server_id) = st.server_id else {
-            return;
-        };
-        let mut news = news.borrow_mut();
-        if let Some(status) = parse_rex_status(server_id, event) {
-            news.add_status(status);
+    pub fn record_control_event(&self, event: Json<'_>, news: &Shared<News>) {
+        let server_id = self.status.borrow().server_id;
+        if let Some(server_id) = server_id {
+            // First, as that takes long, and the app waits while this has the news.
+            let status = parse_rex_status(server_id, event);
+            let size = parse_rex_size(server_id, event);
+            let notification = parse_rex_notification(server_id, event);
+            let mut news = news.borrow_mut();
+            if let Some(status) = status {
+                news.add_status(status);
+            }
+            if let Some(size) = size {
+                news.add_size(size);
+            }
+            if let Some(notification) = notification {
+                news.add_notification(notification);
+            }
         }
-        if let Some(size) = parse_rex_size(server_id, event) {
-            news.add_size(size);
-        }
-        if let Some(notification) = parse_rex_notification(server_id, event) {
-            news.add_notification(notification);
-        }
+        self.status.borrow_mut().has_event = true;
     }
 
     /// Notes that the app waits for an answer. Returns the number of the call.
@@ -222,23 +228,33 @@ impl ServerSlot {
         call: u32,
         result: Result<Range<usize>, ()>,
     ) {
-        if !self.is_asked(call) {
-            return;
-        }
-        self.asked.set(None);
-        if result.is_ok() {
-            inbox.hand_over(&pool.spare);
-        }
-        self.rpc_resp.signal(result);
+        // Or the app could give up in between, and ask for something else.
+        at_once(|| {
+            if self.is_asked(call) {
+                self.asked.set(None);
+                if result.is_ok() {
+                    inbox.hand_over(&pool.spare);
+                }
+                self.rpc_resp.signal(result);
+            }
+        });
     }
 
-    /// The same for a terminal stream.
-    pub fn answer_open(&self, call: u32, is_open: bool) {
-        if self.is_asked(call) {
+    /// The same for a terminal stream, of which the `output` begins if there is one. Returns whether the app
+    /// has it now.
+    pub fn answer_open(&self, call: u32, output: Option<Output<'_>>) -> bool {
+        at_once(|| {
+            if !self.is_asked(call) {
+                return false;
+            }
             self.asked.set(None);
-            self.status.borrow_mut().data_open = is_open;
-            self.open_data_resp.signal(if is_open { Ok(()) } else { Err(()) });
-        }
+            self.status.borrow_mut().data_open = output.is_some();
+            if let Some(output) = output {
+                output.open();
+            }
+            self.open_data_resp.signal(output.map(drop).ok_or(()));
+            output.is_some()
+        })
     }
 
     /// Gives the slot something new to do, instead of all that it had.
@@ -251,12 +267,12 @@ impl ServerSlot {
 pub struct ServerPool {
     pub slots: [ServerSlot; MAX_CONCURRENT_SERVERS],
     /// Of all servers.
-    pub news: RefCell<News>,
+    pub news: Shared<News>,
     pub live: Live,
-    request: Mutex<NoopRawMutex, Request>,
-    pub ssh_key: RefCell<SshKey>,
-    use_counter: RefCell<u64>,
-    calls: Cell<u32>,
+    request: Mutex<SharedRawMutex, Request>,
+    pub ssh_key: Shared<SshKey>,
+    use_counter: Shared<u64>,
+    calls: SharedCell<u32>,
     spare: Spare,
 }
 
@@ -264,20 +280,22 @@ impl ServerPool {
     pub const fn new() -> Self {
         Self {
             slots: [const { ServerSlot::new() }; MAX_CONCURRENT_SERVERS],
-            news: RefCell::new(News::new()),
+            news: Shared::new(News::new()),
             live: Live::new(),
             request: Mutex::new(Request::new()),
-            ssh_key: RefCell::new(SshKey { key: None, sd_mounted: false }),
-            use_counter: RefCell::new(0),
-            calls: Cell::new(0),
+            ssh_key: Shared::new(SshKey { key: None, sd_mounted: false }),
+            use_counter: Shared::new(0),
+            calls: SharedCell::new(0),
             spare: Spare::new(),
         }
     }
 
     /// Puts down what the app asks for next. Fails if it is too long, or the one before is still on its
     /// way to a server that takes no more.
-    pub fn write_request(&self, params: &dyn Display) -> Result<(), ()> {
-        let mut request = self.request.try_lock().map_err(|_| ())?;
+    pub async fn write_request(&self, params: &dyn Display) -> Result<(), ()> {
+        /// The app may come while a task is about to send the one before.
+        const SENT_WITHIN: Duration = Duration::from_millis(300);
+        let mut request = with_timeout(SENT_WITHIN, self.request.lock()).await.map_err(|_| ())?;
         request.clear();
         write!(request, "{params}").map_err(|_| ())
     }
@@ -287,7 +305,7 @@ impl ServerPool {
         &self,
         slot: &ServerSlot,
         call: u32,
-    ) -> Option<MutexGuard<'_, NoopRawMutex, Request>> {
+    ) -> Option<MutexGuard<'_, SharedRawMutex, Request>> {
         let request = self.request.lock().await;
         slot.is_asked(call).then_some(request)
     }
@@ -388,7 +406,7 @@ impl ServerPool {
 /// The control stream of a Rex server.
 struct Control<'a, 'c> {
     slot: &'a ServerSlot,
-    news: &'a RefCell<News>,
+    news: &'a Shared<News>,
     ws: WsClient<'c>,
     inbox: &'a mut Inbox<SharedPsram>,
 }
@@ -755,12 +773,10 @@ async fn serve_commands<'c>(
                     None => Err(()),
                 };
                 data.ws = result.ok();
-                if slot.is_asked(call) && data.ws.is_some() {
-                    data.output.open();
-                } else {
+                let output = data.ws.is_some().then_some(data.output);
+                if !slot.answer_open(call, output) {
                     data.close().await;
                 }
-                slot.answer_open(call, data.ws.is_some());
             }
             WorkerCmd::CloseData => {
                 data.close().await;
@@ -923,7 +939,7 @@ pub async fn server_worker_task(
             }
             WorkerCmd::Write => continue,
             WorkerCmd::OpenData { call } => {
-                slot.answer_open(call, false);
+                slot.answer_open(call, None);
                 continue;
             }
             WorkerCmd::CloseData => {

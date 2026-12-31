@@ -123,6 +123,12 @@ pub trait PlatformHal: InputPath {
     /// Ordered list of all managed / saved Rex servers and their live connection states.
     fn servers(&self) -> impl Iterator<Item = HalServerInfo>;
 
+    /// Whether [`Self::servers`] may have changed since this was asked last. The app asks many times a
+    /// second.
+    fn servers_changed(&mut self) -> bool {
+        true
+    }
+
     /// Monotonic clock in microseconds.
     fn now_us(&self) -> u64;
 
@@ -132,6 +138,10 @@ pub trait PlatformHal: InputPath {
     /// Lets the keyboard and the network work while there is nothing to do on a page that does
     /// not wait for anything else.
     async fn idle(&mut self) {}
+
+    /// Says whether the app may decode the snapshot of a terminal next, which needs more of the stack than
+    /// all else. Waits until there is enough.
+    async fn decodes(&mut self, _on: bool) {}
 
     /// The battery, if there is one that can be read.
     async fn battery(&mut self) -> Option<Battery> {

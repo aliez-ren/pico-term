@@ -18,6 +18,7 @@ mod core1;
 mod crash;
 mod display;
 mod flash;
+mod front;
 mod hal;
 mod herdr_client;
 mod hw;
@@ -25,11 +26,13 @@ mod keyboard;
 mod live;
 mod net;
 mod psram;
+mod radio;
 mod random;
 mod room;
 mod screens;
 mod sdcard;
 mod server_pool;
+mod shared;
 mod ssh;
 mod stage;
 mod tailscale;
@@ -37,13 +40,13 @@ mod update;
 mod wifi_firmware;
 mod ws_client;
 
-use core::cell::RefCell;
 use core::pin::{Pin, pin};
 
 use cyw43::aligned_bytes;
 use cyw43_pio::{PioSpi, RM2_CLOCK_DIVIDER};
 use embassy_executor::Spawner;
 use embassy_futures::join::join;
+use embassy_futures::select::select3;
 use embassy_net::tcp::FarMemory;
 use embassy_net::{Config as NetConfig, StackResources};
 use embassy_rp::block::ImageDef;
@@ -62,16 +65,18 @@ use pico_term_core::text;
 use static_cell::StaticCell;
 
 use crate::display::PicoCalcDisplay;
-use crate::hal::{MultiServerHal, ToConnect};
+use crate::hal::ToConnect;
 use crate::hw::{FirmwareDictSource, HwCtx, SharedPsram};
 use crate::keyboard::PicoCalcKeyboard;
 use crate::net::Dialer;
 use crate::psram::PioPsram;
+use crate::radio::{Chip, Radio};
 use crate::screens::{
-    draw_boot_splash, now_ms, run_download, run_wifi_page, show_crash, while_waving,
+    draw_boot_splash, now_ms, run_app, run_download, run_wifi_page, show_crash, while_waving,
 };
-use crate::sdcard::{SdCardStorage, SdDictSource, USERDB_ENTRIES};
+use crate::sdcard::{SdCardStorage, SdDictSource, SharedCard, USERDB_ENTRIES};
 use crate::server_pool::{MAX_CONCURRENT_SERVERS, ServerPool, server_worker_task};
+use crate::shared::Shared;
 use crate::stage::SharedStage;
 use crate::tailscale::{Tailscale, tailscale_task};
 use crate::wifi_firmware::WifiFirmware;
@@ -139,10 +144,8 @@ fn init_tailscale(far: &'static dyn FarMemory) -> &'static Tailscale {
     TAILSCALE.init_with(|| Tailscale::new(far))
 }
 
-type Card = &'static RefCell<SdCardStorage>;
-
 #[inline(never)]
-fn init_config(sd: Option<Card>) -> &'static mut PicoConfig {
+fn init_config(sd: Option<SharedCard>) -> &'static mut PicoConfig {
     static CONFIG: StaticCell<PicoConfig> = StaticCell::new();
     CONFIG.init_with(|| sd.map_or_default(|sd| sd.borrow_mut().load_config()))
 }
@@ -151,7 +154,7 @@ fn init_config(sd: Option<Card>) -> &'static mut PicoConfig {
 /// async stack frame during terminal snapshot decoding.
 #[inline(never)]
 fn init_ime_and_app(
-    sd: Option<Card>,
+    sd: Option<SharedCard>,
     psram: SharedPsram,
     cfg: &PicoConfig,
 ) -> &'static mut PicoTermApp<FirmwareDictSource> {
@@ -166,6 +169,15 @@ fn init_ime_and_app(
     let app = APP.init_with(|| PicoTermApp::new(Ime::new(dictionaries, userdb)));
     app.apply_config(cfg);
     app
+}
+
+/// Runs the app above all tasks, and does what it asks of the Wi-Fi chip meanwhile.
+#[expect(unsafe_code, reason = "the app runs in an interrupt")]
+async fn in_front(app: Pin<&mut dyn Future<Output = ()>>, chip: &mut Chip) {
+    // SAFETY: what the app shares with tasks is in `shared`, atomic, or behind a critical section. `serve`
+    // never ends, and `main` is never dropped.
+    let run = unsafe { front::run(app) };
+    select3(run, chip.serve(), front::take_turns()).await;
 }
 
 #[embassy_executor::main(executor = "embassy_rp::executor::Executor", entry = "cortex_m_rt::entry")]
@@ -193,10 +205,10 @@ async fn main(spawner: Spawner) {
     // 3. Initialize PicoCalc 8 MB PIO1 PSRAM (APS6404L)
     let pio1 = Pio::new(p.PIO1, Irqs);
     let psram = {
-        static PSRAM: StaticCell<RefCell<PioPsram>> = StaticCell::new();
+        static PSRAM: StaticCell<Shared<PioPsram>> = StaticCell::new();
         let sio = (p.PIN_2, p.PIN_3, p.PIN_4, p.PIN_5);
         let psram = PioPsram::init(pio1, p.DMA_CH3, p.PIN_21, p.PIN_20, sio);
-        SharedPsram(PSRAM.init(RefCell::new(psram)))
+        SharedPsram(PSRAM.init(Shared::new(psram)))
     };
 
     // 3b. Mount optional SPI0 SD card (GP16-GP19, GP22) + load runtime config & IME
@@ -204,8 +216,8 @@ async fn main(spawner: Spawner) {
         p.SPI0, p.PIN_16, p.PIN_17, p.PIN_18, p.PIN_19, p.PIN_22,
     )
     .map(|sd| {
-        static CARD: StaticCell<RefCell<SdCardStorage>> = StaticCell::new();
-        &*CARD.init(RefCell::new(sd))
+        static CARD: StaticCell<Shared<SdCardStorage>> = StaticCell::new();
+        &*CARD.init(Shared::new(sd))
     });
 
     let cfg = init_config(sd_storage);
@@ -218,7 +230,6 @@ async fn main(spawner: Spawner) {
 
     // 4. Initialize CYW43439 Wi-Fi on PIO0
     let stage = SharedStage::new(psram);
-    let mut fw = WifiFirmware::new(stage);
     let clm = aligned_bytes!("../vendor/cyw43-firmware/43439A0_clm.bin");
     let nvram = aligned_bytes!(concat!(env!("OUT_DIR"), "/nvram_rp2040.bin"));
 
@@ -237,10 +248,12 @@ async fn main(spawner: Spawner) {
         dma::Channel::new(p.DMA_CH2, Irqs),
     );
 
-    let chip = cyw43::new(init_cyw43_state(), pwr, spi, &mut fw, nvram);
-    let (net_device, mut control, runner) =
-        while_waving(pin!(chip), app.renderer(), &mut display).await;
-    drop(fw);
+    // In a block, as `main` would keep the memory of it otherwise.
+    let (net_device, mut control, runner) = {
+        let mut fw = WifiFirmware::new(stage);
+        let chip = cyw43::new(init_cyw43_state(), pwr, spi, &mut fw, nvram);
+        while_waving(pin!(chip), app.renderer(), &mut display).await
+    };
     spawner.spawn(cyw43_task(runner).unwrap());
 
     let set_up = async {
@@ -279,20 +292,24 @@ async fn main(spawner: Spawner) {
     for slot_idx in 0..MAX_CONCURRENT_SERVERS {
         spawner.spawn(server_worker_task(pool, slot_idx, psram, dialer).unwrap());
     }
-    spawner.spawn(keyboard::kbd_task(kbd).unwrap());
+    front::start().spawn(keyboard::kbd_task(kbd).unwrap());
+
+    let radio: &'static Radio = {
+        static RADIO: StaticCell<Radio> = StaticCell::new();
+        RADIO.init_with(Radio::new)
+    };
+    let mut chip = Chip::new(control, stack, radio);
 
     let mut hw = HwCtx {
         display,
         psram,
         flash: Flash::new_blocking(p.FLASH),
         sd: sd_storage,
-        wifi_ctrl: control,
+        radio,
         cfg,
         joined_ssid: Typed::new(),
-        rssi: (None, None),
         tailscale,
         last_activity: Instant::now(),
-        wifi_power_save: false,
         standby: false,
         download: None,
     };
@@ -300,13 +317,14 @@ async fn main(spawner: Spawner) {
     // Each round is one network: joining it, then the app with all its servers.
     loop {
         if !hw.cfg.has_wifi() {
-            run_wifi_page(app, &mut hw, (stack, pool), text::CHOOSE_THE_NETWORK.get(), false).await;
+            let message = text::CHOOSE_THE_NETWORK.get();
+            in_front(pin!(run_wifi_page(app, &mut hw, pool, message, false)), &mut chip).await;
             continue;
         }
         if hw.joined_ssid != hw.cfg.wifi_ssid || !stack.is_config_up() {
             pool.disconnect_all();
-            if let Err((problem, retry)) = hw.join_wifi(stack, app).await {
-                run_wifi_page(app, &mut hw, (stack, pool), &problem, retry).await;
+            if let Err((problem, retry)) = hw.join_wifi(&mut chip, app).await {
+                in_front(pin!(run_wifi_page(app, &mut hw, pool, &problem, retry)), &mut chip).await;
                 continue;
             }
         }
@@ -320,14 +338,8 @@ async fn main(spawner: Spawner) {
             let _ = to_connect.push_back(id);
         }
 
-        let mut hal = MultiServerHal::new(&mut hw, stack, pool, to_connect);
-        app.init(&mut hal);
-        while app.step(&mut hal).await {}
-        if hal.link_down_since.is_some() {
-            // Nobody answers any more, so do not wait for that.
-            pool.disconnect_all();
-        }
-        app.shutdown(&mut hal).await;
+        // Not in a variable, as it would be in the static memory twice then.
+        in_front(pin!(run_app(app, &mut hw, pool, to_connect)), &mut chip).await;
         pool.disconnect_all();
         Timer::after(Duration::from_millis(100)).await;
         if let Some(what) = hw.download.take() {
@@ -337,8 +349,8 @@ async fn main(spawner: Spawner) {
             {
                 let mut room = room::alone().await;
                 let (mut buffers, mut room) = room.place(update::Buffers::new);
-                let (mut run, _) =
-                    room.place(|| run_download(what, app, &mut hw, dialer, &mut buffers));
+                let (mut run, _) = room
+                    .place(|| run_download(what, app, &mut hw, &mut chip, dialer, &mut buffers));
                 // Otherwise the compiler makes it a part of the frame that `main` always has.
                 let run: Pin<&mut dyn Future<Output = ()>> = run.as_mut();
                 run.await;

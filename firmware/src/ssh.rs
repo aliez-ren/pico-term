@@ -19,6 +19,7 @@ use sunset_async::{ChanInOut, ProgressHolder, SSHClient};
 
 use crate::net::{DialError, Socket};
 use crate::server_pool::SshKey;
+use crate::shared::Shared;
 use crate::tailscale::Failure;
 use crate::ws_client::NetError;
 
@@ -121,7 +122,7 @@ pub const HC_CONNECT_CMD: &str = concat!(
 pub struct SshConfig<'a> {
     pub user: &'a str,
     pub pass: &'a str,
-    pub key: &'a RefCell<SshKey>,
+    pub key: &'a Shared<SshKey>,
     /// The fingerprint of the server's key, or empty if it is not known yet.
     pub host_key: &'a str,
     pub cmd: &'a str,
@@ -274,11 +275,13 @@ where
                 }
                 Ok(CliEvent::Pubkey(r)) => {
                     stage.set("Pubkey");
+                    // A copy, as the app waits while this has the key, and signing takes long.
+                    let key = cfg.key.borrow().key.clone();
                     if !pubkey_tried.get()
-                        && let Some(key) = &cfg.key.borrow().key
+                        && let Some(key) = key
                     {
                         pubkey_tried.set(true);
-                        match key.clone() {
+                        match key {
                             Ok(sign_key) => {
                                 if let Err(e) = r.pubkey(sign_key) {
                                     set_fail(SshFailReason::Detail(format_sunset_err(

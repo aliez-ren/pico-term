@@ -5,7 +5,6 @@ use core::pin::{Pin, pin};
 
 use embassy_futures::select::{Either, select};
 use embassy_futures::yield_now;
-use embassy_net::Stack;
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
@@ -23,22 +22,40 @@ use crate::hal::{MultiServerHal, ToConnect};
 use crate::hw::{Download, FirmwareDictSource, HwCtx};
 use crate::keyboard::PicoCalcKeyboard;
 use crate::net::Dialer;
+use crate::radio::Chip;
 use crate::server_pool::ServerPool;
 use crate::{core1, crash, keyboard, update};
 
 /// Without a key for this long, the network that could not be joined is tried again.
 const WIFI_RETRY: Duration = Duration::from_secs(20);
 
+/// Runs the app with its servers until it needs another network, or has something to download.
+pub(crate) async fn run_app(
+    app: &mut PicoTermApp<FirmwareDictSource>,
+    hw: &mut HwCtx,
+    pool: &'static ServerPool,
+    to_connect: ToConnect,
+) {
+    let mut hal = MultiServerHal::new(hw, pool, to_connect);
+    app.init(&mut hal);
+    while app.step(&mut hal).await {}
+    if hal.link_down_since.is_some() {
+        // Nobody answers any more, so do not wait for that.
+        pool.disconnect_all();
+    }
+    app.shutdown(&mut hal).await;
+}
+
 /// Runs the Wi-Fi page until there is a network to join, or it is time to try the last one again.
 pub(crate) async fn run_wifi_page(
     app: &mut PicoTermApp<FirmwareDictSource>,
     hw: &mut HwCtx,
-    (stack, pool): (Stack<'static>, &'static ServerPool),
+    pool: &'static ServerPool,
     message: &str,
     retry: bool,
 ) {
     let opened = Instant::now();
-    let mut hal = MultiServerHal::new(hw, stack, pool, ToConnect::new());
+    let mut hal = MultiServerHal::new(hw, pool, ToConnect::new());
     let wrong_password = !retry && hal.hw.cfg.has_wifi();
     app.init_wifi_config(&mut hal, message, wrong_password);
     while app.step(&mut hal).await {
@@ -56,10 +73,11 @@ pub(crate) async fn run_download(
     what: Download,
     app: &mut PicoTermApp<FirmwareDictSource>,
     hw: &mut HwCtx,
+    chip: &mut Chip,
     dialer: Dialer,
     buffers: &mut update::Buffers,
 ) {
-    hw.mark_active().await;
+    chip.wake().await;
     let result = match what {
         Download::Firmware => get_update(app, hw, dialer, buffers).await,
         Download::Dictionary(file) => get_dictionary(file, app, hw, dialer, buffers).await,
@@ -69,7 +87,7 @@ pub(crate) async fn run_download(
             let version = &buffers.firmware.version;
             app.draw_splash(&mut hw.display, &text::installing(version), now_ms());
             app.draw_status_bar(&mut hw.display, text::DO_NOT_SWITCH_OFF.get(), "");
-            let leave = with_timeout(Duration::from_secs(2), hw.wifi_ctrl.leave());
+            let leave = with_timeout(Duration::from_secs(2), chip.control.leave());
             let _ = while_waving(pin!(leave), app.renderer(), &mut hw.display).await;
             let turn = core1::last_turn().await;
             update::install(buffers, app.renderer(), &mut hw.display, turn)

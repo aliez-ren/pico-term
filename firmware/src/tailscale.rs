@@ -7,7 +7,7 @@
 
 mod web;
 
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
 use core::convert::Infallible;
 use core::net::Ipv4Addr;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -19,7 +19,6 @@ use embassy_net::dns::DnsQueryType;
 use embassy_net::tcp::FarMemory;
 use embassy_net::udp::{PacketMetadata, UdpSocket};
 use embassy_rp::clocks::RoscRng;
-use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use static_cell::StaticCell;
@@ -47,8 +46,9 @@ use crate::core1;
 use crate::net::{KEEP_ALIVE, TIMEOUT};
 use crate::random::Rng;
 use crate::room;
-use crate::sdcard::SdCardStorage;
+use crate::sdcard::{SharedCard, save_file};
 use crate::server_pool::MAX_CONCURRENT_SERVERS;
+use crate::shared::{Shared, SharedCell, SharedRawMutex};
 use crate::stage::SharedStage;
 
 /// Devices that can be reached: those of the saved servers, and some more while there is room.
@@ -75,26 +75,24 @@ type Net<'a> = EmbassyNetwork<'a, fn() -> Rng, WallClock>;
 type Node = tailfeather::Node<PEERS>;
 type Runtime<'a> = runtime::Runtime<'a, Net<'a>, Identity, PEERS, QUEUE>;
 
-type Card = &'static RefCell<SdCardStorage>;
-
 /// Shared by the pages, the connections to servers and [`tailscale_task`].
 pub struct Tailscale {
-    on: Cell<bool>,
+    on: SharedCell<bool>,
     /// See [`web`].
-    on_web: Cell<bool>,
+    on_web: SharedCell<bool>,
     /// Addresses of saved servers.
-    wanted: RefCell<heapless::Vec<Ipv4Addr, MAX_SERVERS>>,
-    request: Cell<Option<TailscaleRequest>>,
+    wanted: Shared<heapless::Vec<Ipv4Addr, MAX_SERVERS>>,
+    request: SharedCell<Option<TailscaleRequest>>,
     /// `on` or `request` changed.
-    changed: Signal<NoopRawMutex, ()>,
-    pub view: RefCell<TailscaleView>,
-    revision: Cell<u32>,
+    changed: Signal<SharedRawMutex, ()>,
+    pub view: Shared<TailscaleView>,
+    revision: SharedCell<u32>,
     /// Addresses that can be reached now.
-    peers: RefCell<heapless::Vec<Ipv4Addr, PEERS>>,
+    peers: Shared<heapless::Vec<Ipv4Addr, PEERS>>,
     /// How many times the devices were read, or could not be, and when that was.
-    syncs: Cell<u32>,
-    synced_at: Cell<Option<Instant>>,
-    syncing: Cell<bool>,
+    syncs: SharedCell<u32>,
+    synced_at: SharedCell<Option<Instant>>,
+    syncing: SharedCell<bool>,
     tcp: &'static TcpStack,
     /// Where connections put what they receive.
     far: &'static dyn FarMemory,
@@ -111,17 +109,17 @@ impl Tailscale {
         Self {
             tcp: TCP.init_with(|| Tcp::new(NetStack::with_lender(1, storage, room::lender(far)))),
             far,
-            on: Cell::new(false),
-            on_web: Cell::new(false),
-            wanted: RefCell::new(heapless::Vec::new()),
-            request: Cell::new(None),
+            on: SharedCell::new(false),
+            on_web: SharedCell::new(false),
+            wanted: Shared::new(heapless::Vec::new()),
+            request: SharedCell::new(None),
             changed: Signal::new(),
-            view: RefCell::new(TailscaleView::default()),
-            revision: Cell::new(0),
-            peers: RefCell::new(heapless::Vec::new()),
-            syncs: Cell::new(0),
-            synced_at: Cell::new(None),
-            syncing: Cell::new(false),
+            view: Shared::new(TailscaleView::default()),
+            revision: SharedCell::new(0),
+            peers: Shared::new(heapless::Vec::new()),
+            syncs: SharedCell::new(0),
+            synced_at: SharedCell::new(None),
+            syncing: SharedCell::new(false),
         }
     }
 
@@ -152,7 +150,7 @@ impl Tailscale {
 
     fn change(&self, change: impl FnOnce(&mut TailscaleView)) {
         change(&mut self.view.borrow_mut());
-        self.revision.set(self.revision.get().wrapping_add(1));
+        self.revision.update(|revision| revision.wrapping_add(1));
     }
 
     fn show(&self, state: TailscaleState) {
@@ -298,7 +296,7 @@ impl Failure {
 pub async fn tailscale_task(
     this: &'static Tailscale,
     stack: Stack<'static>,
-    card: Option<Card>,
+    card: Option<SharedCard>,
     stage: SharedStage,
 ) -> ! {
     loop {
@@ -347,7 +345,7 @@ pub async fn tailscale_task(
 async fn session(
     this: &'static Tailscale,
     stack: Stack<'static>,
-    card: Option<Card>,
+    card: Option<SharedCard>,
     stage: SharedStage,
 ) -> Result<(), Line> {
     let starting = |doing: Text| this.show(TailscaleState::Starting(doing));
@@ -649,7 +647,7 @@ async fn set_clock(stack: Stack<'static>) -> Result<(), Text> {
 }
 
 /// The identity in two files, of which at least one is whole whenever the power fails.
-struct Files(Card);
+struct Files(SharedCard);
 
 const FILE_NAMES: [&str; 2] = ["TS0.KEY", "TS1.KEY"];
 
@@ -661,7 +659,7 @@ impl Files {
     }
 
     fn store(&self, slot: usize, bytes: &[u8]) -> Result<(), &'static str> {
-        if self.0.borrow_mut().save_file(FILE_NAMES[slot], bytes) {
+        if save_file(self.0, FILE_NAMES[slot], bytes) {
             Ok(())
         } else {
             Err(text::TS_CANNOT_WRITE.get())
@@ -692,7 +690,7 @@ const DAMAGED: &str = "damaged";
 
 /// Where the devices are, to connect at once at the next start.
 struct SavedMap {
-    card: Option<Card>,
+    card: Option<SharedCard>,
     /// The end of what is on the card, as it often stays the same.
     mark: Cell<u32>,
 }
@@ -724,21 +722,21 @@ impl SavedMap {
         let mut bytes = [0; Self::BYTES];
         let Some(len) = runtime.save_map(&mut bytes) else { return };
         let mark = Self::mark(&bytes[..len]);
-        if mark != self.mark.get() && card.borrow_mut().save_file(Self::NAME, &bytes[..len]) {
+        if mark != self.mark.get() && save_file(card, Self::NAME, &bytes[..len]) {
             self.mark.set(mark);
         }
     }
 }
 
-fn forget(card: &RefCell<SdCardStorage>) {
+fn forget(card: SharedCard) {
     for name in [FILE_NAMES[0], FILE_NAMES[1], SavedMap::NAME] {
-        card.borrow_mut().save_file(name, &[]);
+        save_file(card, name, &[]);
     }
 }
 
 /// Who this device is: its private keys. Without an SD card nothing is kept.
 struct Identity {
-    card: Option<Card>,
+    card: Option<SharedCard>,
     this: &'static Tailscale,
 }
 

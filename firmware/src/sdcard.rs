@@ -13,7 +13,6 @@
 //! - `/PICOTERM/PINYIN.DIC` and the like (dictionaries, one of which is open, cached in the PSRAM)
 //! - `/PICOTERM/USERDB.BIN` (persistent user frequency & learned phrases, PRUD v1)
 
-use core::cell::RefCell;
 use core::fmt::{self, Write};
 
 use embassy_rp::Peri;
@@ -31,6 +30,7 @@ use pico_term_vt::num::to_u32;
 
 use crate::card::Card;
 use crate::room;
+use crate::shared::Shared;
 
 struct DummyClock;
 impl TimeSource for DummyClock {
@@ -50,6 +50,9 @@ type Manager = VolumeManager<Card, DummyClock, 4, 4, 1>;
 
 /// How many learned words the IME keeps.
 pub const USERDB_ENTRIES: usize = 256;
+
+/// For the app and the tasks.
+pub type SharedCard = &'static Shared<SdCardStorage>;
 
 pub struct SdCardStorage {
     mgr: Manager,
@@ -229,10 +232,6 @@ impl SdCardStorage {
         self.read_file(self.app_dir, name, out)
     }
 
-    pub fn save_file(&mut self, name: &str, data: &[u8]) -> bool {
-        self.write_file(name, |mgr, file| mgr.write(file, data).is_ok())
-    }
-
     /// Loads `/PICOTERM/CONFIG.JSN`.
     pub fn load_config(&mut self) -> PicoConfig {
         let Some(mut file) = room::config_file() else {
@@ -288,6 +287,23 @@ impl SdCardStorage {
     }
 }
 
+/// Replaces a file of `/PICOTERM/` with `data`, for a task. The card takes long, so the app may go on, and
+/// use the card, between any two parts of this.
+pub fn save_file(card: SharedCard, name: &str, data: &[u8]) -> bool {
+    let open = || {
+        let card = card.borrow();
+        card.mgr.open_file_in_dir(card.app_dir, name, Mode::ReadWriteCreateOrTruncate)
+    };
+    let Ok(file) = open() else {
+        return false;
+    };
+    let mut blocks = data.chunks(512);
+    let ok = blocks.all(|block| card.borrow().mgr.write(file, block).is_ok())
+        && card.borrow().mgr.flush_file(file).is_ok();
+    let _ = card.borrow().mgr.close_file(file);
+    ok
+}
+
 /// Counts what is written.
 struct Length(usize);
 
@@ -330,7 +346,7 @@ impl Write for FileWriter<'_> {
 }
 
 /// The dictionaries on the card, if there is one.
-pub struct SdDictSource(pub Option<&'static RefCell<SdCardStorage>>);
+pub struct SdDictSource(pub Option<SharedCard>);
 
 impl DictSource for SdDictSource {
     fn open(&mut self, file: DictFile) -> bool {

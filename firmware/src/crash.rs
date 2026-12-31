@@ -53,7 +53,7 @@ impl Write for Writer<'_> {
 }
 
 /// Where the memory starts, and with flip-link the stack of Core 0 ends.
-const STACK_END: usize = 0x2000_0000;
+pub const STACK_END: usize = 0x2000_0000;
 
 /// What the last run crashed with, until [`mark_read`].
 pub fn unread() -> Option<&'static str> {

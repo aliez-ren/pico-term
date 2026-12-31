@@ -6,7 +6,6 @@ use core::pin::pin;
 
 use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_futures::yield_now;
-use embassy_net::Stack;
 use embassy_time::{Duration, Instant, Timer, with_deadline, with_timeout};
 use heapless::{Deque, Vec};
 use pico_term_core::app::{
@@ -27,8 +26,9 @@ use pico_term_core::ui::Battery;
 
 use crate::display::PicoCalcDisplay;
 use crate::hw::{Download, HwCtx, SharedPsram};
+use crate::live::Live;
 use crate::server_pool::{MAX_CONCURRENT_SERVERS, ServerPool, ServerSlot, WorkerCmd};
-use crate::{audio, core1, keyboard};
+use crate::{audio, core1, front, keyboard};
 
 /// How long the processor may sleep at a time in standby. The app notices the on/off key and what
 /// other panes report only after that.
@@ -72,8 +72,9 @@ pub(crate) struct MultiServerHal<'a> {
     /// Ids of the servers to connect once those before them are done.
     pub(crate) to_connect: ToConnect,
     pub(crate) last_connect: Instant,
-    pub(crate) stack: Stack<'static>,
     pub(crate) pool: &'static ServerPool,
+    /// The app may have changed the servers in the configuration.
+    has_new_config: bool,
     pub(crate) active_data_slot: Option<usize>,
     /// Terminal output that arrived while the app was waiting for an RPC response.
     pub(crate) live_queue: PsramQueue,
@@ -117,18 +118,13 @@ impl WayOut {
 }
 
 impl<'a> MultiServerHal<'a> {
-    pub(crate) fn new(
-        hw: &'a mut HwCtx,
-        stack: Stack<'static>,
-        pool: &'static ServerPool,
-        to_connect: ToConnect,
-    ) -> Self {
+    pub(crate) fn new(hw: &'a mut HwCtx, pool: &'static ServerPool, to_connect: ToConnect) -> Self {
         Self {
             hw,
             to_connect,
             last_connect: Instant::now(),
-            stack,
             pool,
+            has_new_config: true,
             active_data_slot: None,
             live_queue: PsramQueue::new(LIVE_DATA_PSRAM_AREA),
             dropped_history: 0,
@@ -193,7 +189,7 @@ impl<'a> MultiServerHal<'a> {
     ) -> Result<usize, ()> {
         // There is room for one call. The app hears of this one if the next fails, too.
         let _ = self.finish_post().await;
-        self.hw.mark_active().await;
+        self.hw.mark_active();
         self.wait_for(ask(self.pool, server_id, params, cmd)).await?
     }
 
@@ -273,10 +269,14 @@ impl<'a> MultiServerHal<'a> {
             }
             return DataPoll::None;
         };
+        front::turn(TURN_BETWEEN_FRAMES).await;
         let live = &self.pool.live;
         if live.is_lost() {
             // The new snapshot will have what this leads to.
             self.live_queue.clear();
+        }
+        if self.posted.is_some() {
+            make_way(live, &mut self.live_queue, &mut self.hw.psram);
         }
         let mut len = self.live_queue.pop(&mut self.hw.psram, out);
         if len == 0 {
@@ -325,7 +325,7 @@ async fn ask(
     if slot.status.borrow().conn_state != ServerConnState::Connected {
         return Err(());
     }
-    pool.write_request(params)?;
+    pool.write_request(params).await?;
     let cmd = cmd(slot.ask(pool));
     with_timeout(Duration::from_secs(2), slot.cmd_ch.send(cmd)).await.map_err(|_| ())?;
     Ok(idx)
@@ -400,7 +400,7 @@ impl MultiServerHal<'_> {
             pool: self.pool,
             posted: &mut self.posted,
             data_slot: self.active_data_slot,
-            is_awake: !self.hw.wifi_power_save,
+            is_awake: !self.hw.radio.saves_power(),
         }
     }
 }
@@ -424,13 +424,31 @@ impl InputPath for MultiServerHal<'_> {
     }
 
     async fn write_data_stream(&mut self, input: &[u8]) -> Result<(), ()> {
-        self.hw.mark_active().await;
+        self.hw.mark_active();
         let (pool, data_slot) = (self.pool, self.active_data_slot);
         self.wait_for(write_data_stream(pool, data_slot, input)).await?
     }
 
     fn take_key(&mut self, wanted: impl FnOnce(Key) -> bool) -> Option<Key> {
         self.open_path().take_key(wanted)
+    }
+}
+
+/// How long the app goes on with output before it is the tasks' turn. That is mostly while Core 1 draws, as
+/// the next frame would come late otherwise.
+const TURN_WHILE_DRAWING: Duration = Duration::from_millis(4);
+const TURN_BETWEEN_FRAMES: Duration = Duration::from_millis(20);
+
+/// Moves the output that arrived to the PSRAM. Over SSH the answer to what was posted is behind the output,
+/// and the worker drops all of that if there is no room for it soon.
+fn make_way(live: &Live, queue: &mut PsramQueue, psram: &mut SharedPsram) {
+    let mut buf = [0; STORE];
+    while queue.free(psram) >= STORE {
+        let len = live.take(&mut buf);
+        if len == 0 {
+            return;
+        }
+        queue.push(psram, &buf[..len]);
     }
 }
 
@@ -466,7 +484,7 @@ impl PlatformHal for MultiServerHal<'_> {
             }
         }
 
-        let HwCtx { display, psram, last_activity, wifi_power_save, .. } = &mut *self.hw;
+        let HwCtx { display, psram, last_activity, radio, .. } = &mut *self.hw;
         if !core1::is_free() {
             loop {
                 let is_more = frame.prepare();
@@ -481,7 +499,7 @@ impl PlatformHal for MultiServerHal<'_> {
             pool: self.pool,
             posted: &mut self.posted,
             data_slot: self.active_data_slot,
-            is_awake: !*wifi_power_save,
+            is_awake: !radio.saves_power(),
         };
         // SAFETY: the app only awaits this, and nobody forgets the app's futures.
         let mut work = pin!(unsafe { core1::run(move || draw(display, true)) });
@@ -498,8 +516,10 @@ impl PlatformHal for MultiServerHal<'_> {
                     Timer::after(KEY_PAUSE).await;
                     return 0;
                 }
-                // The network needs this core, too.
-                yield_now().await;
+                front::turn(TURN_WHILE_DRAWING).await;
+                if path.posted.is_some() {
+                    make_way(live, queue, psram);
+                }
                 match queue.pop(psram, &mut buf) {
                     0 => with_timeout(KEY_PAUSE, live.read(&mut buf)).await.unwrap_or(0),
                     len => len,
@@ -540,13 +560,25 @@ impl PlatformHal for MultiServerHal<'_> {
         })
     }
 
+    fn servers_changed(&mut self) -> bool {
+        let mut has_changed = core::mem::take(&mut self.has_new_config);
+        for slot in &self.pool.slots {
+            has_changed |= core::mem::take(&mut slot.status.borrow_mut().has_new_state);
+        }
+        has_changed
+    }
+
     fn now_us(&self) -> u64 {
         Instant::now().as_micros()
     }
 
     async fn poll_key(&mut self) -> Option<Key> {
         self.connect_next();
-        self.hw.poll_key().await
+        self.hw.poll_key()
+    }
+
+    async fn decodes(&mut self, on: bool) {
+        front::decodes(on).await;
     }
 
     async fn idle(&mut self) {
@@ -558,7 +590,7 @@ impl PlatformHal for MultiServerHal<'_> {
     }
 
     async fn wifi_rssi(&mut self) -> Option<i16> {
-        self.hw.wifi_rssi().await
+        self.hw.radio.rssi()
     }
 
     fn caps_lock(&self) -> bool {
@@ -644,17 +676,24 @@ impl PlatformHal for MultiServerHal<'_> {
 
         let first = collect();
         if !first.is_empty() {
-            self.hw.mark_active().await;
+            self.hw.mark_active();
             return first;
         }
-        // The app may have something to ask after the next answer.
-        let active = if self.posted.is_some() { 1 } else { 4 };
-        Timer::after(pause(Duration::from_millis(active))).await;
+        // The app may have something to ask after the next answer. To look for that all the time would take
+        // much from the tasks that get it.
+        let answered = async {
+            match self.posted.as_ref().map(|posted| &self.pool.slots[posted.slot].rpc_resp) {
+                // Nobody may take one that is there already.
+                Some(answer) if !answer.signaled() => answer.signal(answer.wait().await),
+                _ => core::future::pending().await,
+            }
+        };
+        select(answered, Timer::after(pause(Duration::from_millis(4)))).await;
         let second = collect();
         if second.is_empty() {
-            self.hw.maybe_enter_power_save().await;
+            self.hw.maybe_enter_power_save();
         } else {
-            self.hw.mark_active().await;
+            self.hw.mark_active();
         }
         second
     }
@@ -713,7 +752,7 @@ impl PlatformHal for MultiServerHal<'_> {
     }
 
     async fn connect_server(&mut self, config_idx: usize) -> Result<(), Text> {
-        self.hw.mark_active().await;
+        self.hw.mark_active();
         let profile = self.hw.cfg.servers.get(config_idx).ok_or(text::SERVER_GONE)?;
         if !profile.is_valid() {
             return Err(text::SERVER_NO_ADDRESS);
@@ -731,6 +770,7 @@ impl PlatformHal for MultiServerHal<'_> {
     }
 
     fn config_mut(&mut self) -> &mut PicoConfig {
+        self.has_new_config = true;
         self.hw.cfg
     }
 
@@ -745,8 +785,8 @@ impl PlatformHal for MultiServerHal<'_> {
 
     fn about(&self) -> About {
         let mut about = self.hw.about();
-        if let Some(net) = self.stack.config_v4() {
-            let _ = about.insert(0, (text::ADDRESS, cut(net.address.address())));
+        if let Some(address) = self.hw.radio.address() {
+            let _ = about.insert(0, (text::ADDRESS, cut(address)));
         }
         about
     }
@@ -756,11 +796,12 @@ impl PlatformHal for MultiServerHal<'_> {
     }
 
     async fn scan_wifi(&mut self) -> Vec<WifiAp, MAX_SCANNED> {
-        self.hw.scan_wifi().await
+        self.hw.mark_active();
+        self.hw.radio.scan().await
     }
 
     fn is_network_lost(&mut self) -> bool {
-        if self.stack.is_link_up() && self.stack.is_config_up() {
+        if self.hw.radio.address().is_some() {
             self.link_down_since = None;
             return false;
         }

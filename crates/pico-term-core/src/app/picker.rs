@@ -183,7 +183,7 @@ impl<D: DictSource> PicoTermApp<D> {
         for server_id in hal.poll_control_events().await {
             self.mark_stale(server_id);
         }
-        self.need_full_redraw |= self.sync_servers(hal);
+        self.need_full_redraw |= self.sync_changed_servers(hal);
         if let Some(server_id) = self.new_key.take()
             && self.ask_about_key(server_id)
         {

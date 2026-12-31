@@ -500,6 +500,7 @@ impl<D: DictSource> PicoTermApp<D> {
         if self.has_new_words && now >= self.last_key_us + SAVE_WORDS_IDLE_US {
             self.save_words(hal);
         }
+        hal.decodes(matches!(&self.mode, AppMode::Terminal(open) if open.is_loading())).await;
         match &self.mode {
             AppMode::Picker => apart!(self.step_picker(hal)),
             AppMode::Pages(_) => return apart!(self.step_pages(hal)),

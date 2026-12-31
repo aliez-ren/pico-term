@@ -1,6 +1,7 @@
 //! Core 1 runs one piece of work at a time: it draws the terminal and the history for the app, moves
 //! the start screen, and verifies the certificates of servers. Core 0 goes on with everything else
-//! meanwhile, as those only await the result: Wi-Fi, TCP, SSH, Tailscale and the keyboard.
+//! meanwhile, as those only await the result: the app and the keyboard, and below them (see
+//! [`front`](crate::front)) Wi-Fi, TCP, SSH and Tailscale.
 //!
 //! Feeding the terminal stays on Core 0, as that can take 23 KiB of stack.
 
@@ -21,6 +22,8 @@ use embassy_rp::peripherals::CORE1;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 use embassy_sync::waitqueue::AtomicWaker;
+
+use crate::shared::is_task;
 
 /// The upper 8 KiB are SRAM8 and SRAM9. By the frames of all functions that they call, drawing takes at
 /// most 6 KiB, and certificates 8.6 KiB. The board faults if it is too little, and the emulator tells
@@ -69,9 +72,12 @@ pub fn start(core1: Peri<'static, CORE1>) {
     });
 }
 
-/// Whether it still works with what [`run`] got.
+/// Whether it still works with what a task gave to [`run`]. What the app does there has nothing that belongs
+/// to a task.
 pub fn is_working() -> bool {
-    JOB.state.load(Ordering::Acquire) == POSTED && !IS_ASIDE.load(Ordering::Relaxed)
+    JOB.state.load(Ordering::Acquire) == POSTED
+        && IS_OF_TASK.load(Ordering::Relaxed)
+        && !IS_ASIDE.load(Ordering::Relaxed)
 }
 
 /// Whether [`run`] starts at once, if it is called before anything else runs on this core.
@@ -83,6 +89,8 @@ pub fn is_free() -> bool {
 static WAITING: AtomicU8 = AtomicU8::new(0);
 /// Nobody wants the result of the work any more.
 static IS_DROPPED: AtomicBool = AtomicBool::new(false);
+/// A task gave the work, and not the app.
+static IS_OF_TASK: AtomicBool = AtomicBool::new(false);
 /// The work is that of [`run_aside`].
 static IS_ASIDE: AtomicBool = AtomicBool::new(false);
 
@@ -234,6 +242,7 @@ async unsafe fn hand_over<R: Send>(work: impl FnOnce() -> R + Send) -> R {
     let posted = {
         // SAFETY: it is `IDLE`, so Core 1 leaves it alone.
         unsafe { *JOB.work.get() = Some(erased(&slot)) };
+        IS_OF_TASK.store(is_task(), Ordering::Relaxed);
         JOB.state.store(POSTED, Ordering::Release);
         cortex_m::asm::sev();
         Posted

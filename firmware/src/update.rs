@@ -6,7 +6,6 @@
 //! UF2 file over USB, as with BOOTSEL held down. So if the power fails on the way, that is all it
 //! takes to repair it.
 
-use core::cell::RefCell;
 use core::hint::black_box;
 use core::num::NonZeroUsize;
 use core::pin::pin;
@@ -46,7 +45,7 @@ use crate::net::{DialError, Dialer, Socket};
 use crate::psram::{READ_CHUNK, ram_psram_read};
 use crate::random::Rng;
 use crate::screens::now_ms;
-use crate::sdcard::SdCardStorage;
+use crate::sdcard::SharedCard;
 use crate::tailscale::{self, WallClock};
 use crate::{core1, keyboard};
 
@@ -139,7 +138,7 @@ pub async fn download<P: PsramStore>(
 /// Puts a dictionary on the card. Returns whether it is there, or else the user stopped that.
 pub async fn download_dictionary(
     dialer: Dialer,
-    sd: &RefCell<SdCardStorage>,
+    sd: SharedCard,
     file: DictFile,
     is_web: bool,
     buffers: &mut Buffers,

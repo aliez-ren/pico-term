@@ -36,6 +36,18 @@ stty sane
 printf '\\033[?1049l'
 """
 
+# Asks to be told of new colors, and then for the background.
+COLORS = """\
+stty raw -echo
+printf '\\033[?2031h'
+dd bs=1 count=9 of=told 2>/dev/null
+printf '\\033[?2031l\\033]11;?\\033\\\\'
+stty min 0 time 20
+dd bs=100 count=1 of=background 2>/dev/null
+stty sane
+touch asked
+"""
+
 
 def until(what, seconds, done, is_said=True):
     end = time.monotonic() + seconds
@@ -387,6 +399,26 @@ def use_pane(server, device, tmp):
     device.say("key enter")
     time.sleep(3)
     command("it goes on when the server does", "five")
+
+    with open(f"{home}/colors", "w") as file:
+        file.write(COLORS)
+    device.say("type sh colors\\n")
+    until("a program wants to know of new colors", 10, lambda: exists("told"))
+    time.sleep(1)
+    device.say("key f1")
+    time.sleep(2)
+    device.say("type t")
+    time.sleep(3)
+    if content("told"):
+        sys.exit("BAD  the program was told of the theme before its pane opened")
+    device.say("key enter")
+    until("it is told when its pane opens", 10, lambda: content("told") == "\x1b[?997;2n")
+    until("it asks for the color", 10, lambda: exists("asked"))
+    if "rgb:f8f8/fafa/fcfc" not in content("background"):
+        sys.exit(f"BAD  the background is {content('background')!r}")
+    command("typing goes on with the other theme", "light")
+    time.sleep(1)
+    device.shot("8-light")
 
 
 def measure_speed(device, tmp):

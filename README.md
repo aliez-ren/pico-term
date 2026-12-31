@@ -182,7 +182,7 @@ Or take `pico-term.uf2` from the [releases](https://github.com/aliez-ren/pico-te
   - The first connection over SSH shows the fingerprint of the server's key and asks whether it is the right one: `Y` trusts it. On the server, `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` shows the same. Until then the server gets neither the user nor the password. Servers from versions that did not ask do so once
   - A server that shows another key later is refused. If you know why it has a new one, delete the server and add it again
   - `Runs`: `Rex` or `herdr-core`. The lists show the dinosaur of Rex or the ram of Herdr in front of the server: green while it is connected, blue while it connects, yellow after an error, and gray otherwise
-- **Settings (`S`)**: theme, text size, language, light of the screen and the keys, sound, and the way to all other pages.
+- **Settings (`S`)**: theme (a pane gets its colors when it opens, and other apps keep their own), text size, language, light of the screen and the keys, sound, and the way to all other pages.
 - **Update (`S`, then *Update*)**: gets the newest [release](https://github.com/aliez-ren/pico-term/releases) from GitHub over HTTPS, and installs it. It needs no server. It takes `pico-term.uf2.gz`, which is a third of the size of `pico-term.uf2`. If the newest release is what runs, nothing is downloaded.
   - The certificates have to lead to Let's Encrypt's roots, which are built in. Should GitHub change to others, that version has to be flashed over USB.
   - It is read completely into the PSRAM and checked first. Then the screen says which version it is and asks; until you press `Enter` nothing is changed.
@@ -241,7 +241,7 @@ Runs the firmware in the emulator against [Headscale](https://github.com/juanfon
 ./scripts/test-servers/run.sh                   # results in poc/servers/
 ```
 
-Panes should act alike on Rex and on herdr-core. This runs the firmware in the emulator against a server of each, started for the test, and does the same on both: it types, lets another client take the size, scrolls, and runs a program that takes the whole screen. It needs the `rex` and `hc` commands, and does not touch the servers that you use. `panes_are_alike_on_both_kinds_of_servers` in `test.sh` compares more, down to the pixels, but with servers that are made up.
+Panes should act alike on Rex and on herdr-core. This runs the firmware in the emulator against a server of each, started for the test, and does the same on both: it types, lets another client take the size, scrolls, runs a program that takes the whole screen, and switches the theme. It needs the `rex` and `hc` commands, and does not touch the servers that you use. `panes_are_alike_on_both_kinds_of_servers` in `test.sh` compares more, down to the pixels, but with servers that are made up.
 
 ### 6b. Measuring the Speed
 

@@ -269,25 +269,6 @@ pub fn parse_rex_notification(server_id: ServerId, event: Json<'_>) -> Option<Re
     Some(RexNotification { server_id, session_id, block_id, summary })
 }
 
-/// The most of them that a theme is sent to.
-const MAX_APPS: usize = 16;
-
-/// Extracts connected non-`pico-term` Rex app client IDs from a `client.list` response
-/// so appearance changes (`client.appearance.switch_mode`) can be synced to desktop/mobile Rex apps.
-#[must_use]
-pub fn parse_other_app_client_ids(clients: Json<'_>) -> heapless::Vec<Id, MAX_APPS> {
-    let is = |value: Json<'_>, key, text: &str| str_at(value, key).is_some_and(|it| it == text);
-    array_at(clients, "clients")
-        .filter(|client| is(*client, "connection_state", "connected"))
-        .filter(|client| {
-            let info = client.get("info").unwrap_or(Json::NULL);
-            is(info, "kind", "app") && !is(info, "name", "pico-term")
-        })
-        .filter_map(|client| whole(str_at(client, "client_id")?))
-        .take(MAX_APPS)
-        .collect()
-}
-
 /// A path, or what a program is called. Longer ones are cut.
 pub type Path = heapless::String<256>;
 
@@ -606,7 +587,7 @@ pub mod tests {
         control_hello_is_compact,
         foreground_process_names_the_agent,
         titles_end_with_the_folder,
-        theme_payload_and_app_client_filter,
+        themes_have_all_colors,
         parse_rex_notifications_for_desktop_and_program_status,
         program_status_is_that_of_the_root_record,
         size_changes_name_the_terminal,
@@ -680,7 +661,7 @@ pub mod tests {
         assert_eq!(title("", "", "", ""), parts("shell", ""));
     }
 
-    fn theme_payload_and_app_client_filter() {
+    fn themes_have_all_colors() {
         let args = |mode| -> Value {
             let args = TerminalSetThemeArgs::for_mode(mode).to_json().to_string();
             serde_json::from_str(&args).unwrap()
@@ -690,32 +671,6 @@ pub mod tests {
         assert_eq!(dark["palette"].as_array().unwrap().len(), 16);
         assert_eq!(light["scheme"], "light");
         assert_eq!(light["background"], "#f8fafc");
-
-        let list = serde_json::json!({
-            "clients": [
-                {
-                    "client_id": "client:rex-mac",
-                    "connection_state": "connected",
-                    "info": { "kind": "app", "name": "Rex" }
-                },
-                {
-                    "client_id": "client:self",
-                    "connection_state": "connected",
-                    "info": { "kind": "app", "name": "pico-term" }
-                },
-                {
-                    "client_id": "client:cli",
-                    "connection_state": "connected",
-                    "info": { "kind": "cli", "name": "rex" }
-                },
-                {
-                    "client_id": "client:offline",
-                    "connection_state": "reconnecting",
-                    "info": { "kind": "app", "name": "Rex" }
-                }
-            ]
-        });
-        assert_eq!(sent(&list, parse_other_app_client_ids)[..], ["client:rex-mac"]);
     }
 
     fn parse_rex_notifications_for_desktop_and_program_status() {

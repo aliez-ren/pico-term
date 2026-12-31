@@ -200,6 +200,8 @@ pub(super) struct FakeRex {
     /// The sizes that were set after taking the pane over.
     pub(super) sizes: Vec<(u64, u64)>,
     pub(super) owned: bool,
+    /// The background colors that panes got.
+    pub(super) backgrounds: Vec<String>,
     /// Whether the program has the whole screen.
     pub(super) on_alternate: bool,
 }
@@ -405,6 +407,11 @@ impl BlobHal {
                 assert!(core::mem::take(&mut self.rex.owned));
                 let number = |name| payload["args"][name].as_u64().unwrap();
                 self.rex.sizes.push((number("columns"), number("rows")));
+                Ok(Value::Null)
+            }
+            "com.superlogical.terminal.set_theme" => {
+                let background = payload["args"]["background"].as_str().unwrap();
+                self.rex.backgrounds.push(String::from(background));
                 Ok(Value::Null)
             }
             "session.bootstrap" => Ok(Value::Null),

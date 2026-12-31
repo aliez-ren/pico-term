@@ -84,7 +84,7 @@ pub(crate) async fn claim_pane<H: PlatformHal>(
 ) {
     match pane.server_id.kind() {
         ServerKind::Rex => rex::claim_pane(hal, pane, theme, font).await,
-        // Opening the stream does.
+        // Opening the stream does, and tells programs that want to know of new colors.
         ServerKind::HerdrCore => {}
     }
 }
@@ -165,33 +165,6 @@ pub(crate) async fn write_input(
     match pane.server_id.kind() {
         ServerKind::Rex => rex::write_input(path, pane, input).await,
         ServerKind::HerdrCore => path.write_data_stream(input.as_bytes()).await,
-    }
-}
-
-/// Switches the other apps connected to the server to `theme`. Returns how many did.
-pub(crate) async fn switch_app_themes<H: PlatformHal>(
-    hal: &mut H,
-    server_id: ServerId,
-    theme: ThemeMode,
-) -> usize {
-    match server_id.kind() {
-        ServerKind::Rex => rex::switch_app_themes(hal, server_id, theme).await,
-        ServerKind::HerdrCore => 0,
-    }
-}
-
-/// Returns whether the pane took the colors of `theme`.
-pub(crate) async fn set_pane_theme<H: PlatformHal>(
-    hal: &mut H,
-    server_id: ServerId,
-    session_id: &str,
-    block_id: &str,
-    theme: ThemeMode,
-) -> bool {
-    match server_id.kind() {
-        ServerKind::Rex => rex::set_pane_theme(hal, server_id, session_id, block_id, theme).await,
-        // It takes them from whoever opens it.
-        ServerKind::HerdrCore => false,
     }
 }
 

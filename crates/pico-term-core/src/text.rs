@@ -357,9 +357,6 @@ formats! {
 
     text_size(size: &str, cols: u16, rows: u16): "Text size: {size} ({cols}×{rows})", "文字大小：{size}（{cols}×{rows}）", "文字大小：{size}（{cols}×{rows}）", "文字サイズ：{size}（{cols}×{rows}）";
     theme(name: Text): "Theme: {name}", "主题：{name}", "主題：{name}", "テーマ：{name}";
-    theme_syncing(name: Text): "Theme: {name}, telling the servers…", "主题：{name}，正在通知服务器…", "主題：{name}，正在通知伺服器…", "テーマ：{name}、サーバーに通知しています…";
-    theme_panes(name: Text, panes: usize): "Theme: {name}, also in {panes} panes", "主题：{name}，已同步到 {panes} 个窗格", "主題：{name}，已同步到 {panes} 個窗格", "テーマ：{name}、{panes} ペインにも適用";
-    theme_panes_apps(name: Text, panes: usize, apps: usize): "Theme: {name}, also in {panes} panes and {apps} apps", "主题：{name}，已同步到 {panes} 个窗格和 {apps} 个应用", "主題：{name}，已同步到 {panes} 個窗格和 {apps} 個應用程式", "テーマ：{name}、{panes} ペインと {apps} アプリにも適用";
 
     joining(ssid: &str): "Joining {ssid}…", "正在加入 {ssid}…", "正在加入 {ssid}…", "{ssid} に接続しています…";
     not_in_reach(ssid: &str): "{ssid} is not in reach", "{ssid} 不在范围内", "{ssid} 不在範圍內", "{ssid} が見つかりません";

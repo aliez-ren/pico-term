@@ -15,8 +15,8 @@ use crate::panes::{Id, MAX_ID, Panes};
 use crate::protocol::{
     DATA_SUBPROTOCOL, TERMINAL_DATA_REF, TerminalBlockMeta, TerminalSetThemeArgs, WRITE_METHOD,
     find_in_session_view, format_pane_display_title, is_alternate_screen,
-    parse_other_app_client_ids, parse_program_status_resp, parse_terminal_process_resp,
-    parse_terminal_title_resp, read_session_view, response_payload, shell_layout,
+    parse_program_status_resp, parse_terminal_process_resp, parse_terminal_title_resp,
+    read_session_view, response_payload, shell_layout,
 };
 use crate::psram::PsramStore;
 use crate::scrollback::{
@@ -300,7 +300,8 @@ pub(crate) async fn claim_pane<H: PlatformHal>(
         .with("cell_height_px", font.line_h());
     let _ = ask_pane(hal, pane, "com.superlogical.terminal.resize", args).await;
 
-    set_pane_theme(hal, pane.server_id, &pane.session_id, &pane.block_id, theme).await;
+    let colors = TerminalSetThemeArgs::for_mode(theme);
+    let _ = ask_pane(hal, pane, "com.superlogical.terminal.set_theme", colors.to_json()).await;
 }
 
 /// Gives the pane back, without waiting for that.
@@ -428,40 +429,6 @@ pub(crate) async fn write_input(
     let args = Object::new().text("data", input);
     let payload = block(&pane.session_id, &pane.block_id).with("args", args);
     path.post(pane.server_id, WRITE_METHOD, &payload).await
-}
-
-/// Switches the other apps connected to the server to `theme`. Returns how many did.
-pub(crate) async fn switch_app_themes<H: PlatformHal>(
-    hal: &mut H,
-    server_id: ServerId,
-    theme: ThemeMode,
-) -> usize {
-    let Ok(clients) = rpc(hal, server_id, "client.list", Object::new()).await else {
-        return 0;
-    };
-    let mut switched = 0;
-    for client_id in parse_other_app_client_ids(clients.json()) {
-        let payload = Object::new()
-            .text("client_id", &client_id)
-            .text("action", "client.appearance.switch_mode")
-            .with("args", Object::new().text("mode", theme.as_scheme()))
-            .with("timeout_ms", 1500);
-        switched += usize::from(rpc(hal, server_id, "client.perform", payload).await.is_ok());
-    }
-    switched
-}
-
-/// Returns whether the pane took the colors of `theme`.
-pub(crate) async fn set_pane_theme<H: PlatformHal>(
-    hal: &mut H,
-    server_id: ServerId,
-    session_id: &str,
-    block_id: &str,
-    theme: ThemeMode,
-) -> bool {
-    let colors = TerminalSetThemeArgs::for_mode(theme);
-    let payload = block(session_id, block_id).with("args", colors.to_json());
-    rpc(hal, server_id, "com.superlogical.terminal.set_theme", payload).await.is_ok()
 }
 
 /// Opens the pane's screen + scrollback for browsing: asks the server to format it, then

@@ -322,7 +322,7 @@ impl<D: DictSource> PicoTermApp<D> {
             }
             'w' => self.open_page(Page::Wifi(WifiPage::new(hal.config(), "", false))),
             '?' | 'h' => self.open_page(Page::Help(HelpPage { top: 0 })),
-            't' => apart!(self.toggle_theme_and_sync(hal)),
+            't' => self.toggle_theme(hal),
             'f' => self.toggle_font(hal),
             _ => {}
         }

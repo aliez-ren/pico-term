@@ -32,7 +32,7 @@ use crate::renderer::{DisplaySink, Frame, StripRenderer};
 use crate::tailscale::TailscalePage;
 use crate::tree::{RowId, TreePickerState};
 use crate::ui::{Battery, Tone, wifi_icon};
-use crate::{apart, backend, i18n, text, words};
+use crate::{apart, i18n, text, words};
 
 use pages::{Page, PageStack};
 use picker::Closing;
@@ -396,41 +396,13 @@ impl<D: DictSource> PicoTermApp<D> {
         self.say(hal, text, Tone::Dim);
     }
 
-    /// Toggles Dark/Light mode locally (UI + persisted config) and syncs the new scheme
-    /// to every connected Rex server:
-    /// 1. Connected desktop/mobile Rex app clients via `client.perform("client.appearance.switch_mode")`
-    /// 2. Every terminal block on each server via `com.superlogical.terminal.set_theme`
-    async fn toggle_theme_and_sync<H: PlatformHal>(&mut self, hal: &mut H) {
+    /// Only here: a pane gets the colors when it opens, see [`crate::backend::claim_pane`].
+    fn toggle_theme<H: PlatformHal>(&mut self, hal: &mut H) {
         let next = self.theme.toggle();
         self.set_theme(next);
-
-        // Persist theme preference to SD card / host config.
         hal.config_mut().theme = next;
         let _ = hal.save_config();
-
-        if self.tree.panes().next().is_none() {
-            self.say(hal, text::theme(next.label()), Tone::Dim);
-            return;
-        }
-        self.say_now(hal, text::theme_syncing(next.label())).await;
-        self.stop_reading(hal);
-        hal.give_up(Some(GiveUp::OnKey(is_way_out)));
-        let mut apps = 0;
-        for server_id in self.bootstrapped_servers.clone() {
-            apps += backend::switch_app_themes(hal, server_id, next).await;
-        }
-        let mut synced = 0;
-        for pane in self.tree.panes() {
-            let (server, session, block) = (pane.server_id(), pane.session_id(), pane.block_id());
-            synced += usize::from(backend::set_pane_theme(hal, server, session, block, next).await);
-        }
-        hal.give_up(None);
-        let text = match (synced, apps) {
-            (0, 0) => text::theme(next.label()),
-            (_, 0) => text::theme_panes(next.label(), synced),
-            _ => text::theme_panes_apps(next.label(), synced, apps),
-        };
-        self.say(hal, text, Tone::Dim);
+        self.say(hal, text::theme(next.label()), Tone::Dim);
     }
 
     fn change_language(&mut self, language: Language) {

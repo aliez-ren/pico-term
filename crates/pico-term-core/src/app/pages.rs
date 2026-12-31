@@ -238,7 +238,7 @@ impl<D: DictSource> PicoTermApp<D> {
                     hal.update_firmware();
                     return false;
                 }
-                self.settings_action(hal, action).await;
+                self.settings_action(hal, action);
             }
             Some(Page::Inputs(page)) => {
                 let action = page.handle_key(key, hal.config_mut());
@@ -297,19 +297,14 @@ impl<D: DictSource> PicoTermApp<D> {
         true
     }
 
-    async fn settings_action<H: PlatformHal>(&mut self, hal: &mut H, action: SettingsAction) {
+    fn settings_action<H: PlatformHal>(&mut self, hal: &mut H, action: SettingsAction) {
         match action {
             // The app stops for an update, see `page_key`.
             SettingsAction::None | SettingsAction::Changed | SettingsAction::Update => {}
             SettingsAction::Redraw => self.need_full_redraw = true,
             SettingsAction::Back => self.close_page(),
-            SettingsAction::Theme | SettingsAction::Font => {
-                if action == SettingsAction::Theme {
-                    apart!(self.toggle_theme_and_sync(hal));
-                } else {
-                    self.toggle_font(hal);
-                }
-            }
+            SettingsAction::Theme => self.toggle_theme(hal),
+            SettingsAction::Font => self.toggle_font(hal),
             SettingsAction::Language => {
                 let cfg = hal.config();
                 self.change_language(cfg.language.unwrap_or_default());

@@ -9,7 +9,7 @@ use pico_term_vt::{Test, test_list};
 use crate::agents::pane_tone;
 use crate::app::servers::REFRESH_PAUSE_US;
 use crate::app::{AppMode, HalServerInfo, LEAVE_US, NOTICE_US, PlatformHal};
-use crate::config::{RexServerProfile, ServerId};
+use crate::config::{RexServerProfile, ServerId, ThemeMode};
 use crate::events::{ProgramStatus, RexNotification, StatusChange};
 use crate::fixed::cut;
 use crate::font::FontSize;
@@ -20,7 +20,7 @@ use crate::tree::{MAX_PANES, PaneRef, PickerRowKind, RowId, ServerConnState};
 use crate::ui::{Row, Tone};
 use crate::{text, words};
 
-use super::fakes::{REX, blob, herdr_line, test_hal};
+use super::fakes::{ANSWER_US, REX, blob, herdr_line, test_hal};
 use super::herdr::history_top;
 use super::{
     TestApp, block_on, draw_all, herdr_pane, methods, open_block, open_from_list, press, row_text,
@@ -35,6 +35,7 @@ pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
     panes_show_what_programs_do,
     agents_are_listed_by_what_they_do,
     homepage_switches_the_font,
+    panes_get_the_theme_when_they_open,
     only_so_many_panes_are_listed,
 ];
 
@@ -599,6 +600,47 @@ fn agents_are_listed_by_what_they_do(board: &Board) {
     assert_eq!(agent_rows(&app).1, Some(3));
     press(&mut app, &mut hal, [Key::Esc]);
     assert!(!app.shows_agents);
+}
+
+/// Nothing is sent when it is switched, so that takes no time, also if no server answers.
+fn panes_get_the_theme_when_they_open(board: &Board) {
+    let mut app = test_app();
+    let mut hal = test_hal(blob(board, [""]));
+    hal.rex.tabs = ["b1", "b2"].map(String::from).to_vec();
+    hal.herdr.terminals = r#"{"terminals":[]}"#;
+    hal.saved.servers.push(RexServerProfile::default()).unwrap();
+    hal.servers.push(HalServerInfo {
+        server_id: REX,
+        label: cut("Mac"),
+        config_idx: Some(0),
+        state: ServerConnState::Connected,
+    });
+    app.init(&mut hal);
+    settle(&mut app, &mut hal);
+    for (keys, theme, background) in [
+        (&[Key::Char('t')][..], ThemeMode::Light, "#f8fafc"),
+        (&[Key::Char('s'), Key::Enter, Key::Esc], ThemeMode::Dark, "#0e1118"),
+    ] {
+        let before = hal.display.clock_us;
+        hal.hangs = true;
+        for &key in keys {
+            press(&mut app, &mut hal, [key]);
+        }
+        assert_eq!((app.theme, hal.saved.theme), (theme, theme));
+        assert!(hal.display.clock_us - before < ANSWER_US);
+        assert_eq!(hal.rex.backgrounds, [""; 0]);
+        hal.hangs = false;
+        settle(&mut app, &mut hal);
+
+        // Only the one that opens.
+        open_from_list(&mut app, &mut hal, "b2");
+        assert_eq!(core::mem::take(&mut hal.rex.backgrounds), [background]);
+        press(&mut app, &mut hal, [Key::F(1)]);
+        block_on(app.open_pane(&mut hal, herdr_pane())).unwrap();
+        assert_eq!(hal.herdr.attached.pop().unwrap()["display"]["bg"], background);
+        press(&mut app, &mut hal, [Key::F(1)]);
+        assert!(matches!(app.mode, AppMode::Picker));
+    }
 }
 
 fn homepage_switches_the_font(board: &Board) {

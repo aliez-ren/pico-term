@@ -13,7 +13,7 @@ use crate::font::FontSize;
 use crate::json::{Array, Json, LongText, Members, Object, Quoted, Reader, array_at, str_at};
 use crate::panes::{Id, MAX_ID, Panes};
 use crate::protocol::{
-    DATA_SUBPROTOCOL, TERMINAL_DATA_REF, TerminalBlockMeta, TerminalSetThemeArgs,
+    DATA_SUBPROTOCOL, TERMINAL_DATA_REF, TerminalBlockMeta, TerminalSetThemeArgs, WRITE_METHOD,
     find_in_session_view, format_pane_display_title, is_alternate_screen,
     parse_other_app_client_ids, parse_program_status_resp, parse_terminal_process_resp,
     parse_terminal_title_resp, read_session_view, response_payload, shell_layout,
@@ -427,7 +427,7 @@ pub(crate) async fn write_input(
 ) -> Result<(), ()> {
     let args = Object::new().text("data", input);
     let payload = block(&pane.session_id, &pane.block_id).with("args", args);
-    path.post(pane.server_id, "com.superlogical.terminal.write", &payload).await
+    path.post(pane.server_id, WRITE_METHOD, &payload).await
 }
 
 /// Switches the other apps connected to the server to `theme`. Returns how many did.

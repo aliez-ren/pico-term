@@ -23,8 +23,8 @@ use pico_term_core::inbox::{self, Inbox, Spare};
 use pico_term_core::json::Json;
 use pico_term_core::protocol::{
     CONTROL_PATH, CONTROL_SUBPROTOCOL, ControlIncoming, DATA_PATH, DATA_SUBPROTOCOL, REQUEST_END,
-    decode_control_incoming, decode_data_welcome, encode_control_hello, encode_data_hello,
-    parse_rex_notification, parse_rex_size, parse_rex_status, request_start,
+    WRITE_METHOD, decode_control_incoming, decode_data_welcome, encode_control_hello,
+    encode_data_hello, parse_rex_notification, parse_rex_size, parse_rex_status, request_start,
 };
 use pico_term_core::rex_output::Out;
 use pico_term_core::text;
@@ -66,6 +66,8 @@ const MAX_KEY: usize = 4 * 1024;
 
 /// How long the app has to make room before output is dropped.
 const FULL_WAIT: Duration = Duration::from_millis(50);
+/// The same while the answer is to what was typed. The app does not wait for that, and goes on to take output.
+const FULL_WAIT_TYPING: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy)]
 pub enum WorkerCmd {
@@ -616,6 +618,7 @@ async fn exec_control_rpc(
     sent.map_err(|_| RpcError::ControlLost)?;
 
     let deadline = Instant::now() + ANSWER_TIMEOUT;
+    let full_wait = if method == WRITE_METHOD { FULL_WAIT_TYPING } else { FULL_WAIT };
     loop {
         while let Some(received) = control.next().await.map_err(|_| RpcError::ControlLost)? {
             match received {
@@ -642,7 +645,7 @@ async fn exec_control_rpc(
                 // Over SSH, output left unread would block the response as well. But first the
                 // app gets a chance to make room.
                 Some(ws) if shares_transport => {
-                    Timer::after(FULL_WAIT).await;
+                    Timer::after(full_wait).await;
                     ws.fill().await
                 }
                 _ => core::future::pending().await,

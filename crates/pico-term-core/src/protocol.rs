@@ -18,6 +18,9 @@ use crate::text;
 use crate::tree::{PaneEntry, RowId};
 use crate::words;
 
+/// Types into a terminal.
+pub const WRITE_METHOD: &str = "com.superlogical.terminal.write";
+
 pub const CONTROL_PATH: &str = "/api/control";
 pub const CONTROL_SUBPROTOCOL: &str = "rex.control.v1";
 pub const DATA_PATH: &str = "/api/data";

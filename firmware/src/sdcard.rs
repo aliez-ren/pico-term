@@ -25,6 +25,7 @@ use embedded_sdmmc::{
 };
 use heapless::Vec;
 use pico_term_core::config::PicoConfig;
+use pico_term_core::file_map::FileMap;
 use pico_term_core::ime::{DictFile, DictSource, UserDb, WordMemory};
 use pico_term_vt::num::to_u32;
 
@@ -46,7 +47,17 @@ impl TimeSource for DummyClock {
     }
 }
 
-type Manager = VolumeManager<Card, DummyClock, 4, 4, 1>;
+/// Files that are open at the same time: a dictionary, that of a task, and that of the app.
+const MAX_FILES: usize = 3;
+type Manager = VolumeManager<Card, DummyClock, 4, MAX_FILES, 1>;
+
+/// A dictionary that is open.
+struct Dictionary {
+    file: RawFile,
+    len: usize,
+    /// Where it is, if it is there to read, and the card says it in the usual way.
+    map: Option<FileMap>,
+}
 
 /// How many learned words the IME keeps.
 pub const USERDB_ENTRIES: usize = 256;
@@ -59,8 +70,7 @@ pub struct SdCardStorage {
     _vol: RawVolume,
     root_dir: RawDirectory,
     app_dir: RawDirectory,
-    /// The dictionary that is open, and its length.
-    dictionary: Option<(RawFile, usize)>,
+    dictionary: Option<Dictionary>,
     capacity: u64,
     /// How long the last download of a dictionary waited for the card.
     waited: Duration,
@@ -115,27 +125,51 @@ impl SdCardStorage {
     }
 
     fn close_dictionary(&mut self) {
-        if let Some((file, _)) = self.dictionary.take() {
-            let _ = self.mgr.close_file(file);
+        if let Some(open) = self.dictionary.take() {
+            let _ = self.mgr.close_file(open.file);
         }
     }
 
     /// Goes on with this one, from `/PICOTERM/` or else from the root. Returns whether it is there.
     fn open_dictionary(&mut self, which: DictFile) -> bool {
         self.close_dictionary();
-        let open = |dir| self.mgr.open_file_in_dir(dir, which.name(), Mode::ReadOnly);
-        let file = open(self.app_dir).or_else(|_| open(self.root_dir));
-        self.dictionary =
-            file.ok().and_then(|file| Some((file, self.mgr.file_length(file).ok()? as usize)));
+        let open = |dir| {
+            let file = self.mgr.open_file_in_dir(dir, which.name(), Mode::ReadOnly).ok()?;
+            let len = self.mgr.file_length(file).map_or(0, |len| len as usize);
+            Some(Dictionary { file, len, map: self.map_of(dir, which.name()) })
+        };
+        self.dictionary = open(self.app_dir).or_else(|| open(self.root_dir));
         self.dictionary.is_some()
     }
 
+    fn map_of(&self, dir: RawDirectory, name: &str) -> Option<FileMap> {
+        let entry = self.mgr.find_directory_entry(dir, name).ok()?;
+        self.mgr.device(|card| {
+            card.cluster_len()?;
+            // `entry` has the number of the cluster, but keeps it to itself.
+            let at = entry.entry_offset as usize;
+            let first = card.with_block(entry.entry_block.0, |block| {
+                let [.., a, b, _, _, _, _, c, d] = *block.get(at..)?.first_chunk::<28>()?;
+                Some(u32::from_le_bytes([c, d, a, b]))
+            });
+            first.flatten().filter(|first| *first >= 2).map(FileMap::new)
+        })
+    }
+
     fn read_dictionary_at(&mut self, offset: usize, out: &mut [u8]) -> bool {
-        let Some((file, len)) = self.dictionary else {
+        let Some(Dictionary { file, len, map }) = &mut self.dictionary else {
             return false;
         };
-        offset.checked_add(out.len()).is_some_and(|end| end <= len)
-            && self.mgr.file_seek_from_start(file, to_u32(offset)).is_ok()
+        if offset.checked_add(out.len()).is_none_or(|end| end > *len) {
+            return false;
+        }
+        let read = |map| self.mgr.device(|card| read_mapped(card, map, offset, out));
+        if map.as_mut().and_then(read).is_some() {
+            return true;
+        }
+        // The file system looks up all of the file before that.
+        let file = *file;
+        self.mgr.file_seek_from_start(file, to_u32(offset)).is_ok()
             && self.read(file, out) == out.len()
     }
 
@@ -145,12 +179,10 @@ impl SdCardStorage {
         self.close_dictionary();
         self.waited = Duration::MIN;
         self.time(|this| {
-            if this.mgr.device(|card| card.start_long_write()).is_err() {
-                return false;
-            }
+            this.mgr.device(|card| card.start_long_write());
             let mode = Mode::ReadWriteCreateOrTruncate;
             let file = this.mgr.open_file_in_dir(this.app_dir, which.name(), mode);
-            this.dictionary = file.ok().map(|file| (file, 0));
+            this.dictionary = file.ok().map(|file| Dictionary { file, len: 0, map: None });
             if this.dictionary.is_none() {
                 let _ = this.mgr.device(|card| card.end_long_write());
             }
@@ -160,9 +192,9 @@ impl SdCardStorage {
 
     pub fn write_dictionary_at(&mut self, offset: usize, bytes: &[u8]) -> bool {
         self.time(|this| {
-            this.dictionary.is_some_and(|(file, _)| {
-                this.mgr.file_seek_from_start(file, to_u32(offset)).is_ok()
-                    && this.mgr.write(file, bytes).is_ok()
+            this.dictionary.as_ref().is_some_and(|open| {
+                this.mgr.file_seek_from_start(open.file, to_u32(offset)).is_ok()
+                    && this.mgr.write(open.file, bytes).is_ok()
             })
         })
     }
@@ -173,7 +205,7 @@ impl SdCardStorage {
         self.time(|this| {
             // All of it has to be on the card before the file has a length.
             let is_written = is_complete && this.mgr.device(|card| card.settle()).is_ok();
-            let closed = this.dictionary.take().map(|(file, _)| this.mgr.close_file(file));
+            let closed = this.dictionary.take().map(|open| this.mgr.close_file(open.file));
             let is_there = is_written && matches!(closed, Some(Ok(())));
             if !is_there {
                 let _ = this.mgr.delete_entry_in_dir(this.app_dir, which.name());
@@ -305,6 +337,22 @@ impl SdCardStorage {
     }
 }
 
+/// Reads from `offset` in a file. `None` if that did not work.
+fn read_mapped(card: &Card, map: &mut FileMap, offset: usize, mut out: &mut [u8]) -> Option<()> {
+    let cluster_len = card.cluster_len()?;
+    let mut at = to_u32(offset);
+    while !out.is_empty() {
+        let cluster = map.cluster(at / cluster_len, |cluster| card.next_cluster(cluster))?;
+        let block = card.first_block(cluster)? + at % cluster_len / to_u32(BLOCK);
+        let start = at as usize % BLOCK;
+        let (now, later) = out.split_at_mut(out.len().min(BLOCK - start));
+        card.with_block(block, |block| now.copy_from_slice(&block[start..start + now.len()]))?;
+        at += to_u32(now.len());
+        out = later;
+    }
+    Some(())
+}
+
 /// Empties a file of `/PICOTERM/`, for a task.
 pub fn empty_file(card: SharedCard, name: &str) {
     card.borrow_mut().write_file(name, Mode::ReadWriteCreateOrTruncate, |_, _| true);
@@ -422,7 +470,7 @@ impl DictSource for SdDictSource {
     }
 
     fn len(&self) -> usize {
-        self.0.and_then(|sd| sd.borrow().dictionary).map_or(0, |(_, len)| len)
+        self.0.map_or(0, |sd| sd.borrow().dictionary.as_ref().map_or(0, |open| open.len))
     }
 
     fn read_at(&mut self, offset: usize, out: &mut [u8]) -> bool {

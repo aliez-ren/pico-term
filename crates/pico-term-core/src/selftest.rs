@@ -13,6 +13,7 @@ pub const TESTS: &[&[Test]] = &[
     crate::agent::tests::TESTS,
     crate::config::tests::TESTS,
     crate::events::tests::TESTS,
+    crate::file_map::tests::TESTS,
     crate::font::tests::TESTS,
     crate::font::marks::tests::TESTS,
     crate::herdr::tests::TESTS,

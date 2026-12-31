@@ -12,6 +12,7 @@ pub mod app;
 mod backend;
 pub mod config;
 pub mod events;
+pub mod file_map;
 pub mod fixed;
 pub mod font;
 pub mod herdr;

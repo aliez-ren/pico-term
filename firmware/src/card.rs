@@ -37,6 +37,7 @@ pub struct Card {
     sd: SdCard<SdSpiDev, Delay>,
     is_slow: Cell<bool>,
     long_write: RefCell<LongWrite>,
+    fat: Fat,
 }
 
 /// What is not on the card yet.
@@ -44,8 +45,8 @@ struct LongWrite {
     is_on: bool,
     /// The block that the card waits for.
     next: Option<u32>,
-    fat: Fat,
-    /// A block of the first table, if there is one, and whether it differs from that on the card.
+    /// A block of the first table, if there is one, and whether it differs from that on the card. While this
+    /// is not on, any block that was read, see [`Card::with_block`].
     at: Option<u32>,
     is_changed: bool,
     block: Block,
@@ -53,15 +54,21 @@ struct LongWrite {
 
 /// Where the tables of the file system are, which say what cluster follows on which one. The second is a
 /// copy of the first.
-#[derive(Clone, Copy)]
 struct Fat {
     start: u32,
     len: u32,
     has_copy: bool,
+    /// Whether the entries have 32 bits. Only small cards have others.
+    is_wide: bool,
+    /// Blocks of a cluster.
+    cluster: u8,
+    /// Where the first cluster is.
+    data: u32,
 }
 
 impl Fat {
-    const NONE: Self = Self { start: 0, len: 0, has_copy: false };
+    const NONE: Self =
+        Self { start: 0, len: 0, has_copy: false, is_wide: false, cluster: 0, data: 0 };
 
     /// The start of the first partition, from the first block of the card.
     fn partition(block: &[u8; Block::LEN]) -> u32 {
@@ -71,10 +78,15 @@ impl Fat {
     /// From the first block of the partition.
     fn new(partition: u32, block: &[u8; Block::LEN]) -> Self {
         let short_len = u32::from(u16_at(block, 22));
+        let start = partition.saturating_add(u16_at(block, 14).into());
+        let len = if short_len == 0 { u32_at(block, 36) } else { short_len };
         Self {
-            start: partition.saturating_add(u16_at(block, 14).into()),
-            len: if short_len == 0 { u32_at(block, 36) } else { short_len },
+            start,
+            len,
             has_copy: block[16] > 1,
+            is_wide: short_len == 0,
+            cluster: block[13],
+            data: start.saturating_add(len.saturating_mul(block[16].into())),
         }
     }
 
@@ -104,14 +116,60 @@ impl Card {
         let long_write = LongWrite {
             is_on: false,
             next: None,
-            fat: Fat::NONE,
             at: None,
             is_changed: false,
             block: Block::new(),
         };
-        let card = Self { sd, is_slow: Cell::new(false), long_write: RefCell::new(long_write) };
+        let long_write = RefCell::new(long_write);
+        let mut card = Self { sd, is_slow: Cell::new(false), long_write, fat: Fat::NONE };
         card.set_frequency(FAST_HZ);
+        card.fat = card.find_fat().unwrap_or(Fat::NONE);
         Some((card, size))
+    }
+
+    fn find_fat(&self) -> Option<Fat> {
+        let partition = self.with_block(0, Fat::partition)?;
+        self.with_block(partition, |block| Fat::new(partition, block))
+    }
+
+    /// Calls `look` with a block, which stays for the next time. `None` during a long write, or if it cannot
+    /// be read.
+    pub fn with_block<R>(&self, at: u32, look: impl FnOnce(&[u8; Block::LEN]) -> R) -> Option<R> {
+        let mut long = self.long_write.borrow_mut();
+        let long = &mut *long;
+        if long.is_on {
+            return None;
+        }
+        if long.at != Some(at) {
+            long.at = None;
+            let block = &mut long.block;
+            self.try_twice(|| self.sd.read(core::slice::from_mut(block), BlockIdx(at))).ok()?;
+            long.at = Some(at);
+        }
+        Some(look(&long.block.contents))
+    }
+
+    /// Bytes of a cluster, if this knows how to find them.
+    pub fn cluster_len(&self) -> Option<u32> {
+        let len = u32::from(self.fat.cluster) * Block::LEN_U32;
+        (self.fat.is_wide && len > 0).then_some(len)
+    }
+
+    /// Which cluster of a file follows on this one.
+    pub fn next_cluster(&self, cluster: u32) -> Option<u32> {
+        const ENTRIES: u32 = Block::LEN_U32 / 4;
+        let at = self.fat.start.checked_add(cluster / ENTRIES)?;
+        if !self.fat.is_first(at) {
+            return None;
+        }
+        let entry = self.with_block(at, |block| u32_at(block, (cluster % ENTRIES) as usize * 4))?;
+        // The upper bits mean nothing, and what is behind this is the end.
+        Some(entry & 0x0FFF_FFFF).filter(|next| (2..0x0FFF_FFF7).contains(next))
+    }
+
+    /// The first block of a cluster.
+    pub fn first_block(&self, cluster: u32) -> Option<u32> {
+        cluster.checked_sub(2)?.checked_mul(self.fat.cluster.into())?.checked_add(self.fat.data)
     }
 
     fn set_frequency(&self, hz: u32) {
@@ -132,20 +190,9 @@ impl Card {
     }
 
     /// From here on, not all that is written is on the card before [`Self::end_long_write`].
-    pub fn start_long_write(&self) -> Result<(), SdCardError> {
+    pub fn start_long_write(&self) {
         let mut long = self.long_write.borrow_mut();
-        let long = &mut *long;
-        (long.at, long.is_changed) = (None, false);
-        let block = &mut long.block;
-        let mut read =
-            |at| self.try_twice(|| self.sd.read(core::slice::from_mut(block), BlockIdx(at)));
-        read(0)?;
-        let partition = Fat::partition(&long.block.contents);
-        let block = &mut long.block;
-        self.try_twice(|| self.sd.read(core::slice::from_mut(block), BlockIdx(partition)))?;
-        long.fat = Fat::new(partition, &long.block.contents);
-        long.is_on = true;
-        Ok(())
+        (long.is_on, long.at, long.is_changed) = (true, None, false);
     }
 
     /// Has the card write all that it did not yet.
@@ -157,7 +204,9 @@ impl Card {
     pub fn end_long_write(&self) -> Result<(), SdCardError> {
         let mut long = self.long_write.borrow_mut();
         long.is_on = false;
-        self.write_fat(&mut long)
+        let done = self.write_fat(&mut long);
+        long.at = None;
+        done
     }
 
     fn write_fat(&self, long: &mut LongWrite) -> Result<(), SdCardError> {
@@ -165,7 +214,7 @@ impl Card {
         let Some(at) = long.at.filter(|_| core::mem::take(&mut long.is_changed)) else {
             return Ok(());
         };
-        let copy = long.fat.has_copy.then_some(at + long.fat.len);
+        let copy = self.fat.has_copy.then_some(at + self.fat.len);
         for at in [Some(at), copy].into_iter().flatten() {
             let block = core::slice::from_ref(&long.block);
             self.try_twice(|| self.sd.write(block, BlockIdx(at)))?;
@@ -227,7 +276,7 @@ impl BlockDevice for Card {
         let long = &mut *long;
         if let [block] = blocks
             && long.is_on
-            && long.fat.is_first(start.0)
+            && self.fat.is_first(start.0)
         {
             if long.at != Some(start.0) {
                 self.write_fat(long)?;
@@ -246,17 +295,18 @@ impl BlockDevice for Card {
     fn write(&self, blocks: &[Block], start: BlockIdx) -> Result<(), SdCardError> {
         let mut long = self.long_write.borrow_mut();
         if !long.is_on {
+            long.at = None;
             return self.try_twice(|| self.sd.write(blocks, start));
         }
         for (block, at) in blocks.iter().zip(start.0..) {
-            if long.fat.is_first(at) {
+            if self.fat.is_first(at) {
                 if long.at != Some(at) {
                     self.write_fat(&mut long)?;
                     long.at = Some(at);
                 }
                 long.block.contents = block.contents;
                 long.is_changed = true;
-            } else if !long.fat.is_copy(at) {
+            } else if !self.fat.is_copy(at) {
                 self.write_block(&mut long, block, at)?;
             }
         }

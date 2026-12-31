@@ -216,7 +216,7 @@ impl<C: Read + Write> Connection<'_, C> {
                 self.slot.close_data_done.signal(());
                 Ok(())
             }
-            WorkerCmd::Connect | WorkerCmd::Disconnect => Ok(()),
+            WorkerCmd::Connect | WorkerCmd::Retry | WorkerCmd::Disconnect => Ok(()),
         }
     }
 

@@ -292,6 +292,7 @@ typing() { # WHAT SECONDS
   ok "$1: $(($(now) - at)) ms"
 }
 logins() { grep -c 'Accepted publickey' sshd.log || true; }
+streams() { grep -c 'netapi_method=data.connect' rex.log || true; } # how many terminals were opened
 connected() { # WHAT LOGINS SECONDS
   while (($(logins) < $2)); do
     if (($(now) - started > $3 * 1000)); then bad "$1: no login after $3 s"; shot "${1// /-}"; return; fi

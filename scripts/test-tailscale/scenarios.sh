@@ -160,7 +160,12 @@ case "$KIND" in
     # It takes until the timeout to notice. Then the servers are there to connect again.
     while (($(logins) == before && $(now) - at < 90000)); do key enter; sleep 2; done
     (($(logins) > before)) && ok "SSH again $(($(now) - at)) ms after the restart" || bad "no SSH after the restart"
-    sleep 5; shot after; key enter; sleep 4
+    # The other servers connect at the same time, and the pane is only there once its server told of it. Until
+    # then, T would be for the list of panes.
+    sleep 5; shot after
+    before=$(streams) at=$(now)
+    while (($(streams) == before && $(now) - at < 30000)); do key enter; sleep 2; done
+    (($(streams) > before)) && ok "open again after $(($(now) - at)) ms" || bad "not open again"
     typing "typing after the restart" 10
     stop
     ;;

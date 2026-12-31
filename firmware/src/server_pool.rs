@@ -71,6 +71,8 @@ const FULL_WAIT: Duration = Duration::from_millis(50);
 pub enum WorkerCmd {
     /// To [`ServerSlot::profile`].
     Connect,
+    /// The user does not want to wait for the next try. It may come when that has just connected.
+    Retry,
     Disconnect,
     /// Calls the method with the [request](ServerPool::request).
     Rpc {
@@ -338,7 +340,7 @@ impl ServerPool {
             if need_connect {
                 slot.set_state(ServerConnState::Connecting);
                 slot.profile.borrow_mut().clone_from(profile);
-                let _ = slot.cmd_ch.try_send(WorkerCmd::Connect);
+                let _ = slot.cmd_ch.try_send(WorkerCmd::Retry);
             }
             return idx;
         }
@@ -782,7 +784,7 @@ async fn serve_commands<'c>(
                 data.close().await;
                 slot.close_data_done.signal(());
             }
-            WorkerCmd::Write => {}
+            WorkerCmd::Retry | WorkerCmd::Write => {}
         }
     }
 }
@@ -927,7 +929,7 @@ pub async fn server_worker_task(
         };
 
         match cmd {
-            WorkerCmd::Connect => {}
+            WorkerCmd::Connect | WorkerCmd::Retry => {}
             WorkerCmd::Disconnect => {
                 failures = None;
                 slot.set_state(ServerConnState::Disconnected);

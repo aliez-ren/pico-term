@@ -6,7 +6,13 @@ license = "GPL-3.0-only"
 description = "RP2350 (Pico 2 W / PicoCalc) Embassy firmware for pico-term"
 
 [features]
-selftest = ["pico-term-core/selftest", "dep:embedded-alloc"]
+selftest = [
+    "pico-term-core/selftest",
+    "dep:embedded-alloc",
+    "dep:ed25519-dalek",
+    "dep:x25519-dalek-2",
+    "dep:x25519-dalek-3",
+]
 
 [[bin]]
 name = "selftest"
@@ -18,6 +24,10 @@ cortex-m = "0.7"
 cortex-m-rt = { version = "0.7", features = ["set-msplim"] }
 critical-section = "1.2"
 embedded-alloc = { version = "0.6", optional = true }
+# Only for the tests. Those of SSH, and of Tailscale.
+ed25519-dalek = { version = "3", default-features = false, optional = true }
+x25519-dalek-3 = { package = "x25519-dalek", version = "3", default-features = false, features = ["static_secrets"], optional = true }
+x25519-dalek-2 = { package = "x25519-dalek", version = "2", default-features = false, features = ["static_secrets"], optional = true }
 static_cell = "2.1"
 heapless = "0.9"
 fixed = "1.29"
@@ -82,6 +92,9 @@ cyw43-pio = { path = "vendor/cyw43-pio" }
 wirefeather = { path = "vendor/tailfeather/crates/wirefeather" }
 embassy-net = { path = "vendor/tailfeather/embassy-net" }
 smoltcp = { path = "vendor/tailfeather/third_party/smoltcp" }
+# With `umaal`, see patches/curve25519-dalek.
+curve25519-dalek-4 = { package = "curve25519-dalek", path = "vendor/tailfeather/curve25519-dalek-4" }
+curve25519-dalek-5 = { package = "curve25519-dalek", path = "vendor/tailfeather/curve25519-dalek-5" }
 
 [patch."https://github.com/pawelchcki/embedded-tls"]
 embedded-tls = { path = "vendor/tailfeather/embedded-tls" }

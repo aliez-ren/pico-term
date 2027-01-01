@@ -61,6 +61,14 @@
             patches = patchesIn ./patches/embassy-net;
           };
 
+          # The curve of SSH and Tailscale, with the field arithmetic in patches/curve25519-dalek/ in place of
+          # its own. SSH has version 5, and Tailscale version 4.
+          curve25519-dalek = version: hash: pkgs.applyPatches {
+            name = "curve25519-dalek-${version}";
+            src = pkgs.fetchCrate { pname = "curve25519-dalek"; inherit version hash; };
+            postPatch = "cp -r ${./patches/curve25519-dalek}/* src/backend/serial/u32/";
+          };
+
           # libghostty-vt for the RP2350, with patches/libghostty-vt/*.patch. On macOS its build
           # runs /usr/bin/xcrun, so it needs Nix's sandbox off, which is the default there.
           libghostty-vt = stdenv.mkDerivation (finalAttrs: {
@@ -150,6 +158,8 @@
             postPatch = ''
               cp -r ${embedded-tls} embedded-tls
               cp -r ${embassy-net} embassy-net
+              cp -r ${curve25519-dalek "4.1.4" "sha256-8B2b6l+0tJznZKotVa1YJYM6n0rlfPX86Vh/snDNGhk="} curve25519-dalek-4
+              cp -r ${curve25519-dalek "5.1.1" "sha256-+BUzgGllFXjyw98HLP29Gs2hKm4wHLlJlNjLM8QUXr0="} curve25519-dalek-5
             '';
           };
 

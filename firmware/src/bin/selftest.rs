@@ -10,6 +10,8 @@ extern crate alloc;
 #[expect(dead_code, reason = "`stop` is for updates")]
 #[path = "../core1.rs"]
 mod core1;
+#[path = "selftest/curve.rs"]
+mod curve;
 #[path = "../heap.rs"]
 mod heap;
 #[path = "../psram.rs"]
@@ -161,6 +163,9 @@ fn main() -> ! {
         psram_takes_any_part_of_the_memory(&mut *board.psram.borrow_mut());
     });
     run("the_app_waits_for_what_a_task_has", &the_app_waits_for_what_a_task_has);
+    for (name, test) in curve::TESTS {
+        run(name, test);
+    }
     core1::start(p.CORE1);
     run("core_1_does_the_work", &core_1_does_the_work);
     run("core_1_takes_turns", &core_1_takes_turns);

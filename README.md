@@ -35,6 +35,7 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
   - SPI0 FAT32 SD-card driver (`GP16–GP19`, `GP22`) for `/PICOTERM/CONFIG.JSN`, optional `/PICOTERM/SSH.KEY`, `/PICOTERM/*.DIC` for the input methods, and `/PICOTERM/USERDB.BIN`. It has 25 MHz, or 12 after an error, and a dictionary is written many blocks at a time (`card.rs`), as a card takes about 2 ms for each block that is written alone. Where the pieces of a dictionary are on the card is looked up once (`file_map.rs`), as the file system would go through all of the file before each page
   - CYW43439 Wi-Fi (`PIO0`, `GP23/GP24/GP25/GP29`) with live AP scanning + DHCPv4 + on-device runtime setup UI (no compile-time credentials)
   - Embedded `#![no_std]` SSH client (`sunset` 0.6.0, Curve25519 + Ed25519 / password) multiplexing `rex __internal dial-stdio` channels (no `--allow-anonymous` or plain HTTP port required), with plain TCP WebSocket fallback; for herdr-core, one `hc connect` channel
+  - `curve25519-dalek`, which SSH and Tailscale use in two versions, has other field arithmetic (`patches/curve25519-dalek/`): eight full words instead of ten with 25 or 26 bits, in assembly with `umaal`. In the emulator, a key exchange takes a seventh of the time. The tests compare it with slow and simple arithmetic, and check RFC 7748 and RFC 8032
   - Tailscale ([tailfeather](https://github.com/no-std-rs/tailfeather), pinned by `flake.nix` and patched with `patches/tailfeather/`): WireGuard directly to a device or over a relay, with 55 KiB of memory of its own, which is for updates while it is off
   - No heap: there is no allocator, so whatever would allocate does not build, and nothing runs out of memory later. Everything has a place of a fixed size
   - Large tasks take turns in 95 KiB of SRAM and are in the PSRAM meanwhile (`stage.rs`): the connections to the eight servers, the relays of Tailscale, logging in there, and decompression. Those that work at the same time have places next to each other, so that they rarely have to move. What TCP connections have to send stays in the SRAM (`room.rs`), enough for nine connections to servers and three of Tailscale itself. What they receive waits in the PSRAM, up to 64 KiB each, so that much can be on its way from a server that is far away What is moved includes the keys of SSH sessions; they are in the PSRAM until something overwrites them, or the power is off
@@ -253,7 +254,7 @@ Panes should act alike on Rex and on herdr-core. This runs the firmware in the e
 
 ### 7. Changing the Patches
 
-`nix build .#picocalc-sim`, `.#libghostty-vt`, `.#tailfeather` and, with `patches/tailfeather-web/`, `.#web` build the pinned sources with every patch in `patches/<name>/`, in order. To work on the sources, unpack them in a shell of their own:
+`nix build .#picocalc-sim`, `.#libghostty-vt`, `.#tailfeather` and, with `patches/tailfeather-web/`, `.#web` build the pinned sources with every patch in `patches/<name>/`, in order. `patches/curve25519-dalek/` has no patches, but the files that take the place of its own, and is a part of `.#tailfeather`. To work on the sources, unpack them in a shell of their own:
 
 ```sh
 mkdir -p poc/edit && cd poc/edit

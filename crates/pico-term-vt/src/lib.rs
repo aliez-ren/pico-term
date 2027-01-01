@@ -696,6 +696,7 @@ pub mod tests {
         viewport_only_snapshot_keeps_little_scrollback_for_live_output,
         cut_snapshots_are_rejected,
         screen_resolves_colors_and_cursor,
+        text_is_the_same_in_pieces,
         cells_are_read_as_the_library_does,
         cells_know_their_width,
         row_hash_changes_with_what_the_row_shows,
@@ -951,6 +952,46 @@ pub mod tests {
         }
         assert!(rejected > 20);
         assert!(Terminal::from_snapshot_reader(&mut Ram(Vec::new()), 0..0, |_, _| None).is_err());
+    }
+
+    /// The library looks at several bytes at a time, where there are as many.
+    fn text_is_the_same_in_pieces() {
+        let parts = [
+            "a",
+            "word ",
+            "中",
+            "\u{e9}",
+            "😀",
+            "\t",
+            "\r\n",
+            "\x1b[31m",
+            "\x1b[m",
+            "\x08",
+            "\x7f",
+            "long text ",
+        ];
+        let mut number = 1u32;
+        for _ in 0..40 {
+            let mut text = alloc::string::String::new();
+            for _ in 0..60 {
+                number = number.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                text.push_str(parts[(number >> 16) as usize % parts.len()]);
+            }
+            let bytes = text.as_bytes();
+            let [whole, pieces] = [bytes.len(), 1].map(|len| {
+                let mut term = Terminal::new(40, 12).expect("create terminal");
+                for piece in bytes.chunks(len) {
+                    term.vt_write(piece);
+                }
+                let screen = term.screen();
+                let rows: [_; 12] = core::array::from_fn(|y| {
+                    let y = u16::try_from(y).expect("small number");
+                    screen.row_hash(y, 0).expect("hash row")
+                });
+                rows
+            });
+            assert!(whole == pieces, "{text:?}");
+        }
     }
 
     fn row_hash_changes_with_what_the_row_shows() {

@@ -1,0 +1,171 @@
+Search text a word at a time.
+
+Without vectors, the decoder looked at each byte of the text twice and wrote each character of ASCII to where
+nobody reads it. Then each byte was compared with the controls. Now all three look at four bytes at a time, and
+ASCII is only written if something else follows it.
+
+diff --git a/src/simd/main.zig b/src/simd/main.zig
+index aea6b9a..8e538f9 100644
+--- a/src/simd/main.zig
++++ b/src/simd/main.zig
+@@ -7,6 +7,7 @@ const codepoint_width = @import("codepoint_width.zig");
+ pub const base64 = @import("base64.zig");
+ pub const index_of = @import("index_of.zig");
+ pub const vt = @import("vt.zig");
++pub const word = @import("word.zig");
+ pub const codepointWidth = codepoint_width.codepointWidth;
+ pub const countUtf8 = @import("utf8_count.zig").countUtf8;
+ 
+diff --git a/src/simd/vt.zig b/src/simd/vt.zig
+index be7933d..8292e05 100644
+--- a/src/simd/vt.zig
++++ b/src/simd/vt.zig
+@@ -1,7 +1,7 @@
+ const std = @import("std");
+ const options = @import("build_options");
+ const assert = @import("../quirks.zig").inlineAssert;
+-const indexOf = @import("index_of.zig").indexOf;
++const word = @import("word.zig");
+ 
+ // vt.cpp
+ extern "c" fn ghostty_simd_decode_utf8_until_control_seq(
+@@ -53,16 +53,21 @@ fn utf8DecodeUntilControlSeqScalar(
+     input: []const u8,
+     output: []u32,
+ ) DecodeResult {
++    // ASCII up to the escape is all there is, mostly.
++    const plain = word.indexOf(.esc_or_unicode, input, 0);
++    if (plain == input.len or input[plain] == 0x1B) {
++        return .{ .consumed = plain, .decoded = plain, .ascii = true };
++    }
++
+     // Find our escape
+-    const idx = indexOf(input, 0x1B) orelse input.len;
+-    const decode = input[0..idx];
++    const decode = input[0..word.indexOf(.esc, input, plain)];
+ 
+     // Go through and decode one item at a time, following the W3C/Unicode
+     // "U+FFFD Substitution of Maximal Subparts" algorithm for ill-formed
+     // subsequences.
+-    var decode_offset: usize = 0;
+-    var decode_count: usize = 0;
+-    var ascii = true;
++    for (input[0..plain], output[0..plain]) |b, *cp| cp.* = b;
++    var decode_offset: usize = plain;
++    var decode_count: usize = plain;
+     while (decode_offset < decode.len) {
+         const b0 = decode[decode_offset];
+ 
+@@ -92,8 +97,6 @@ fn utf8DecodeUntilControlSeqScalar(
+             continue;
+         }
+ 
+-        ascii = false;
+-
+         // Continuation byte (80-BF) or invalid byte (C0-C1, F5-FF)
+         // as lead: each is its own maximal subpart → one FFFD per byte.
+         if (b0 < 0xC2 or b0 > 0xF4) {
+@@ -163,7 +166,7 @@ fn utf8DecodeUntilControlSeqScalar(
+     return .{
+         .consumed = decode_offset,
+         .decoded = decode_count,
+-        .ascii = ascii,
++        .ascii = false,
+     };
+ }
+ 
+diff --git a/src/simd/word.zig b/src/simd/word.zig
+new file mode 100644
+index 0000000..803734f
+--- /dev/null
++++ b/src/simd/word.zig
+@@ -0,0 +1,75 @@
++//! Searching bytes a word at a time, for processors without vectors.
++
++const std = @import("std");
++
++pub const Stop = enum {
++    /// An ESC.
++    esc,
++    /// An ESC, or what is not ASCII.
++    esc_or_unicode,
++    /// A C0 control. All of the input is ASCII.
++    control,
++};
++
++/// Returns where the first of these bytes is from `start` on, or the length
++/// of the input if there is none.
++pub inline fn indexOf(comptime stop: Stop, input: []const u8, start: usize) usize {
++    var i = start;
++    while (i + 4 <= input.len) : (i += 4) {
++        const found = find(stop, std.mem.readInt(u32, input[i..][0..4], .little));
++        if (found != 0) return i + @ctz(found) / 8;
++    }
++    while (i < input.len) : (i += 1) {
++        const c = input[i];
++        if (switch (stop) {
++            .esc => c == 0x1B,
++            .esc_or_unicode => c == 0x1B or c >= 0x80,
++            .control => c < 0x20,
++        }) break;
++    }
++    return i;
++}
++
++/// Sets the high bit of each byte that is one of them. A borrow may also set
++/// it in bytes after the first one of them, but never before that.
++inline fn find(comptime stop: Stop, word: u32) u32 {
++    const ones = 0x01010101;
++    const highs = 0x80 * ones;
++    const esc = word ^ (0x1B * ones);
++    return highs & switch (stop) {
++        .esc => (esc -% ones) & ~esc,
++        .esc_or_unicode => ((esc -% ones) & ~esc) | word,
++        .control => word -% (0x20 * ones),
++    };
++}
++
++test "a word at a time finds what a byte at a time does" {
++    var prng = std.Random.DefaultPrng.init(0xf00dface);
++    const rand = prng.random();
++    var buf: [40]u8 = undefined;
++    for (0..200_000) |_| {
++        const input = buf[0..rand.uintAtMost(usize, buf.len)];
++        const start = rand.uintAtMost(usize, input.len);
++        // Those next to the ones that are looked for, mostly.
++        const some = [_]u8{ 0, 1, 0x1A, 0x1B, 0x1C, 0x1F, 0x20, 0x21, 0x7F, 0x80, 0x81, 0x9B, 0x9C, 0xFF };
++        const rare = rand.boolean();
++        for (input) |*c| {
++            c.* = if (rare and rand.uintLessThan(u8, 12) != 0)
++                'a'
++            else if (rand.boolean()) some[rand.uintLessThan(usize, some.len)] else rand.int(u8);
++        }
++        inline for (.{ Stop.esc, Stop.esc_or_unicode, Stop.control }) |stop| {
++            if (stop == .control) for (input) |*c| {
++                c.* &= 0x7F;
++            };
++            var expected = start;
++            while (expected < input.len) : (expected += 1) {
++                const c = input[expected];
++                if (c == 0x1B and stop != .control) break;
++                if (c >= 0x80 and stop == .esc_or_unicode) break;
++                if (c < 0x20 and stop == .control) break;
++            }
++            try std.testing.expectEqual(expected, indexOf(stop, input, start));
++        }
++    }
++}
+diff --git a/src/terminal/stream.zig b/src/terminal/stream.zig
+index 77a90fe..c11f940 100644
+--- a/src/terminal/stream.zig
++++ b/src/terminal/stream.zig
+@@ -1007,6 +1007,9 @@ pub fn Stream(comptime H: type) type {
+                             }
+                             end += lanes;
+                         }
++                    } else if (ascii) {
++                        end = simd.word.indexOf(.control, cps, end);
++                        break :scan;
+                     }
+                     while (end < cps.len) : (end += 1) {
+                         const c = cps[end];

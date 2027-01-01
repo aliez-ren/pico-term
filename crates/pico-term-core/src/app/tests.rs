@@ -10,8 +10,10 @@ pub mod terminal;
 use alloc::boxed::Box;
 use alloc::string::String;
 
+use pico_term_vt::{Test, test_list};
+
 use crate::app::servers::REFRESH_PAUSE_US;
-use crate::app::{AppMode, PicoTermApp};
+use crate::app::{AppMode, PicoTermApp, frame_end};
 use crate::config::{InputMethods, ServerId};
 use crate::fixed::cut;
 use crate::font::FontSize;
@@ -26,6 +28,21 @@ use fakes::{BlobHal, HERDR, REX};
 // The tests use this font if they do not say otherwise.
 const ROWS: usize = FontSize::Px8.rows() as usize;
 const PAGE_STEP: usize = FontSize::Px8.page_step();
+
+pub const TESTS: &[Test] = &test_list![frames_end_where_the_program_says];
+
+fn frames_end_where_the_program_says() {
+    for (output, end) in [
+        (&b""[..], None),
+        (b"what? \x1b[31m?2026l", None),
+        (b"?2026l \x1b?2026l", None),
+        (b"\x1b[?2026h \x1b[?2026", None),
+        (b"\x1b[?2026l", Some(8)),
+        (b"\x1b[?2026h? \x1b[?25l\x1b[?2026l\x1b[?2026l", Some(24)),
+    ] {
+        assert_eq!(frame_end(output), end, "{}", output.escape_ascii());
+    }
+}
 
 #[expect(clippy::unnecessary_box_pin, reason = "it is not on the stack of the board either")]
 fn block_on<F: Future>(fut: F) -> F::Output {

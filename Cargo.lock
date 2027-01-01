@@ -163,6 +163,7 @@ dependencies = [
  "base64",
  "critical-section",
  "heapless",
+ "memchr",
  "miniz_oxide",
  "pico-term-vt",
  "qrcodegen-no-heap",

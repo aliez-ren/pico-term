@@ -11,6 +11,7 @@ pub const TESTS: &[&[Test]] = &[
     pico_term_vt::tests::TESTS,
     pico_term_vt::marks::tests::TESTS,
     crate::agent::tests::TESTS,
+    crate::app::tests::TESTS,
     crate::config::tests::TESTS,
     crate::events::tests::TESTS,
     crate::file_map::tests::TESTS,

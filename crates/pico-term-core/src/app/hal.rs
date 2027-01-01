@@ -91,9 +91,12 @@ pub trait LiveFrame<P> {
 /// to wait until the terminal is drawn: if the next frame begins right there, it is never complete.
 #[must_use]
 pub fn frame_end(output: &[u8]) -> Option<usize> {
-    const END: &[u8] = b"\x1b[?2026l";
-    let starts = output.iter().enumerate().filter(|&(_, &byte)| byte == END[0]);
-    starts.map(|(at, _)| at).find(|&at| output[at..].starts_with(END)).map(|at| at + END.len())
+    const BEFORE: &[u8] = b"\x1b[";
+    const END: &[u8] = b"?2026l";
+    // That is rare, while output with colors is full of ESC.
+    memchr::memchr_iter(END[0], output)
+        .find(|&at| output[..at].ends_with(BEFORE) && output[at..].starts_with(END))
+        .map(|at| at + END.len())
 }
 
 /// Platform Hardware Abstraction Layer (implemented by the RP2350 Embassy HAL and by the tests).

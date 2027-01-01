@@ -7,6 +7,8 @@
 
 extern crate alloc;
 
+#[path = "../clear.rs"]
+mod clear;
 #[expect(dead_code, reason = "`stop` is for updates")]
 #[path = "../core1.rs"]
 mod core1;
@@ -166,6 +168,7 @@ fn main() -> ! {
         psram_takes_any_part_of_the_memory(&mut *board.psram.borrow_mut());
     });
     run("the_app_waits_for_what_a_task_has", &the_app_waits_for_what_a_task_has);
+    run("only_what_is_to_be_cleared_is", &only_what_is_to_be_cleared_is);
     for (name, test) in curve::TESTS {
         run(name, test);
     }
@@ -178,6 +181,22 @@ fn main() -> ! {
     let _ = writeln!(console, "All {passed} tests passed, of {all} in all parts\r");
     loop {
         cortex_m::asm::wfi();
+    }
+}
+
+#[expect(unsafe_code, reason = "the compiler calls it otherwise")]
+fn only_what_is_to_be_cleared_is() {
+    for start in 0..3 {
+        for len in 0..=100 {
+            let mut words = [0xEEEE_EEEE_u32; 32];
+            // SAFETY: that is at most 27 words, from one of the first three on.
+            unsafe { clear::__aeabi_memclr4(words[start..].as_mut_ptr(), len) };
+            let bytes = words.iter().flat_map(|word| word.to_le_bytes()).enumerate();
+            for (at, byte) in bytes {
+                let is_cleared = (start * 4..start * 4 + len).contains(&at);
+                assert_eq!(byte, if is_cleared { 0 } else { 0xEE }, "{at} of {len} from {start}");
+            }
+        }
     }
 }
 

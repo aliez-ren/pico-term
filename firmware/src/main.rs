@@ -14,6 +14,7 @@
 
 mod audio;
 mod card;
+mod clear;
 mod core1;
 mod crash;
 mod display;

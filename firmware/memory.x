@@ -36,9 +36,9 @@ SECTIONS {
 SECTIONS {
     /* The functions that run the most while a program draws all of the screen, or much output scrolls. The cache of
        the flash has 16 KiB, and only two places for each address. Functions that run in turns and want the same ones
-       have the processor wait for the flash most of the time. In this order, which was found by trying many with a
-       record of what the emulator read, they seldom do. One whose name changes is only slower:
-       `scripts/test-servers/run.sh speed-program` notices. */
+       have the processor wait for the flash most of the time. In this order they seldom do. One whose name changes is
+       only slower, and all of them may be if the size of one does. `scripts/test-servers/run.sh` notices that, and
+       `scripts/hot-functions/run.sh` finds another order. */
     .hot : ALIGN(8) SUBALIGN(8)
     {
         *(.text._RNC*_12pico_term_fw8in_front0*)

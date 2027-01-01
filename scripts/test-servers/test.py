@@ -1,6 +1,8 @@
 # test.py rex|herdr-core DIR: uses a pane of a new server with the firmware, and with another client.
-# test.py speed|speed-few|speed-part|speed-program DIR: measures how fast the firmware is with the first one. It has to be an ELF file.
-# SIM, MKCARD and FIRMWARE are what to run.
+# test.py speed|speed-log|speed-cjk|speed-few|speed-part|speed-program DIR: measures how fast the firmware is with the first
+# one. It has to be an ELF file.
+# SIM, MKCARD and FIRMWARE are what to run. With RECORD, SIM is that of scripts/hot-functions, and DIR/flash.record gets what
+# it reads from the flash.
 import base64
 import json
 import os
@@ -19,6 +21,9 @@ import time
 KIND, OUT = sys.argv[1:]
 SIM, MKCARD, FIRMWARE = (os.environ[name] for name in ("SIM", "MKCARD", "FIRMWARE"))
 SPEED = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "speed.py")
+RECORD = "RECORD" in os.environ
+if RECORD:
+    os.environ["XIP_RECORD"] = f"{OUT}/flash.record"
 # Of the firmware with its default font, and of the other client.
 OURS, FOREIGN = (64, 31), (132, 50)
 SHELL = ["/usr/bin/env", "ENV=", "HISTFILE=/dev/null", "INPUTRC=/dev/null", "PS1=$ ", "/bin/sh", "-i"]
@@ -437,7 +442,8 @@ def measure_speed(device, tmp):
     def measure(seconds):
         end = now() + seconds
         while now() < end:
-            time.sleep(0.5)
+            # The emulator forgets what was before long.
+            time.sleep(0.2)
 
     while not os.path.exists(f"{tmp}/login"):
         if now() > 30:
@@ -455,6 +461,11 @@ def measure_speed(device, tmp):
         for frame in range(400):
             numbers = (f"\033[{row + 1};20H{look[row]}{(frame * 7 + row) % 10000:04}" for row in range(OURS[1]))
             text += "\033[?2026h" + "".join(numbers) + "\033[?2026l"
+    elif KIND == "speed-log":
+        lines = (f"Jan 01 12:{i // 60 % 60:02}:{i % 60:02} host daemon[{i}]: a line of a log\r\n" for i in range(3000))
+        text = "".join(lines)
+    elif KIND == "speed-cjk":
+        text = "".join(f"{i} 这是一行没有颜色的中文输出，用来测量解码\r\n" for i in range(3000))
     elif KIND != "speed":
         # Paints the screen, or a third of it, in each frame, every four cells in other colors.
         text = ""
@@ -470,12 +481,18 @@ def measure_speed(device, tmp):
         file.write(text)
     device.say("type >begun; while :; do cat text; done\\n")
     until("much output arrives", 30, lambda: os.path.exists(f"{tmp}/home/begun"))
+    if RECORD:
+        device.say("debug profile start")
     measure(5)
+    if RECORD:
+        device.say(f"debug profile stop\ndebug profile write {OUT}/profile.txt")
     device.shot("much-output")
     # The app wants 60. The display takes 46 whole screens per second at most, but only gets the cells that changed. With
     # the last one, those are all of them.
-    fps = {"speed-few": 57, "speed-part": 57, "speed": 57, "speed-program": 40}[KIND]
-    limits = ["--still", "30", "--fps", str(fps)]
+    fps = 40 if KIND == "speed-program" else 57
+    # That does not show how much output there is in a frame. This is a tenth less than it was when it was written.
+    output_rate = {"speed": 395, "speed-log": 680, "speed-cjk": 330, "speed-part": 645, "speed-program": 465}.get(KIND, 0)
+    limits = ["--still", "30", "--fps", str(fps), "--output", str(output_rate)]
     if subprocess.run([sys.executable, "-I", SPEED, "check", *limits, *files]).returncode:
         sys.exit(1)
     for name in files:
@@ -501,7 +518,7 @@ def main():
         server = (HerdrCore if KIND == "herdr-core" else Rex)(run, tmp)
         device = Device(run, tmp, start_sshd(run, tmp, server.connect))
         if KIND.startswith("speed"):
-            device.say(output(sys.executable, "-I", SPEED, "stops", FIRMWARE))
+            device.say(output(sys.executable, "-I", SPEED, "stops", "--output", FIRMWARE))
             measure_speed(device, tmp)
         else:
             use_pane(server, device, tmp)

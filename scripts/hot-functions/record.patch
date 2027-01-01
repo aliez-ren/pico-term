@@ -1,0 +1,69 @@
+Write down what the cores read from the flash, for scripts/hot-functions/run.sh.
+
+With XIP_RECORD=FILE, `debug profile start` begins with that, and `debug profile write` writes the file: the address
+of each line of the cache that was read, whether it was in there or not, with four bytes for each. Time passes as it
+does without that.
+
+--- a/emu/chip.c
++++ b/emu/chip.c
+@@ -232,6 +232,25 @@
+     cpu_pages_changed(m);
+ }
+ 
++#include <stdio.h>
++#include <stdlib.h>
++#define RECORD_MAX 60000000u
++static uint32_t *record, record_len, record_tag[1024][2];
++static uint8_t record_lru[1024];
++void xip_record_start(chip_t *m)
++{
++    if (!getenv("XIP_RECORD") || record) return;
++    record = malloc(RECORD_MAX * sizeof *record);
++    // The cores look into the cache by themselves first. It stays empty from now on, so that all comes here.
++    xip_flush(m);
++}
++void xip_record_write(void)
++{
++    FILE *f = record ? fopen(getenv("XIP_RECORD"), "wb") : NULL;
++    if (!f) return;
++    fwrite(record, sizeof *record, record_len, f);
++    fclose(f);
++}
+ uint32_t xip_access(chip_t *m, uint32_t addr)
+ {
+     unsigned alias = (addr >> 24) & 0x1f;
+@@ -250,6 +269,14 @@
+     uint32_t line = (addr & (m->rp2040 ? 0x00ffffffu : 0x01ffffffu)) >> 3;
+     uint32_t set = line & 1023;
+     uint32_t tag = (line >> 10) | 0x80000000u;
++    if (record) {
++        if (record_len < RECORD_MAX) record[record_len++] = line << 3;
++        if (record_tag[set][0] == tag) { record_lru[set] = 1; return 0; }
++        if (record_tag[set][1] == tag) { record_lru[set] = 0; return 0; }
++        record_tag[set][record_lru[set]] = tag;
++        record_lru[set] = !record_lru[set];
++        return miss;
++    }
+     m->xip_ctr_acc++;
+     m->xip_mru[set] = tag;
+     if (m->xip_tag[set][0] == tag) {
+--- a/emu/profile.c
++++ b/emu/profile.c
+@@ -662,6 +662,8 @@
+     for (int i = 0; i < 2; i++)
+         P.next[i] = (m ? m->core[i].t : 0) + gap();
+     profile_on = true;
++    extern void xip_record_start(chip_t *);
++    if (m) xip_record_start(m);
+     snprintf(out, len, "Sampling every %llu us of emulated time%s%s.", (unsigned long long)us,
+              calls ? ", with callers" : "", had && differs ? "; the samples taken before were cleared" : "");
+ }
+@@ -706,6 +708,8 @@
+             ok = folded(f);
+         else
+             report(&(sink_t){.f = f}, 0, true);
++        extern void xip_record_write(void);
++        xip_record_write();
+         ok &= !ferror(f);
+         ok &= !fclose(f);
+         if (!ok)

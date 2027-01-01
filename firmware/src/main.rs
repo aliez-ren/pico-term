@@ -37,6 +37,7 @@ mod ssh;
 mod stage;
 mod tailscale;
 mod update;
+mod usb_ram;
 mod wifi_firmware;
 mod ws_client;
 
@@ -189,6 +190,7 @@ async fn in_front(app: Pin<&mut dyn Future<Output = ()>>, chip: &mut Chip) {
 async fn main(spawner: Spawner) {
     flash::speed_up();
     let p = embassy_rp::init(embassy_rp::config::Config::default());
+    usb_ram::start();
 
     // 1. Initialize 320x320 SPI1 LCD, and start Core 1, which draws the terminal on it
     let mut display =

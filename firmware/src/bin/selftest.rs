@@ -19,6 +19,8 @@ mod psram;
 #[expect(dead_code, reason = "the tests need only some of it")]
 #[path = "../shared.rs"]
 mod shared;
+#[path = "../usb_ram.rs"]
+mod usb_ram;
 
 use alloc::rc::Rc;
 use core::cell::RefCell;
@@ -113,6 +115,7 @@ fn read_number() -> usize {
 fn main() -> ! {
     heap::init();
     let p = embassy_rp::init(embassy_rp::config::Config::default());
+    usb_ram::start();
     let config = embassy_rp::uart::Config::default();
     let _uart = Uart::new_blocking(p.UART0, p.PIN_0, p.PIN_1, config);
     let mut console = Console;
@@ -167,6 +170,7 @@ fn main() -> ! {
         run(name, test);
     }
     core1::start(p.CORE1);
+    run("both_cores_have_the_memory_of_usb", &both_cores_have_the_memory_of_usb);
     run("core_1_does_the_work", &core_1_does_the_work);
     run("core_1_takes_turns", &core_1_takes_turns);
     run("core_1_leaves_aside_work", &core_1_leaves_aside_work);
@@ -201,6 +205,29 @@ fn psram_takes_any_part_of_the_memory(psram: &mut dyn PsramStore) {
             assert!(found == expected, "read {len} bytes to {start}");
         }
     }
+}
+
+/// The emulator lets a device have what is not aligned, but the board does not. So this looks at whether each core
+/// knows that it is memory, too.
+#[expect(unsafe_code, reason = "nothing in Rust has this memory")]
+fn both_cores_have_the_memory_of_usb() {
+    const START: usize = 0x5010_0000;
+    let check = || {
+        for at in [START, START + 0xFFF] {
+            // Bit 16 says that bits 0 to 7 are the region of the MPU, and bit 19 that it can be written.
+            assert_eq!(cortex_m::asm::tt(at as *mut u32) & 0x9_00FF, 0x9_0000);
+        }
+        for at in 0..8 {
+            // SAFETY: the tests that use it are over.
+            unsafe {
+                let word = (START + at) as *mut u32;
+                word.write_unaligned(0x0102_0304 << at);
+                assert_eq!(word.read_unaligned(), 0x0102_0304 << at);
+            }
+        }
+    };
+    check();
+    on_core_1(check);
 }
 
 /// As the app has Core 1 work, but nothing else runs on this core meanwhile.

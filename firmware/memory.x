@@ -107,5 +107,9 @@ SECTIONS {
     } > SCRATCH
 }
 
+/* The 4 KiB of the USB controller, see src/usb_ram.rs. Not a part of MEMORY, as picotool takes no file with a
+   section there. */
+usb_ram = 0x50100000;
+
 PROVIDE(start_to_end = __end_block_addr - __start_block_addr);
 PROVIDE(end_to_start = __start_block_addr - __end_block_addr);

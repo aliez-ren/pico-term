@@ -3,6 +3,7 @@
 
 #![expect(unsafe_code, reason = "it says where in the memory things are, and for how long")]
 
+use core::borrow::Borrow;
 use core::cell::{Cell, UnsafeCell};
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
@@ -13,29 +14,59 @@ use core::sync::atomic::{AtomicU16, Ordering::AcqRel, Ordering::Acquire};
 
 const ALIGN: usize = 16;
 
+/// The bytes of a [`Room`].
 #[repr(C, align(16))]
-struct Memory<const PART: usize, const PARTS: usize>(UnsafeCell<MaybeUninit<[[u8; PART]; PARTS]>>);
+pub struct Memory<const PART: usize, const PARTS: usize>(
+    UnsafeCell<MaybeUninit<[[u8; PART]; PARTS]>>,
+);
 
-/// Up to sixteen parts of `PART` bytes, for one each or for one that needs all of them.
-pub struct Room<const PART: usize, const PARTS: usize> {
-    memory: Memory<PART, PARTS>,
+// SAFETY: only a `Room` uses it, whose `taken` says who may use a part.
+unsafe impl<const PART: usize, const PARTS: usize> Sync for Memory<PART, PARTS> {}
+
+impl<const PART: usize, const PARTS: usize> Memory<PART, PARTS> {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(UnsafeCell::new(MaybeUninit::uninit()))
+    }
+}
+
+impl<const PART: usize, const PARTS: usize> Default for Memory<PART, PARTS> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Up to sixteen parts of `PART` bytes, for one each or for one that needs all of them. They are in here, or
+/// somewhere else with [`Room::over`].
+pub struct Room<const PART: usize, const PARTS: usize, M = Memory<PART, PARTS>> {
+    memory: M,
     /// A bit for each part.
     taken: AtomicU16,
 }
 
-// SAFETY: `taken` says who may use a part.
-unsafe impl<const PART: usize, const PARTS: usize> Sync for Room<PART, PARTS> {}
-
 impl<const PART: usize, const PARTS: usize> Room<PART, PARTS> {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { memory: Memory::new(), taken: AtomicU16::new(0) }
+    }
+}
+
+impl<const PART: usize, const PARTS: usize> Room<PART, PARTS, &'static Memory<PART, PARTS>> {
+    /// With memory that is elsewhere. What says who has it stays in here, as not all memory is fit for that.
+    ///
+    /// # Safety
+    /// No other room may have the same memory.
+    #[must_use]
+    pub const unsafe fn over(memory: &'static Memory<PART, PARTS>) -> Self {
+        Self { memory, taken: AtomicU16::new(0) }
+    }
+}
+
+impl<const PART: usize, const PARTS: usize, M: Borrow<Memory<PART, PARTS>>> Room<PART, PARTS, M> {
     const ALL: u16 = {
         assert!(PARTS > 0 && PARTS <= 16 && PART.is_multiple_of(ALIGN));
         u16::MAX >> (16 - PARTS)
     };
-
-    #[must_use]
-    pub const fn new() -> Self {
-        Self { memory: Memory(UnsafeCell::new(MaybeUninit::uninit())), taken: AtomicU16::new(0) }
-    }
 
     /// One of the parts, unless someone has it.
     #[must_use]
@@ -69,7 +100,8 @@ impl<const PART: usize, const PARTS: usize> Room<PART, PARTS> {
         let free = |taken| (taken & bits == 0).then_some(taken | bits);
         self.taken.try_update(AcqRel, Acquire, free).ok()?;
         // SAFETY: both are within the memory, which is there.
-        let start = unsafe { NonNull::new_unchecked(self.memory.0.get().cast::<u8>().add(start)) };
+        let start =
+            unsafe { NonNull::new_unchecked(self.memory.borrow().0.get().cast::<u8>().add(start)) };
         Some(Space { start, share: Share { taken: &self.taken, bits, there: Cell::new(0) } })
     }
 }

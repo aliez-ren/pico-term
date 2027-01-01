@@ -24,6 +24,7 @@ use embassy_sync::mutex::Mutex;
 use embassy_sync::waitqueue::AtomicWaker;
 
 use crate::shared::is_task;
+use crate::usb_ram;
 
 /// The upper 8 KiB are SRAM8 and SRAM9. By the frames of all functions that they call, drawing takes at
 /// most 6 KiB, and certificates 8.6 KiB. The board faults if it is too little, and the emulator tells
@@ -56,6 +57,7 @@ pub fn start(core1: Peri<'static, CORE1>) {
     // SAFETY: only this uses it, and only once, as there is only one `CORE1`.
     let stack = unsafe { &mut *addr_of_mut!(CORE1_STACK) };
     spawn_core1(core1, stack, || {
+        usb_ram::map();
         loop {
             if JOB.state.load(Ordering::Acquire) != POSTED {
                 cortex_m::asm::wfe();

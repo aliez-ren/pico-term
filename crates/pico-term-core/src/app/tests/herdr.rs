@@ -128,7 +128,8 @@ fn herdr_core_terminals_are_listed_as_in_the_herdr_app(board: &Board) {
 
     // Without the documents, the labels still have the spaces.
     hal.herdr.documents.clear();
-    press(&mut app, &mut hal, [Key::Esc, Key::Char('r')]);
+    press(&mut app, &mut hal, [Key::Esc]);
+    app.read_all_again();
     settle(&mut app, &mut hal);
     let all = app.tree.all();
     let on = |machine| all.sessions_on(HERDR, machine);

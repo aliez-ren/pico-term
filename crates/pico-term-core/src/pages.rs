@@ -1040,7 +1040,6 @@ const KEYS: &[(&str, Text)] = &[
     ("/", text::KEYS_FIND),
     ("N", text::KEYS_NEW),
     ("X", text::KEYS_CLOSE),
-    ("R", text::KEYS_READ_AGAIN),
     ("", text::KEYS_IN_PANE),
     ("F1", text::KEYS_LIST),
     ("F2", text::KEYS_AGENTS),

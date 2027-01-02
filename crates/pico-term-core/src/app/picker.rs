@@ -6,7 +6,7 @@ use crate::events::RexNotification;
 use crate::fixed::{Line, Words, cut, whole};
 use crate::ime::{DictSource, ImeAction};
 use crate::key::Key;
-use crate::pages::{HelpPage, SettingsPage, WifiPage, server_look};
+use crate::pages::{HelpPage, SettingsPage, server_look};
 use crate::panes::{Id, Title};
 use crate::tree::{
     New, PaneEntry, PaneRef, PickerRow, PickerRowKind, ServerConnState, TreePickerState,
@@ -312,18 +312,11 @@ impl<D: DictSource> PicoTermApp<D> {
                 None => self.say(hal, text::NOT_CONNECTED, Tone::Dim),
             },
             'x' => self.ask_to_close(hal),
-            'r' => {
-                self.read_all_again();
-                self.say(hal, text::READING_AGAIN, Tone::Dim);
-            }
             's' => {
                 let page = SettingsPage::new(hal.about());
                 self.open_page(Page::Settings(page));
             }
-            'w' => self.open_page(Page::Wifi(WifiPage::new(hal.config(), "", false))),
-            '?' | 'h' => self.open_page(Page::Help(HelpPage { top: 0 })),
-            't' => self.open_themes(hal),
-            'f' => self.toggle_font(hal),
+            '?' => self.open_page(Page::Help(HelpPage { top: 0 })),
             _ => {}
         }
     }

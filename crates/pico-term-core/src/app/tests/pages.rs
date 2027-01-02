@@ -30,7 +30,7 @@ pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
 fn config_pages_let_other_tasks_run(board: &Board) {
     let mut app = test_app();
     let mut hal = test_hal(blob(board, [""]));
-    for command in ['w', 'n', 's', '?'] {
+    for command in ['n', 's', '?'] {
         app.mode = AppMode::Picker;
         for key in [Some(Key::Char(command)), None, Some(Key::Down)] {
             hal.keys.extend(key);
@@ -38,7 +38,7 @@ fn config_pages_let_other_tasks_run(board: &Board) {
         }
         assert!(matches!(app.mode, AppMode::Pages(_)));
     }
-    assert_eq!(hal.idles, 8);
+    assert_eq!(hal.idles, 6);
     // Back to where the page was opened.
     app.mode = AppMode::Picker;
     hal.keys = [Key::Char('s'), Key::End, Key::Up, Key::Enter].into();
@@ -55,11 +55,13 @@ fn config_pages_let_other_tasks_run(board: &Board) {
     }
     // `F1` and `F2` go to their list, wherever the page was opened.
     let servers = [Key::Char('s'), Key::End, Key::Up, Key::Up, Key::Up, Key::Enter];
+    let up = Key::Up;
+    let wifi = [Key::Char('s'), Key::End, up, up, up, up, Key::Enter];
     let new_server = [&servers[..], &[Key::Char('n')]].concat();
     let typed = [&new_server[..], &[Key::Char('1')]].concat();
     for (open, question) in [
         (&[Key::Char('s')][..], false),
-        (&[Key::Char('w')], false),
+        (&wifi, false),
         (&[Key::Char('?')], false),
         (&servers, false),
         (&new_server, false),

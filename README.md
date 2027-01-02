@@ -88,13 +88,12 @@ Controls (`?` in the list of panes shows most of them on the device; the first l
   | `/` | Find a pane by its name, tab, session or server, with the input methods of `Ctrl+Space` too |
   | `N` | Something new in what is selected: a session on a server, a tab in a session, or next to a pane another one in the same tab. New servers are made in the settings |
   | `X` | Close the pane or the whole session, after a question |
-  | `R` | Read the list again |
-  | `S` / `W` | Settings, and the servers / Wi-Fi |
-  | `T` / `F` | [Themes](#themes) / 8 px or 10 px font |
+  | `S` | Settings, with the servers, Wi-Fi, [themes](#themes) and the text size |
+  | `?` | Help |
 
   The right of the last line has the network with the strength of its signal, and the battery, whose icon is green while it is charged; in a terminal, the two icons alone. Questions, errors and explanations are at the left of it, and take the place of the rest if they need it.
 
-- **List of agents**: the panes with an agent, by what the agents are doing: waiting for you, error, done, working, idle and unknown. The second line of each says which server, session and tab it is in. `Enter`, `F5–F10`, `X`, `R`, `S`, `W`, `T` and `F` do what they do in the list of panes, `F1` or `Esc` goes to that, and `F2` back to the last pane.
+- **List of agents**: the panes with an agent, by what the agents are doing: waiting for you, error, done, working, idle and unknown. The second line of each says which server, session and tab it is in. `Enter`, `F5–F10`, `X`, `S` and `?` do what they do in the list of panes, `F1` or `Esc` goes to that, and `F2` back to the last pane.
 
 - **Terminal**: type normally, also while the pane is still opening. `Esc`, `F1` or `F2` go back to the list then, if the server takes too long.
 
@@ -177,7 +176,7 @@ Or take `pico-term.uf2` from the [releases](https://github.com/aliez-ren/pico-te
 ### 4. Settings on the Device
 
 - **Language**: The first start asks for it, before Wi-Fi: English, 简体中文, 繁體中文 or 日本語. Later it is in the settings (`S`). Details of SSH and Tailscale errors, such as `SSH[KEX]: bad KEX`, and reports of crashes are always in English.
-- **Wi-Fi (`W`)**: On the first start, and when the network cannot be joined, the PicoCalc shows the networks nearby. `Enter` on one asks for its password; those of networks that worked are remembered. `R` scans again. If the network was only out of reach, it tries again every 20 seconds.
+- **Wi-Fi (`S`, then *Wi-Fi*)**: On the first start, and when the network cannot be joined, the PicoCalc shows the networks nearby. `Enter` on one asks for its password; those of networks that worked are remembered. `R` scans again. If the network was only out of reach, it tries again every 20 seconds.
 - **Servers (`S`, then *Servers*)**: `Enter` connects, `N` adds, `E` edits, and `D` deletes after a question. Without any server, the form for the first one opens by itself:
   - `Address`: `192.168.1.50` or `192.168.1.50:2222` for SSH, or `ws://192.168.1.50:7297` for Rex on the local network without it
   - `User` and `Password`: for SSH. Leave the password empty to use the key on the SD card
@@ -210,7 +209,7 @@ Or take `pico-term.uf2` from the [releases](https://github.com/aliez-ren/pico-te
 
 ### Themes
 
-`T` in a list, or *Theme* in the settings, shows all themes. Each is shown on the whole page as soon as it is selected, with its 16 colors in its row. `Enter` keeps it, and `Esc` goes back to the one before. The lists, pages and start screen get their colors from the theme, too. A pane gets them when it opens, and other apps on the same pane keep their own.
+*Theme* in the settings (`S`) shows all themes. Each is shown on the whole page as soon as it is selected, with its 16 colors in its row. `Enter` keeps it, and `Esc` goes back to the one before. The lists, pages and start screen get their colors from the theme, too. A pane gets them when it opens, and other apps on the same pane keep their own.
 
 - **Built in**: Pico Dark (the default) and Pico Light, and 32 from [iTerm2-Color-Schemes](https://github.com/mbadolato/iTerm2-Color-Schemes), which Ghostty has as well: Atom One, Ayu, Catppuccin, Dracula, Everforest, Flexoki, GitHub, Gruvbox, Kanagawa, Monokai Pro, Night Owl, Nightfox, Nord, Rose Pine, Solarized and TokyoNight, most of them both dark and light.
 - **Your own**: copy [theme files for Ghostty](https://ghostty.org/docs/features/theme) to `/PICOTERM/THEMES/` on the SD card. The name of the file is that of the theme, with up to 40 bytes, and the first 24 are listed. One with the name of a theme that is built in takes its place.

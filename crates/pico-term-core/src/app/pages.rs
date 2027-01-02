@@ -357,7 +357,7 @@ impl<D: DictSource> PicoTermApp<D> {
         }
     }
 
-    pub(super) fn open_themes<H: PlatformHal>(&mut self, hal: &mut H) {
+    fn open_themes<H: PlatformHal>(&mut self, hal: &mut H) {
         let on_card = hal.card_themes();
         self.open_page(Page::Themes(ThemesPage::new(&hal.config().theme.name, on_card)));
     }

@@ -181,7 +181,6 @@ texts! {
     NO_PANE_FOUND: "No pane has that in its name", "没有名称匹配的窗格", "沒有名稱相符的窗格", "名前が一致するペインはありません";
     NO_OTHER_PANE: "There is no other pane", "没有其他窗格", "沒有其他窗格", "ほかにペインはありません";
     NO_PANE_YET: "No pane was open yet", "还没有打开过窗格", "還沒有開啟過窗格", "まだペインを開いていません";
-    READING_AGAIN: "Reading the list again…", "正在重新读取列表…", "正在重新讀取清單…", "一覧を読み直しています…";
     CLOSE_ONE_BY_ONE: "These are in no session: close them one by one", "这些不属于任何会话：请逐个关闭", "這些不屬於任何工作階段：請逐一關閉", "セッションに属していないため、一つずつ閉じてください";
     SELECT_TO_CLOSE: "Select a pane or a session to close", "请选择要关闭的窗格或会话", "請選擇要關閉的窗格或工作階段", "閉じるペインかセッションを選んでください";
     SELECT_TO_TAG: "Select a pane to give it this key", "请选择要打标签的窗格", "請選擇要加上標籤的窗格", "このキーを割り当てるペインを選んでください";
@@ -319,7 +318,6 @@ texts! {
     KEYS_FIND: "Find a pane by name, tab, session or server", "按名称、标签页、会话或服务器查找窗格", "依名稱、分頁、工作階段或伺服器尋找窗格", "名前、タブ、セッション、サーバーで検索";
     KEYS_NEW: "New session, tab or pane in the selected row", "在所选项中新建会话、标签页或窗格", "在所選項目中新增工作階段、分頁或窗格", "選択中の項目にセッション、タブ、ペインを追加";
     KEYS_CLOSE: "Close the pane or the session", "关闭窗格或会话", "關閉窗格或工作階段", "ペインかセッションを閉じる";
-    KEYS_READ_AGAIN: "Read the list again", "重新读取列表", "重新讀取清單", "一覧を読み直す";
     KEYS_IN_PANE: "In a pane", "在窗格中", "在窗格中", "ペイン内";
     KEYS_BEFORE: "Previous pane", "上一个窗格", "上一個窗格", "前のペイン";
     KEYS_AFTER: "Next pane", "下一个窗格", "下一個窗格", "次のペイン";

@@ -413,9 +413,11 @@ def use_pane(server, device, tmp):
     device.say("key f1")
     time.sleep(2)
     # The second theme is Pico Light.
-    device.say("type t")
+    device.say("type s")
+    device.say("key enter")
     device.say("key down")
     device.say("key enter")
+    device.say("key esc")
     time.sleep(3)
     if content("told"):
         sys.exit("BAD  the program was told of the theme before its pane opened")

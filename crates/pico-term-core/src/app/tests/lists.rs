@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 use pico_term_vt::{Rgb, Test, test_list};
 
 use crate::agents::pane_tone;
+use crate::app::pages::Page;
 use crate::app::servers::REFRESH_PAUSE_US;
 use crate::app::{AppMode, HalServerInfo, LEAVE_US, NOTICE_US, PlatformHal};
 use crate::config::{RexServerProfile, ServerId};
@@ -35,7 +36,7 @@ pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
     sessions_are_closed_after_a_question,
     panes_show_what_programs_do,
     agents_are_listed_by_what_they_do,
-    homepage_switches_the_font,
+    settings_switch_the_font,
     panes_get_the_theme_when_they_open,
     themes_are_shown_before_they_are_chosen,
     only_so_many_panes_are_listed,
@@ -143,7 +144,7 @@ fn function_keys_tag_and_switch_panes(board: &Board) {
 
     // Alone, there is none before or after.
     hal.rex.tabs = alloc::vec![String::from("one")];
-    press(&mut app, &mut hal, [Key::Char('r')]);
+    app.read_all_again();
     settle(&mut app, &mut hal);
     open_from_list(&mut app, &mut hal, "one");
     press(&mut app, &mut hal, [Key::F(4)]);
@@ -215,7 +216,7 @@ fn nobody_has_to_wait_for_a_server(board: &Board) {
     // The list stays as it was until all of the new one is there.
     settle(&mut app, &mut hal);
     hal.rex.tabs.push(String::from("three"));
-    press(&mut app, &mut hal, [Key::Char('r')]);
+    app.read_all_again();
     hal.display.clock_us += REFRESH_PAUSE_US;
     press(&mut app, &mut hal, []);
     let mut steps = 0;
@@ -227,7 +228,7 @@ fn nobody_has_to_wait_for_a_server(board: &Board) {
     // One for each question.
     assert_eq!((app.tree.panes().count(), steps), (3, 2 + 2 * 3 + 1));
     // It can be used meanwhile, and a pane that opens needs the memory of what was read so far.
-    press(&mut app, &mut hal, [Key::Char('r')]);
+    app.read_all_again();
     hal.display.clock_us += REFRESH_PAUSE_US;
     hal.hangs = true;
     let start = hal.now_us();
@@ -473,14 +474,14 @@ fn panes_show_what_programs_do(board: &Board) {
         _ => None,
     });
     assert!(in_rows.eq(want));
-    press(&mut app, &mut hal, [Key::Char('r')]);
+    app.read_all_again();
     settle(&mut app, &mut hal);
     assert_eq!((looks(&app), hal.rex.asked), (want.to_vec(), 3));
 
     // A new pane is asked, and all of them are after the server was away.
     hal.rex.tabs.push(String::from("four"));
     hal.rex.agents.push(("four", "working"));
-    press(&mut app, &mut hal, [Key::Char('r')]);
+    app.read_all_again();
     settle(&mut app, &mut hal);
     assert_eq!((looks(&app)[3], hal.rex.asked), (WORKING, 4));
     hal.servers[0].state = ServerConnState::Disconnected;
@@ -556,7 +557,7 @@ fn agents_are_listed_by_what_they_do(board: &Board) {
         change("four", ProgramStatus::Working),
     ]
     .into();
-    press(&mut app, &mut hal, [Key::Char('r')]);
+    app.read_all_again();
     settle(&mut app, &mut hal);
     let row = |tone, label: &str, badge: &str| (tone, label.into(), badge.into());
     let want = alloc::vec![
@@ -620,7 +621,11 @@ fn panes_get_the_theme_when_they_open(board: &Board) {
     app.init(&mut hal);
     settle(&mut app, &mut hal);
     for (keys, theme, background) in [
-        (&[Key::Char('t'), Key::Down, Key::Enter][..], "Pico Light", "#f8fafc"),
+        (
+            &[Key::Char('s'), Key::Enter, Key::Down, Key::Enter, Key::Esc][..],
+            "Pico Light",
+            "#f8fafc",
+        ),
         (&[Key::Char('s'), Key::Enter, Key::Up, Key::Enter, Key::Esc], "Pico Dark", "#0e1118"),
     ] {
         let before = hal.display.clock_us;
@@ -666,41 +671,47 @@ fn themes_are_shown_before_they_are_chosen(board: &Board) {
     let rgb = |r, g, b| Rgb { r, g, b };
 
     // `Notes.txt` is the last one, and no theme.
-    press_each(&mut app, &mut hal, &[Key::Char('t'), Key::End, Key::Enter]);
+    press_each(&mut app, &mut hal, &[Key::Char('s'), Key::Enter, Key::End, Key::Enter]);
     assert_eq!((app.renderer.theme(), &hal.saved.theme, hal.saves), (&ours.colors, &ours, 0));
     // The one before it shows at once, and is gone again without `Enter`.
     press_each(&mut app, &mut hal, &[Key::Up]);
     assert_eq!((background(&app), &hal.saved.theme), (rgb(0x10, 0x20, 0x30), &ours));
     press_each(&mut app, &mut hal, &[Key::Esc]);
-    assert!(matches!(app.mode, AppMode::Picker));
+    assert!(matches!(app.page(), Some(Page::Settings(_))));
     assert_eq!((app.renderer.theme(), hal.saves), (&ours.colors, 0));
 
-    press_each(&mut app, &mut hal, &[Key::Char('t'), Key::End, Key::Up, Key::Enter]);
-    assert!(matches!(app.mode, AppMode::Picker));
+    press_each(&mut app, &mut hal, &[Key::Enter, Key::End, Key::Up, Key::Enter]);
+    assert!(matches!(app.page(), Some(Page::Settings(_))));
     assert_eq!((hal.saved.theme.name.as_str(), hal.saves), ("Mine", 1));
     assert_eq!(hal.saved.theme.colors.background, rgb(0x10, 0x20, 0x30));
     // It is the one that is selected when the page opens again.
-    press_each(&mut app, &mut hal, &[Key::Char('t'), Key::Down, Key::Up, Key::F(1)]);
+    press_each(&mut app, &mut hal, &[Key::Enter, Key::Down, Key::Up, Key::F(1)]);
     assert_eq!(*app.renderer.theme(), hal.saved.theme.colors);
 
     // A file on the card takes the place of one that is built in.
     hal.saved.theme = Theme::named(cut("Monokai Pro"));
     while hal.saved.theme.name != "Nord" {
-        press_each(&mut app, &mut hal, &[Key::Char('t'), Key::Down, Key::Enter]);
+        press_each(
+            &mut app,
+            &mut hal,
+            &[Key::Char('s'), Key::Enter, Key::Down, Key::Enter, Key::Esc],
+        );
     }
     assert_eq!(background(&app), rgb(1, 2, 3));
 }
 
-fn homepage_switches_the_font(board: &Board) {
+fn settings_switch_the_font(board: &Board) {
     let mut app = test_app();
     let mut hal = test_hal(blob(board, [""]));
     for (font, size, cell) in
         [(FontSize::Px10, (64_u16, 31_u16), [5, 10]), (FontSize::Px8, (80, 39), [4, 8])]
     {
         app.mode = AppMode::Picker;
-        hal.keys.push_back(Key::Char('f'));
+        for key in [Key::Char('s'), Key::Down] {
+            press(&mut app, &mut hal, [key]);
+        }
         let before = hal.display.strips;
-        assert!(block_on(app.step(&mut hal)));
+        press(&mut app, &mut hal, [Key::Enter]);
         assert_eq!(app.renderer.font(), font);
         assert_eq!(hal.saved.font, font);
         assert_eq!(hal.display.strips - before, font.screen_rows());

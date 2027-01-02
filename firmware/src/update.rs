@@ -638,7 +638,7 @@ extern "Rust" fn ram_show(show: &mut Show) -> ! {
         let mut y = 0;
         while y < bar_h {
             let line = &mut show.lines[y & 1];
-            splash::draw_bar_line(done, &mut line[..splash::BAR_W]);
+            show.name.draw_bar_line(done, &mut line[..splash::BAR_W]);
             let failed = done == BAR_FAILED;
             let from = if failed { &raw const show.red } else { line.as_ptr() };
             ram_pixels(from, splash::BAR_W, failed);

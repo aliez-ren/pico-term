@@ -17,7 +17,7 @@ pub mod tests;
 use pico_term_vt::memory::OnPage;
 
 use crate::agents::AgentList;
-use crate::config::{MAX_SERVERS, PicoConfig, RexServerProfile, ServerId, ThemeMode};
+use crate::config::{MAX_SERVERS, PicoConfig, RexServerProfile, ServerId};
 use crate::events::RexNotification;
 use crate::fixed::{Line, Words, cut};
 use crate::font::FontSize;
@@ -92,7 +92,6 @@ fn notice_text(tree: &TreePickerState, notice: &RexNotification) -> Line {
 #[expect(clippy::struct_excessive_bools, reason = "independent facts about the app")]
 pub struct PicoTermApp<D: DictSource> {
     renderer: StripRenderer,
-    theme: ThemeMode,
     /// Whether there is any sound.
     sound: bool,
     /// What another pane just reported, and until when to say so.
@@ -160,7 +159,6 @@ impl<D: DictSource> PicoTermApp<D> {
     pub fn new(ime: Ime<D>) -> Self {
         Self {
             renderer: StripRenderer::new(),
-            theme: ThemeMode::Dark,
             sound: true,
             notice: None,
             toast: None,
@@ -202,11 +200,6 @@ impl<D: DictSource> PicoTermApp<D> {
         }
     }
 
-    pub fn set_theme(&mut self, theme: ThemeMode) {
-        self.theme = theme;
-        self.renderer.set_theme(theme);
-    }
-
     /// Only while no pane is open, as panes have the size of the screen in one font.
     pub fn set_font(&mut self, font: FontSize) {
         self.renderer.set_font(font);
@@ -245,7 +238,7 @@ impl<D: DictSource> PicoTermApp<D> {
         i18n::set_language(cfg.language.unwrap_or_default());
         // This makes the rows again, some of which say what can be added.
         self.tree.set_tags(cfg.tags.clone());
-        self.set_theme(cfg.theme);
+        self.renderer.set_theme(&cfg.theme.colors);
         self.set_font(cfg.font);
         self.sound = cfg.sound;
         self.ime.set_methods(cfg.input_methods());
@@ -394,15 +387,6 @@ impl<D: DictSource> PicoTermApp<D> {
         let _ = hal.save_config();
         let text = text::text_size(next.label(), next.cols(), next.rows());
         self.say(hal, text, Tone::Dim);
-    }
-
-    /// Only here: a pane gets the colors when it opens, see [`crate::backend::claim_pane`].
-    fn toggle_theme<H: PlatformHal>(&mut self, hal: &mut H) {
-        let next = self.theme.toggle();
-        self.set_theme(next);
-        hal.config_mut().theme = next;
-        let _ = hal.save_config();
-        self.say(hal, text::theme(next.label()), Tone::Dim);
     }
 
     fn change_language(&mut self, language: Language) {

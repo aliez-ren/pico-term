@@ -401,7 +401,7 @@ fn screen_stays_current_while_history_arrives(board: &Board) {
     assert!(shown == hal.display.pixels, "the display is out of date");
     assert!(opened(&app).preview().unwrap().1);
     let term = opened(&app).term().unwrap();
-    let expected = backend::new_terminal(app.theme, FontSize::Px8).unwrap();
+    let expected = backend::new_terminal(app.renderer.theme(), FontSize::Px8).unwrap();
     assert_eq!(term.default_colors(), expected.default_colors());
     drop(expected);
 

@@ -7,11 +7,11 @@ use pico_term_vt::num::to_u16;
 use pico_term_vt::{Rgb, Terminal, Test, char_width, test_list};
 
 use crate::agent::Agent;
-use crate::config::ThemeMode;
 use crate::font::{FontSize, glyph};
 use crate::i18n::Text;
 use crate::prediction::Prediction;
 use crate::tailscale::Qr;
+use crate::theme::{BUILT_IN, Colors, contrast};
 use crate::ui::{Bar, BarItem, Battery, Field, Hint, Logo, Row, Tone, View, view_rows};
 use crate::words;
 
@@ -31,7 +31,9 @@ pub const TESTS: &[Test] = &test_list![
     only_symbols_without_a_narrow_glyph_take_a_blank,
     blocks_keep_to_their_cells,
     widths_are_those_of_the_terminal,
-    theme_mode_switches_picker_and_status_bar_palette,
+    every_theme_can_be_read,
+    the_theme_changes_all_but_the_terminal,
+    palettes_are_before_the_badge,
     message_breaks_at_newlines_and_the_edge,
     views_keep_to_the_grid,
     headers_have_the_title_and_the_keys,
@@ -293,7 +295,7 @@ fn input_method_bar_is_on_the_grid() {
             let text = alloc::format!("{text}{:blanks$}{arrows} ", "");
             let mut same = renderer(font);
             same.fill_strip(palette.bar_bg);
-            same.draw_text(&text, 0, cols, palette.bar_fg, palette.bar_bg);
+            same.draw_text(&text, 0, cols, palette.text_fg, palette.bar_bg);
             let is_drawn = |pixel: &u16| ![palette.bar_bg, palette.sel_bg].contains(pixel);
             assert!(
                 line.0.iter().map(is_drawn).eq(same.buf[..line.0.len()].iter().map(is_drawn)),
@@ -449,18 +451,82 @@ fn widths_are_those_of_the_terminal() {
     }
 }
 
-fn theme_mode_switches_picker_and_status_bar_palette() {
+/// What the screen shows for these bits.
+fn rgb(color: u16) -> Rgb {
+    let part = |bits: u16, of: u16| u8::try_from((color >> bits & of) * 255 / of).unwrap();
+    Rgb { r: part(11, 31), g: part(5, 63), b: part(0, 31) }
+}
+
+/// What is on the screen besides the terminal.
+fn every_theme_can_be_read() {
     let mut renderer = StripRenderer::new();
-    let mut dark_sink = CaptureSink::new();
-    renderer.draw_status_screen(&mut dark_sink, "HDR", "");
+    for (name, theme) in BUILT_IN {
+        renderer.set_theme(theme);
+        let p = renderer.palette();
+        for (fg, bgs, least) in [
+            (p.text_fg, &[p.bg, p.bar_bg, p.hdr_bg][..], 40),
+            (p.hdr_fg, &[p.bg, p.bar_bg, p.hdr_bg], 40),
+            (p.accent_fg, &[p.bar_bg, p.hdr_bg], 35),
+            (p.group_fg, &[p.bg, p.bar_bg], 35),
+            (p.sess_fg, &[p.bg, p.bar_bg], 35),
+            (p.good_fg, &[p.bg, p.bar_bg], 35),
+            (p.warn_fg, &[p.bg, p.bar_bg], 35),
+            (p.bad_fg, &[p.bg, p.bar_bg], 35),
+            (p.dim_fg, &[p.bg, p.bar_bg], 28),
+            (p.tree_fg, &[p.bg, p.bar_bg], 15),
+            (p.sel_fg, &[p.sel_bg], 40),
+            (p.sel_dim_fg, &[p.sel_bg], 30),
+            (p.sel_good_fg, &[p.sel_bg], 30),
+            (p.sel_bg, &[p.bg], 12),
+            (p.notice_fg, &[p.notice_bg], 40),
+        ] {
+            for &bg in bgs {
+                let found = contrast(rgb(fg), rgb(bg));
+                assert!(found >= least, "{name}: {fg:04x} on {bg:04x} has {found}, not {least}");
+            }
+        }
+    }
+}
 
-    renderer.set_theme(ThemeMode::Light);
-    let mut light_sink = CaptureSink::new();
-    renderer.draw_status_screen(&mut light_sink, "HDR", "");
+fn the_theme_changes_all_but_the_terminal() {
+    let header = |renderer: &mut StripRenderer| {
+        let mut sink = CaptureSink::new();
+        renderer.draw_status_screen(&mut sink, "HDR", "");
+        // Right of the text.
+        sink.row0[SCREEN_W - 1]
+    };
+    let mut renderer = StripRenderer::new();
+    let dark = header(&mut renderer);
+    renderer.set_theme(&BUILT_IN[1].1);
+    let light = header(&mut renderer);
+    assert!(dark < 0x3000 && light > 0xC000, "{dark:04x} {light:04x}");
 
-    // Far-right background pixel of row 0 header strip switches from dark navy to light tint.
-    assert_eq!(dark_sink.row0[SCREEN_W - 1], Rgb { r: 28, g: 38, b: 60 }.to_rgb565());
-    assert_eq!(light_sink.row0[SCREEN_W - 1], Rgb { r: 226, g: 234, b: 244 }.to_rgb565());
+    // The history of Rex has the colors of the theme, too.
+    for (_, theme) in &BUILT_IN[..2] {
+        renderer.set_theme(theme);
+        let mut sink = CaptureSink::new();
+        let mut history = TextHistory::new((theme.foreground, theme.background), true);
+        history.skip("\x1b[41m", theme);
+        renderer.draw_text_history(&mut sink, &mut history, " ", 0, &(0..1));
+        // It has fewer bits.
+        let (shown, red) = (rgb(sink.row0[0]), theme.palette[1]);
+        for (shown, want) in [(shown.r, red.r), (shown.g, red.g), (shown.b, red.b)] {
+            assert!(shown.abs_diff(want) <= 16, "{shown} {want}");
+        }
+    }
+}
+
+fn palettes_are_before_the_badge() {
+    let (_, Colors { palette, .. }) = BUILT_IN[0];
+    for font in FontSize::ALL {
+        let row = Row { palette: true, ..Row::new("A").badge("B", Tone::Dim) };
+        let screen = draw(font, &[row], || view(Some(0)), &mut 0);
+        let start = usize::from(font.cols()) - 3 - palette.len();
+        for (at, color) in palette.iter().enumerate() {
+            let cell = screen.cell(font, 1, start + at);
+            assert!(cell.iter().all(|&pixel| pixel == color.to_rgb565()), "{at}");
+        }
+    }
 }
 
 /// Keeps the first lines of the screen: all of it would not fit in memory.
@@ -648,8 +714,8 @@ fn headers_have_the_title_and_the_keys() {
             (0..end).filter(|&cell| screen.cell(font, 0, cell).contains(&color)).collect::<Vec<_>>()
         };
         assert_eq!(cells(palette.hdr_fg), [1]);
-        assert_eq!(cells(palette.bar_accent), [4, 9]);
-        assert_eq!(cells(palette.bar_fg), [6, 11]);
+        assert_eq!(cells(palette.accent_fg), [4, 9]);
+        assert_eq!(cells(palette.text_fg), [6, 11]);
     }
 }
 

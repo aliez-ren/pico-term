@@ -89,6 +89,9 @@ texts! {
     SETTINGS: "Settings", "设置", "設定", "設定";
     SCREEN_AND_SOUND: "Screen and sound", "屏幕与声音", "螢幕與聲音", "画面と音";
     THEME: "Theme", "主题", "主題", "テーマ";
+    THEMES_INFO: "Themes for Ghostty go to PICOTERM/THEMES on the card", "Ghostty 主题可放入 SD 卡的 PICOTERM/THEMES", "Ghostty 主題可放入 SD 卡的 PICOTERM/THEMES", "Ghostty のテーマは SD の PICOTERM/THEMES に置けます";
+    THEME_IN_USE: "in use", "使用中", "使用中", "使用中";
+    THEME_UNREADABLE: "This is no theme, or it cannot be read", "这不是主题文件，或无法读取", "這不是主題檔案，或無法讀取", "テーマではないか、読み込めません";
     DARK: "Dark", "深色", "深色", "ダーク";
     LIGHT: "Light", "浅色", "淺色", "ライト";
     TEXT_SIZE: "Text size", "文字大小", "文字大小", "文字サイズ";
@@ -359,7 +362,7 @@ formats! {
 
     minutes(count: u8): "{count} min", "{count} 分钟", "{count} 分鐘", "{count} 分";
     text_size(size: &str, cols: u16, rows: u16): "Text size: {size} ({cols}×{rows})", "文字大小：{size}（{cols}×{rows}）", "文字大小：{size}（{cols}×{rows}）", "文字サイズ：{size}（{cols}×{rows}）";
-    theme(name: Text): "Theme: {name}", "主题：{name}", "主題：{name}", "テーマ：{name}";
+    theme(name: &str): "Theme: {name}", "主题：{name}", "主題：{name}", "テーマ：{name}";
 
     joining(ssid: &str): "Joining {ssid}…", "正在加入 {ssid}…", "正在加入 {ssid}…", "{ssid} に接続しています…";
     not_in_reach(ssid: &str): "{ssid} is not in reach", "{ssid} 不在范围内", "{ssid} 不在範圍內", "{ssid} が見つかりません";

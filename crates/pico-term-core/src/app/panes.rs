@@ -53,10 +53,10 @@ impl<D: DictSource> PicoTermApp<D> {
         self.toast = None;
         self.draw_opening_bar(hal, &pane, true);
         self.stop_reading(hal);
-        backend::claim_pane(hal, &pane, self.theme, self.renderer.font()).await;
+        backend::claim_pane(hal, &pane, self.renderer.font()).await;
         let id = Some(pane.id());
         self.release_terminal_resources();
-        self.mode = AppMode::Terminal(OpenPane::new(pane, self.theme, self.renderer.font()));
+        self.mode = AppMode::Terminal(OpenPane::new(pane, self.renderer.font()));
         self.restart(hal).await?;
         if self.last_pane != id {
             self.previous_pane = core::mem::replace(&mut self.last_pane, id);
@@ -236,7 +236,7 @@ impl<D: DictSource> PicoTermApp<D> {
         self.stop_reading(hal);
         let font = self.renderer.font();
         hal.give_up(Some(GiveUp::OnKey(is_way_out)));
-        let made = apart!(backend::create_shell_pane(hal, &new, near.as_deref(), self.theme, font));
+        let made = apart!(backend::create_shell_pane(hal, &new, near.as_deref(), font));
         hal.give_up(None);
         self.mark_stale(server_id);
         let Ok(pane) = made else {

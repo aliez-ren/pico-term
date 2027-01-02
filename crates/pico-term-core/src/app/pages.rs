@@ -2,15 +2,17 @@
 
 use crate::apart;
 use crate::config::{PicoConfig, RexServerProfile, ServerId};
+use crate::fixed::cut;
 use crate::ime::DictSource;
 use crate::key::Key;
 use crate::pages::{
     FormAction, HelpPage, HostKeyAction, HostKeyPage, InputsAction, InputsPage, LanguageAction,
-    LanguagePage, ServerForm, ServersAction, ServersPage, SettingsAction, SettingsPage, WifiAction,
-    WifiPage,
+    LanguagePage, ServerForm, ServersAction, ServersPage, SettingsAction, SettingsPage,
+    ThemesAction, ThemesPage, WifiAction, WifiPage,
 };
 use crate::tailscale::{TailscaleAction, TailscalePage, TailscaleView};
 use crate::text;
+use crate::theme::{self, Theme};
 use crate::tree::{New, RowId, ServerNode};
 use crate::ui::{Hint, Rows, Tone, View, view_rows, with_rows};
 
@@ -31,6 +33,7 @@ struct Shown<'a> {
 pub(super) enum Page {
     Language(LanguagePage),
     Settings(SettingsPage),
+    Themes(ThemesPage),
     Inputs(InputsPage),
     Wifi(WifiPage),
     Servers(ServersPage),
@@ -46,6 +49,7 @@ impl Page {
         match self {
             Self::Language(page) => &mut page.selection.top,
             Self::Settings(page) => &mut page.selection.top,
+            Self::Themes(page) => &mut page.selection.top,
             Self::Inputs(page) => &mut page.selection.top,
             Self::Wifi(page) => &mut page.selection.top,
             Self::Servers(page) => &mut page.selection.top,
@@ -60,6 +64,7 @@ impl Page {
         match self {
             Self::Language(page) => page.view(rows),
             Self::Settings(page) => page.view(shown.cfg, rows),
+            Self::Themes(page) => page.view(shown.cfg, rows),
             Self::Inputs(page) => page.view(shown.cfg, rows),
             Self::Wifi(page) => page.view(shown.joined, &shown.cfg.known_wifi, rows),
             Self::Servers(page) => {
@@ -252,6 +257,10 @@ impl<D: DictSource> PicoTermApp<D> {
                 }
                 self.settings_action(hal, action, key);
             }
+            Some(Page::Themes(page)) => {
+                let action = page.handle_key(key);
+                self.themes_action(hal, action, key);
+            }
             Some(Page::Inputs(page)) => {
                 let action = page.handle_key(key, hal.config_mut());
                 return self.inputs_action(hal, action, key);
@@ -324,7 +333,7 @@ impl<D: DictSource> PicoTermApp<D> {
             }
             SettingsAction::Redraw => self.need_full_redraw = true,
             SettingsAction::Back => self.leave_page(key),
-            SettingsAction::Theme => self.toggle_theme(hal),
+            SettingsAction::Theme => self.open_themes(hal),
             SettingsAction::Font => self.toggle_font(hal),
             SettingsAction::Language => {
                 let cfg = hal.config();
@@ -345,6 +354,46 @@ impl<D: DictSource> PicoTermApp<D> {
                 self.open_page(Page::Tailscale(TailscalePage::new(hal.config().tailscale)));
             }
             SettingsAction::Help => self.open_page(Page::Help(HelpPage { top: 0 })),
+        }
+    }
+
+    pub(super) fn open_themes<H: PlatformHal>(&mut self, hal: &mut H) {
+        let on_card = hal.card_themes();
+        self.open_page(Page::Themes(ThemesPage::new(&hal.config().theme.name, on_card)));
+    }
+
+    /// The colors are only in the lists and pages until the theme is chosen. A pane gets them when it opens,
+    /// see [`crate::backend::claim_pane`].
+    fn themes_action<H: PlatformHal>(&mut self, hal: &mut H, action: ThemesAction, key: Key) {
+        let AppMode::Pages(pages) = &mut self.mode else {
+            return;
+        };
+        let Some(Page::Themes(page)) = pages.last_mut() else {
+            return;
+        };
+        match action {
+            ThemesAction::None => {}
+            ThemesAction::Show => {
+                let name = page.name();
+                let colors = hal.card_theme(name).or_else(|| theme::built_in(name));
+                page.is_unreadable = colors.is_none();
+                if let Some(colors) = colors {
+                    self.renderer.set_theme(&colors);
+                }
+                self.need_full_redraw = true;
+            }
+            ThemesAction::Back => {
+                self.renderer.set_theme(&hal.config().theme.colors);
+                self.leave_page(key);
+            }
+            ThemesAction::Choose => {
+                let name = cut(page.name());
+                let text = text::theme(&name);
+                hal.config_mut().theme = Theme { name, colors: *self.renderer.theme() };
+                hal.save_config();
+                self.close_page();
+                self.say(hal, text, Tone::Dim);
+            }
         }
     }
 

@@ -20,11 +20,10 @@ use core::ops::Range;
 use pico_term_vt::num::{to_u8, to_u16};
 use pico_term_vt::{CursorShape, Rgb, join};
 
-use crate::agent::Agent;
-use crate::config::ThemeMode;
 use crate::font::{FontSize, Glyph, MAX_LINE_H, ui_glyph};
 use crate::ime::ImeBarView;
 use crate::splash;
+use crate::theme::{self, Colors, mix, readable};
 use crate::ui::fit;
 
 pub(crate) use terminal::scroll_thumb;
@@ -47,27 +46,29 @@ pub trait DisplaySink {
     }
 }
 
-/// Theme-aware RGB565 palette shared by all PicoCalc UI screens.
+/// What all screens but the terminal are drawn with, in RGB565. It is made of the colors of a theme, so that
+/// it goes with each of them.
 #[derive(Clone, Copy)]
 struct UiPalette {
     bg: u16,
+    text_fg: u16,
     hdr_bg: u16,
     hdr_fg: u16,
     bar_bg: u16,
-    bar_fg: u16,
-    bar_accent: u16,
+    /// Keys and what is at the right.
+    accent_fg: u16,
     sel_bg: u16,
     sel_fg: u16,
     sel_dim_fg: u16,
+    sel_sess_fg: u16,
+    sel_good_fg: u16,
+    sel_warn_fg: u16,
+    sel_bad_fg: u16,
     tree_fg: u16,
     group_fg: u16,
     sess_fg: u16,
-    pane_fg: u16,
     good_fg: u16,
     dim_fg: u16,
-    ime_pre_fg: u16,
-    ime_sep_fg: u16,
-    ime_num_fg: u16,
     notice_bg: u16,
     notice_fg: u16,
     warn_fg: u16,
@@ -77,61 +78,43 @@ struct UiPalette {
 }
 
 impl UiPalette {
-    fn for_theme(theme: ThemeMode) -> Self {
-        let c = |r, g, b| Rgb { r, g, b }.to_rgb565();
-        match theme {
-            ThemeMode::Dark => Self {
-                bg: c(14, 17, 24),
-                hdr_bg: c(28, 38, 60),
-                hdr_fg: c(140, 205, 255),
-                bar_bg: c(22, 28, 42),
-                bar_fg: c(225, 235, 248),
-                bar_accent: c(120, 220, 175),
-                sel_bg: c(44, 92, 168),
-                sel_fg: c(255, 255, 255),
-                sel_dim_fg: c(195, 215, 245),
-                tree_fg: c(84, 100, 126),
-                group_fg: c(180, 190, 208),
-                sess_fg: c(120, 210, 255),
-                pane_fg: c(232, 238, 248),
-                good_fg: c(95, 230, 155),
-                dim_fg: c(132, 146, 172),
-                ime_pre_fg: c(120, 225, 255),
-                ime_sep_fg: c(95, 112, 140),
-                ime_num_fg: c(140, 205, 255),
-                notice_bg: c(230, 168, 46),
-                notice_fg: c(14, 17, 24),
-                warn_fg: c(255, 214, 102),
-                bad_fg: c(255, 128, 118),
-                scroll_track: c(28, 36, 52),
-                scroll_thumb: c(100, 185, 255),
-            },
-            ThemeMode::Light => Self {
-                bg: c(248, 250, 252),
-                hdr_bg: c(226, 234, 244),
-                hdr_fg: c(22, 72, 148),
-                bar_bg: c(230, 236, 244),
-                bar_fg: c(24, 32, 46),
-                bar_accent: c(15, 118, 78),
-                sel_bg: c(37, 99, 205),
-                sel_fg: c(255, 255, 255),
-                sel_dim_fg: c(214, 228, 250),
-                tree_fg: c(148, 163, 184),
-                group_fg: c(62, 74, 96),
-                sess_fg: c(18, 86, 178),
-                pane_fg: c(24, 32, 46),
-                good_fg: c(15, 126, 72),
-                dim_fg: c(100, 114, 136),
-                ime_pre_fg: c(18, 86, 178),
-                ime_sep_fg: c(148, 163, 184),
-                ime_num_fg: c(29, 78, 216),
-                notice_bg: c(217, 119, 6),
-                notice_fg: c(255, 255, 255),
-                warn_fg: c(180, 83, 9),
-                bad_fg: c(200, 30, 40),
-                scroll_track: c(226, 232, 240),
-                scroll_thumb: c(59, 130, 246),
-            },
+    /// Not with the bright colors, which are shades of gray in themes such as Solarized.
+    const fn new(theme: &Colors) -> Self {
+        /// The color, as readable on `behind` as it should at `least` be.
+        const fn on(behind: Rgb, color: Rgb, least: u32) -> u16 {
+            readable(color, behind, least).to_rgb565()
+        }
+        let Colors { background: bg, foreground, palette, .. } = *theme;
+        let [_, red, green, yellow, blue, ..] = palette;
+        // Of all that is behind text and not selected, this is the closest to the text.
+        let hdr_bg = mix(bg, blue, 15);
+        let selection = readable(theme.selection_background, bg, 13);
+        let selected = readable(theme.selection_foreground, selection, 45);
+        Self {
+            bg: bg.to_rgb565(),
+            text_fg: on(hdr_bg, foreground, 45),
+            hdr_bg: hdr_bg.to_rgb565(),
+            hdr_fg: on(hdr_bg, blue, 45),
+            bar_bg: mix(bg, blue, 8).to_rgb565(),
+            accent_fg: on(hdr_bg, green, 40),
+            sel_bg: selection.to_rgb565(),
+            sel_fg: selected.to_rgb565(),
+            sel_dim_fg: on(selection, mix(selected, selection, 25), 35),
+            sel_sess_fg: on(selection, blue, 35),
+            sel_good_fg: on(selection, green, 35),
+            sel_warn_fg: on(selection, yellow, 35),
+            sel_bad_fg: on(selection, red, 35),
+            tree_fg: on(hdr_bg, mix(bg, foreground, 38), 17),
+            group_fg: on(hdr_bg, mix(bg, foreground, 80), 40),
+            sess_fg: on(hdr_bg, blue, 40),
+            good_fg: on(hdr_bg, green, 40),
+            dim_fg: on(hdr_bg, mix(bg, foreground, 60), 32),
+            notice_bg: yellow.to_rgb565(),
+            notice_fg: readable(bg, yellow, 45).to_rgb565(),
+            warn_fg: on(hdr_bg, yellow, 40),
+            bad_fg: on(hdr_bg, red, 40),
+            scroll_track: mix(bg, foreground, 10).to_rgb565(),
+            scroll_thumb: blue.to_rgb565(),
         }
     }
 }
@@ -157,16 +140,6 @@ fn luma(c: Rgb) -> u16 {
 #[inline]
 fn is_light_rgb(c: Rgb) -> bool {
     luma(c) >= 1280
-}
-
-/// The color of a logo in a list. The lightest ones would hardly show on the light theme.
-fn logo_color(agent: Agent, theme: ThemeMode) -> Rgb {
-    let color = agent.color();
-    if theme == ThemeMode::Dark || luma(color) < 1500 {
-        return color;
-    }
-    let darker = |part: u8| part / 3 * 2;
-    Rgb { r: darker(color.r), g: darker(color.g), b: darker(color.b) }
 }
 
 /// Draws `WIDTH` pixels of each row of a glyph from column `px` on, as `PAIRS` times two and maybe one
@@ -196,7 +169,9 @@ fn draw_pairs<const PAIRS: usize, const WIDTH: usize>(
 pub struct StripRenderer {
     /// One line. Only its first `SCREEN_W * line_h` pixels are in use.
     buf: [u16; SCREEN_W * MAX_LINE_H],
-    theme: ThemeMode,
+    theme: Colors,
+    /// Made of the theme.
+    palette: UiPalette,
     font: FontSize,
 }
 
@@ -209,11 +184,27 @@ impl Default for StripRenderer {
 impl StripRenderer {
     #[must_use]
     pub const fn new() -> Self {
-        Self { buf: [0u16; SCREEN_W * MAX_LINE_H], theme: ThemeMode::Dark, font: FontSize::Px8 }
+        // Constants, or the compiler makes the whole app on the stack before it moves to its place, which
+        // takes more than there is.
+        const THEME: Colors = theme::BUILT_IN[0].1;
+        const PALETTE: UiPalette = UiPalette::new(&THEME);
+        Self {
+            buf: [0u16; SCREEN_W * MAX_LINE_H],
+            theme: THEME,
+            palette: PALETTE,
+            font: FontSize::Px8,
+        }
     }
 
-    pub fn set_theme(&mut self, theme: ThemeMode) {
-        self.theme = theme;
+    /// The whole screen has to be drawn again after this.
+    pub const fn set_theme(&mut self, theme: &Colors) {
+        self.theme = *theme;
+        self.palette = UiPalette::new(theme);
+    }
+
+    #[must_use]
+    pub const fn theme(&self) -> &Colors {
+        &self.theme
     }
 
     /// The whole screen has to be drawn again after this.
@@ -240,8 +231,8 @@ impl StripRenderer {
     }
 
     #[inline]
-    fn palette(&self) -> UiPalette {
-        UiPalette::for_theme(self.theme)
+    const fn palette(&self) -> UiPalette {
+        self.palette
     }
 
     /// Cells in a line.
@@ -427,8 +418,8 @@ impl StripRenderer {
     pub fn draw_status_bar<D: DisplaySink>(&mut self, sink: &mut D, left: &str, right: &str) {
         let p = self.palette();
         let bg = p.bar_bg;
-        let fg = p.bar_fg;
-        let accent = p.bar_accent;
+        let fg = p.text_fg;
+        let accent = p.accent_fg;
 
         self.fill_strip(bg);
 
@@ -443,11 +434,11 @@ impl StripRenderer {
     pub fn draw_ime_status_bar<D: DisplaySink>(&mut self, sink: &mut D, view: &ImeBarView<'_>) {
         let p = self.palette();
         let bg = p.bar_bg;
-        let pre_fg = p.ime_pre_fg;
-        let sep_fg = p.ime_sep_fg;
-        let num_fg = p.ime_num_fg;
-        let cand_fg = p.bar_fg;
-        let nav_fg = p.bar_accent;
+        let pre_fg = p.sess_fg;
+        let sep_fg = p.tree_fg;
+        let num_fg = p.hdr_fg;
+        let cand_fg = p.text_fg;
+        let nav_fg = p.accent_fg;
 
         self.fill_strip(bg);
 
@@ -519,9 +510,10 @@ impl StripRenderer {
     /// Draws the bar below the message of the start screen, with `done` of its [`splash::BAR_W`]
     /// pixels full.
     pub fn draw_splash_bar<D: DisplaySink>(&mut self, sink: &mut D, done: usize) {
+        let name = self.splash_name();
         self.fill_strip(self.palette().bg);
         for line in &mut self.buf.as_chunks_mut::<SCREEN_W>().0[..splash::BAR_H] {
-            splash::draw_bar_line(done, &mut line[splash::BAR_X..splash::BAR_X + splash::BAR_W]);
+            name.draw_bar_line(done, &mut line[splash::BAR_X..splash::BAR_X + splash::BAR_W]);
         }
         let pixels = &self.buf[..SCREEN_W * splash::BAR_H];
         sink.push_strip(to_u16(splash::BAR_Y), to_u16(splash::BAR_H), pixels);
@@ -530,7 +522,7 @@ impl StripRenderer {
     /// The name as this draws it.
     #[must_use]
     pub fn splash_name(&self) -> splash::Name {
-        splash::Name::new(self.theme, self.font, self.palette().bg)
+        splash::Name::new(&self.theme, self.font)
     }
 
     /// The first line of the name. It is in the middle together with the message.
@@ -567,7 +559,7 @@ impl StripRenderer {
     ) {
         let p = self.palette();
         let bg = p.bg;
-        let msg_fg = p.pane_fg;
+        let msg_fg = p.text_fg;
 
         let end = self.cols() - 1;
 

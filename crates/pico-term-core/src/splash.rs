@@ -6,8 +6,8 @@ use core::hint::black_box;
 use pico_term_vt::Rgb;
 use pico_term_vt::num::to_u8;
 
-use crate::config::ThemeMode;
 use crate::font::{FontSize, Glyph, MAX_LINE_H, glyph};
+use crate::theme::{Colors, mix};
 
 const LETTER_COLS: usize = 12;
 const LETTER_ROWS: usize = 8;
@@ -162,10 +162,14 @@ pub const MAX_WIDTH: usize = COLS * FontSize::Px10.cell_w();
 
 /// All that it takes to draw the name, and the bar below it. None of it refers to the flash.
 pub struct Name {
+    /// Of the [`LEVELS`], in RGB565.
     colors: [u16; LEVELS],
     /// Behind the characters. It keeps the letters readable where the characters are small.
     behind: u16,
+    /// Around them.
     page: u16,
+    bar_done: u16,
+    bar_track: u16,
     characters: [Glyph; CHARS.len()],
     /// A bit for each cell that is part of a letter, with the leftmost one in the lowest.
     cells: [u64; ROWS],
@@ -173,17 +177,16 @@ pub struct Name {
 }
 
 impl Name {
-    /// `page` is the color around it.
     #[must_use]
-    pub fn new(theme: ThemeMode, font: FontSize, page: u16) -> Self {
-        let (colors, behind) = match theme {
-            ThemeMode::Dark => (DARK, c(32, 42, 88)),
-            ThemeMode::Light => (LIGHT, c(212, 224, 246)),
-        };
+    pub fn new(theme: &Colors, font: FontSize) -> Self {
+        let Colors { background: page, foreground, palette, .. } = *theme;
+        let [_, _, green, _, blue, _, cyan, ..] = palette;
         Self {
-            colors,
-            behind: behind.to_rgb565(),
-            page,
+            colors: gradient([mix(page, blue, 45), blue, cyan, foreground]),
+            behind: mix(page, blue, 20).to_rgb565(),
+            page: page.to_rgb565(),
+            bar_done: green.to_rgb565(),
+            bar_track: mix(page, foreground, 22).to_rgb565(),
             characters: CHARS.map(|ch| glyph(ch, false, font).rows),
             cells: CELLS,
             cell_w: font.cell_w(),
@@ -220,6 +223,16 @@ impl Name {
             }
         }
     }
+
+    /// Draws a line of the bar below the name, of which `done` pixels are full.
+    #[expect(clippy::inline_always, reason = "`update` needs it in RAM")]
+    #[inline(always)]
+    pub fn draw_bar_line(&self, done: usize, line: &mut [u16]) {
+        for (x, pixel) in line.iter_mut().enumerate() {
+            // Or the compiler writes out the loop, which takes RAM in `update`.
+            *pixel = if black_box(x) < done { self.bar_done } else { self.bar_track };
+        }
+    }
 }
 
 /// Where the bar is on the screen, in pixels: below the message of the start screen.
@@ -227,18 +240,6 @@ pub const BAR_X: usize = 40;
 pub const BAR_Y: usize = 260;
 pub const BAR_W: usize = 240;
 pub const BAR_H: usize = 6;
-const BAR_TRACK: u16 = 0x4208;
-const BAR_DONE: u16 = 0x4DAF;
-
-/// Draws a line of the bar, of which `done` pixels are full.
-#[expect(clippy::inline_always, reason = "`update` needs it in RAM")]
-#[inline(always)]
-pub fn draw_bar_line(done: usize, line: &mut [u16]) {
-    for (x, pixel) in line.iter_mut().enumerate() {
-        // Or the compiler writes out the loop, which takes RAM in `update`.
-        *pixel = if black_box(x) < done { BAR_DONE } else { BAR_TRACK };
-    }
-}
 
 static CELLS: [u64; ROWS] = {
     let mut cells = [0; ROWS];
@@ -255,16 +256,6 @@ static CELLS: [u64; ROWS] = {
     }
     cells
 };
-
-/// The colors of the [`LEVELS`], in RGB565.
-static DARK: [u16; LEVELS] =
-    gradient([c(74, 72, 168), c(66, 118, 230), c(64, 180, 250), c(226, 252, 248)]);
-static LIGHT: [u16; LEVELS] =
-    gradient([c(150, 170, 226), c(92, 132, 220), c(40, 94, 200), c(20, 42, 124)]);
-
-const fn c(r: u8, g: u8, b: u8) -> Rgb {
-    Rgb { r, g, b }
-}
 
 /// Goes from one color to the next in even steps.
 const fn gradient(stops: [Rgb; 4]) -> [u16; LEVELS] {
@@ -293,6 +284,7 @@ const fn gradient(stops: [Rgb; 4]) -> [u16; LEVELS] {
 #[cfg(feature = "selftest")]
 pub mod tests {
     use super::*;
+    use crate::theme::BUILT_IN;
     use pico_term_vt::num::to_u32;
     use pico_term_vt::{Test, test_list};
 
@@ -323,28 +315,28 @@ pub mod tests {
     }
 
     fn only_the_letters_are_drawn() {
-        /// No part of the name has it.
-        const PAGE: u16 = 0x07E0;
-        for (theme, font) in [ThemeMode::Dark, ThemeMode::Light].into_iter().zip(FontSize::ALL) {
-            let name = Name::new(theme, font, PAGE);
+        for ((_, theme), font) in BUILT_IN.iter().zip(FontSize::ALL) {
+            let name = Name::new(theme, font);
+            let page = name.page;
             for (row, y) in (0..ROWS).flat_map(|row| (0..font.line_h()).map(move |y| (row, y))) {
-                let mut line = [PAGE; MAX_WIDTH];
+                let mut line = [page; MAX_WIDTH];
                 name.draw_line(row, y, to_u32(row * 977), &mut line);
                 for (x, pixel) in line.iter().enumerate() {
                     let col = x / font.cell_w();
-                    assert_eq!(*pixel != PAGE, col < COLS && is_letter(col, row));
+                    assert_eq!(*pixel != page, col < COLS && is_letter(col, row));
                 }
             }
         }
     }
 
     fn the_bar_fills_up() {
+        let name = Name::new(&BUILT_IN[0].1, FontSize::Px8);
         for done in [0, 1, 100, BAR_W] {
             let mut line = [0; BAR_W];
-            draw_bar_line(done, &mut line);
+            name.draw_bar_line(done, &mut line);
             let (full, empty) = line.split_at(done);
-            assert!(full.iter().all(|&pixel| pixel == BAR_DONE));
-            assert!(empty.iter().all(|&pixel| pixel == BAR_TRACK));
+            assert!(full.iter().all(|&pixel| pixel == name.bar_done));
+            assert!(empty.iter().all(|&pixel| pixel == name.bar_track));
         }
     }
 }

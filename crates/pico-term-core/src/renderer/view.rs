@@ -1,21 +1,21 @@
 //! The screens described in [`ui`](crate::ui). Text begins one cell from the edge.
 
 use crate::agent::{server_logo, shell_logo};
-use crate::config::ThemeMode;
 use crate::font::ui_glyph;
 use crate::tailscale::Qr;
+use crate::theme::readable;
 use crate::ui::{
     Bar, Battery, Field, Hint, Logo, Row, Rows, Tone, View, fit, scroll_to, view_rows,
 };
 use crate::words;
 
-use super::{DisplaySink, SCREEN_W, StripRenderer, UiPalette, logo_color, take_line};
+use super::{DisplaySink, SCREEN_W, StripRenderer, UiPalette, take_line};
 
 /// The screens described in [`ui`](crate::ui). Text begins one cell from the edge.
 impl StripRenderer {
     pub(super) const fn tone(p: &UiPalette, tone: Tone) -> u16 {
         match tone {
-            Tone::Text => p.pane_fg,
+            Tone::Text => p.text_fg,
             Tone::Dim => p.dim_fg,
             Tone::Title => p.hdr_fg,
             Tone::Group => p.group_fg,
@@ -102,8 +102,8 @@ impl StripRenderer {
             if col + cells > end {
                 continue;
             }
-            col = self.draw_text(key, col, end, p.bar_accent, p.hdr_bg) + 1;
-            col = self.draw_text(does, col, end, p.bar_fg, p.hdr_bg) + 2;
+            col = self.draw_text(key, col, end, p.accent_fg, p.hdr_bg) + 1;
+            col = self.draw_text(does, col, end, p.text_fg, p.hdr_bg) + 2;
         }
         self.push_row(sink, 0);
     }
@@ -166,17 +166,25 @@ impl StripRenderer {
             _ if selected => p.sel_fg,
             _ => Self::tone(&p, tone),
         };
-        // For what differs only in color. The selection is dark in both themes.
+        // For what differs only in color.
         let vivid = |tone: Tone| match tone {
-            Tone::Good | Tone::Warn | Tone::Bad | Tone::Session if selected => {
-                Self::tone(&UiPalette::for_theme(ThemeMode::Dark), tone)
-            }
+            Tone::Good if selected => p.sel_good_fg,
+            Tone::Warn if selected => p.sel_warn_fg,
+            Tone::Bad if selected => p.sel_bad_fg,
+            Tone::Session if selected => p.sel_sess_fg,
             _ => color(tone),
         };
         self.fill_strip(bg);
         let mut limit = self.cols() - 1;
         if !row.badge.is_empty() {
             limit = self.draw_right(&row.badge, limit, color(row.badge_tone), bg) - 1;
+        }
+        if row.palette {
+            let start = limit - self.theme.palette.len();
+            for (col, color) in (start..).zip(self.theme.palette) {
+                self.fill_cells(col, col + 1, color.to_rgb565());
+            }
+            limit = start - 1;
         }
         if !row.note.is_empty() {
             let note = fit(&row.note, self.cols() / 4, self.font);
@@ -209,7 +217,10 @@ impl StripRenderer {
         if let Some(logo) = row.logo {
             let fg = match logo {
                 Logo::Agent(_) if selected => p.sel_fg,
-                Logo::Agent(agent) => logo_color(agent, self.theme).to_rgb565(),
+                Logo::Agent(agent) => {
+                    // Some would hardly show on a background that is as light or as dark.
+                    readable(agent.color(), self.theme.background, 25).to_rgb565()
+                }
                 Logo::Shell => color(Tone::Dim),
                 Logo::Server(_, tone) => vivid(tone),
             };
@@ -239,7 +250,7 @@ impl StripRenderer {
     fn draw_field(&mut self, field: &Field<'_>, selected: bool, col: usize, limit: usize) {
         let p = self.palette();
         let Some(cursor) = field.cursor else {
-            let (fg, bg) = if selected { (p.sel_fg, p.sel_bg) } else { (p.pane_fg, p.bg) };
+            let (fg, bg) = if selected { (p.sel_fg, p.sel_bg) } else { (p.text_fg, p.bg) };
             let limit = if field.fixed { limit } else { limit - 3 };
             let end = self.draw_fitted(&field.value, col, limit, fg, bg);
             if selected && !field.fixed {
@@ -273,7 +284,7 @@ impl StripRenderer {
             {
                 break;
             }
-            let (fg, bg) = if is_cursor { (p.bg, p.pane_fg) } else { (p.pane_fg, p.bg) };
+            let (fg, bg) = if is_cursor { (p.bg, p.text_fg) } else { (p.text_fg, p.bg) };
             // An empty field shows its placeholder behind the cursor.
             let ch = if field.value.is_empty() {
                 field.placeholder.chars().next().unwrap_or(' ')
@@ -313,14 +324,14 @@ impl StripRenderer {
             if logo.is_none() && text.is_empty() || start <= col + self.cols() / 3 {
                 continue;
             }
-            let fg = if *tone == Tone::Text { p.bar_fg } else { Self::tone(&p, *tone) };
+            let fg = if *tone == Tone::Text { p.text_fg } else { Self::tone(&p, *tone) };
             if let Some(logo) = *logo {
                 self.draw_logo(logo, start, fg, p.bar_bg);
             }
             self.draw_right(text, limit, fg, p.bar_bg);
             limit = start - 1;
         }
-        self.draw_fitted(bar.text, col, limit, p.bar_fg, p.bar_bg);
+        self.draw_fitted(bar.text, col, limit, p.text_fg, p.bar_bg);
         self.push_row(sink, self.font.screen_rows() - 1);
     }
 

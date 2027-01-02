@@ -7,7 +7,8 @@ use pico_term_vt::{CursorShape, Rgb, char_width, grapheme_width, join};
 
 use super::frame::{DefaultBg, Look};
 use super::terminal::{MAX_ROW_CELLS, RowCell, ink};
-use super::{DisplaySink, StripRenderer, is_light_rgb};
+use super::{DisplaySink, StripRenderer};
+use crate::theme::Colors;
 
 /// Adds blank cells from `col` up to `to_col` or the end of the longest row.
 fn push_blanks(
@@ -36,47 +37,9 @@ struct AnsiStyle {
     inverse: bool,
 }
 
-fn ansi_256_color(idx: u8, light_theme: bool) -> Rgb {
-    const ANSI16_DARK: [(u8, u8, u8); 16] = [
-        (24, 28, 36),    // 0 black
-        (224, 96, 96),   // 1 red
-        (110, 215, 130), // 2 green
-        (235, 195, 95),  // 3 yellow
-        (105, 165, 245), // 4 blue
-        (205, 135, 235), // 5 magenta
-        (95, 210, 220),  // 6 cyan
-        (215, 222, 234), // 7 white
-        (115, 128, 148), // 8 bright black (gray)
-        (255, 128, 128), // 9 bright red
-        (145, 242, 165), // 10 bright green
-        (255, 225, 130), // 11 bright yellow
-        (140, 195, 255), // 12 bright blue
-        (232, 165, 255), // 13 bright magenta
-        (135, 238, 248), // 14 bright cyan
-        (250, 252, 255), // 15 bright white
-    ];
-    const ANSI16_LIGHT: [(u8, u8, u8); 16] = [
-        (36, 41, 47),    // 0 black
-        (207, 34, 46),   // 1 red
-        (17, 99, 41),    // 2 green
-        (154, 103, 0),   // 3 yellow
-        (9, 105, 218),   // 4 blue
-        (130, 80, 223),  // 5 magenta
-        (27, 124, 131),  // 6 cyan
-        (110, 119, 129), // 7 white (mid gray on light bg)
-        (87, 96, 106),   // 8 bright black
-        (164, 14, 38),   // 9 bright red
-        (26, 127, 55),   // 10 bright green
-        (125, 78, 0),    // 11 bright yellow
-        (33, 139, 255),  // 12 bright blue
-        (164, 117, 249), // 13 bright magenta
-        (49, 146, 170),  // 14 bright cyan
-        (140, 149, 159), // 15 bright white
-    ];
-    if idx < 16 {
-        let table = if light_theme { &ANSI16_LIGHT } else { &ANSI16_DARK };
-        let (r, g, b) = table[idx as usize];
-        return Rgb { r, g, b };
+fn ansi_256_color(idx: u8, theme: &Colors) -> Rgb {
+    if let Some(color) = theme.palette.get(usize::from(idx)) {
+        return *color;
     }
     if idx < 232 {
         const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
@@ -90,13 +53,13 @@ fn ansi_256_color(idx: u8, light_theme: bool) -> Rgb {
     Rgb { r: v, g: v, b: v }
 }
 
-fn apply_sgr_params(style: &mut AnsiStyle, params_str: &str, light_theme: bool) {
+fn apply_sgr_params(style: &mut AnsiStyle, params_str: &str, theme: &Colors) {
     if params_str.is_empty() {
         *style = AnsiStyle::default();
         return;
     }
     // Parse semicolon/colon-separated numeric tokens into a small fixed stack buffer.
-    let color = |n: u16| ansi_256_color(to_u8(n.into()), light_theme);
+    let color = |n: u16| ansi_256_color(to_u8(n.into()), theme);
     let mut nums = [0u16; 16];
     let mut count = 0usize;
     for tok in params_str.split([';', ':']) {
@@ -185,14 +148,14 @@ pub(super) fn escape_sequence(text: &str) -> Option<(usize, &str, u8)> {
 }
 
 /// Scans a single VT line solely to advance `style` across ANSI SGR sequences.
-fn advance_ansi_style(line: &str, style: &mut AnsiStyle, light_theme: bool) {
+fn advance_ansi_style(line: &str, style: &mut AnsiStyle, theme: &Colors) {
     let mut rest = line;
     while let Some(at) = rest.find('\x1B') {
         let Some((len, params, last)) = escape_sequence(&rest[at..]) else {
             break;
         };
         if last == b'm' {
-            apply_sgr_params(style, params, light_theme);
+            apply_sgr_params(style, params, theme);
         }
         rest = &rest[at + len..];
     }
@@ -212,9 +175,8 @@ impl TextHistory {
     }
 
     /// Takes the style from a line before those on the screen.
-    pub fn skip(&mut self, line: &str) {
-        let light_theme = is_light_rgb(self.default_colors.1);
-        advance_ansi_style(line, &mut self.style, light_theme);
+    pub fn skip(&mut self, line: &str, theme: &Colors) {
+        advance_ansi_style(line, &mut self.style, theme);
     }
 }
 
@@ -254,7 +216,7 @@ impl StripRenderer {
         while i < bytes.len() {
             if let Some((len, params, last)) = escape_sequence(&line[i..]) {
                 match last {
-                    b'm' => apply_sgr_params(style, params, is_light_rgb(default_bg)),
+                    b'm' => apply_sgr_params(style, params, &self.theme),
                     // The server moves the cursor over cells that were never written
                     // instead of sending spaces. They have no style.
                     b'C' => {

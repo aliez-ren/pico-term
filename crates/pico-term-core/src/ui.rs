@@ -77,6 +77,8 @@ pub struct Row<'a> {
     /// On the right.
     pub badge: Words<'a>,
     pub badge_tone: Tone,
+    /// Whether the colors of the terminal are before the badge.
+    pub palette: bool,
     pub field: Option<Field<'a>>,
     /// Whether it is the second line of the row above, and selected with it.
     pub continues: bool,

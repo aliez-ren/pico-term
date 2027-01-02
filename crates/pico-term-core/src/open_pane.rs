@@ -12,7 +12,6 @@ use pico_term_vt::{Rgb, Terminal, VtError};
 
 use crate::app::PlatformHal;
 use crate::backend;
-use crate::config::ThemeMode;
 use crate::events::SizeChange;
 use crate::fixed::{Line, Short, cut};
 use crate::font::FontSize;
@@ -37,7 +36,6 @@ const MAX_IDLE_POLLS: u16 = 2500;
 
 pub(crate) struct OpenPane {
     pane: PaneEntry,
-    theme: ThemeMode,
     font: FontSize,
     /// The live screen, once it is there.
     term: Option<Terminal>,
@@ -115,10 +113,9 @@ pub(crate) enum Older {
 
 impl OpenPane {
     /// Nothing comes before [`Self::start`].
-    pub(crate) fn new(pane: PaneEntry, theme: ThemeMode, font: FontSize) -> Self {
+    pub(crate) fn new(pane: PaneEntry, font: FontSize) -> Self {
         Self {
             pane,
-            theme,
             font,
             term: None,
             source: Source::Snapshot(None),
@@ -142,7 +139,7 @@ impl OpenPane {
         self.term = None;
         self.scrollback = None;
         self.source = Source::Snapshot(None);
-        let opened = backend::open_stream(hal, &self.pane, self.theme, self.font, history).await?;
+        let opened = backend::open_stream(hal, &self.pane, self.font, history).await?;
         if let Some((term, paint)) = opened {
             self.term = Some(term);
             self.source = Source::Paint(paint);
@@ -365,7 +362,7 @@ impl OpenPane {
             return Ok(false);
         }
         let term = &mut self.term;
-        let read = backend::read_screen(hal, &self.pane, self.theme, self.font, term).await;
+        let read = backend::read_screen(hal, &self.pane, self.font, term).await;
         preview.shown |= read == Ok(true);
         preview.next_us = match read {
             Ok(false) => u64::MAX,
@@ -532,7 +529,7 @@ async fn draw_text<H: PlatformHal>(
     let (mut buf, _) = space.place(|| [0; MAX_LINE]);
     let mut history = TextHistory::new(sb.default_colors, sb.joins_characters);
     for line in sb.top_line.saturating_sub(SCROLLBACK_CONTEXT_LINES)..sb.top_line {
-        history.skip(sb.read_line(hal.psram_mut(), line, &mut buf));
+        history.skip(sb.read_line(hal.psram_mut(), line, &mut buf), renderer.theme());
     }
     let rows = usize::from(renderer.font().rows());
     // Older lines still to come push the visible ones down the scroll bar.
@@ -588,15 +585,12 @@ fn problem(err: SnapshotError) -> Line {
 impl OpenPane {
     /// A pane whose snapshot is still to come.
     pub(crate) fn loading(pane: PaneEntry, font: FontSize) -> Self {
-        Self {
-            source: Source::Snapshot(Some(Loading::new(font))),
-            ..Self::new(pane, ThemeMode::Dark, font)
-        }
+        Self { source: Source::Snapshot(Some(Loading::new(font))), ..Self::new(pane, font) }
     }
 
     /// A pane that shows `term`, or the history.
     pub(crate) fn showing(term: Terminal, pane: PaneEntry, history: Option<Scrollback>) -> Self {
-        let new = Self::new(pane, ThemeMode::Dark, FontSize::Px8);
+        let new = Self::new(pane, FontSize::Px8);
         Self { term: Some(term), scrollback: history, ..new }
     }
 

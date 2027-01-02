@@ -16,6 +16,7 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
     - **10 px**, the default: 25,142 characters, `5×10` cells, `10×10` CJK, **`64×31`** terminal
     - Both are built into the firmware (576 KB, made by `scripts/build-fonts.py`). The font has box drawing, blocks, arrows and other symbols only two cells wide, but programs give them one in a terminal: there `font/drawn.rs` has its own for one cell. Box drawing is the middle of the font's glyph. Symbols that it does not have are drawn in full if a blank follows, and are a box otherwise. It also draws what the font lacks, such as Greek letters, Powerline and Nerd Font icons
     - Characters that come in parts, as in file names from macOS (`e` and `´`, Kana and `゛`, Hangul), are put together (`crates/pico-term-vt/src/marks.rs`, with a table that `scripts/build-fonts.py` makes, too). If the font does not have the result, as for Vietnamese, `font/marks.rs` draws the marks on the character: one above it, and one below or through it. On other than Latin letters, marks only show if there is one character for both
+  - [Themes](#themes) in the format of Ghostty (`theme.rs`). Those that are built in are read when the firmware compiles, by the same code that reads files on the SD card. The colors of the lists and pages are made of the theme (`UiPalette` in `renderer.rs`), with enough contrast to be read in each of them, which a test checks
   - Input methods (`ime.rs`, with one module for each in `ime/`), which reuse the single bottom status bar and remember what was chosen (`userdb.bin`). Their [dictionaries](#2b-dictionaries) are on the SD card, B+ trees with pages of 1 KiB that are cached in the PSRAM (`ime/dict.rs`):
     - Chinese by full Pinyin (全拼) with the 888,253 words of Rime `rime-ice`
     - The same by Shuangpin (双拼), two keys for each syllable, in the schemes 小鹤, 自然码 and 微软
@@ -32,7 +33,7 @@ A bare-metal **Rex** terminal multiplexer client for the **ClockworkPi PicoCalc*
   - SPI1 320×320 ILI9488/ST7365P LCD driver (`GP10–GP15`), sending by DMA
   - STM32F103 I2C1 keyboard & backlight driver (`GP6/GP7`, `0x1F`)
   - PIO1 8 MB APS6404L external PSRAM driver (`GP2-GP5/GP20/GP21`), with four bits per clock and DMA if a check at the start finds that this works, and one bit otherwise. The settings say which: `QSPI` or `SPI`
-  - SPI0 FAT32 SD-card driver (`GP16–GP19`, `GP22`) for `/PICOTERM/CONFIG.JSN`, optional `/PICOTERM/SSH.KEY`, `/PICOTERM/*.DIC` for the input methods, and `/PICOTERM/USERDB.BIN`. It has 25 MHz, or 12 after an error, and a dictionary is written many blocks at a time (`card.rs`), as a card takes about 2 ms for each block that is written alone. Where the pieces of a dictionary are on the card is looked up once (`file_map.rs`), as the file system would go through all of the file before each page
+  - SPI0 FAT32 SD-card driver (`GP16–GP19`, `GP22`) for `/PICOTERM/CONFIG.JSN`, optional `/PICOTERM/SSH.KEY`, `/PICOTERM/*.DIC` for the input methods, `/PICOTERM/THEMES/`, and `/PICOTERM/USERDB.BIN`. It has 25 MHz, or 12 after an error, and a dictionary is written many blocks at a time (`card.rs`), as a card takes about 2 ms for each block that is written alone. Where the pieces of a dictionary are on the card is looked up once (`file_map.rs`), as the file system would go through all of the file before each page
   - CYW43439 Wi-Fi (`PIO0`, `GP23/GP24/GP25/GP29`) with live AP scanning + DHCPv4 + on-device runtime setup UI (no compile-time credentials)
   - Embedded `#![no_std]` SSH client (`sunset` 0.6.0, Curve25519 + Ed25519 / password) multiplexing `rex __internal dial-stdio` channels (no `--allow-anonymous` or plain HTTP port required), with plain TCP WebSocket fallback; for herdr-core, one `hc connect` channel
   - `curve25519-dalek`, which SSH and Tailscale use in two versions, has other field arithmetic (`patches/curve25519-dalek/`): eight full words instead of ten with 25 or 26 bits, in assembly with `umaal`. In the emulator, a key exchange takes a seventh of the time. The tests compare it with slow and simple arithmetic, and check RFC 7748 and RFC 8032
@@ -89,7 +90,7 @@ Controls (`?` in the list of panes shows most of them on the device; the first l
   | `X` | Close the pane or the whole session, after a question |
   | `R` | Read the list again |
   | `S` / `W` | Settings, and the servers / Wi-Fi |
-  | `T` / `F` | Dark or light theme / 8 px or 10 px font |
+  | `T` / `F` | [Themes](#themes) / 8 px or 10 px font |
 
   The right of the last line has the network with the strength of its signal, and the battery, whose icon is green while it is charged; in a terminal, the two icons alone. Questions, errors and explanations are at the left of it, and take the place of the rest if they need it.
 
@@ -184,7 +185,7 @@ Or take `pico-term.uf2` from the [releases](https://github.com/aliez-ren/pico-te
   - The first connection over SSH shows the fingerprint of the server's key and asks whether it is the right one: `Y` trusts it. On the server, `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` shows the same. Until then the server gets neither the user nor the password. Servers from versions that did not ask do so once
   - A server that shows another key later is refused. If you know why it has a new one, delete the server and add it again
   - `Runs`: `Rex` or `herdr-core`. The lists show the dinosaur of Rex or the ram of Herdr in front of the server: green while it is connected, blue while it connects, yellow after an error, and gray otherwise
-- **Settings (`S`)**: theme (a pane gets its colors when it opens, and other apps keep their own), text size, language, light of the screen and the keys, after how many minutes without a key they go off, sound, and the way to all other pages.
+- **Settings (`S`)**: [theme](#themes), text size, language, light of the screen and the keys, after how many minutes without a key they go off, sound, and the way to all other pages.
 - **Update (`S`, then *Update*)**: gets the newest [release](https://github.com/aliez-ren/pico-term/releases) from GitHub over HTTPS, and installs it. It needs no server. It takes `pico-term.uf2.gz`, which is a third of the size of `pico-term.uf2`. If the newest release is what runs, nothing is downloaded.
   - The certificates have to lead to Let's Encrypt's roots, which are built in. Should GitHub change to others, that version has to be flashed over USB.
   - It is read completely into the PSRAM and checked first. Then the screen says which version it is and asks; until you press `Enter` nothing is changed.
@@ -206,6 +207,14 @@ Or take `pico-term.uf2` from the [releases](https://github.com/aliez-ren/pico-te
   - Devices need an IPv4 address, and names (MagicDNS) do not work as `Address`.
 - Settings are persisted on the FAT32 SD card at `/PICOTERM/CONFIG.JSN` (strict FAT 8.3 short filename; a card that has only the old `/PICO-REX` folder keeps using it), as soon as Wi-Fi connects and whenever a server or a setting changes.
 - For key-based SSH authentication (instead of SSH password), copy your OpenSSH Ed25519 private key to `/PICOTERM/SSH.KEY` on the SD card.
+
+### Themes
+
+`T` in a list, or *Theme* in the settings, shows all themes. Each is shown on the whole page as soon as it is selected, with its 16 colors in its row. `Enter` keeps it, and `Esc` goes back to the one before. The lists, pages and start screen get their colors from the theme, too. A pane gets them when it opens, and other apps on the same pane keep their own.
+
+- **Built in**: Pico Dark (the default) and Pico Light, and 32 from [iTerm2-Color-Schemes](https://github.com/mbadolato/iTerm2-Color-Schemes), which Ghostty has as well: Atom One, Ayu, Catppuccin, Dracula, Everforest, Flexoki, GitHub, Gruvbox, Kanagawa, Monokai Pro, Night Owl, Nightfox, Nord, Rose Pine, Solarized and TokyoNight, most of them both dark and light.
+- **Your own**: copy [theme files for Ghostty](https://ghostty.org/docs/features/theme) to `/PICOTERM/THEMES/` on the SD card. The name of the file is that of the theme, with up to 40 bytes, and the first 24 are listed. One with the name of a theme that is built in takes its place.
+- Of a file, `palette` (0 to 15), `background`, `foreground`, `cursor-color`, `selection-background` and `selection-foreground` are used, with colors such as `#1e1e2e` or `1e1e2e`. Names of colors, such as `red`, are not known.
 
 ### 4a. After a Crash
 
@@ -284,4 +293,4 @@ The workflow builds in a devShell of its own, `ci`, with only what the firmware 
 
 ## License
 
-GPL-3.0-only (`LICENSE`), as the Pinyin dictionary is made from [rime-ice](https://github.com/iDvel/rime-ice), which is GPL-3.0. The licenses of what the other dictionaries are made from are in `crates/pico-term-core/assets/ime-licenses/`. The files in `firmware/vendor/`, among them the CYW43439 firmware, and the fonts in `crates/pico-term-core/assets/` have licenses of their own; `web/licenses.txt` lists what the web page is made of.
+GPL-3.0-only (`LICENSE`), as the Pinyin dictionary is made from [rime-ice](https://github.com/iDvel/rime-ice), which is GPL-3.0. The licenses of what the other dictionaries are made from are in `crates/pico-term-core/assets/ime-licenses/`, and that of the themes is in `crates/pico-term-core/assets/theme-licenses/`. The files in `firmware/vendor/`, among them the CYW43439 firmware, and the fonts in `crates/pico-term-core/assets/` have licenses of their own; `web/licenses.txt` lists what the web page is made of.

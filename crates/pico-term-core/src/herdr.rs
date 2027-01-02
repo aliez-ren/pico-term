@@ -11,7 +11,7 @@ use pico_term_vt::num::to_u32;
 use crate::agent::program_name;
 use crate::app::PlatformHal;
 use crate::backend;
-use crate::config::{ServerId, ThemeMode};
+use crate::config::ServerId;
 use crate::events::{ProgramStatus, RexNotification, SizeChange, StatusChange, status_summary};
 use crate::fixed::{Line, cut, whole};
 use crate::font::FontSize;
@@ -19,10 +19,11 @@ use crate::json::{
     Array, Json, Members, Object, Quoted, Reader, array_at, cut_at, number_at, str_at,
 };
 use crate::panes::{Id, MAX_ID, MAX_TITLE, MachineState, NewBlock, Panes, Title};
-use crate::protocol::{Path, TerminalBlockMeta, TerminalSetThemeArgs, format_pane_display_title};
+use crate::protocol::{Path, TerminalBlockMeta, format_pane_display_title};
 use crate::psram::{HISTORY_PSRAM_AREA, PsramStore, SNAPSHOT_PSRAM_AREA};
 use crate::reading::Reading;
 use crate::spaces;
+use crate::theme::{Colors, Hex};
 use crate::tree::{New, PaneEntry, RowId};
 use crate::words;
 
@@ -388,12 +389,12 @@ impl Next {
 }
 
 /// Our colors and cell size as JSON, which answer the queries of programs.
-fn display(theme: ThemeMode, font: FontSize) -> Object<impl Members> {
-    let colors = TerminalSetThemeArgs::for_mode(theme);
+fn display(colors: &Colors, font: FontSize) -> Object<impl Members + use<>> {
+    let text = |color| Quoted(Some(Hex(color)));
     Object::new()
-        .text("fg", colors.foreground)
-        .text("bg", colors.background)
-        .text("cursor", colors.cursor)
+        .with("fg", text(colors.foreground))
+        .with("bg", text(colors.background))
+        .with("cursor", text(colors.cursor))
         .with("cell", Array([font.cell_w(), font.line_h()].into_iter()))
 }
 
@@ -410,7 +411,6 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
     server_id: ServerId,
     new: &New,
     near: Option<&str>,
-    theme: ThemeMode,
     font: FontSize,
 ) -> Result<PaneEntry, ()> {
     let (machine, space, tab) = match new {
@@ -444,10 +444,10 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
         .text("herdr.seen", "0")
         .maybe("herdr.space", space_label.map(|label| Quoted(Some(label))))
         .maybe("herdr.tab", tab_label.map(|label| Quoted(Some(label))));
-    let params = |folder| {
+    let params = |folder, colors: &Colors| {
         Object::new()
             .with("size", Object::new().with("cols", font.cols()).with("rows", font.rows()))
-            .with("display", display(theme, font))
+            .with("display", display(colors, font))
             .with("on", Quoted((!machine.is_empty()).then_some(machine)))
             .with("cwd", Quoted(folder))
             .with("keep", true)
@@ -456,11 +456,13 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
     let asked = hal.now_us();
     let address =
         |answer: Answer<'_>| -> Option<Id> { whole::<MAX_ID>(str_at(answer.json(), "address")?) };
-    let created = call(hal, server_id, "terminal.run", params(folder.as_deref())).await;
+    let first = params(folder.as_deref(), &hal.config().theme.colors);
+    let created = call(hal, server_id, "terminal.run", first).await;
     let mut created = created.map(address);
     if created.is_err() && folder.is_some() && hal.now_us() < asked + NO_ANSWER_US {
         // The folder may be gone.
-        created = call(hal, server_id, "terminal.run", params(None)).await.map(address);
+        let second = params(None, &hal.config().theme.colors);
+        created = call(hal, server_id, "terminal.run", second).await.map(address);
     }
     let address = created?.ok_or(())?;
 
@@ -545,11 +547,10 @@ pub(crate) async fn close_session<H: PlatformHal>(
 pub(crate) async fn open_stream<H: PlatformHal>(
     hal: &mut H,
     pane: &PaneEntry,
-    theme: ThemeMode,
     font: FontSize,
     history: usize,
 ) -> Result<(Terminal, FirstPaint), ()> {
-    let mut term = backend::new_terminal(theme, font).ok_or(())?;
+    let mut term = backend::new_terminal(&hal.config().theme.colors, font).ok_or(())?;
     if hal.psram_mut().capacity() >= HISTORY_PSRAM_AREA.end {
         term.keep_history(HISTORY_PSRAM_AREA).map_err(|_| ())?;
     }
@@ -557,7 +558,7 @@ pub(crate) async fn open_stream<H: PlatformHal>(
         .text("terminal", &pane.block_id)
         .with("cols", font.cols())
         .with("rows", font.rows())
-        .with("display", display(theme, font))
+        .with("display", display(&hal.config().theme.colors, font))
         // Asks for in-band size reports to come from the core, as we send none.
         .with("size_control", true)
         .with("history", history);

@@ -14,6 +14,7 @@ use crate::psram::PsramStore;
 use crate::renderer::DisplaySink;
 use crate::tailscale::{TailscaleRequest, TailscaleView};
 use crate::text;
+use crate::theme::{CardThemes, Colors};
 use crate::tree::ServerConnState;
 use crate::ui::Battery;
 
@@ -280,6 +281,16 @@ pub trait PlatformHal: InputPath {
     /// Whether there is an SD card, which has the dictionaries.
     fn has_card(&self) -> bool {
         false
+    }
+
+    /// The themes on the SD card.
+    fn card_themes(&mut self) -> CardThemes {
+        CardThemes::default()
+    }
+
+    /// The colors of the theme with this name on the SD card, if it is there.
+    fn card_theme(&mut self, _name: &str) -> Option<Colors> {
+        None
     }
 
     /// Notes to get that dictionary, once the app stops for it.

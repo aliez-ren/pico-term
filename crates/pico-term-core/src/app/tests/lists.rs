@@ -4,23 +4,24 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use pico_term_vt::{Test, test_list};
+use pico_term_vt::{Rgb, Test, test_list};
 
 use crate::agents::pane_tone;
 use crate::app::servers::REFRESH_PAUSE_US;
 use crate::app::{AppMode, HalServerInfo, LEAVE_US, NOTICE_US, PlatformHal};
-use crate::config::{RexServerProfile, ServerId, ThemeMode};
+use crate::config::{RexServerProfile, ServerId};
 use crate::events::{ProgramStatus, RexNotification, StatusChange};
 use crate::fixed::cut;
 use crate::font::FontSize;
 use crate::ime::InputMethod;
 use crate::key::Key;
 use crate::selftest::Board;
+use crate::theme::Theme;
 use crate::tree::{MAX_PANES, PaneRef, PickerRowKind, RowId, ServerConnState};
 use crate::ui::{Row, Tone};
 use crate::{text, words};
 
-use super::fakes::{ANSWER_US, REX, blob, herdr_line, test_hal};
+use super::fakes::{ANSWER_US, BlobHal, REX, blob, herdr_line, test_hal};
 use super::herdr::history_top;
 use super::{
     TestApp, block_on, draw_all, herdr_pane, methods, open_block, open_from_list, press, row_text,
@@ -36,6 +37,7 @@ pub const BOARD_TESTS: &[Test<fn(&Board)>] = &test_list![
     agents_are_listed_by_what_they_do,
     homepage_switches_the_font,
     panes_get_the_theme_when_they_open,
+    themes_are_shown_before_they_are_chosen,
     only_so_many_panes_are_listed,
 ];
 
@@ -618,15 +620,16 @@ fn panes_get_the_theme_when_they_open(board: &Board) {
     app.init(&mut hal);
     settle(&mut app, &mut hal);
     for (keys, theme, background) in [
-        (&[Key::Char('t')][..], ThemeMode::Light, "#f8fafc"),
-        (&[Key::Char('s'), Key::Enter, Key::Esc], ThemeMode::Dark, "#0e1118"),
+        (&[Key::Char('t'), Key::Down, Key::Enter][..], "Pico Light", "#f8fafc"),
+        (&[Key::Char('s'), Key::Enter, Key::Up, Key::Enter, Key::Esc], "Pico Dark", "#0e1118"),
     ] {
         let before = hal.display.clock_us;
         hal.hangs = true;
         for &key in keys {
             press(&mut app, &mut hal, [key]);
         }
-        assert_eq!((app.theme, hal.saved.theme), (theme, theme));
+        assert_eq!(hal.saved.theme.name, theme);
+        assert_eq!(*app.renderer.theme(), hal.saved.theme.colors);
         assert!(hal.display.clock_us - before < ANSWER_US);
         assert_eq!(hal.rex.backgrounds, [""; 0]);
         hal.hangs = false;
@@ -641,6 +644,51 @@ fn panes_get_the_theme_when_they_open(board: &Board) {
         press(&mut app, &mut hal, [Key::F(1)]);
         assert!(matches!(app.mode, AppMode::Picker));
     }
+}
+
+fn themes_are_shown_before_they_are_chosen(board: &Board) {
+    /// A page that opens gets the next key only in the next step.
+    fn press_each(app: &mut TestApp, hal: &mut BlobHal, keys: &[Key]) {
+        for &key in keys {
+            press(app, hal, [key]);
+        }
+    }
+    let mut app = test_app();
+    let mut hal = test_hal(blob(board, [""]));
+    let ours = hal.saved.theme.clone();
+    hal.themes = [
+        ("Mine", "background = #102030\nforeground = #ffffff\n"),
+        ("Notes.txt", "Nothing about colors\n"),
+        ("Nord", "background = #010203\nforeground = #ffffff\n"),
+    ]
+    .to_vec();
+    let background = |app: &TestApp| app.renderer.theme().background;
+    let rgb = |r, g, b| Rgb { r, g, b };
+
+    // `Notes.txt` is the last one, and no theme.
+    press_each(&mut app, &mut hal, &[Key::Char('t'), Key::End, Key::Enter]);
+    assert_eq!((app.renderer.theme(), &hal.saved.theme, hal.saves), (&ours.colors, &ours, 0));
+    // The one before it shows at once, and is gone again without `Enter`.
+    press_each(&mut app, &mut hal, &[Key::Up]);
+    assert_eq!((background(&app), &hal.saved.theme), (rgb(0x10, 0x20, 0x30), &ours));
+    press_each(&mut app, &mut hal, &[Key::Esc]);
+    assert!(matches!(app.mode, AppMode::Picker));
+    assert_eq!((app.renderer.theme(), hal.saves), (&ours.colors, 0));
+
+    press_each(&mut app, &mut hal, &[Key::Char('t'), Key::End, Key::Up, Key::Enter]);
+    assert!(matches!(app.mode, AppMode::Picker));
+    assert_eq!((hal.saved.theme.name.as_str(), hal.saves), ("Mine", 1));
+    assert_eq!(hal.saved.theme.colors.background, rgb(0x10, 0x20, 0x30));
+    // It is the one that is selected when the page opens again.
+    press_each(&mut app, &mut hal, &[Key::Char('t'), Key::Down, Key::Up, Key::F(1)]);
+    assert_eq!(*app.renderer.theme(), hal.saved.theme.colors);
+
+    // A file on the card takes the place of one that is built in.
+    hal.saved.theme = Theme::named(cut("Monokai Pro"));
+    while hal.saved.theme.name != "Nord" {
+        press_each(&mut app, &mut hal, &[Key::Char('t'), Key::Down, Key::Enter]);
+    }
+    assert_eq!(background(&app), rgb(1, 2, 3));
 }
 
 fn homepage_switches_the_font(board: &Board) {

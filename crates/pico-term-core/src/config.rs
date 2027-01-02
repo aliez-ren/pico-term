@@ -7,10 +7,11 @@ use heapless::{String, Vec};
 
 use crate::fixed::{Line, cut, whole};
 use crate::font::FontSize;
-use crate::i18n::{Language, Text};
+use crate::i18n::Language;
 use crate::ime::InputMethod;
 use crate::json::{Array, Json, Object, Quoted, array_at, number_at, str_at};
 use crate::panes::Id;
+use crate::theme::Theme;
 use crate::{text, words};
 
 /// The most bytes of a host, name or password.
@@ -34,42 +35,6 @@ fn choice_at<T: Copy, const N: usize>(
 /// The text at `key`. What is too long was not typed here, and counts as damaged.
 fn text_at(value: Json<'_>, key: &str) -> Typed {
     str_at(value, key).and_then(whole).unwrap_or_default()
-}
-
-/// UI & Rex terminal color scheme (`Dark` or `Light`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ThemeMode {
-    #[default]
-    Dark,
-    Light,
-}
-
-impl ThemeMode {
-    pub const ALL: [Self; 2] = [Self::Dark, Self::Light];
-
-    #[must_use]
-    pub const fn toggle(self) -> Self {
-        match self {
-            Self::Dark => Self::Light,
-            Self::Light => Self::Dark,
-        }
-    }
-
-    #[must_use]
-    pub const fn as_scheme(self) -> &'static str {
-        match self {
-            Self::Dark => "dark",
-            Self::Light => "light",
-        }
-    }
-
-    #[must_use]
-    pub const fn label(self) -> Text {
-        match self {
-            Self::Dark => text::DARK,
-            Self::Light => text::LIGHT,
-        }
-    }
 }
 
 /// What a saved server runs.
@@ -330,7 +295,7 @@ pub struct PicoConfig {
     pub wifi_pass: Typed,
     pub servers: Vec<RexServerProfile, MAX_SERVERS>,
     pub active_server: usize,
-    pub theme: ThemeMode,
+    pub theme: Theme,
     pub font: FontSize,
     /// `None` until it was chosen.
     pub language: Option<Language>,
@@ -360,7 +325,7 @@ impl Default for PicoConfig {
             wifi_pass: String::new(),
             servers: Vec::new(),
             active_server: 0,
-            theme: ThemeMode::default(),
+            theme: Theme::default(),
             font: FontSize::default(),
             language: None,
             inputs: None,
@@ -407,7 +372,8 @@ impl PicoConfig {
         let _ = self.known_wifi.insert(0, network);
     }
 
-    /// What is missing in it, or damaged, is as in a new one.
+    /// What is missing in it, or damaged, is as in a new one. A theme on the card has other colors until
+    /// [`Theme::find`].
     #[must_use]
     pub fn from_json_bytes(bytes: &[u8]) -> Self {
         let Some(json) = Json::parse(bytes) else {
@@ -421,8 +387,7 @@ impl PicoConfig {
             let _ = cfg.servers.push(RexServerProfile::read(server));
         }
         cfg.active_server = number_at(json, "active_server").unwrap_or_default();
-        cfg.theme =
-            choice_at(json, "theme", ThemeMode::ALL, ThemeMode::as_scheme).unwrap_or_default();
+        cfg.theme = str_at(json, "theme").and_then(whole).map_or_default(Theme::named);
         cfg.font = choice_at(json, "font", FontSize::ALL, FontSize::key).unwrap_or_default();
         cfg.language = choice_at(json, "language", Language::ALL, Language::key);
         cfg.inputs = json.get("inputs").filter(|inputs| !inputs.is_null()).map(|inputs| {
@@ -488,7 +453,7 @@ impl PicoConfig {
         line("wifi_pass", &Quoted(Some(&self.wifi_pass)))?;
         line("servers", &Array(self.servers.iter().map(RexServerProfile::write)))?;
         line("active_server", &self.active_server)?;
-        line("theme", &Quoted(Some(self.theme.as_scheme())))?;
+        line("theme", &Quoted(Some(&self.theme.name)))?;
         line("font", &Quoted(Some(self.font.key())))?;
         line("language", &Quoted(self.language.map(Language::key)))?;
         if let Some(inputs) = &self.inputs {
@@ -635,7 +600,8 @@ pub mod tests {
     fn the_longest_config_fits_the_file() {
         // Each of these takes two bytes in the file.
         let long = || -> Typed { cut("\"".repeat(MAX_TEXT)) };
-        let mut cfg = PicoConfig::default();
+        let theme = Theme::named(cut("\"".repeat(40)));
+        let mut cfg = PicoConfig { theme, ..PicoConfig::default() };
         for _ in 0..=MAX_KNOWN_WIFI {
             // Another name each time.
             cfg.wifi_ssid = cut(format!("{}{}", cfg.known_wifi.len(), &long()[1..]));
@@ -666,7 +632,7 @@ pub mod tests {
     fn config_survives_the_card() {
         let mut cfg = PicoConfig {
             wifi_ssid: cut("Home"),
-            theme: ThemeMode::Light,
+            theme: Theme::named(cut("Nord")),
             font: FontSize::Px10,
             screen_light: 30,
             standby_after: 5,
@@ -772,7 +738,13 @@ pub mod tests {
         // Servers saved before there was a choice are Rex servers.
         let old = read(br#"{"servers":[{"host":"10.0.0.5"}]}"#);
         assert_eq!(old.servers[0].kind, ServerKind::Rex);
-        assert_eq!((migrated.theme, migrated.font), (ThemeMode::Dark, FontSize::Px10));
+        assert_eq!((&migrated.theme, migrated.font), (&Theme::default(), FontSize::Px10));
+        // There were only two themes once.
+        for (theme, name) in [("dark", "Pico Dark"), ("light", "Pico Light")] {
+            let old = read(format!("{{\"theme\":\"{theme}\"}}").as_bytes());
+            assert_eq!(old.theme.name, name);
+            assert_eq!(Some(old.theme.colors), crate::theme::built_in(name));
+        }
         assert_eq!((migrated.screen_light, migrated.sound), (70, true));
         assert_eq!(migrated.standby_after, 0);
         let web_socket = read(br#"{"ws_server":"10.0.0.5:7297"}"#);

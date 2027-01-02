@@ -12,6 +12,7 @@ use crate::fixed::{Line, Short, Words, cut};
 use crate::i18n::{self, Language, Text};
 use crate::ime::{DictFile, DictState, InputMethod};
 use crate::key::Key;
+use crate::theme::{self, CardThemes, ThemeName};
 use crate::tree::ServerConnState;
 use crate::ui::{Hint, Logo, Row, Rows, TextInput, Tone, View, row_after, signal_level};
 use crate::{text, words};
@@ -126,7 +127,7 @@ impl SettingsPage {
         };
         match (key, self.selection.at) {
             (Key::Esc | Key::F(1 | 2), _) => SettingsAction::Back,
-            (Key::Enter | Key::Left | Key::Right, Self::THEME) => SettingsAction::Theme,
+            (Key::Enter, Self::THEME) => SettingsAction::Theme,
             (Key::Enter | Key::Left | Key::Right, Self::FONT) => SettingsAction::Font,
             (Key::Enter | Key::Left | Key::Right, Self::LANGUAGE) => {
                 let language = cfg.language.unwrap_or_default();
@@ -166,7 +167,7 @@ impl SettingsPage {
         let size = words!("{} ({}×{})", font.label(), font.cols(), font.rows());
         // One after another, as all of them are too much for the stack.
         rows(Row::heading(text::SCREEN_AND_SOUND));
-        rows(Row::new(text::THEME).value(cfg.theme.label()));
+        rows(more(text::THEME, (&cfg.theme.name).into()));
         rows(Row::new(text::TEXT_SIZE).value(size));
         rows(Row::new(text::LANGUAGE).value(cfg.language.unwrap_or_default().label()));
         rows(Row::new(text::SCREEN_LIGHT).value(words!("{}%", cfg.screen_light)));
@@ -198,7 +199,7 @@ impl SettingsPage {
             Self::WIFI..Self::HELP => at + 3,
             _ => at + 5,
         };
-        let is_value = at < Self::INPUTS;
+        let is_value = (Self::FONT..Self::INPUTS).contains(&at);
         View {
             title: text::SETTINGS.into(),
             status: Words::Given(""),
@@ -212,6 +213,88 @@ impl SettingsPage {
             } else {
                 &[("↲", text::OPEN), ("↑↓", text::MOVE), ("Esc", text::BACK)]
             },
+        }
+    }
+}
+
+// ============================================================================
+// Themes
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemesAction {
+    None,
+    /// Another one is selected, and the page should have its colors.
+    Show,
+    Back,
+    Choose,
+}
+
+/// The themes that are built in, and then those on the card. The page has the colors of the one that is
+/// selected.
+pub struct ThemesPage {
+    pub selection: Selection,
+    on_card: CardThemes,
+    /// Whether the one that is selected has no colors.
+    pub is_unreadable: bool,
+}
+
+impl ThemesPage {
+    /// With the theme of this name selected.
+    #[must_use]
+    pub fn new(name: &str, on_card: CardThemes) -> Self {
+        let mut page = Self { selection: Selection::default(), on_card, is_unreadable: false };
+        let at = page.names().position(|other| other == name);
+        page.selection.at = at.unwrap_or(0);
+        page
+    }
+
+    fn names(&self) -> impl Iterator<Item = &str> {
+        let built_in = theme::BUILT_IN.iter().map(|(name, _)| *name);
+        built_in.chain(self.on_card.names().iter().map(ThemeName::as_str))
+    }
+
+    /// The one that is selected.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.names().nth(self.selection.at).unwrap_or_default()
+    }
+
+    pub fn handle_key(&mut self, key: Key) -> ThemesAction {
+        let total = theme::BUILT_IN.len() + self.on_card.names().len();
+        match (key, self.selection.handle_key(key, total)) {
+            (_, Some(true)) => ThemesAction::Show,
+            (Key::Esc | Key::F(1 | 2), _) => ThemesAction::Back,
+            (Key::Enter, _) if !self.is_unreadable => ThemesAction::Choose,
+            _ => ThemesAction::None,
+        }
+    }
+
+    pub fn view<'a>(&'a self, cfg: &PicoConfig, rows: Rows<'_, 'a>) -> View<'a> {
+        for (at, name) in self.names().enumerate() {
+            let kind = match theme::BUILT_IN.get(at) {
+                Some((_, colors)) if colors.is_dark() => text::DARK,
+                Some(_) => text::LIGHT,
+                None => text::SD_CARD,
+            };
+            let in_use = if cfg.theme.name == name { text::THEME_IN_USE.get() } else { "" };
+            let palette = at == self.selection.at && !self.is_unreadable;
+            rows(Row { palette, ..Row::new(name).detail(in_use).badge(kind, Tone::Dim) });
+        }
+        let (info, info_tone) = if self.is_unreadable {
+            (text::THEME_UNREADABLE, Tone::Warn)
+        } else {
+            (text::THEMES_INFO, Tone::Dim)
+        };
+        View {
+            title: text::THEME.into(),
+            status: Words::Given(""),
+            status_tone: Tone::Dim,
+            battery: None,
+            selected: Some(self.selection.at),
+            info: info.into(),
+            info_tone,
+            hints: &[("↲", text::CHOOSE), ("↑↓", text::MOVE), ("Esc", text::BACK)],
         }
     }
 }
@@ -1085,6 +1168,7 @@ pub mod tests {
         server_form_checks_what_was_typed,
         servers_are_deleted_only_when_confirmed,
         settings_stay_in_range,
+        themes_page_has_those_on_the_card,
         input_methods_need_their_dictionary,
         input_methods_need_their_dictionary,
     ];
@@ -1285,6 +1369,35 @@ pub mod tests {
             let view = page.view(&cfg, &mut |row| rows.push(row));
             assert_eq!(rows[view.selected.unwrap()].label, label);
         }
+    }
+
+    fn themes_page_has_those_on_the_card() {
+        let mut on_card = CardThemes::default();
+        for name in ["b", "Nord", "a"] {
+            on_card.add(name);
+        }
+        let mut cfg = PicoConfig::default();
+        cfg.theme.name = cut("b");
+        let mut page = ThemesPage::new("b", on_card);
+        let all = theme::BUILT_IN.len() + 2;
+        assert_eq!((page.selection.at, page.name()), (all - 1, "b"));
+        let mut rows = Vec::new();
+        page.view(&cfg, &mut |row| rows.push(row));
+        assert_eq!((rows.len(), &*rows[all - 2].label), (all, "a"));
+        assert_eq!((&*rows[all - 1].detail, rows[all - 1].palette), ("in use", true));
+        assert_eq!(
+            (&*rows[0].badge, &*rows[1].badge, &*rows[all - 1].badge),
+            ("Dark", "Light", "SD card")
+        );
+        assert_eq!(page.handle_key(Key::Down), ThemesAction::Show);
+        assert_eq!(page.name(), "Pico Dark");
+        assert_eq!(page.handle_key(Key::Enter), ThemesAction::Choose);
+        page.is_unreadable = true;
+        assert_eq!(page.handle_key(Key::Enter), ThemesAction::None);
+        assert_eq!(page.view(&cfg, &mut |_| {}).info, text::THEME_UNREADABLE.get());
+        assert_eq!(page.handle_key(Key::Esc), ThemesAction::Back);
+        // One that is not there any more.
+        assert_eq!(ThemesPage::new("gone", CardThemes::default()).name(), "Pico Dark");
     }
 
     fn input_methods_need_their_dictionary() {

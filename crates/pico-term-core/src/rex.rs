@@ -7,16 +7,16 @@ use pico_term_vt::{Rgb, Terminal};
 
 use crate::app::{InputPath, PlatformHal};
 use crate::backend;
-use crate::config::{ServerId, ThemeMode};
+use crate::config::ServerId;
 use crate::fixed::whole;
 use crate::font::FontSize;
 use crate::json::{Array, Json, LongText, Members, Object, Quoted, Reader, array_at, str_at};
 use crate::panes::{Id, MAX_ID, Panes};
 use crate::protocol::{
-    DATA_SUBPROTOCOL, TERMINAL_DATA_REF, TerminalBlockMeta, TerminalSetThemeArgs, WRITE_METHOD,
-    find_in_session_view, format_pane_display_title, is_alternate_screen,
-    parse_program_status_resp, parse_terminal_process_resp, parse_terminal_title_resp,
-    read_session_view, response_payload, shell_layout,
+    DATA_SUBPROTOCOL, TERMINAL_DATA_REF, TerminalBlockMeta, WRITE_METHOD, find_in_session_view,
+    format_pane_display_title, is_alternate_screen, parse_program_status_resp,
+    parse_terminal_process_resp, parse_terminal_title_resp, read_session_view, response_payload,
+    shell_layout, theme_args,
 };
 use crate::psram::PsramStore;
 use crate::scrollback::{
@@ -284,12 +284,7 @@ fn own_payload(pane: &PaneEntry) -> Object<impl Members> {
 }
 
 /// Takes the pane over at our screen size and colors.
-pub(crate) async fn claim_pane<H: PlatformHal>(
-    hal: &mut H,
-    pane: &PaneEntry,
-    theme: ThemeMode,
-    font: FontSize,
-) {
+pub(crate) async fn claim_pane<H: PlatformHal>(hal: &mut H, pane: &PaneEntry, font: FontSize) {
     // Claim ownership first so Rex applies our resize immediately on the PTY.
     let payload = own_payload(pane).text("mode", "take");
     let _ = rpc(hal, pane.server_id, "session.own_block", payload).await;
@@ -300,8 +295,8 @@ pub(crate) async fn claim_pane<H: PlatformHal>(
         .with("cell_height_px", font.line_h());
     let _ = ask_pane(hal, pane, "com.superlogical.terminal.resize", args).await;
 
-    let colors = TerminalSetThemeArgs::for_mode(theme);
-    let _ = ask_pane(hal, pane, "com.superlogical.terminal.set_theme", colors.to_json()).await;
+    let colors = hal.config().theme.colors;
+    let _ = ask_pane(hal, pane, "com.superlogical.terminal.set_theme", theme_args(&colors)).await;
 }
 
 /// Gives the pane back, without waiting for that.
@@ -375,7 +370,6 @@ fn blob_of(answer: Json<'_>) -> (Option<u64>, Option<usize>) {
 pub(crate) async fn read_screen<H: PlatformHal>(
     hal: &mut H,
     pane: &PaneEntry,
-    theme: ThemeMode,
     font: FontSize,
     screen: &mut Option<Terminal>,
 ) -> Result<bool, ()> {
@@ -383,6 +377,7 @@ pub(crate) async fn read_screen<H: PlatformHal>(
     let from = Object::new().text("tag", "active").with("x", 0).with("y", 0);
     let args =
         format_args(SCREEN_MAX_RESPONSE, false).with("area", Object::new().with("from", from));
+    let colors = hal.config().theme.colors;
     let resp = ask_pane(hal, pane, "com.superlogical.terminal.format", args).await?;
     let (id, total) = blob_of(resp.json());
     let total = total.unwrap_or(0);
@@ -390,7 +385,7 @@ pub(crate) async fn read_screen<H: PlatformHal>(
 
     // Not left behind half read, and there is no memory for a second one.
     *screen = None;
-    let mut term = backend::new_terminal(theme, font).ok_or(())?;
+    let mut term = backend::new_terminal(&colors, font).ok_or(())?;
     let (mut offset, mut line_feeds) = (0, 0);
     let (mut shown, mut buf) = (WithoutAlternate::default(), [0; PART]);
     let mut is_first = true;

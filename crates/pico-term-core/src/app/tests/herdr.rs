@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::agent::Agent;
 use crate::app::{AppMode, HalServerInfo, SAVE_WORDS_IDLE_US};
 use crate::backend;
-use crate::config::{RexServerProfile, ServerId, ServerKind, ThemeMode};
+use crate::config::{RexServerProfile, ServerId, ServerKind};
 use crate::events::{RexNotification, SizeChange};
 use crate::fixed::{Words, cut};
 use crate::font::FontSize;
@@ -20,6 +20,7 @@ use crate::ime::InputMethod;
 use crate::key::Key;
 use crate::scrollback::{MAX_LINE, Scrollback};
 use crate::selftest::Board;
+use crate::theme::BUILT_IN;
 use crate::tree::{New, PaneEntry, PaneRef, RowId, ServerConnState};
 use crate::ui::Tone;
 
@@ -247,7 +248,7 @@ fn herdr_core_sessions_are_made_and_closed_as_in_the_herdr_app(board: &Board) {
 
     // The folder of a pane may be gone.
     let new = New::Tab { server_id: HERDR, session_id: cut("/sp1") };
-    let made = backend::create_shell_pane(&mut hal, &new, Some("gone"), app.theme, FontSize::Px8);
+    let made = backend::create_shell_pane(&mut hal, &new, Some("gone"), FontSize::Px8);
     assert_eq!(block_on(made).unwrap().block_id, "t96");
     assert_eq!(hal.herdr.started[6]["cwd"], Value::Null);
 }
@@ -422,7 +423,7 @@ type Noticed = (&'static str, u64, String, usize);
 /// The program in the pane wrote `lines` lines, and the server has them.
 fn set_lines(hal: &mut BlobHal, lines: usize) {
     hal.herdr.lines = lines;
-    let mut live = backend::new_terminal(ThemeMode::Dark, FontSize::Px8).unwrap();
+    let mut live = backend::new_terminal(&BUILT_IN[0].1, FontSize::Px8).unwrap();
     for chunk in hal.herdr.paint(0) {
         live.vt_write(&chunk);
     }

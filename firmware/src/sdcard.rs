@@ -11,18 +11,23 @@
 //! - `/PICOTERM/CONFIG.JSN` (Wi-Fi & Rex server profiles JSON)
 //! - `/PICOTERM/SSH.KEY`    (optional OpenSSH Ed25519 private key)
 //! - `/PICOTERM/PINYIN.DIC` and the like (dictionaries, one of which is open, cached in the PSRAM)
+//! - `/PICOTERM/THEMES/` (themes for Ghostty, the only files with long names)
 //! - `/PICOTERM/USERDB.BIN` (persistent user frequency & learned phrases, PRUD v1)
 
 use core::fmt::{self, Write};
+use core::ops::ControlFlow;
 
 use embassy_time::{Duration, Instant};
 use embedded_sdmmc::{
-    Mode, RawDirectory, RawFile, RawVolume, TimeSource, Timestamp, VolumeIdx, VolumeManager,
+    LfnBuffer, Mode, RawDirectory, RawFile, RawVolume, TimeSource, Timestamp, VolumeIdx,
+    VolumeManager,
 };
 use heapless::Vec;
 use pico_term_core::config::PicoConfig;
 use pico_term_core::file_map::FileMap;
+use pico_term_core::fixed::cut;
 use pico_term_core::ime::{DictFile, DictSource, UserDb, WordMemory};
+use pico_term_core::theme::{CardThemes, Colors};
 use pico_term_vt::num::to_u32;
 
 use crate::card::{Card, CardSlot};
@@ -255,7 +260,51 @@ impl SdCardStorage {
         };
         let ((), file) = file.both();
         let len = self.load_file("CONFIG.JSN", file);
-        PicoConfig::from_json_bytes(&file[..len])
+        let mut cfg = PicoConfig::from_json_bytes(&file[..len]);
+        cfg.theme.find(|name| self.load_theme(name));
+        cfg
+    }
+
+    /// Has `work` work with `/PICOTERM/THEMES/`, if that is there.
+    fn in_themes<R>(&self, work: impl FnOnce(&Manager, RawDirectory) -> R) -> Option<R> {
+        let dir = self.mgr.open_dir(self.app_dir, "THEMES").ok()?;
+        let done = work(&self.mgr, dir);
+        let _ = self.mgr.close_dir(dir);
+        Some(done)
+    }
+
+    /// What is in `/PICOTERM/THEMES/`.
+    pub fn themes(&self) -> CardThemes {
+        // Enough for every name.
+        let mut name = [0; 3 * 255];
+        let mut themes = CardThemes::default();
+        self.in_themes(|mgr, dir| {
+            mgr.iterate_dir_lfn(dir, &mut LfnBuffer::new(&mut name), |entry, name| {
+                let kind = entry.attributes;
+                if !(kind.is_directory() || kind.is_volume() || kind.is_hidden()) {
+                    match name {
+                        Some(name) => themes.add(name),
+                        // Short ones have no other.
+                        None => themes.add(&cut::<48>(&entry.name)),
+                    }
+                }
+                ControlFlow::Continue(())
+            })
+        });
+        themes
+    }
+
+    /// The colors of a file in `/PICOTERM/THEMES/`, if it is there and has any.
+    pub fn load_theme(&self, name: &str) -> Option<Colors> {
+        self.in_themes(|mgr, dir| {
+            let file = mgr
+                .open_long_name_file_in_dir(dir, name, Mode::ReadOnly)
+                .or_else(|_| mgr.open_file_in_dir(dir, name, Mode::ReadOnly))
+                .ok()?;
+            let colors = Colors::read(|out| self.read(file, out));
+            let _ = mgr.close_file(file);
+            colors
+        })?
     }
 
     /// Saves `/PICOTERM/CONFIG.JSN`, or only the blocks of it that are not on the card yet.

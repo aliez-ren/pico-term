@@ -21,6 +21,7 @@ use pico_term_core::pages::About;
 use pico_term_core::psram::{LIVE_DATA_PSRAM_AREA, PsramQueue};
 use pico_term_core::tailscale::{TailscaleRequest, TailscaleView};
 use pico_term_core::text;
+use pico_term_core::theme::{CardThemes, Colors};
 use pico_term_core::tree::ServerConnState;
 use pico_term_core::ui::Battery;
 
@@ -782,6 +783,14 @@ impl PlatformHal for MultiServerHal<'_> {
     fn config_mut(&mut self) -> &mut PicoConfig {
         self.has_new_config = true;
         self.hw.cfg
+    }
+
+    fn card_themes(&mut self) -> CardThemes {
+        self.hw.sd.map_or_default(|sd| sd.borrow().themes())
+    }
+
+    fn card_theme(&mut self, name: &str) -> Option<Colors> {
+        self.hw.sd?.borrow().load_theme(name)
     }
 
     fn save_config(&mut self) -> bool {

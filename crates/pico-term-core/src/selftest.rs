@@ -38,6 +38,7 @@ pub const TESTS: &[&[Test]] = &[
     crate::snapshot_fit::tests::TESTS,
     crate::splash::tests::TESTS,
     crate::tailscale::tests::TESTS,
+    crate::theme::tests::TESTS,
     crate::tree::tests::TESTS,
     crate::ui::tests::TESTS,
     crate::http::tests::TESTS,

@@ -21,6 +21,7 @@ use crate::renderer::DisplaySink;
 use crate::scrollback::{SCROLLBACK_MAX_LINES, SCROLLBACK_PSRAM_CAP};
 use crate::selftest::{Board, BoardPsram};
 use crate::tailscale::TailscaleView;
+use crate::theme::{CardThemes, Colors};
 
 use super::ROWS;
 
@@ -146,6 +147,8 @@ pub(super) struct BlobHal {
     pub(super) saved: Box<PicoConfig>,
     /// How often it went to the card.
     pub(super) saves: usize,
+    /// Names and files.
+    pub(super) themes: Vec<(&'static str, &'static str)>,
     /// The same for the words that were chosen.
     pub(super) word_saves: usize,
     pub(super) herdr: FakeHerdr,
@@ -550,6 +553,20 @@ impl PlatformHal for BlobHal {
     fn config_mut(&mut self) -> &mut PicoConfig {
         &mut self.saved
     }
+    fn card_themes(&mut self) -> CardThemes {
+        let mut themes = CardThemes::default();
+        self.themes.iter().for_each(|(name, _)| themes.add(name));
+        themes
+    }
+    fn card_theme(&mut self, name: &str) -> Option<Colors> {
+        let (_, mut file) = *self.themes.iter().find(|(other, _)| *other == name)?;
+        Colors::read(|out| {
+            let (now, later) = file.as_bytes().split_at(file.len().min(out.len()));
+            out[..now.len()].copy_from_slice(now);
+            file = core::str::from_utf8(later).unwrap();
+            now.len()
+        })
+    }
     fn save_config(&mut self) -> bool {
         self.saves += 1;
         true
@@ -713,6 +730,7 @@ pub(super) fn test_hal(blob: Blob) -> BlobHal {
         idles: 0,
         saved: Box::default(),
         saves: 0,
+        themes: Vec::new(),
         word_saves: 0,
         herdr: FakeHerdr::default(),
         servers: Vec::new(),

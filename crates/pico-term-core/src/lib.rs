@@ -44,6 +44,7 @@ pub mod splash;
 pub mod stage;
 pub mod tailscale;
 pub mod text;
+pub mod theme;
 pub mod tree;
 pub mod ui;
 pub mod update;

@@ -3,12 +3,12 @@
 use pico_term_vt::{Rgb, Terminal};
 
 use crate::app::{InputPath, PlatformHal};
-use crate::config::{ServerId, ServerKind, ThemeMode};
+use crate::config::{ServerId, ServerKind};
 use crate::font::FontSize;
 use crate::herdr::FirstPaint;
 use crate::panes::Id;
-use crate::protocol::TerminalSetThemeArgs;
 use crate::scrollback::PsramScrollback;
+use crate::theme::Colors;
 use crate::tree::{New, PaneEntry};
 use crate::{herdr, rex, spaces};
 
@@ -31,7 +31,6 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
     hal: &mut H,
     new: &New,
     near: Option<&str>,
-    theme: ThemeMode,
     font: FontSize,
 ) -> Result<PaneEntry, ()> {
     let (New::Session { server_id, .. } | New::Tab { server_id, .. } | New::Pane { server_id, .. }) =
@@ -41,9 +40,7 @@ pub(crate) async fn create_shell_pane<H: PlatformHal>(
     };
     match server_id.kind() {
         ServerKind::Rex => rex::create_shell_pane(hal, server_id, new).await,
-        ServerKind::HerdrCore => {
-            herdr::create_shell_pane(hal, server_id, new, near, theme, font).await
-        }
+        ServerKind::HerdrCore => herdr::create_shell_pane(hal, server_id, new, near, font).await,
     }
 }
 
@@ -76,14 +73,9 @@ pub(crate) async fn close_session<H: PlatformHal>(
 }
 
 /// Takes the pane over at our screen size and colors.
-pub(crate) async fn claim_pane<H: PlatformHal>(
-    hal: &mut H,
-    pane: &PaneEntry,
-    theme: ThemeMode,
-    font: FontSize,
-) {
+pub(crate) async fn claim_pane<H: PlatformHal>(hal: &mut H, pane: &PaneEntry, font: FontSize) {
     match pane.server_id.kind() {
-        ServerKind::Rex => rex::claim_pane(hal, pane, theme, font).await,
+        ServerKind::Rex => rex::claim_pane(hal, pane, font).await,
         // Opening the stream does, and tells programs that want to know of new colors.
         ServerKind::HerdrCore => {}
     }
@@ -104,39 +96,21 @@ pub(crate) async fn release_pane<H: PlatformHal>(hal: &mut H, pane: &PaneEntry) 
 pub(crate) async fn open_stream<H: PlatformHal>(
     hal: &mut H,
     pane: &PaneEntry,
-    theme: ThemeMode,
     font: FontSize,
     history: usize,
 ) -> Result<Option<(Terminal, FirstPaint)>, ()> {
     match pane.server_id.kind() {
         ServerKind::Rex => rex::open_stream(hal, pane).await.map(|()| None),
-        ServerKind::HerdrCore => {
-            herdr::open_stream(hal, pane, theme, font, history).await.map(Some)
-        }
+        ServerKind::HerdrCore => herdr::open_stream(hal, pane, font, history).await.map(Some),
     }
 }
 
-/// Makes an empty terminal without history, of our size and colors.
-pub(crate) fn new_terminal(theme: ThemeMode, font: FontSize) -> Option<Terminal> {
-    let rgb = |hex: &str| {
-        let n = u32::from_str_radix(hex.rsplit('#').next()?, 16).ok()?;
-        let [_, r, g, b] = n.to_be_bytes();
-        Some(Rgb { r, g, b })
-    };
-    let colors = TerminalSetThemeArgs::for_mode(theme);
-    let mut palette = [Rgb::BLACK; 16];
-    for (to, hex) in palette.iter_mut().zip(colors.palette) {
-        *to = rgb(hex)?;
-    }
+/// Makes an empty terminal without history, of our size and with these colors.
+pub(crate) fn new_terminal(colors: &Colors, font: FontSize) -> Option<Terminal> {
     let mut term = Terminal::new(font.cols(), font.rows()).ok()?;
     term.set_scrollback_limit(0).ok()?;
-    term.set_default_colors(
-        rgb(colors.foreground)?,
-        rgb(colors.background)?,
-        rgb(colors.cursor)?,
-        &palette,
-    )
-    .ok()?;
+    let Colors { foreground, background, cursor, palette, .. } = colors;
+    term.set_default_colors(*foreground, *background, *cursor, palette).ok()?;
     term.enable_bell();
     Some(term)
 }
@@ -146,12 +120,11 @@ pub(crate) fn new_terminal(theme: ThemeMode, font: FontSize) -> Option<Terminal>
 pub(crate) async fn read_screen<H: PlatformHal>(
     hal: &mut H,
     pane: &PaneEntry,
-    theme: ThemeMode,
     font: FontSize,
     screen: &mut Option<Terminal>,
 ) -> Result<bool, ()> {
     match pane.server_id.kind() {
-        ServerKind::Rex => rex::read_screen(hal, pane, theme, font, screen).await,
+        ServerKind::Rex => rex::read_screen(hal, pane, font, screen).await,
         ServerKind::HerdrCore => Ok(false),
     }
 }

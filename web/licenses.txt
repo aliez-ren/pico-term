@@ -15,5 +15,6 @@ OpenCC, for Traditional Chinese     Apache-2.0, https://github.com/BYVoid/OpenCC
 Fusion Pixel Font, in the firmware  OFL-1.1, https://github.com/TakWolf/fusion-pixel-font,
                                     converted by scripts/build-fonts.py, below with its sources
 Liberation Sans, on the keys        OFL-1.1, https://github.com/liberationfonts/liberation-fonts
+iTerm2-Color-Schemes, the themes    MIT, https://github.com/mbadolato/iTerm2-Color-Schemes
 libghostty-vt                       MIT, https://ghostty.org, patched
 tailfeather, for Tailscale          MIT or Apache-2.0, https://github.com/no-std-rs/tailfeather, patched

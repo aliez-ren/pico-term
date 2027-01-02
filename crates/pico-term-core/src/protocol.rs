@@ -1,13 +1,13 @@
 //! Rex control (`rex.control.v1`) and terminal data (`rex.data.terminal.v1`)
 //! wire protocol codecs.
 
-use core::fmt::Display;
+use core::fmt::{self, Display};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 use crate::agent::{Agent, program_name};
-use crate::config::{ServerId, ThemeMode};
+use crate::config::ServerId;
 use crate::events::{
     ProgramStatus, RexNotification, SizeChange, StatusChange, status_summary, summarize,
 };
@@ -15,6 +15,7 @@ use crate::fixed::{Line, cut, whole};
 use crate::json::{Array, Json, Members, Object, Quoted, Str, array_at, cut_at, number_at, str_at};
 use crate::panes::{Id, MAX_ID, MAX_TITLE, NewBlock, Panes, Title};
 use crate::text;
+use crate::theme::{Colors, Hex};
 use crate::tree::{PaneEntry, RowId};
 use crate::words;
 
@@ -110,79 +111,27 @@ pub fn shell_layout() -> Object<impl Members> {
     Object::new().with("block", Object::new().text("flavor", TERMINAL_SHELL_FLAVOR))
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct TerminalSetThemeArgs {
-    pub background: &'static str,
-    pub foreground: &'static str,
-    pub cursor: &'static str,
-    pub scheme: &'static str,
-    pub palette: [&'static str; 16],
+/// The colors for a pane.
+#[must_use]
+pub fn theme_args(colors: &Colors) -> Object<impl Members> {
+    let text = |color| Quoted(Some(Hex(color)));
+    let palette = (0..).zip(&colors.palette);
+    let palette = palette.map(|(at, &color): (u8, _)| Quoted(Some(Entry(at, Hex(color)))));
+    Object::new()
+        .with("background", text(colors.background))
+        .with("foreground", text(colors.foreground))
+        .with("cursor", text(colors.cursor))
+        .text("scheme", if colors.is_dark() { "dark" } else { "light" })
+        .with("palette", Array(palette))
 }
 
-impl TerminalSetThemeArgs {
-    #[must_use]
-    pub fn to_json(&self) -> Object<impl Members> {
-        let palette = self.palette.iter().map(|color| Quoted(Some(color)));
-        Object::new()
-            .text("background", self.background)
-            .text("foreground", self.foreground)
-            .text("cursor", self.cursor)
-            .text("scheme", self.scheme)
-            .with("palette", Array(palette))
-    }
+/// A color of the palette, as Ghostty writes it.
+#[derive(Clone, Copy)]
+struct Entry(u8, Hex);
 
-    #[must_use]
-    pub const fn for_mode(mode: ThemeMode) -> Self {
-        match mode {
-            ThemeMode::Dark => Self {
-                background: "#0e1118",
-                foreground: "#dce4f0",
-                cursor: "#78dcaf",
-                scheme: "dark",
-                palette: [
-                    "0=#181c24",
-                    "1=#e06060",
-                    "2=#6ed782",
-                    "3=#ebc35f",
-                    "4=#69a5f5",
-                    "5=#cd87eb",
-                    "6=#5fd2dc",
-                    "7=#d7deea",
-                    "8=#738094",
-                    "9=#ff8080",
-                    "10=#91f2a5",
-                    "11=#ffe182",
-                    "12=#8cc3ff",
-                    "13=#e8a5ff",
-                    "14=#87eef8",
-                    "15=#fafcff",
-                ],
-            },
-            ThemeMode::Light => Self {
-                background: "#f8fafc",
-                foreground: "#18202e",
-                cursor: "#2563cd",
-                scheme: "light",
-                palette: [
-                    "0=#24292f",
-                    "1=#cf222e",
-                    "2=#116329",
-                    "3=#9a6700",
-                    "4=#0969da",
-                    "5=#8250df",
-                    "6=#1b7c83",
-                    "7=#6e7781",
-                    "8=#57606a",
-                    "9=#a40e26",
-                    "10=#1a7f37",
-                    "11=#7d4e00",
-                    "12=#218bff",
-                    "13=#a475f9",
-                    "14=#3192aa",
-                    "15=#8c959f",
-                ],
-            },
-        }
+impl Display for Entry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}={}", self.0, self.1)
     }
 }
 
@@ -577,6 +526,7 @@ pub mod tests {
 
     use super::*;
     use crate::config::ServerKind;
+    use crate::theme::built_in;
     use pico_term_vt::{Test, test_list};
     use serde_json::Value;
 
@@ -662,13 +612,18 @@ pub mod tests {
     }
 
     fn themes_have_all_colors() {
-        let args = |mode| -> Value {
-            let args = TerminalSetThemeArgs::for_mode(mode).to_json().to_string();
+        let args = |name| -> Value {
+            let args = theme_args(&built_in(name).unwrap()).to_string();
             serde_json::from_str(&args).unwrap()
         };
-        let (dark, light) = (args(ThemeMode::Dark), args(ThemeMode::Light));
+        let (dark, light) = (args("Pico Dark"), args("Pico Light"));
         assert_eq!(dark["scheme"], "dark");
         assert_eq!(dark["palette"].as_array().unwrap().len(), 16);
+        assert_eq!(
+            (&dark["palette"][0], &dark["palette"][15]),
+            (&"0=#181c24".into(), &"15=#fafcff".into())
+        );
+        assert_eq!((&dark["foreground"], &dark["cursor"]), (&"#dce4f0".into(), &"#78dcaf".into()));
         assert_eq!(light["scheme"], "light");
         assert_eq!(light["background"], "#f8fafc");
     }

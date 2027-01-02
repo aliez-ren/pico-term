@@ -8,6 +8,7 @@ import json
 import os
 import queue
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -200,7 +201,7 @@ class Rex:
         until("the server runs", 15, lambda: os.path.exists(self.socket))
         new = [rex, "-S", f"unix://{self.socket}", "--autostart=false", "new", "test", "--json"]
         output(*new, "--cwd", f"{tmp}/home", "--", *SHELL, env=env)
-        self.connect = f"REX_SERVER=unix://{self.socket} exec {rex} __internal dial-stdio 2>/dev/null"
+        self.connect = f"REX_SERVER=unix://{self.socket} exec {shlex.quote(rex)} __internal dial-stdio 2>/dev/null"
 
     def stop(self):
         pass
@@ -221,7 +222,7 @@ class HerdrCore:
         started = output(self.hc, "run", "--bg", "--json", *SHELL, env=self.env, cwd=f"{tmp}/home")
         self.terminal = json.loads(started)["address"]
         env = " ".join(f"{name}='{value}'" for name, value in self.env.items())
-        self.connect = f"exec env -i {env} {self.hc} connect 2>/dev/null"
+        self.connect = f"exec env -i {env} {shlex.quote(self.hc)} connect 2>/dev/null"
 
     def stop(self):
         subprocess.run([self.hc, "server", "stop"], env=self.env, capture_output=True, timeout=15)
